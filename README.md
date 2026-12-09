@@ -40,7 +40,12 @@ RVM@ratio 0.4 ≈25–29 FPS. v1 is frozen in [`boneyard/`](boneyard/) and keeps
   pixel math and blending in VRAM. Plugins receive parameters and emit draw commands; they never
   touch raw frame memory.
 * **Outputs fan out** behind one trait, so the in-app preview and the virtual camera coexist:
-  v4l2loopback on Linux, CMIO Camera Extension on macOS, Media Foundation on Windows.
+  v4l2loopback on Linux, CMIO Camera Extension on macOS, MF virtual camera on Windows.
+* **One codebase, three OSes.** The OS-facing seam is a single pair of traits: V4L2, AVFoundation and
+  Media Foundation on the input side, v4l2loopback / CMIO camera extension / `MFCreateVirtualCamera`
+  on the output side, with the frame handoff done natively per OS (mapped buffer ring, IOSurface,
+  DXGI surface). PipeWire is a Linux backend behind that seam — it is a Linux-only project and is not
+  the abstraction. `#[cfg(target_os)]` is allowed only in `greencam-io`. Design doc §9 is the contract.
 
 Per-frame budget at 1080p60: **16.67 ms total, ~7.5–11.5 ms active**, GPU-provider assumption.
 The CPU fallback has its own stated target (256px input, ≥20 FPS) — 1080p60 is not reachable on CPU.
@@ -60,7 +65,8 @@ A crate directory appears only when its code lands.
 
 ## Working on it
 
-Rust **1.88 or newer**. Gates:
+Rust **1.88 or newer**. Targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`,
+`x86_64-apple-darwin`, `x86_64-pc-windows-msvc`. Gates:
 
 ```sh
 cargo fmt --all -- --check
@@ -75,6 +81,7 @@ signed, notarized system extension, so unsigned dev builds use the in-app previe
 | Read next | |
 | :--- | :--- |
 | Architecture, decisions, and what research verified | [`docs/greencam_architecture_design_document.md`](docs/greencam_architecture_design_document.md) |
+| Host-OS boundary: capture, virtual cameras, install and permission states (design doc §9) | same document, §9 |
 | contributor and coding-agent workflow | [`AGENTS.md`](AGENTS.md) |
 | Frozen v1 app (bug fixes only) | [`boneyard/README.md`](boneyard/README.md) |
 

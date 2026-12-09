@@ -16,7 +16,7 @@ To sustain **1080p @ 60 FPS**, the entire end-to-end pipeline must operate withi
 ```text
 +-------------------+      +-------------------------------------------------------+
 |  Physical Webcam  |      |                 greencam Core Engine                  |
-| (V4L2 / PipeWire) |      |                                                       |
+| (V4L2/AVF/MSMF)   |      |                                                       |
 +---------+---------+      |  +------------------+       +----------------------+  |
           | Raw Frame      |  | Inference Plane  |       |    Control Plane     |  |
           v                |  |  (ort / GPU EP)  |       |  (Wasmtime / Extism) |  |
@@ -103,7 +103,17 @@ The Render Plane executes a **Directed Acyclic Graph (DAG)** using two **Ping-Po
 * **Preview Window (Zero-Copy):** The desktop UI shares the exact same `wgpu::Device` as the Render Plane. The final composited texture is bound directly as an image widget in the UI viewport with zero memory copies (`egui` does this through `TextureId::User` + a `PaintCallback`; `egui_wgpu::Renderer::render` draws into a caller-owned pass — call `update_buffers()` first and pass the pass through `forget_lifetime`, §8.1).
 * **Virtual Camera Output:**
   * **Linux:** Primary target is **`v4l2loopback`** (`/dev/videoX`, written via V4L2 **mmap streaming**, not `write()`) — it is what OBS and every plain V4L2 consumer opens, and OBS's PipeWire virtual-camera support (PR #5377) was still a draft in late 2026. **PipeWire** (`MEDIA_CLASS=Video/Source`, `MEDIA_ROLE=Camera`) is the secondary sink for browser camera paths; V4L2-only apps see it only through PipeWire's `pw-v4l2` shim, so name `pw-v4l2` in the diagnostic when a V4L2 app reports no camera (§8.2.2). The device is a system prerequisite: `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1` (`exclusive_caps=1` is what makes Chrome/OBS treat it as a camera); the app never loads kernel modules — it fails with that command in the error message.
-  * **macOS / Windows:** CoreMediaIO Camera Extension (macOS) and Media Foundation / Virtual Camera driver (Windows). The macOS extension is Swift/ObjC system-extension code that Rust cannot own, and needs signing, notarization, `/Applications`, and admin approval — so the `Output` trait must treat the in-app preview as a first-class output for unsigned dev builds (§8.2.8).
+  * **macOS:** CMIO **camera extension** (Swift/ObjC system-extension code that Rust cannot own;
+    needs signing, notarization, `/Applications`, admin approval). Frames cross into it as
+    IOSurface-backed `CMSampleBuffer`s on the extension's **sink stream**; the extension re-sends
+    them on its **source stream** for every CMIO client — §9.3 is the contract. Unsigned dev builds
+    use the in-app preview, which is why the `Output` trait makes preview a first-class output
+    (§8.2.8).
+  * **Windows:** `MFCreateVirtualCamera(MFVirtualCameraType_SoftwareCameraSource, …)` gives a camera
+    visible to Media Foundation *and* DirectShow clients, min build 22000 — but its `sourceId` is a
+    **COM-registered custom media source** (machine-wide registration, admin), so shipping is app +
+    registered source DLL. §9.3 is the contract; the DirectShow source filter (OBS's own route) is
+    the fallback.
   * **Async Readback (Avoiding Pipeline Stalls):** For sinks that require CPU memory (like `v4l2loopback`), run a WGSL compute shader to pack `Rgba8` $\rightarrow$ `NV12`/`YUYV` on the GPU (cutting bandwidth by 50–62%), then copy into a **3-slot ring buffer of mapped `wgpu::Buffer`s**. Reading frame $N-1$ while the GPU renders frame $N$ eliminates PCIe synchronization stalls.
   * **DMA-BUF is a spike, not v1:** stock `wgpu` imports external DMA-BUFs (Vulkan, single-plane) but has no sound export path for a texture it allocated — see §8.2.3. Ship the async-readback path as default and put DMA-BUF behind a feature flag with its own milestone.
 
@@ -166,6 +176,8 @@ extension is a Swift/ObjC target outside the workspace, fed by `greencam-io` ove
 * **Licensing Contamination (GPL vs. Apache-2.0):** Bundling RVM weights directly in the binary forces GPL-3.0. *Mitigation:* Keep `greencam` Apache-2.0, ship MODNet by default, and load RVM dynamically from a user-selected directory at runtime.
 * **Virtual Camera Pixel Format Mismatches:** Some Linux apps reject `RGBA` on `v4l2loopback` and only accept `YUYV` or `NV12`. *Mitigation:* Perform the `RGBA` $\rightarrow$ `YUYV`/`NV12` conversion in a final WGSL compute pass before readback so the CPU never touches pixel-format conversion.
 * **Licensing Contamination in the Output Layer:** The `virtualcam` crate is AGPL-3.0 and has no macOS backend; Rust OBS plugin bindings (`obs-wrapper`, GPL-2.0) have been dormant since 2022. *Mitigation:* write the v4l2loopback and CMIO backends in-house under the `Output` trait; if an OBS plugin is ever needed, hand-write the FFI (`crate-type = ["cdylib"]`, `#[repr(C)]` with compile-time size assertions, `catch_unwind` at every `extern "C"` boundary) — §8.2.7.
+* **macOS multi-client buffer-queue stalls:** CMIO buffer queues on sink streams are reported to stall when a third client attaches with a different consumption cadence. *Mitigation:* drop, never queue (§3 latest-frame-wins), keep the queue depth fixed, and treat `ProducerNotConnected` as a normal state with a 2 s retry cadence (§9.5).
+* **Host-side install steps are part of the product:** Linux needs the loopback module loaded, macOS needs an approved system extension, Windows needs a machine-wide COM media-source registration (and build ≥ 22000). *Mitigation:* expose each as a named `NeedsSystemInstall` state with the exact remediation string, degrade to preview, and never ask the user to run GreenCam as root/admin — use `MFVirtualCameraAccess_CurrentUser` (§9.3, §9.5).
 
 ---
 
@@ -264,6 +276,208 @@ Section references point at the text in this document that each finding affects.
   precedent to copy.
 * `wgpu`-side plugin shader validation is static only; a hostile shader can still cost a device
   reset, and device-lost recovery drops frames by design.
+
+### 8.4 Host-boundary research (2026-12-09), what §9 rests on
+
+| Claim | Source checked | Outcome |
+| :--- | :--- | :--- |
+| `MFCreateVirtualCamera` creates a system-registered camera; only `MFVirtualCameraType_SoftwareCameraSource` is supported; `sourceId` is a registered COM media source (CLSID string); min Windows build 22000; `mfvirtualcamera.h` / `mfsensorgroup.lib` / `.dll`; the pipeline appends "Windows Virtual Camera" to the friendly name; `AllUsers` access requires admin; non-admin `categories` are restricted to the KSCATEGORY camera set; same parameters re-open the same camera | Microsoft Learn (API + MF virtual camera overview) | Confirmed |
+| The creating app and the media source handshake via `IMFCameraSyncObject`; `IMFVirtualCamera::Start/Stop/Remove/Shutdown`; `E_ACCESSDENIED` when camera privacy denies access | Microsoft Learn | Confirmed |
+| `MFCreateDXGISurfaceBuffer` accepts `IID_ID3D11Texture2D`/`IID_ID3D12Resource` and returns an `IMFMediaBuffer` (`IMFDXGIBuffer`, `IMF2DBuffer2`), enabling zero-copy MF frames from GPU memory | Microsoft Learn | Confirmed API; frame-server acceptance for a software camera source → spike §9.7-2 |
+| windows-rs exposes `MFCreateVirtualCamera`, `IMFVirtualCamera`, `IMFCameraSyncObject`, `MFCreateDXGISurfaceBuffer`; no working Rust virtual-camera implementation found in the windows-rs ecosystem | docs.rs / windows-docs-rs, GitHub search | Confirmed bindings; repo gap → spike §9.7-2 |
+| macOS camera extensions expose a **source** stream (what clients open) and a **sink** stream (what the app writes); the app writes `CMSampleBuffer`s and the extension forwards them | Apple "Creating a camera extension with Core Media I/O", WWDC22 session 10057 | Confirmed |
+| Producer side: find the device by `kCMIODevicePropertyDeviceUID`, copy the queue with `CMIOStreamCopyBufferQueue`, enqueue with `CMSimpleQueueEnqueue`; the extension re-sends the same IOSurface on the source stream with no pixel copy | Three independent shipping CMIO sink implementations (SimulatorCamera architecture doc, BlackHole-2ch, ScreenDecimated `CMSink.m`) | Confirmed — mechanism is public and reproduced, not reverse-engineered guesswork |
+| XPC/Mach-service is not the frame path for a plain producer app (extension is sandboxed, runs as `_cmiodalassistants`; source/sink streams are the supported route) | Camera-extension developer threads quoting OBS's implementation notes | Confirmed as the rejected path (§9.3) |
+| Swift/ObjC bindings exist for the needed Apple types: `objc2-core-video` (incl. `CVMetalTextureCache`, `CVPixelBuffer`↔IOSurface interop), `objc2-core-media`, `objc2-io-surface`; `apple-cf-rs` ships `cm`, `cv`, `iosurface` | docs.rs + zed-industries/apple-cf-rs | Confirmed |
+| CoreMediaIO's C API is **not** bound by objc2 (`core-media-io`, `core-media-io-binder` absent from docs.rs; no `cmio` module in apple-cf-rs) → CMIO calls are bindgen/manual territory | docs.rs (404), apple-cf-rs module list | Confirmed gap; §9.6 rule for bindgen |
+| PipeWire is Linux-only | pipewire.org | Confirmed → PipeWire cannot be the portability abstraction (§9.4) |
+| GStreamer covers portable *inputs* (`v4l2src`, `avfvideosrc`, `ksvideosrc`, `mfvideosrc`, the last two requiring a custom Windows install) but has no virtual-camera sink; plugins LGPL/GPL | GStreamer 1.24 release notes, Windows capture plugin docs, user reports | Confirmed → rejected as the boundary (§9.4) |
+| NDI SDK runs on Windows/macOS/Linux; `grafton-ndi` 3.0 needs Rust 1.88, loads the SDK at runtime (no SDK at build time) | grafton-ndi README + crates.io metadata | Confirmed → `SinkKind::Bridge`, proprietary-SDK caveat (§9.4) |
+| wgpu can import OS-native textures (`Device::create_texture_from_hal`, `as_hal` accessors, `wgpu_core`-only, unsafe); wgpu-native's C API exposes no external-memory import at all | wgpu docs, gfx-rs/wgpu-native issue #621 | Confirmed → §9.1 rule 3 |
+| Win32 camera access today is one global "let desktop apps access your camera" toggle; per-app prompts and revoke for desktop apps appear in Windows 11 Insider Experimental builds (26340.x, Aug 2026) | Microsoft Learn (CAM/ConsentStore), Windows Latest 2026-08-19 | Forward-looking Insider feature: recorded as such in §9.2, not assumed in UI copy |
+| Syphon shares IOSurface-backed frames app-to-app only; it is not a camera device, so browsers and conferencing clients never see it | Syphon docs (no camera-bridge claim), §8.2.8 | Confirmed by absence → bridge only, never the boundary (§9.4) |
+
+Corrections applied from this pass: §2's webcam node was labeled "(V4L2 / PipeWire)" — capture is
+V4L2/AVFoundation/MSMF, PipeWire is a Linux-only input; §3 Stage 5's macOS line said "CoreMediaIO
+plugin" (DAL plug-ins are deprecated — the camera extension is the only route) and its Windows line
+said "Media Foundation / Virtual Camera driver" with no mention of the COM media-source registration
+or the 22000 floor; the `Output` trait name used in §7 and §8.2.8 is kept as-is rather than renaming
+it mid-document. §8.2.8's conclusion (preview first-class) is strengthened, not changed: on all three
+OSes the preview is the only sink with no install, approval, or registration step.
+
+---
+
+## 9. Host boundary — the portability layer
+
+Goal: one codebase builds and runs on Linux, macOS and Windows, with the hot path identical on all
+three. The design answer is a **single OS-facing seam** plus a per-OS frame handoff. PipeWire is a
+Linux backend behind that seam (it is a Linux-only project, per pipewire.org); it is never the
+abstraction itself.
+
+### 9.1 The seam
+
+`greencam-io` owns the only OS-facing types in the workspace. Everything above it — `core`, `ai`,
+`gpu`, `plugin`, `ui` — compiles with no `#[cfg(target_os)]` and no platform framework in its
+dependency graph.
+
+```rust
+// The traits are declared in greencam-core (no OS types in their signatures) and implemented
+// per OS in greencam-io. Signatures sketch the contract; field/param detail lands with the code.
+pub trait Capture: Send {
+    /// Enumerate, open, then pull frames. `poll` is latest-frame-wins: it never blocks, and
+    /// hands back a frame already uploaded into a wgpu texture plus its FrameLayout.
+    fn open(&mut self, req: CaptureReq) -> Result<FrameLayout, HostError>;
+    fn poll(&mut self) -> Result<Option<GpuFrame>, HostError>;
+    /// Permission state is queryable before opening, so the UI can prompt deliberately.
+    fn permission(&self) -> PermissionState;
+}
+
+pub trait Output: Send {
+    /// Preview | VirtualCamera | Bridge — the in-app preview is a sink like any other.
+    fn kind(&self) -> SinkKind;
+    /// Ready | NeedsSystemInstall | DisabledByPolicy | ProducerNotConnected (§9.5).
+    fn state(&self) -> SinkState;
+    fn start(&mut self, layout: FrameLayout) -> Result<(), HostError>;
+    /// Render-thread handoff: no allocation, no blocking, drops by design if the sink is behind.
+    fn submit(&mut self, frame: &GpuFrame) -> Result<(), HostError>;
+}
+```
+
+Five rules make the seam real rather than decorative:
+
+1. A type naming an OS object (`CMSampleBuffer`, `ID3D12Resource`, a V4L2 buffer index) may appear
+   **only** inside a `greencam-io` backend module. `GpuFrame` is the shared handle: a `wgpu`
+   texture plus the `FrameLayout` from `greencam-core`.
+2. The in-app preview is a `SinkKind::Preview`, not a special case. It is the only sink with no
+   install, signing, registration, or permission step — so it is always the degradation target.
+3. OS-to-GPU interop uses `wgpu::Device::as_hal` / `Texture::as_hal` / `Device::create_texture_from_hal`
+   as the **only** escape hatch, and only inside `greencam-io` and the `gpu` interop module. These
+   are `wgpu_core`-only APIs, unsafe, and a backend mismatch is an error (`HostError::BackendMismatch`),
+   never a fallback.
+4. OS failures arrive as named states (§9.5), never as raw `io::Error`, and panics never cross the
+   seam (`catch_unwind` at every entry point, same rule as the plugin FFI).
+5. Installation/approval/registration is an explicit, user-visible state on the sink — the app never
+   pretends a virtual camera exists.
+
+### 9.2 Input side per OS
+
+| | Linux | macOS | Windows |
+| :--- | :--- | :--- | :--- |
+| Mechanism | V4L2 (mmap streaming) | AVFoundation / Core Media I/O device graph | Media Foundation capture engine (`IMFSourceReader`) |
+| Rust path | `nokhwa` `input-native`, or `v4l` directly | `nokhwa` `input-native` (AVFoundation) | `nokhwa` `input-native` (MSMF) |
+| Native formats at ingest | `YUYV`, `NV12`, `MJPG` | `420v`, `420y`, `24`, `MJPG` | `NV12`, `YUY2`, `RGB32`, `MJPG` |
+| Permission gate | device node access (`video` group); camera portal for sandboxed apps | TCC: `NSCameraUsageDescription`, prompt on **open**, not on enumerate | Capability Access Manager: today one global "let desktop apps access the camera" toggle for Win32; Windows 11 Insider builds 26340.x add per-app prompts for desktop apps |
+| Hot-plug reality | device disappears → node gone | Continuity Camera / sidecar devices enumerate, then disconnect mid-session | device-change notifications, `IMFSourceReader` fails on unplug |
+
+Ingest rule from §8.2.1 applies everywhere: raw bytes land in a `wgpu::Buffer` and unpack to
+`Rgba8Unorm` in compute — no OS gives us a writable YUV texture.
+
+### 9.3 Output side per OS
+
+| | Linux | macOS | Windows |
+| :--- | :--- | :--- | :--- |
+| Virtual camera | **v4l2loopback** `/dev/videoN`, V4L2 **mmap** streaming | **CMIO Camera Extension** (system extension, out of process) | **Media Foundation virtual camera** (`MFCreateVirtualCamera`) |
+| Frame entry point | `V4L2_BUF_TYPE_VIDEO_OUTPUT` ring: `QUERYCAP` → `S_FMT` → `S_PARM` → `REQBUFS` → `QUERYBUF`+`mmap` → `QBUF` → `STREAMON`, then DQBUF/QBUF per frame | extension's **sink stream**: producer finds the device by `kCMIODevicePropertyDeviceUID`, copies the queue with `CMIOStreamCopyBufferQueue`, enqueues `CMSampleBuffer`s with `CMSimpleQueueEnqueue`; the extension re-sends them on its **source stream** for Zoom/Teams/OBS/browsers | `IMFVirtualCamera` created with `MFVirtualCameraType_SoftwareCameraSource`, a `sourceId` = CLSID of a **COM-registered media source**, `MFVirtualCameraLifetime::{Session,System}`, `MFVirtualCameraAccess::{CurrentUser,AllUsers}` (AllUsers needs admin); then `Start`/`Stop`/`Remove`. Min Windows build 22000; `mfsensorgroup.dll` |
+| Registration/install | `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1` (system prerequisite; the app never loads modules) | codesign + notarize, app in `/Applications`, `com.apple.developer.system-extension.install` entitlement, System Extension + App Groups, admin approval; extension is sandboxed and runs as `_cmiodalassistants` | media-source DLL registered machine-wide (`regsvr32` → HKLM, admin) because the frame server loads it from other processes. The pipeline appends "Windows Virtual Camera" to the `friendlyName` we pass; a non-admin caller's `categories` must be a subset of `KSCATEGORY_VIDEO_CAMERA`/`VIDEO`/`CAPTURE`/`SENSOR_CAMERA`; calling with the same parameters re-opens the same camera, `Remove` deletes it |
+| Consumer reach | OBS + everything opening `/dev/videoX`; browsers also via PipeWire's `pw-v4l2` | every AVFoundation/CMIO client (Zoom, Teams, OBS, Chrome, Safari, FaceTime) | Media Foundation **and** DirectShow consumers (frame server), plus Windows Camera app and browser ImageCapture |
+| Rust path | `v4l2` ioctls via `libc`/`nix` in `greencam-io` | Swift/ObjC extension target (Rust cannot own it) + CoreMediaIO C API via bindgen/`apple-cf-rs` | `windows` crate: `Win32::Media::MediaFoundation::{MFCreateVirtualCamera, IMFVirtualCamera, IMFCameraSyncObject, MFCreateDXGISurfaceBuffer}` + COM impls of `IMFMediaSource`/`IMFActivate` |
+| Zero-copy frame sharing | readback ring (mapped `wgpu::Buffer`) → WGSL-packed YUYV/NV12 → `mmap` pages; DMA-BUF stays a spike (§8.2.3) | **IOSurface**: `CVMetalTextureCacheCreateTextureFromImage` turns the wgpu Metal texture into a `CVImageBuffer`, CoreMediaIO carries the IOSurface across the process boundary — three shipping projects report no pixel copy on this path | **DXGI surface**: `MFCreateDXGISurfaceBuffer(IID_ID3D12Resource, tex, subresource, bottom_up)` → `IMFMediaBuffer` (`IMFDXGIBuffer`/`IMF2DBuffer2`); accepted by the frame server for a software camera source is a spike, not an assumption |
+| CPU fallback | the same mapped ring (§3 Stage 5) | `CVPixelBuffer` from IOSurface (`CVPixelBufferCreateWithIOSurface`) filled by the readback ring | `MFCreate2DMediaBuffer` NV12 filled by the readback ring |
+
+Fallback ladder on every OS: **virtual camera → preview → "no output" with a remediation string**.
+macOS also needs a placeholder frame on the source stream when no producer is feeding it, so the
+device never shows black-and-dead in a client's camera picker.
+
+### 9.4 No, not these
+
+Evaluated and rejected as *the* boundary, with reasons:
+
+* **PipeWire** — Linux only. Secondary Linux sink (§8.2.2), cannot carry the abstraction.
+* **GStreamer** — portable *inputs* (`v4l2src`, `avfvideosrc`, `ksvideosrc`/`mfvideosrc`, the last
+  two needing a custom Windows install) but **no virtual-camera sink**; its plugins are LGPL/GPL and
+  the runtime is a heavy install, against an Apache-2.0 core.
+* **`virtualcam` crate** — AGPL-3.0, Windows + Linux v4l2, no macOS backend (§8.2.7).
+* **NDI** — genuinely cross-OS (SDK for Windows/macOS/Linux; `grafton-ndi` 3.0, Rust 1.88,
+  runtime-loaded, no SDK at build time) and a good *bridge* for multi-machine and OBS-adjacent
+  workflows, but the SDK is royalty-free **proprietary** with product restrictions, and browsers and
+  conferencing apps do not see an NDI source. It is `SinkKind::Bridge` behind a feature flag, not a
+  boundary.
+* **Syphon** — macOS-only app-to-app sharing, needs a main-thread `NSRunLoop` and full Xcode for the
+  `vendored` feature (§8.2.8). `SinkKind::Bridge`, macOS only.
+
+### 9.5 Named host states
+
+The UI's I/O bar reports these; the pipeline treats them as recoverable, never as panics.
+
+| State | Linux | macOS | Windows |
+| :--- | :--- | :--- | :--- |
+| `PermissionDenied` | node perms / portal denied | TCC denied (camera) | consent denied → `E_ACCESSDENIED`, also from `MFCreateVirtualCamera` |
+| `NeedsSystemInstall` | loopback module absent | extension not approved | media source not registered; pre-22000 OS |
+| `DeviceBusy` | `EBUSY` | device in another process | source already acquired |
+| `DeviceLost` | node vanished | Continuity Camera/sidecar disconnected | device-change / unplug |
+| `ProducerNotConnected` | — | sink stream not yet found (retry ~2 s cadence, app may start before the user approves the extension) | camera not `Start`ed |
+| `GpuDeviceLost` | `wgpu::DeviceLost` on all OS: rebuild pipelines, drop frames by design (§8.2.6) | | |
+
+Rules: map every OS error into this set at the seam; the remediation string carries the exact
+command/entitlement (`sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`, "approve in System
+Settings › Login Items", "register the media source"); no hot-loop retry — back off on a timer;
+degrade to preview; never ask the user to run the app as root/admin, and use
+`MFVirtualCameraAccess_CurrentUser` by default.
+
+### 9.6 Portability engineering rules
+
+* `#[cfg(target_os)]` lives in `greencam-io` only, one module per OS backend; the rest of the
+  workspace is OS-blind. Per-OS dependencies are Cargo features, so a Linux build never links
+  `windows`, and a Windows build never links `objc2-*`.
+* Targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`,
+  `x86_64-pc-windows-msvc`. MSRV 1.88 (§8.2.5).
+* Toolchain by OS: Linux — libc/ioctl only, no frameworks; macOS — full Xcode for the extension
+  target, Homebrew `nasm` for nokhwa's `decoding` feature (§8.2.9), codesign/notarize in the release
+  script; Windows — MSVC, the `windows` crate (MIT/Apache-2.0), `libclang` if bindgen is used.
+* `unsafe` at the seam: every `as_hal`/ioctl/COM call site gets a `// SAFETY:` line, per the
+  AGENTS.md boundary; COM objects are `#[repr(C)]` with compile-time size assertions and
+  `catch_unwind` at every `extern "C"`/COM entry.
+* Headless testing: a `MockCapture` backend feeds synthetic frames through the same traits, so
+  pipeline logic is testable on any OS; every hardware test is `#[ignore]` with its setup command in
+  the comment (§9.3 column 3). Per-OS gate scripts run the AGENTS.md gates on each platform — there
+  is no CI, so an unrun gate is a reported gap, not a pass.
+
+### 9.7 Spikes to settle the seam (measured numbers, written conclusions)
+
+1. **macOS**: wgpu Metal texture → IOSurface → `CMSampleBuffer` → sink stream → frames visible in
+   Zoom and OBS. Accept: 1080p60 sustained, per-frame p95, and proof of no pixel copy (instruments:
+   no per-frame `CVPixelBufferLockBaseAddress`).
+2. **Windows**: `MFCreateVirtualCamera` + registered COM media source, `CurrentUser` access,
+   1080p60 in the Camera app, OBS, Edge. Accept: end-to-end capture→camera latency, and whether the
+   frame server accepts a `MFCreateDXGISurfaceBuffer` (GPU) buffer or forces the 2D CPU path.
+3. **Linux**: v4l2loopback mmap write, YUYV 1080p60, consumed by OBS **and** Chrome (the
+   `exclusive_caps=1` check).
+4. **Seam honesty**: the same render thread and the same pipeline code drive preview on all three OS
+   with no `#[cfg]` outside `greencam-io`.
+5. Deferred: DMA-BUF export (§8.2.3), NDI bridge.
+
+### 9.8 Open risks from this pass
+
+* Multi-client CMIO behaviour: buffer-queue stalls reported when a third client attaches with a
+  different consumption cadence — our design must drop, not queue (§3 latest-frame-wins).
+* Windows requires an installer step (HKLM COM registration) and admin for machine-wide cameras;
+  per-app Win32 camera prompts are landing in Windows 11 Insider builds, so first-run UX changes.
+* wgpu has no stable external-memory export API (import-only via `as_hal`/`create_texture_from_hal`,
+  wgpu-native exposes no external import at all); every OS handoff is hand-built interop.
+* NDI licensing and the runtime-install requirement for a bridge sink.
+
+### 9.9 Sources checked in this pass
+
+Microsoft Learn: `MFCreateVirtualCamera`, `mfvirtualcamera.h` (`IMFVirtualCamera`,
+`IMFCameraSyncObject`), `MFCreateDXGISurfaceBuffer`, image-stride/2D-buffer docs. windows-rs API
+docs for `MFCreateVirtualCamera` / `IMFVirtualCamera`. Apple: "Creating a camera extension with
+Core Media I/O", WWDC22 camera-extension session, Developer Forums (Mach-service naming under an App
+Group, sink→source buffering with multiple clients, IOSurface to a camera system extension). objc2
+`objc2-core-video` feature surface (`CVMetalTextureCache`, `CVPixelBuffer` + IOSurface interop),
+zed-industries `apple-cf-rs` (`cm`, `cv`, `iosurface`). wgpu docs for `as_hal`, wgpu-native issue
+#621. grafton-ndi README platform matrix, GStreamer `winks`/`ksvideosrc` docs and `avfvideosrc`
+usage, pipewire.org, Wikipedia NDI. Shipping CMIO sink-stream designs (OBS pattern as documented by
+independent projects feeding `CMIOStreamCopyBufferQueue` + `CMSimpleQueueEnqueue`).
 
 ---
 
