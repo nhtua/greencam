@@ -72,8 +72,12 @@ make a change smaller by dropping measurement, the per-frame budget, or the plug
   median *and* p95, not a single run.
 * Nothing allocates in the render loop: no `Vec::new()`, no per-frame texture/buffer/bind-group/
   pipeline creation, no `format!`, no clone of frame data. Pre-size and reuse the ping-pong targets.
-* Frames move GPU → GPU. Whole-frame copies through Rust slices are banned; CPU contact happens
-  only at ingest and in the mapped readback ring.
+* Frames move GPU → GPU. Whole-frame copies through Rust slices are banned; per-frame CPU contact
+  is ingest staging, the 3-slot mapped readback ring, and one model-input-sized readback (§3 Stage 2,
+  196,608 B at 256² / 786,432 B at 512²) for the inference plane. A 1080p CPU frame copy is a bug.
+* Gates are median **and** p95 per stage; the system gate is total active frame time p95 ≤ 11.5 ms
+  (§5). A milestone may not pass on mock frames beyond M2. `cargo bench` has no baseline until the
+  first hot-path crate lands at M1: no baseline, no merge.
 * Profile, then change one thing, then re-measure. LTO, `codegen-units`, `target-cpu`, and PGO are
   the last 5% — apply them only after a profile names a hot function.
 * A stage over its §5 budget is a design-doc change with a written number. Never quietly
@@ -119,7 +123,8 @@ frames. There is no CI in this repo — a gate skipped locally ships unverified.
   PR. RVM (GPL-3.0) weights stay out-of-tree and user-loaded; MODNet (Apache-2.0) ships by default.
 * New dependency requires a PR note: license, MSRV, build-time cost, and why the workspace cannot
   do it.
-* `unsafe` is confined to `greencam-io` platform modules and the plugin FFI boundary, each block
+* `unsafe` is confined to `greencam-io` platform modules, `greencam-gpu` HAL interop (`as_hal` /
+  `create_texture_from_hal`) and the plugin FFI boundary, each block
   with a `// SAFETY:` line. Panics never cross `extern "C"` — `catch_unwind` at every boundary.
 * Plugin ABI is plain `#[repr(C)]` with compile-time size assertions; plugins never touch raw frame
   memory.

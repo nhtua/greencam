@@ -77,6 +77,11 @@ Owned entirely by the `greencam` host so plugins never run heavy ML on the CPU.
   ```
 * **Matting Strategy:** Ship **MODNet (Apache-2.0)** as the built-in stateless default, and support **RVM (GPL-3.0)** as an optional user-loaded model plugin to preserve permissive licensing while offering flicker-free recurrent matting.
 * **Shared Capability Deduplication:** If multiple plugins declare `requires: ["face_landmarks"]`, the Inference Plane runs the model **once per frame** and broadcasts the small 1D keypoint array to all subscribed Wasm plugins, while keeping 2D spatial masks (like background alpha mattes) in VRAM.
+* **Model-input readback (the honest CPU-contact rule):** per-frame CPU contact is exactly three
+  things — ingest staging of raw capture bytes, the 3-slot mapped readback ring to CPU sinks, and
+  **one** model-input-sized mapped readback feeding the inference plane (196,608 B at 256²,
+  786,432 B at 512²). Whole-frame 1080p CPU copies stay banned; the readback's cost is a measured
+  line in the M2 gate, not an assumption.
 
 ### Stage 3: Control Plane (Wasm Plugin Sandbox)
 * **Runtime:** `wasmtime` (or `extism` built on `wasmtime`) with fuel/epoch interruption enabled so a misbehaving plugin cannot stall the 16.67 ms render loop.
@@ -114,7 +119,7 @@ The Render Plane executes a **Directed Acyclic Graph (DAG)** using two **Ping-Po
     **COM-registered custom media source** (machine-wide registration, admin), so shipping is app +
     registered source DLL. §9.3 is the contract; the DirectShow source filter (OBS's own route) is
     the fallback.
-  * **Async Readback (Avoiding Pipeline Stalls):** For sinks that require CPU memory (like `v4l2loopback`), run a WGSL compute shader to pack `Rgba8` $\rightarrow$ `NV12`/`YUYV` on the GPU (cutting bandwidth by 50–62%), then copy into a **3-slot ring buffer of mapped `wgpu::Buffer`s**. Reading frame $N-1$ while the GPU renders frame $N$ eliminates PCIe synchronization stalls.
+  * **Async Readback (Avoiding Pipeline Stalls):** For sinks that require CPU memory (like `v4l2loopback`), run a WGSL compute shader to pack `Rgba8` $\rightarrow$ `NV12`/`YUYV` on the GPU (cutting bandwidth by 50–62%, to be measured at M6), then copy into a **3-slot ring buffer of mapped `wgpu::Buffer`s**. Reading frame $N-1$ while the GPU renders frame $N$ eliminates PCIe synchronization stalls. This ring is one of only three per-frame CPU contacts (the Stage 2 model-input readback is the second, ingest staging the third); whole-frame 1080p CPU copies stay banned.
   * **DMA-BUF is a spike, not v1:** stock `wgpu` imports external DMA-BUFs (Vulkan, single-plane) but has no sound export path for a texture it allocated — see §8.2.3. Ship the async-readback path as default and put DMA-BUF behind a feature flag with its own milestone.
 
 ---
@@ -142,7 +147,23 @@ The Render Plane executes a **Directed Acyclic Graph (DAG)** using two **Ping-Po
 | Virtual Camera Packing + Async Readback | $\sim 1.0\text{ ms}$ | Pipelined 1 frame behind via ring buffer |
 | **Total Active Frame Time** | **$\sim 7.5\text{--}11.5\text{ ms}$** | **$\sim 5+\text{ ms}$ headroom** before dropping a frame |
 
+System gate = total active frame time p95 ≤ 11.5 ms (the total-active ceiling above, preserving the
+≥5 ms headroom rule). Per-stage median gates are the rows above; per-stage p95 is measured and
+reported.
+
 This budget assumes a **GPU execution provider**. Published whole-pipeline CPU numbers (Intel i7-13620H, 640×480) are MODNet@256px ≈20 FPS, RVM@ratio 0.4 ≈25–29 FPS, BodyPix ≈10 FPS: a CPU-only fallback at 1080p60 is not reachable, so the CPU path gets its own stated target (256px input, ≥20 FPS) and the downscale ratio lives in configuration, not in code (§8.2.10).
+
+**CPU-fallback budget** — the same stages on the 256 px path with no GPU execution provider. The
+source of these per-stage shares is the Appendix A v1 measurements (§8.2.10), not a GPU profile.
+
+| Stage | Ceiling | Notes |
+| :--- | :--- | :--- |
+| Capture + Ingest | ≤ 2 ms | CPU-side staging of raw bytes; no GPU unpack pass (§8.2.1) |
+| Preprocess + Inference + Postprocess | ≤ 35 ms | MODNet@256 px on the CPU EP (§8.2.10) |
+| Control (all active plugins) | ≤ 2 ms | `update()` + uniform serialization |
+| Composite | ≤ 5 ms | CPU compositing path |
+| Output | ≤ 2 ms | Packing + readback into the sink |
+| **Total** | **50 ms/frame** | **256 px input, ≥ 20 FPS** |
 
 ---
 
@@ -162,10 +183,16 @@ greencam/
 └── plugins/                    # Example first-party plugins (blur, color-grade, gif-sticker)
 ```
 
-Dependency direction is one-way: `greencam-ui` → {`io`, `ai`, `plugin`, `gpu`} → `greencam-core`,
-and `greencam-core` never links `wgpu`, `ort`, `wasmtime`, a camera framework, or a display server —
-it holds the pipeline graph, layer types, and the `Capture`/`Output`/`VisionModel` traits. Platform
-frameworks are linked only in `greencam-io`, split by `#[cfg(target_os)]`. The macOS camera
+Dependency direction is one-way and acyclic. Accepted edges (AM-4/AM-5): `greencam-ui` →
+{`io`, `ai`, `plugin`, `gpu`}; `greencam-io` → {`core`, `gpu`}; `greencam-ai` → {`core`, `gpu`};
+`greencam-plugin` → `core`; `greencam-gpu` → `core`. The `io → gpu` and `ai → gpu` edges carry the
+`CapturedFrame`→texture handoff (§9.1) and the model-input readback ring (§3 Stage 2);
+`greencam-plugin` never depends on `io`, `ai`, or `gpu`, and `gpu` never depends on `io`, `ai`,
+`plugin`, or `ui`. `greencam-core` links nothing — not `wgpu`, `ort`, `wasmtime`, a camera
+framework, or a display server — it holds the pipeline graph, layer types, and the
+`Capture`/`Output`/`VisionModel` traits. Platform frameworks are linked only in `greencam-io`,
+split by `#[cfg(target_os)]`, and per-OS dependencies are Cargo features, so a Linux build never
+links the `windows` crate and a Windows build never links `objc2-*` (§9.6). The macOS camera
 extension is a Swift/ObjC target outside the workspace, fed by `greencam-io` over shared memory.
 
 ---
@@ -184,7 +211,8 @@ extension is a Swift/ObjC target outside the workspace, fed by `greencam-io` ove
 ## 8. Research verification pass (Dec 2026)
 
 Every claim below was checked against upstream docs, crate metadata, or platform documentation.
-Section references point at the text in this document that each finding affects.
+Section references point at the text in this document that each finding affects. Section 8.4 is the
+host-boundary research pass; the rulings that pass produced are recorded in §10.
 
 ### 8.1 Confirmed by research
 
@@ -324,18 +352,23 @@ dependency graph.
 // The traits are declared in greencam-core (no OS types in their signatures) and implemented
 // per OS in greencam-io. Signatures sketch the contract; field/param detail lands with the code.
 pub trait Capture: Send {
-    /// Enumerate, open, then pull frames. `poll` is latest-frame-wins: it never blocks, and
-    /// hands back a frame already uploaded into a wgpu texture plus its FrameLayout.
+    /// Enumerate, open, then pull frames. `poll` is latest-frame-wins: it never blocks, and hands
+    /// back staged raw bytes plus their FrameLayout; the RGBA texture exists only after the unpack
+    /// compute pass runs on the render thread (§3 Stage 1).
     fn open(&mut self, req: CaptureReq) -> Result<FrameLayout, HostError>;
-    fn poll(&mut self) -> Result<Option<GpuFrame>, HostError>;
+    fn poll(&mut self) -> Result<Option<CapturedFrame>, HostError>;
     /// Permission state is queryable before opening, so the UI can prompt deliberately.
     fn permission(&self) -> PermissionState;
 }
 
+/// `poll` hands back staged raw bytes; the render thread unpacks them into the RGBA texture.
+pub struct CapturedFrame { pub staging: BufferHandle, pub layout: FrameLayout }
+
 pub trait Output: Send {
     /// Preview | VirtualCamera | Bridge — the in-app preview is a sink like any other.
     fn kind(&self) -> SinkKind;
-    /// Ready | NeedsSystemInstall | DisabledByPolicy | ProducerNotConnected (§9.5).
+    /// Ready | PermissionDenied (denied_by: policy \| tcc \| consent \| portal) | NeedsSystemInstall
+    /// | ProducerNotConnected (§9.5). There is no DisabledByPolicy sink state.
     fn state(&self) -> SinkState;
     fn start(&mut self, layout: FrameLayout) -> Result<(), HostError>;
     /// Render-thread handoff: no allocation, no blocking, drops by design if the sink is behind.
@@ -346,8 +379,11 @@ pub trait Output: Send {
 Five rules make the seam real rather than decorative:
 
 1. A type naming an OS object (`CMSampleBuffer`, `ID3D12Resource`, a V4L2 buffer index) may appear
-   **only** inside a `greencam-io` backend module. `GpuFrame` is the shared handle: a `wgpu`
-   texture plus the `FrameLayout` from `greencam-core`.
+   **only** inside a `greencam-io` backend module. `GpuFrame` is the shared handle **defined in
+   `greencam-gpu`**: a `wgpu` texture plus the `FrameLayout` from `greencam-core`. `Capture::poll`
+   hands back `CapturedFrame { staging: BufferHandle, layout: FrameLayout }` — raw bytes uploaded
+   into a GPU buffer, not a texture; the RGBA texture exists only after the unpack pass on the
+   render thread.
 2. The in-app preview is a `SinkKind::Preview`, not a special case. It is the only sink with no
    install, signing, registration, or permission step — so it is always the degradation target.
 3. OS-to-GPU interop uses `wgpu::Device::as_hal` / `Texture::as_hal` / `Device::create_texture_from_hal`
@@ -430,7 +466,14 @@ degrade to preview; never ask the user to run the app as root/admin, and use
   workspace is OS-blind. Per-OS dependencies are Cargo features, so a Linux build never links
   `windows`, and a Windows build never links `objc2-*`.
 * Targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`,
-  `x86_64-pc-windows-msvc`. MSRV 1.88 (§8.2.5).
+  `x86_64-pc-windows-msvc`. MSRV is per crate (AM-5), not one workspace floor: `ort` raises the
+  inference crate above the rest (§8.2.5).
+
+  | Crate set | MSRV | Source |
+  | :--- | :--- | :--- |
+  | `core`, `io`, `gpu`, `plugin`, `ui` | 1.88 | §9.6 as previously stated |
+  | `greencam-ai` | 1.92 | `ort` MSRV (§8.2.5) |
+  | shipped app (whole workspace) | 1.92 | the `greencam-ai` floor propagates |
 * Toolchain by OS: Linux — libc/ioctl only, no frameworks; macOS — full Xcode for the extension
   target, Homebrew `nasm` for nokhwa's `decoding` feature (§8.2.9), codesign/notarize in the release
   script; Windows — MSVC, the `windows` crate (MIT/Apache-2.0), `libclang` if bindgen is used.
@@ -478,6 +521,25 @@ zed-industries `apple-cf-rs` (`cm`, `cv`, `iosurface`). wgpu docs for `as_hal`, 
 #621. grafton-ndi README platform matrix, GStreamer `winks`/`ksvideosrc` docs and `avfvideosrc`
 usage, pipewire.org, Wikipedia NDI. Shipping CMIO sink-stream designs (OBS pattern as documented by
 independent projects feeding `CMIOStreamCopyBufferQueue` + `CMSimpleQueueEnqueue`).
+
+---
+
+## 10. Contract rulings (AM-1 … AM-7)
+
+The design docs in `docs/design/` implement these rulings. A ruling is the record of *what was
+frozen and where it is consumed*; re-opening one needs a new challenge entry in
+`docs/design/00-component-map.md`, not an edit to this table. Numbers below are §5 rows or
+measurements, never new thresholds.
+
+| Ruling | What it froze | Consumed by |
+| :--- | :--- | :--- |
+| AM-1 | `GpuFrame`, `IngestContext` (device + queue + pre-sized staging, built once) and `MaskHandle` live in `greencam-gpu`; `greencam-core` is OS-blind **and** GPU-blind (`FrameFormat`, `FrameLayout`, geometry only). `greencam-io` links wgpu and calls `device`/`queue` for ingest and readback but never owns the `Device`; the new edge `io → gpu` is acyclic and `gpu` links no platform framework. | `00` §2–§3 sketches, `01` §2, `04` §2 |
+| AM-2 | `SinkState` is exactly the seven §9.5 names; policy denial reports as `PermissionDenied` with a machine-readable `denied_by` detail (`policy` \| `tcc` \| `consent` \| `portal`). JPEG/MJPEG CPU decode is charged to the CPU-fallback row only, and the chosen decode mode is printed in diagnostics. `kCVPixelFormatType_24RGB` and `24BGR` are both accepted ingest formats with the byte order recorded per device. PipeWire Video/Source + `pw-v4l2` is a second Linux `Output` backend inside `greencam-io` `backend-linux` (`SinkKind::VirtualCamera`, named `pipewire`), not a new plane. DirectShow stays unspecified until spike §9.7-2 reports numbers. | `01` §5–§6, `05` §5 |
+| AM-3 | Allowed CPU contact per frame: ingest staging, the 3-slot mapped ring, and **one model-input-sized readback** (196,608 B at 256², 786,432 B at 512²) feeding the inference plane; whole-frame 1080p copies stay banned and the readback cost is a measured line in the M2 gate. `greencam-ai → greencam-gpu` is an accepted edge; `MaskHandle` is an opaque `u32` from the gpu texture manager plus `FrameLayout`. Pipeline-side failures use `PipelineError`, never a sink state. Gates reuse §5 numbers only. `MatteEdge` is owned by the render plane. Registry keys `matting.modnet.v1`, `matting.rvm.v1`; `landmark.*` reserved and out of scope for v2.0. TensorRT engine cache lives in the OS app-config dir, never the repo. | `02` §5–§8, `04` §7, `06` §2 |
+| AM-4 | `DrawCommand`, `ParamBlock`, `ParamWrite` and `CommandBatch` are plain `#[repr(C)]` records defined in `greencam-core`; the per-frame plugin return is `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }`, capacity checked against device limits at load, zero allocation per frame. `greencam-plugin → greencam-core` is its only crate edge. `PluginState` = `Enabled`, `Disabled`, `Trapped`, `Rejected(reason)`; an `api_version` mismatch is `Rejected(api_version)` with no conversion. v2.0 enforces no plugin signatures: installing is the user's act, and the local trust flag gates untrusted WGSL. CPU-fallback control share ≤ 2 ms. | `03` §2–§7, `05` §3 |
+| AM-5 | Prohibitions stated as edges that must not exist: `core` depends on nothing; `plugin` never on `io`/`ai`/`gpu`; `gpu` never on `io`/`ai`/`plugin`; `io` never on `ai`/`plugin`/`ui`; `ai` never on `io`/`plugin`/`ui`. `Capture::poll` returns `CapturedFrame { staging: BufferHandle, layout: FrameLayout }` — raw bytes in a GPU buffer; the RGBA texture exists only after the unpack pass on the render thread. v2.0 is chain-only DAG (fan-out/merge → `PlanRejected`) and text rendering is out of scope. `Device::lose()` is a pre-M3 spike. Pipeline cache stays OPEN with churn measured at M3. `GpuLimits` and texture budgets are **proposed load-time ceilings verified at the M3 gate**, and the 50–62% PCIe saving is "to be measured at M6". | `00` §3, `01` §2, `04` §2–§6 |
+| AM-6 | Render-loop invariants: a pass reads read-only **source** textures (camera base, background, sticker) and writes the ping-pong target — no pass reads and writes the same target, which is what "chain-only" means. Device-lost rebuild re-issues `IngestContext` to `greencam-io` and republishes texture handles. All GPU memory is allocated by the render thread at startup and shared to sinks; sinks never allocate. Matte/filter uniforms live in a pre-sized dynamic uniform buffer written per frame (`Queue::write_buffer`); a plan rebuild happens on structural change, not on a slider. Preview targets 60 fps and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds. `PipelineError` gains `AssetBudgetExceeded`. The per-sink format/stride table is owned by `01` with a "measured at M6" gate. On the CPU fallback the preset is clamped to M256 (§8.2.10) and the clamp is shown in diagnostics; `PlanRejected` is not a preset mechanism. | `01` §7, `04` §2–§8, `05` §2–§4 |
+| AM-7 | Dependency facts from the advisor research pass: `wasmtime-latest` requires Rust 1.94, above the 1.88 crate gate, so the plugin host is pinned to a release with MSRV ≤ 1.88 and the pin is recorded at M4; `extism` is BSD-3-Clause (permissive, allowed, listed in the license inventory); `countme` is MIT/Apache-2.0 and stays a bench/dev dependency. macOS remediation strings name the Ventura+ pane (`System Settings` › Privacy & Security › Camera), never Login Items. GPU recovery is the amdgpu module parameter `amdgpu.gpu_recovery=1`, not a `v4l2loopback` modprobe option. License inventory stays: MODNet Apache-2.0 bundled, RVM GPL-3.0 user-loaded, `virtualcam` AGPL-3.0 excluded, GStreamer LGPL/GPL rejected, NDI proprietary and bridge-only behind a feature flag. | `01` §6, `03` §3, `05` §5, `AGENTS.md` |
 
 ---
 

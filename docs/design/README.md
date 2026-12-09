@@ -13,15 +13,18 @@ line of Rust.
 
 | File | Wave | Covers | Status |
 | :--- | :--- | :--- | :--- |
-| [`00-component-map.md`](00-component-map.md) | 1 | Component map, frozen shared contracts, dependency direction, slice assignments, roadmap M0..M10, open challenges | Written — for review |
-| `01-io-portability.md` | 2 | Capture + sink backends, host states, `MockCapture` | Not written |
-| `02-inference-plane.md` | 2 | `VisionModel` impls, EP chain, capability registry | Not written |
-| `03-control-plane.md` | 3 | Wasm host, manifest, uniform ABI, shader lint gate | Not written |
-| `04-render-plane.md` | 3 | Layer DAG, ping-pong pair, asset→VRAM, device-lost recovery | Not written |
-| `05-ui-and-virtual-camera.md` | 4 | Control surface, output fan-out, host-state UX | Not written |
+| [`00-component-map.md`](00-component-map.md) | 1 | Component map, frozen shared contracts, dependency direction, slice assignments, open challenges | Written — for review |
+| [`01-io-portability.md`](01-io-portability.md) | 2 | Capture + sink backends per OS, host states + remediation strings, `RawCaptureFormat`, per-sink format/stride table, spikes | Written — for review |
+| [`02-inference-plane.md`](02-inference-plane.md) | 2 | `VisionModel` impls, model registry, EP chain, preprocess/postprocess, CPU-fallback row | Written — for review |
+| [`03-control-plane.md`](03-control-plane.md) | 2 | Wasm host, `PluginManifest`, `ParamBlock`/`DrawCommand`, trust model, shader lint gate | Written — for review |
+| [`04-render-plane.md`](04-render-plane.md) | 2 | Device ownership, layer DAG, ping-pong pair, asset→VRAM, `MatteEdge`, device-lost recovery | Written — for review |
+| [`05-ui-and-virtual-camera.md`](05-ui-and-virtual-camera.md) | 2 | Control surface, diagnostics, host-state UX, per-OS onboarding, accessibility | Written — for review |
+| [`06-roadmap.md`](06-roadmap.md) | 4 | Milestones M0–M10 + M-C1, exit tests, measured gates, methods, spikes, amendment ledger | Written — for review |
 
-Wave 2+ documents do not exist yet; their scope is defined by §4 of
-[`00-component-map.md`](00-component-map.md), which is the entry point for every later wave.
+`06-roadmap.md` is the **single** milestone/gate table; the component map points at it. The rulings
+these docs implement are recorded in the design doc's §10 (AM-1 … AM-7): contract ownership, the
+seven `SinkState` names, `denied_by`, `PluginState`, `PipelineError`, `MatteEdge`, the per-frame
+`CommandBatch` shape, gate rules, and the v2.0 scope decisions.
 
 ## Doc conventions
 
