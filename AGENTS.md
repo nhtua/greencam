@@ -19,6 +19,8 @@ and joins `[workspace] members` in the same commit.
   `#[cfg(target_os)]`. No other crate links a platform framework directly.
 * `boneyard/` is the frozen JS/BodyPix app: bug fixes only, never features. Every new capability
   is Rust.
+* `netlify.toml` (repo root) publishes `boneyard/dist/` — the live v1 site. Deploy settings are in
+  the repo, so anything that moves v1 files moves that file in the same commit.
 * Model weights, ONNX runtimes, and captured frames are downloaded artifacts — never committed.
 
 ## Skills to invoke (superpowers + ponytail)

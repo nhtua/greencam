@@ -141,6 +141,7 @@ This budget assumes a **GPU execution provider**. Published whole-pipeline CPU n
 ```text
 greencam/
 ├── Cargo.toml                  # Workspace root
+├── boneyard/                   # Frozen v1 JS app (fixes only; published by netlify.toml)
 ├── crates/
 │   ├── greencam-core/          # Pipeline graph, layer types, lock-free state channels
 │   ├── greencam-io/            # Camera capture (nokhwa/v4l) & Virtual Cam sinks (PipeWire/v4l2loopback)
@@ -269,15 +270,16 @@ Section references point at the text in this document that each finding affects.
 ## Appendix A — Legacy JS app (`boneyard/`), facts needed to maintain it
 
 This code still ships live at greencam.netlify.app, so these are the facts an agent gets wrong
-without help. No features land here — fixes only.
+without help. No features land here — fixes only. Every path below is inside `boneyard/`.
 
 * `npm install` is required before opening anything in a browser: `index.html` / `player.html`
-  load `node_modules/@tensorflow/...` by path. There is no bundler, transpiler, or type checker,
-  and `npm test` is a stub (`echo "No test!"`).
-* **`docs/how-to-use-browser-in-obs.md` tells users to run `npm start`; that script has never
-  existed in `package.json`.** Serve with `python3 -m http.server 3000` (or `npx serve -l 3000`)
-  and open `http://localhost:3000/player.html?...`. Camera access needs a secure context
-  (`file://`, `http://localhost`, https) — a LAN IP silently breaks `getUserMedia`.
+  load `node_modules/@tensorflow/...` by relative path, which is why the whole app moves as one
+  directory. There is no bundler, transpiler, or type checker, and `npm test` is a stub
+  (`echo "No test!"`).
+* **`boneyard/docs/how-to-use-browser-in-obs.md` tells users to run `npm start`; that script has
+  never existed in `package.json`.** Serve from `boneyard/` with `python3 -m http.server 3000`
+  (or `npx serve -l 3000`) and open `http://localhost:3000/player.html?...`. Camera access needs a
+  secure context (`file://`, `http://localhost`, https) — a LAN IP silently breaks `getUserMedia`.
 * `app.js` is a classic script of globals shared by both entrypoints (`player.html` calls
   `loadapp()` from an inline script). Do not convert it to a module.
 * Parameters travel only as URL query params: `getLoadParams()` (model-load knobs) and
@@ -289,9 +291,14 @@ without help. No features land here — fixes only.
   `requestAnimationFrame` — a CPU readback plus upload every frame. Locked versions: tfjs 1.7.4,
   body-pix 2.0.5.
 * `npm run build` rsyncs everything (including `node_modules`) into `dist/`, so it needs Linux or
-  macOS. There is no `netlify.toml` and no CI in this repo — publish settings live in the Netlify
-  UI — so moving `index.html`/`app.js` into `boneyard/` breaks the live site unless the build
-  script and Netlify config move in the same change.
+  macOS. Verified after the move into `boneyard/`: `npm install && npm run build` produces
+  `boneyard/dist/index.html` plus every `node_modules/...` path the HTML asks for. The root
+  `netlify.toml` carries the publish settings (`base = "boneyard/"`,
+  `command = "npm run build"`, `publish = "dist/"`), so moving v1 files further means moving that
+  file in the same commit. Known quirk, not fixed: the script's `rsync -rv * dist --exclude ./dist`
+  pattern does not match the source path, so `dist/dist/` is created — dead weight in the publish
+  dir, harmless to the site.
+* There is no CI in this repo, so nothing verifies the v1 build after a change to it.
 * OBS side: the OBS Browser source needs `--enable-gpu --enable-media-stream` on the OBS launch
   command (on Linux, the `Exec=` line of its `.desktop` file), and Chroma Key with
   **Key Color Type = Green**.
