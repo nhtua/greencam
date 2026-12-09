@@ -1,9 +1,9 @@
 # GreenCam — how we work
 
-Architecture is owned by `greencam_architecture_design_document.md`: it explains *what* we build
-and *why*. This file is only about *how* an agent works here. Read **§8** of the design doc before
-touching capture, inference, compositing, or virtual-camera code — it records which claims research
-verified and which were corrected. Do not re-litigate architecture inside a PR.
+Architecture is owned by `docs/greencam_architecture_design_document.md`: it explains *what* we
+build and *why*. This file is only about *how* an agent works here. Read **§8** of the design doc
+before touching capture, inference, compositing, or virtual-camera code — it records which claims
+research verified and which were corrected. Do not re-litigate architecture inside a PR.
 
 ## Repository structure (Rust)
 
@@ -17,6 +17,8 @@ and joins `[workspace] members` in the same commit.
   `greencam-core` must not know wgpu, ONNX, Wasm, cameras, or a display server.
 * Platform code lives only in `greencam-io` behind the `Capture`/`Output` traits, split by
   `#[cfg(target_os)]`. No other crate links a platform framework directly.
+* `docs/` holds design and research documents; `docs/greencam_architecture_design_document.md` owns
+  the architecture. `boneyard/docs/` belongs to the v1 app and its image links — leave it there.
 * `boneyard/` is the frozen JS/BodyPix app: bug fixes only, never features. Every new capability
   is Rust.
 * `netlify.toml` (repo root) publishes `boneyard/dist/` — the live v1 site. Deploy settings are in
