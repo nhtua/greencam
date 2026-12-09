@@ -1,0 +1,154 @@
+# 06 — Roadmap: milestones, gates, spikes
+
+## 1. What this file is, and the rule that goes with it
+
+This file is the **single source of truth for milestones and gates** in the v2 design. Component and
+plane docs point here; they do not carry their own milestone tables, gate numbers, or thresholds.
+Where a plane doc states a gate it names the milestone in this file. A gate changes only here, and
+only after design doc §5 changes its row with a written number (AGENTS.md: a stage over its budget is
+a design-doc change, never a quiet re-baseline). Plane docs follow by pointer, never by copy.
+The component map's milestone section is replaced by a pointer to this file (ledger row L8).
+
+Every number below is quoted from design doc §5 (GPU-EP budget rows, §8.2.10 CPU target) or is an
+AM-4/AM-5 **proposed** load-time ceiling labelled as a proposal. This file introduces no new numbers.
+
+**SYSTEM GATE** = total active frame time **p95 ≤ 11.5 ms** (§5 total 7.5–11.5 ms with ≥ 5 ms
+headroom). It appears as an M6 exit test and is re-run at M7–M9. Per-stage median gate = the §5
+row's median target; per-stage p95 = that row's ceiling (inference p95 = the §5 "> 8 ms → decouple
+to 30 Hz" threshold). Median **and** p95, never one run (AGENTS.md).
+
+Frozen facts this roadmap uses, unchanged: §5 rows — capture+ingest 1.5 ms; inference 3.0–6.0 ms
+median (decouple > 8 ms); control 0.5 ms; composite 1.5–2.5 ms; output 1.0 ms; total 7.5–11.5 ms.
+CPU fallback = 50 ms/frame at 256 px input, ≥ 20 FPS, shares 2 / 35 / 2 / 5 / 2 ms; **16.67 ms is
+never a CPU target**. Capacities (proposals, verified at M3): per-plugin `CommandBatch` M=16, N=8;
+device total `max_draw_commands` 128 = 8 plugins × 16; `max_layers` 32; `max_plugin_shaders` 8;
+`max_pipelines` 192; `max_commands_ring` 4. Textures: 32 MiB/plugin, 256 MiB/process, 64 array
+layers. Model-input readback, one per frame in the 3-slot mapped ring: 196,608 B (256²) /
+786,432 B (512²); whole-frame 1080p CPU copies stay banned. MSRV: core/io/gpu/plugin/ui 1.88,
+greencam-ai 1.92, app 1.92. A crate directory appears in `crates/` only when its code lands and
+joins `[workspace] members` in the same commit (AGENTS.md).
+
+Out of scope for v2.0 — stated as scope, no milestone plans work for it: text rendering; plugin
+signing/revocation (v2.0 is local trust only; recorded as a known security gap, post-1.0); the
+DirectShow source-filter fallback until spike 9.7-2 reports numbers; landmark models (registry
+`landmark.*` reserved); NDI, off by default.
+
+Refs (relative, resolving in the integrated v2 tree): [design doc](../greencam_architecture_design_document.md)
+§5, §8.2.10, §9.7 · [component map](00-component-map.md) · [io slice](01-io-portability.md) ·
+[inference slice](02-inference-plane.md) · [control slice](03-control-plane.md) ·
+[render slice](04-render-plane.md) · [ui slice](05-ui-and-virtual-camera.md) ·
+[AGENTS.md](../../AGENTS.md).
+
+## 2. Milestones M0–M10
+
+Mock frames may carry a gate only at M0–M2. **No milestone beyond M2 passes on mock data** (D3).
+
+| M | Goal | Crates that land | Exit test (named, runnable) | Measured gate (stage · median target · p95 gate) | §9.7 spike settled | Top risk |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| M0 | Workspace skeleton: core types, `MockCapture`, bounded channels, a window showing a synthetic frame through the real traits | `greencam-core` | `cargo test --workspace`; `mock_loop_300_frames` (headless, countme allocation counter) | **No perf numbers at M0** — there is no `cargo bench` baseline until the first hot-path crate lands at M1. Gate = zero per-frame allocation growth + all §5 constants compiled in core | none — prepares 9.7-4 | headless (llvmpipe-class) numbers are not representative; they are labelled non-gate |
+| M1 | Linux capture + ingest: V4L2 mmap → `wgpu::Buffer` → WGSL unpack to `Rgba8Unorm` | `greencam-io` (backend-linux, capture half) | `capture_v4l2_1080p60` — `#[ignore]`, real camera attached, user in the `video` group; criterion `capture_ingest_1080p` | capture+ingest · median ≤ 1.5 ms · p95 ≤ 1.5 ms; **criterion baseline recorded here** | confirms §8.2.1 | `nokhwa` `decoding`→mozjpeg→`nasm`; MJPEG USB fallback (§8.2.9); CPU JPEG/MJPEG decode is charged to M-C1, never this row |
+| M2 | Inference plane: MODNet via the `ort` EP chain (TensorRT/CUDA → CoreML → DirectML → CPU), provider status surfaced | `greencam-ai` | `matting_modnet_mock_cpu` (unit, CPU EP over mock frames); `matting_on_camera_1080p` — `#[ignore]`; criterion `inference_modnet_256` | inference · median 3.0–6.0 ms · **p95 ≤ 8 ms** (the §5 decouple threshold); model-input readback 196,608 B measured in the 3-slot ring; ort tensor-binding shape measured (mini-spike, OPEN until then) | none — measures the §8.3 inference risk | Apple Silicon CoreML unmeasured (§8.3); MIGraphX needs a self-built ONNX Runtime (§8.2.5) |
+| M3 | Render plane: ping-pong DAG, PNG/GIF array atlas, zero-copy preview, `GpuLimits` verified | `greencam-gpu` | `dag_composite_real_capture` (DAG over **real capture frames** — mock frames end at M2); `shader_loop_lint` rejects an unbounded `loop`; `device_lost_recovery` — `#[ignore]`, setup comment `sudo modprobe amdgpu gpu_recovery=1` | composite · median 1.5–2.5 ms at 5–10 layers on real capture · p95 ≤ 2.5 ms; load-time ceilings accepted at the gate: 32 layers, 128 device draw commands = 8 plugins × 16, 8 plugin shaders, 192 pipelines, 32 MiB/plugin, 256 MiB/process, 64 array layers — **proposals verified at load, never presented as measured performance**; pipeline-cache churn measured | settles CH-8 (`Device::lose()` is a pre-M3 spike) | hostile shader still costs a device reset; recovery drops frames by design (§8.2.6, §8.3) |
+| M4 | Control plane: wasmtime host, manifest parser, uniform ABI, draw requests | `greencam-plugin` | `fixture_blur_plugin_in_process`; `epoch_kill_spinning_plugin`; `abi_size_assertions` (compile-time `#[repr(C)]` sizes); criterion `plugin_update_8_plugins` on real capture frames | control · median ≤ 0.5 ms measured with 8 plugins (M=16, N=8, 128 device total) · p95 ≤ 0.5 ms; zero per-frame allocation via countme | none — measures the §8.3 Wasm cost risk | per-frame Wasm→uniform serialization is unmeasured (§8.3) |
+| M5 | Control surface: layer stack, manifest-driven inspector, I/O bar host states | `greencam-ui` + the app binary | `inspector_builds_from_fixture_manifest`; `ui_thread_delta` (render-thread median/p95 with the UI loop at the 30 Hz preview cadence, minus the same measurement with the UI loop suspended) | **UI-thread delta = the number measured and reported at M5** (05 §10, OPEN-UI-1 baseline): its own line, **outside** the 11.5 ms system gate; render-thread rows unchanged — composite must stay median 1.5–2.5 ms · p95 ≤ 2.5 ms | none | egui zero-copy API shape (`update_buffers`, `forget_lifetime`) (§8.1) |
+| M6 | Linux output: v4l2loopback primary sink, readback ring, WGSL YUYV/NV12 pack, preview coexists | `greencam-io` (output backends) + app binary sink-install states | `sink_v4l2loopback_obs_chrome` — `#[ignore]`, setup comment `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`; **`system_gate_total_active_p95`** | output · median ≤ 1.0 ms · p95 ≤ 1.0 ms; **SYSTEM GATE exit test: total active frame time p95 ≤ 11.5 ms with ≥ 5 ms headroom**; PCIe byte ratio reported (the 50–62% packing claim is an estimate until this measurement) | **9.7-3** | consumers rejecting `RGBA` (§7); `pw-v4l2` naming in diagnostics (§8.2.2) |
+| M7 | Seam honesty: one render thread and one pipeline drive preview on all three OS | none (cross-crate tests only) | `preview_demo_linux` / `preview_demo_macos` / `preview_demo_windows` — each `#[ignore]`; `cfg_scan_only_greencam_io` | preview end-to-end · median ≤ 16.67 ms per OS · p95 reported; system gate re-run (p95 ≤ 11.5 ms) on all three OS | **9.7-4** | macOS has no signed extension in dev builds, so preview is the dev sink (§8.2.8) |
+| M8 | Windows output: `MFCreateVirtualCamera` + registered COM media source, `CurrentUser` | `greencam-io` (backend-windows) | `mf_virtual_camera_1080p60` — `#[ignore]`: 1080p60 in Camera app, OBS, Edge; setup comment: Windows build ≥ 22000, media-source DLL registered (HKLM, admin) | output · median ≤ 1.0 ms · p95 ≤ 1.0 ms; capture→camera end-to-end latency reported; system gate p95 ≤ 11.5 ms | **9.7-2** | frame-server acceptance of a `MFCreateDXGISurfaceBuffer` is unproven (§9.3) — the DirectShow fallback stays unspecified until this spike's numbers are written up |
+| M9 | macOS output: CMIO camera extension, wgpu Metal texture → IOSurface → sink stream | `greencam-io` (backend-macos) + the Swift/ObjC extension target (out of process) | `cmio_sink_1080p60` — `#[ignore]`: frames in Zoom and OBS; setup comment: app in `/Applications`, codesign + notarize, approve in System Settings › Login Items; instruments check: no per-frame `CVPixelBufferLockBaseAddress` | sustained 1080p60, per-frame p95 reported against the §5 rows (no new thresholds); proof of no pixel copy; system gate p95 ≤ 11.5 ms | **9.7-1** | multi-client CMIO queue stalls (§9.8); no Rust precedent for the handoff (§8.3) |
+| M10 | Deferred spikes behind feature flags: DMA-BUF export, NDI bridge | none (spike branches only) | spike branch deliverable = a written conclusion appended to the design doc (AGENTS.md `spike/` rule); branch is not merged | n/a — a spike's gate is its measurement write-up, not a merge | **9.7-5** | wgpu export is unsound in stock wgpu (§8.2.3); NDI SDK licensing and runtime install (§9.8) |
+
+Milestone notes: M3's gate is measured on real capture, not mock frames (advisor-audit); M5's gate is
+the measured UI-thread delta with no invented threshold; M6 carries the system gate as an exit test;
+no gate past M2 runs on mock data.
+
+## 3. M-C1 — the CPU-fallback milestone
+
+| M | Goal | Crates that land | Exit test (named, runnable) | Measured gate | Spike it settles | Top risk |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| M-C1 | CPU-EP pipeline: 256 px model input, ≥ 20 FPS, every stage inside its share of a 50 ms frame | `greencam-ai` (CPU-EP profile) + the config path that carries the downscale ratio (§8.2.10) | `cpu_fallback_fps_256` — measured FPS at 256 px on the Appendix A CPU class (Intel i7-13620H, 640×480): the v1 baseline is MODNet@256 ≈ 20 FPS, RVM@ratio 0.4 ≈ 25–29 FPS, BodyPix ≈ 10 FPS; criterion `cpu_fallback_profile` | capture+ingest ≤ 2 ms · preprocess+inference+postprocess ≤ 35 ms · control ≤ 2 ms · composite ≤ 5 ms · output ≤ 2 ms · **frame ≤ 50 ms → ≥ 20 FPS at 256 px** | closes the §5 CPU-row gap (map C3): the row is written into §5 with these shares | JPEG/MJPEG CPU decode is charged to this row (AM-2b) and the chosen decode mode prints in diagnostics; 16.67 ms is never quoted for CPU |
+
+M-C1 is **reported separately from the GPU-EP budget**: its numbers never enter the 11.5 ms system
+gate, are never added to it, and are never compared with 16.67 ms. A PR touching the CPU path reports
+median and p95 of the shares above and the measured FPS.
+
+## 4. Method — how every gate in this file is measured
+
+* **Per-stage histogram.** The render thread writes fixed-size `u32` durations (ns) into a pre-sized
+  SPSC ring; a fold pass builds buckets per stage: capture → unpack → preprocess → inference →
+  control → composite → pack → output. Histograms are built by bucket scan, no allocation.
+* **criterion benches** live in `crates/*/benches/` and name the stage: `capture_ingest_1080p`,
+  `inference_modnet_256`, `composite_5layers_1080p`, `composite_10layers_1080p`, `pack_yuyv_1080p`,
+  `pack_nv12_1080p`, `readback_ring_1080p`, `plugin_update_8_plugins`, `render_loop_alloc`,
+  `cpu_fallback_profile`.
+* **Median AND p95** for every measured gate, from the histograms and criterion (AGENTS.md). A
+  single run never passes a gate.
+* **Allocation check.** `render_loop_alloc` uses `countme` on the global allocator and asserts zero
+  per-frame growth in the render loop; the **source-scan test** fails if any `create_*` constructor
+  (`create_buffer`, `create_texture`, `create_pipeline_layout`, `create_bind_group`, …) appears in the
+  frame-loop module source (AGENTS.md: nothing allocates in the render loop).
+* **cfg scan test.** `cfg_scan_only_greencam_io` scans crate sources and fails if `#[cfg(target_os)]`
+  appears outside `greencam-io` (design doc §9 seam rule, spike 9.7-4).
+* **Hardware tests** are `#[ignore]` with their exact setup command in the test comment
+  (`sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`; `sudo modprobe amdgpu gpu_recovery=1`;
+  Windows media-source registration; macOS codesign/notarize/Login Items). Logic is unit-tested
+  against mock frames only at M0–M2.
+* **AGENTS.md gates**, run and reported on every milestone commit:
+
+  ```sh
+  cargo fmt --all -- --check
+  cargo clippy --locked --all-targets --all-features -- -D warnings
+  cargo test --workspace
+  cargo bench   # compare against the recorded baseline
+  rayloc scan --staged
+  ```
+
+* **No baseline before M1.** `cargo bench` has no recorded baseline until the first hot-path crate
+  lands, so M0 reports **no perf numbers** (only its non-gate synthetic headless histogram is
+  labelled non-gate); M1 records the criterion baseline that `cargo bench` compares against
+  thereafter. Synthetic headless (llvmpipe-class) numbers are always labelled non-gate.
+
+## 5. Spikes (design doc §9.7) and the milestone that settles each
+
+| Spike | Acceptance, quoted from §9.7 | Settled at | Notes |
+| :--- | :--- | :--- | :--- |
+| 9.7-1 macOS | wgpu Metal texture → IOSurface → `CMSampleBuffer` → sink stream → frames visible in Zoom and OBS; 1080p60 sustained, per-frame p95, proof of no pixel copy (no per-frame `CVPixelBufferLockBaseAddress`) | M9 | the numbers land in the M9 gate line |
+| 9.7-2 Windows | `MFCreateVirtualCamera` + registered COM media source, `CurrentUser`, 1080p60 in the Camera app, OBS, Edge; end-to-end capture→camera latency; whether the frame server accepts a `MFCreateDXGISurfaceBuffer` (GPU) buffer or forces the 2D CPU path | M8 | the DirectShow fallback stays unspecified until these numbers exist (AM-2) |
+| 9.7-3 Linux | v4l2loopback mmap write, YUYV 1080p60, consumed by OBS **and** Chrome (the `exclusive_caps=1` check) | M6 | second Linux output backend `pipewire` reports the same test shape |
+| 9.7-4 Seam honesty | the same render thread and the same pipeline code drive preview on all three OS with no `#[cfg]` outside `greencam-io` | M7 | enforced by `cfg_scan_only_greencam_io` |
+| 9.7-5 Deferred | DMA-BUF export (§8.2.3), NDI bridge | M10 | behind feature flags |
+
+Per AGENTS.md: a `spike/` branch may be deleted — **its deliverable is a written conclusion appended
+to the design doc, not a merged branch**. Spike branches are never merged into `main`.
+
+## 6. Amendment ledger — fixes this roadmap needs in other files
+
+Written here only; this roadmap changes no other file. Owners are the Wave 4b–4f writers.
+
+| # | File:line | Now | Required change |
+| :--- | :--- | :--- | :--- |
+| L1 | `docs/design/03-control-plane.md:125` | draw commands per frame: `32` trusted / `8` untrusted | trusted default **32 → 16** (AM-4 per-plugin `M=16`); note that 128 is the device total (8 plugins × 16) and lives in `GpuLimits` |
+| L2 | `docs/design/04-render-plane.md:122` | `max_draw_commands 128` in the proposals list | keep **128 as the device total** and state the per-plugin ceiling 16 beside it (8 × 16 = 128) |
+| L3 | `docs/design/01-io-portability.md:86` | "cut the readback bandwidth by 50–62%" | label as an **estimate to be measured at M6** (the measured byte ratio, median + p95) |
+| L4 | `docs/design/01-io-portability.md:68` | "measured ~0.1 ms either way (§8.2.1)" | label as an **estimate**; the number is measured at the M1 (unpack) and M3 (composite) gates |
+| L5 | `docs/design/02-inference-plane.md:105` | "256×256×3 f32 = 786 KiB" | fix the KiB/byte slip: state **196,608 B (256² model-input readback)** and 786,432 B (512²); the f32 tensor is 786,432 B = 768 KiB |
+| L6 | `docs/design/05-ui-and-virtual-camera.md:49` | "amber ≥ 90% of gate, red > gate" | drop the invented 90% bar: bar states derive from the **11.5 ms system gate** only |
+| L7 | `docs/design/05-ui-and-virtual-camera.md:122` | "baseline recorded at M5, then a regression gate of +10%" | drop the invented +10%: M5 records the **measured UI-thread delta** and reports it on its own line, outside the 11.5 ms system gate |
+| L8 | `docs/design/00-component-map.md` §5 (milestone table, lines ~177–192) | full milestone table, CPU fallback excluded | replace the table with a **pointer to this file**; keep the map's frozen-constants row |
+| L9 | `docs/greencam_architecture_design_document.md` §5 | no CPU-fallback row | add the CPU row (2 / 35 / 2 / 5 / 2 ms of a 50 ms frame, 256 px, ≥ 20 FPS) so M-C1's gate cites a §5 row, not a proposal |
+
+## 7. Sequencing rules
+
+* **One crate lands per milestone** (M0 core, M1 io, M2 ai, M3 gpu, M4 plugin, M5 ui + app, M6 io
+  output backends, M8 io backend-windows, M9 io backend-macos). A crate directory joins
+  `[workspace] members` in the same commit as its code (AGENTS.md).
+* The criterion **baseline is recorded at M1**; every later hot-path PR compares against it, median
+  and p95.
+* **No merge without measured frame times before and after** (AGENTS.md): a PR touching the hot path
+  ships with its numbers, and "no numbers, no merge" applies to every row in §2 above.
+* `main` stays linear (`git rebase origin/main`, integrate through a PR, never force-push `main`);
+  one commit per plan task, each buildable and formatted, all §4 gates run.
+* A stage over its §5 budget is a **design-doc change with a written number**, decided before the
+  code, never a re-baselined gate.
+* The **design phase closes** when every doc's OPEN items are assigned to a milestone in §2 —
+  including the tensor-binding shape mini-spike (M2), pipeline-cache churn (M3), `OPEN-3`/`OPEN-8`
+  (M4), the UI-thread delta (M5), the PCIe byte ratio (M6), and the §9.7 spikes (§5 above).
