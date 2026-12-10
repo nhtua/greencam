@@ -20,7 +20,7 @@ Slice E. Owner: [`../greencam_architecture_design_document.md`](../greencam_arch
 | Preview path | Composited texture → `egui` `TextureId::User` → `PaintCallback`; `egui_wgpu::Renderer::render` draws into the **caller-owned** render pass; `update_buffers()` is called first, pass is `forget_lifetime`'d. No copy, no IPC (design §8.1, §4 "no IPC serialization") |
 | Zero copies | The preview widget never reads back pixels, never converts pixel formats, never scales on CPU; scaling is the compositor's shader work |
 | Handle churn | `TextureId::User` ids are registered once per handle; on `GpuDeviceLost` the UI drops its user ids and re-registers when `gpu` publishes new handles — the window stays up (§9.5, §8.2.6) |
-| Frame-rate policy | **Preview targets 60 fps and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds** (AM-6). Preview uses latest-frame-wins (drop, never queue). Preview cadence never throttles the pipeline. Shedding is reported in diagnostics; the gate is `total active p95 ≤ 11.5 ms` (§5, `06-roadmap.md`) |
+| Frame-rate policy | **Preview targets 60 fps and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds** (AM-6). Preview uses latest-frame-wins (drop, never queue). Preview cadence never throttles the pipeline. Shedding is reported in diagnostics; the gate is §5's `total active p95` system-gate row, whose number is recorded in `06-roadmap.md` (AM-11) |
 | Thread rule | UI thread is **control-only**. No per-frame UI allocation; no UI work inside the render loop; **no blocking call from the render thread to the UI thread**, in either direction, ever |
 
 ## 3. Control surface
