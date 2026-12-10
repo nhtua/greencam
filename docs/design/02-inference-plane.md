@@ -196,15 +196,15 @@ SessionBuilder::new()?
 
 ---
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-11)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-12)
 
 | # | Challenge | Owner | Status |
 | :--- | :--- | :--- | :--- |
-| 1 | AM-1 gives `greencam-ai` a `greencam-gpu` edge; map §3 listed "May depend on: core" only | lead (amendment in map §3) | **resolved by AM-3**: `greencam-ai → greencam-gpu` is an accepted edge; map §3 records it |
+| 1 | AM-3 accepted a `greencam-ai → greencam-gpu` edge the map §3 row listed as "May depend on: core" only | lead (amendment in map §3) | **resolved by AM-3**: `greencam-ai → greencam-gpu` is an accepted edge; map §3 records it |
 | 2 | `MaskHandle`/`GpuFrame` placement: a `wgpu` type in a core-declared signature (inherited C1/C4) | lead | **resolved by AM-8/AM-12**: `MaskHandle` and `FrameHandle` are core records whose values the gpu texture manager allocates; `GpuFrame` lives in `greencam-gpu` and never appears in a core signature |
 | 3 | GPU-EP zero-copy tensor binding: no portable wgpu↔ORT device-memory sharing, so §4 uses a small mapped readback, not a frame copy — tension with AGENTS "frames move GPU→GPU" | design doc §5/§8.1 | **resolved by AM-3**: ingest staging + the 3-slot ring + **one model-input-sized readback** (196,608 B at 256², 786,432 B at 512²) is the allowed CPU contact; the readback cost is a measured line in the M2 gate |
-| 4 | CPU fallback has no §5 row (inherited C3): the §7 numbers here are derived, not ruled | design doc §5 | **resolved by AM-4**: CPU-fallback **control** share ≤ 2 ms; the CPU-path frame gate is a gate row in `06-roadmap.md` (AM-11), and §7 of this doc states no threshold |
-| 5 | MSRV split 1.92 (`ort`, `eframe`) vs 1.88 (rest) | design doc §9.6 | **resolved by AM-5**: MSRV per crate — `core`/`io`/`gpu`/`plugin` 1.88, `greencam-ui` 1.92 (`eframe` 0.35), `greencam-ai` 1.92 (`ort`, §8.2.5), app 1.92 |
+| 4 | CPU fallback had no §5 row (inherited C3) | design doc §5 — the **CPU-fallback budget** rows | **resolved**: §5 now carries the CPU-fallback budget (the 2/35/2/5/2 split, stated as an allocation), the CPU control share ≤ 2 ms is AM-4, and the CPU-path frame gate is a gate row in `06-roadmap.md` (AM-11); §7 of this doc states no threshold |
+| 5 | MSRV split 1.92 (`ort`, `eframe`) vs 1.88 (rest) | design doc §9.6 | **resolved by §9.6 + AM-7** (the pin): MSRV per crate — `core`/`io`/`gpu`/`plugin` 1.88, `greencam-ui` 1.92 (`eframe` 0.35), `greencam-ai` 1.92 (`ort`, §8.2.5), app 1.92 |
 | 6 | `ort` IO-binding API shape for pre-allocated outputs unconfirmed against 2.0.0-rc.15 | spike at code time | **open** (genuinely OPEN list in map §2) |
 | 7 | No landmark model chosen; capability registry keys unassigned | design doc §3 Stage 2 | **resolved by AM-3**: keys `matting.modnet.v1` and `matting.rvm.v1`; `landmark.*` reserved and out of scope for v2.0 |
 | 8 | Named host state for model-load failure (`ModelLoadFailed`?) absent from the §9.5 seven | design doc §9.5 + `01-io-portability.md` | **resolved by AM-3**: `PipelineError::ModelLoadFailed` owned by `greencam-ai`; no new host state |

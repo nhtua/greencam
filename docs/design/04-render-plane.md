@@ -5,7 +5,7 @@
 ("CP", the `DrawCommand` vocabulary this plane consumes).
 
 Citations: `§n` → [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md); `AGENTS.md: …` → [`../../AGENTS.md`](../../AGENTS.md).
-**FROZEN** rows (map §2, AM-1 + AM-3 + AM-4) are followed exactly, not re-opened; **OPEN** rows are proposals; unanchored claims are marked `OPEN`.
+**FROZEN** rows (map §2, AM-1 … AM-12) are followed exactly, not re-opened; **OPEN** rows are proposals; unanchored claims are marked `OPEN`.
 
 ## 1. Purpose, boundary types, budget share
 
@@ -22,8 +22,8 @@ produces the frame that preview and the virtual-camera sinks consume. Owner crat
 | consumes | `DrawCommand`, `ParamBlock`, `ParamWrite`, `CommandBatch` as plain `#[repr(C)]` data, and validated batches — the render thread never validates; it consumes the batch and **writes the uniforms** (no plugin→gpu write path) | core → gpu; handle resolved by §5 | AM-4; CP §5 |
 | exposes | HAL interop module: `as_hal`, `create_texture_from_hal` | gpu → io | §9.1 rule 3, map C6 (AGENTS.md names this module) |
 
-Budget share (§5 rows, FROZEN per map §2): unpack ~0.1 ms, compositing 1.5–2.5 ms, pack + async readback 1.0 ms,
-system gate p95 ≤ 11.5 ms. Detail in §10.
+Budget share (§5 rows, FROZEN per map §2): unpack ~0.1 ms, compositing 1.5–2.5 ms, pack + async readback 1.0 ms.
+The system gate is a gate row in `06-roadmap.md` (AM-11), not restated here. Detail in §10.
 
 ## 2. Device ownership
 
@@ -40,7 +40,9 @@ event on a core channel; the **render thread** rebuilds. (1) mark lost, stop sub
 queue); (2) drop targets, pipeline cache, shader modules, staging; (3) re-request adapter + device on the same backend, rebuild pair,
 pipelines, staging, rings; (4) **re-issue `IngestContext` (device + queue + pre-sized staging) to `greencam-io`** — io never owns the
 `Device`, so ingest is re-armed before capture resumes (AM-1, AM-6); (5) re-upload from the CPU-side decoded store and **republish the
-texture handles**: generation bumps, so every consumer (`greencam-io` sinks, `greencam-ai`) re-resolves its opaque `u32` handles (AM-6);
+texture handles**: generation bumps, so the `greencam-gpu` texture manager re-publishes them and every consumer
+  (`greencam-io` sinks, `greencam-ai`) re-reads its opaque `u32` index — resolution is the manager's, not the
+  consumer's (AM-6, AM-12);
 (6) report `HostError::GpuDeviceLost` (map §2) + counter for the UI host state; (7) resume next frame — rebuild drops are by design (§8.2.6), no panic, no queue growth.
 
 ## 3. Ping-pong targets
@@ -200,7 +202,7 @@ Synthetic headless (llvmpipe-class) numbers are reported labelled non-gate (docs
 | Pack + readback ring | `#[ignore]`, hardware; comment: `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1` | NV12 + YUYV frames visible in OBS, packing median ≤ 1.0 ms (§5 row; the M6 gate row lives in `docs/design/06-roadmap.md`) |
 | criterion: `unpack_1080p`, `composite_5layers_1080p`, `composite_10layers_1080p`, `matte_edge_bands_1080p`, `pack_nv12_1080p`, `pack_yuyv_1080p`, `readback_ring_1080p`, `render_loop_alloc` | `cargo bench` | median + p95 vs the recorded baseline (AGENTS.md) |
 
-## 12. Open challenges — reconciled with design doc §10 (AM-1 … AM-11)
+## 12. Open challenges — reconciled with design doc §10 (AM-1 … AM-12)
 
 | ID | Challenge | Owner |
 | :--- | :--- | :--- |

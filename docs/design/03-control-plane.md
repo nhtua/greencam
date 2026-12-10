@@ -113,7 +113,7 @@ Command validation before submission (FROZEN rule): the host adapter validates e
 | Element | Rule |
 | :--- | :--- |
 | Trusted flag | manifest `trusted` is derived, not asserted: it is `true` only when the `.gcplug` signature verifies against the trust root (format OPEN-7); unsigned → `trusted = false` |
-| Untrusted shader policy | untrusted plugins: shaders must pass the loop lint (§8.2.6) and every loop must carry a static trip count; a shader needing an unprovable bound is refused with `PipelineError::ShaderRejected` and the plugin becomes `PluginState::Rejected(shader_lint)`. `denied_by` is **not** used for shader policy: AM-2 reserves it for the four OS-policy values |
+| Untrusted shader policy | untrusted plugins: shaders must pass the loop lint (§8.2.6) and every loop must carry a static trip count; a shader needing an unprovable bound is refused with `PipelineError::ShaderRejected` and the plugin becomes `PluginState::Rejected(shader_lint)` — the local trust flag that gates untrusted WGSL is AM-4. `denied_by` is **not** used for shader policy: AM-2 reserves it for the four OS-policy values |
 | Trusted shader policy | loop lint still applies to all plugins (§7); the trust flag buys the **wider** resource ceilings below, never a lint exemption |
 | Policy denial shape | OS policy denial arrives as `PermissionDenied` with a `denied_by` detail that is exactly one of `policy` \| `tcc` \| `consent` \| `portal` (AM-2); the UI shows it with remediation. A package/trust refusal is a plugin state (`Disabled` / `Rejected(reason)`), never a fifth `denied_by` value and never a sink state |
 
@@ -192,7 +192,7 @@ Mock frames come from `MockCapture` (map §3), so every row above the last runs 
 | OPEN-2 | plugin → gpu edge needed for `DrawCommand` types | map §3 (lead) — **resolved by AM-4/AM-5**: the records are defined in `greencam-core`, so `greencam-plugin → greencam-core` is its only crate edge; map §3 records the prohibition |
 | OPEN-3 | per-frame Wasm → uniform serialization cost at 60 Hz across 8 plugins is unmeasured (§8.3); the 0.5 ms row is unvalidated | **open, owned by M4** measurement |
 | OPEN-4 | shader lint is static; a hostile shader can still cost a device reset and recovery drops frames (§8.3, §8.2.6) | **open, owned by M3** (`04` device-lost recovery) |
-| OPEN-5 | no §5 budget row exists for the CPU-fallback path (map C3) | design doc §5 — **resolved by AM-4**: CPU-fallback control share ≤ 2 ms; the CPU frame gates are rows in `06-roadmap.md` |
+| OPEN-5 | the CPU-fallback path had no §5 budget row (map C3) | design doc §5 — the **CPU-fallback budget** rows: **resolved** — §5 carries the 2/35/2/5/2 allocation and the 50 ms/frame target, AM-4 sets the CPU control share ≤ 2 ms, and the CPU frame gates are rows in `06-roadmap.md` |
 | OPEN-6 | `PluginState` variant names and the `denied_by` detail field are this slice's proposal | `05-ui-and-virtual-camera.md` — **resolved by AM-4** (and AM-2 for `denied_by`): `PluginState` = `Enabled`, `Disabled`, `Trapped`, `Rejected(reason)`; `denied_by` = `policy` \| `tcc` \| `consent` \| `portal` |
 | OPEN-7 | `.gcplug` signature format and trust root (key, packaging, revocation) are undefined | **open, post-1.0** — AM-4: v2.0 enforces no plugin signatures; installing is the user's act, the local trust flag gates untrusted WGSL |
 | OPEN-8 | per-plugin uniform block size and ring depth depend on the device's limits; no measured number yet | **open, owned by M4** measurement with `04` (the `GpuLimits` ceilings are pending M3) |

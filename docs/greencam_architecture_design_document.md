@@ -493,7 +493,8 @@ degrade to preview; never ask the user to run the app as root/admin, and use
   workspace is OS-blind. Per-OS dependencies are Cargo features, so a Linux build never links
   `windows`, and a Windows build never links `objc2-*`.
 * Targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`,
-  `x86_64-pc-windows-msvc`. MSRV is per crate (AM-5), not one workspace floor: `ort` raises the
+  `x86_64-pc-windows-msvc`. MSRV is per crate (§9.6 is the authority; AM-7 records the plugin-host
+  pin), not one workspace floor: `ort` raises the
   inference crate above the rest (§8.2.5).
 
   | Crate set | MSRV | Source |
@@ -555,7 +556,7 @@ independent projects feeding `CMIOStreamCopyBufferQueue` + `CMSimpleQueueEnqueue
 
 ---
 
-## 10. Contract rulings (AM-1 … AM-11)
+## 10. Contract rulings (AM-1 … AM-12)
 
 The design docs in `docs/design/` implement these rulings. A ruling is the record of *what was
 frozen and where it is consumed*; re-opening one needs a new challenge entry in

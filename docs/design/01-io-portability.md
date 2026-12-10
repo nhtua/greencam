@@ -12,7 +12,7 @@ claims not groundable in those refs are marked `OPEN`.
 | Owner crate | `greencam-io` — the only OS-facing crate in the workspace (§9.1) |
 | Exposes | `Capture`/`Output` implementations, `RawCaptureFormat`, `HostError`, `SinkState`, `PermissionState`, `SinkKind` |
 | Consumes | `FrameFormat`/`FrameLayout` from `greencam-core`; `GpuFrame` + `IngestContext` from `greencam-gpu` (AM-1) |
-| Edges | `ui -> {io, ai, plugin, gpu} -> core`, **plus** `io -> gpu` (AM-1) |
+| Edges | `ui -> {io, ai, plugin, gpu} -> core` (design §6, AM-5), **plus** `io -> gpu` (AM-1) |
 | Never owns | the `wgpu::Device`: the render plane creates it and hands it over as `IngestContext` (wgpu device + queue + pre-sized staging, built once at startup, reused) — AM-1 |
 | Upstream is blind | `greencam-core` is OS-blind **and** GPU-blind: `FrameFormat`, `FrameLayout`, geometry only (AM-1) |
 | Out of scope | inference (§3 Stage 2–4), plugin ABI, UI panels (§4), bridge sink bodies (§9.4) |
@@ -56,7 +56,7 @@ pub struct CapturedFrame { pub staging: BufferHandle, pub layout: FrameLayout }
 | `submit` on the render thread | no allocation, no blocking, no `Vec::new()`, no per-frame buffer/texture creation; drops by design if the sink is behind (§9.1) |
 | No allocation window | staging ring is pre-sized inside `IngestContext` at startup and reused for the process lifetime (AM-1) |
 | OS objects | a type naming an OS object (`CMSampleBuffer`, `ID3D12Resource`, a V4L2 buffer index) appears **only** inside a `greencam-io` backend module (§9.1 rule 1) |
-| HAL escape hatch | `Device::as_hal` / `Texture::as_hal` / `create_texture_from_hal`, only in `greencam-io` + `greencam-gpu` interop; backend mismatch is `HostError::BackendMismatch`, never a fallback (§9.1 rule 3) — it surfaces in the UI as `SinkState::NeedsSystemInstall` naming the correct build (AM-9) |
+| HAL escape hatch | `Device::as_hal` / `Texture::as_hal` / `create_texture_from_hal`, only in `greencam-io` + `greencam-gpu` interop (**AM-10** names this scope); backend mismatch is `HostError::BackendMismatch`, never a fallback (§9.1 rule 3) — it surfaces in the UI as `SinkState::NeedsSystemInstall` naming the correct build (AM-9) |
 | Error shape | OS failures arrive as named `SinkState`/`HostError`, never raw `io::Error`; no panic crosses the seam (`catch_unwind` at every entry, §9.1 rule 4, AGENTS.md) |
 | In-app preview | `SinkKind::Preview` — the only sink with no install/signing/registration/permission step, so it is always the degradation target (§9.1 rule 2) |
 
@@ -144,7 +144,7 @@ with a remediation naming the correct build — never as its own UI state.
 | Rule | Spec |
 | :--- | :--- |
 | Mapping | every OS error maps into this 7-name set **at the seam**; nothing upstream sees an OS code (§9.5) |
-| One enum only | the §9.1 four-state sketch is superseded by the seven §9.5 names: policy denial surfaces as `PermissionDenied`; flagged in §11 as **OPEN** for the doc owner |
+| One enum only | the §9.1 four-state sketch is superseded by the seven §9.5 names (AM-2, AM-9): policy denial surfaces as `PermissionDenied` with a `denied_by` detail, and §11 records the row as resolved |
 | Backoff | retry on a timer (macOS cadence ~2 s); **no hot-loop retry** (§9.5) |
 | Degrade | virtual camera → preview → no output, with the remediation string in the I/O bar (§4, §9.3) |
 | Privilege | never ask the user to run the app as root/admin; `MFVirtualCameraAccess_CurrentUser` by default; the app never loads kernel modules (§9.5, §3 Stage 5) |
@@ -215,7 +215,7 @@ Each spike ends as a written conclusion appended to §9 of the design doc; the z
 
 No CI exists in this repo: an unrun per-OS gate is a **reported gap**, never a pass (§9.6, AGENTS.md).
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-11)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-12)
 
 | # | Challenge | Ground | Status |
 | :--- | :--- | :--- | :--- |

@@ -10,7 +10,7 @@ Slice E. Owner: [`../greencam_architecture_design_document.md`](../greencam_arch
 | Depends on | {`io`, `ai`, `plugin`, `gpu`} → `core`, one-way and acyclic (design §6, AM-5) |
 | May | draw via the render plane's shared `wgpu::Device`; show the composited texture; publish immutable `PipelineConfig` snapshots; read diagnostics counters; drive sink/capture/plugin actions |
 | May not | own a `wgpu::Device`/`Queue` (AM-1, §8.1); link an OS capture/sink framework or carry `#[cfg(target_os)]` (§9.6, AM-1); execute plugin code (host owns wasmtime, 03 §7); load models (slice B); touch raw frame memory (AGENTS.md ABI rule) |
-| Budget note | UI cost = **UI-thread delta**, measured and reported separately. It is **not** part of the 11.5 ms system gate (design §5). Never quoted against 16.67 ms on CPU (§5) |
+| Budget note | UI cost = **UI-thread delta**, measured and reported separately. It is **not** part of the system gate (the §5 row, gated in `06-roadmap.md`, AM-11). Never quoted against 16.67 ms on CPU (§5) |
 
 ## 2. Rendering integration
 
@@ -38,7 +38,7 @@ Every control writes the same way: mutate a UI-thread draft, then **commit → p
 | Parameter widgets from manifest schema | `manifest.toml` `params[]` (03 §2–§4): `slider`→slider, `toggle`→checkbox, `choice`→dropdown, `color`→colour picker, `vec2`→2D pad | snapshot `param_values[id][index]`; host writes the pre-sized `ParamBlock` slot (03 §4); out-of-range write is dropped by the host, widget snaps back to last valid |
 | `MatteEdge` ranges | render plane (`04` owns semantics): `feather_px 0..=32`, `threshold 0.0..=1.0` (03 §4) | same path, as two widgets; ranges read from the descriptor, not hardcoded in the UI |
 | Reset to defaults | per-plugin defaults come from the manifest `default` field; global defaults from the settings file (§7) | snapshot rebuilt from defaults, published as one snapshot; counters are not reset |
-| Untrusted-shader gate | manifest `trusted` (derived, 03 §6) | list shows `untrusted WGSL` badge; enabling it is allowed only through the loop-lint path; a refusal surfaces inline as `PipelineError::ShaderRejected` with the plugin at `PluginState::Rejected(shader_lint)` — `denied_by` carries only `policy` \| `tcc` \| `consent` \| `portal` (AM-2, AM-9) |
+| Untrusted-shader gate | manifest `trusted` (derived, 03 §6) | list shows `untrusted WGSL` badge; enabling it is allowed only through the loop-lint path; a refusal surfaces inline as `PipelineError::ShaderRejected` with the plugin at `PluginState::Rejected(shader_lint)` — the trust rule is AM-4, and `denied_by` carries only `policy` \| `tcc` \| `consent` \| `portal` (AM-2, AM-9) |
 | Layer stack (reorder, visibility, opacity, blend) | design §4; the `DrawCommand`/`CommandBatch` records are **FROZEN by AM-4** in map §2 (03 §5) | snapshot `layers[]`; reorder is validated by the host adapter before submit (03 §5) — **OPEN-UI-3, resolved by AM-4** |
 
 ## 4. Diagnostics panel
@@ -46,7 +46,7 @@ Every control writes the same way: mutate a UI-thread draft, then **commit → p
 | Readout | Spec | Sampling method |
 | :--- | :--- | :--- |
 | Per-stage time | capture → preprocess → inference → wasm → composite → output, **median and p95** each (AGENTS.md) | render thread writes fixed-size `u32` durations (ns) into a pre-sized SPSC ring; UI thread folds the last 300-frame window into pre-bucketed histograms at the 30 Hz preview tick; median/p95 by bucket scan; strings formatted on the UI thread at ≤4 Hz |
-| System gate line | `total active p95 ≤ 11.5 ms` — one bar, green/amber/red + the number (design §5) | computed from the summed stage window; amber ≥ 90% of gate, red > gate |
+| System gate line | the `total active p95` gate — one bar, green/amber/red + the number, read from the §5 system-gate row (the gate row lives in `06-roadmap.md`, AM-11) | computed from the summed stage window; amber ≥ 90% of gate, red > gate |
 | Capture mode + decode mode | chosen capture path and decode path, **MJPEG decode visible** (AM-2) | published by io in the status snapshot; UI prints it, never infers it |
 | Provider chain in use | registered EP preference chain + the EP that won, per model | inference plane publishes the chain at load; `"GPU provider: none"` is a first-class state → CPU target 50 ms/frame, preview 20 Hz, gate line relabelled "CPU target" (§5) |
 | Plugin epoch-kill counters | per plugin: epoch-deadline kills, fuel exhausts, dropped commands (03 §5–§6) | control plane counters are `u64`s read at the preview tick; kill counter > 0 marks the row `Trapped` |
@@ -126,8 +126,8 @@ is a different vocabulary (AM-9). The UI's I/O bar is the only place these are s
 
 | Item | Target | Method |
 | :--- | :--- | :--- |
-| UI-thread delta | **measured at M5** — this doc invents no threshold; the only system gate is `total active p95 ≤ 11.5 ms` (design §5, gate rows in `06-roadmap.md`) | render-thread median/p95 with the UI loop running at the preview cadence (targets 60 fps, sheds to 30 only while the gate is exceeded), minus the same measurement with the UI loop suspended; plus UI-thread busy time per second from a monotonic clock inside the egui update, sampled without allocation; `cargo bench` (`benches/`, criterion) + per-stage histograms; median **and** p95 (AGENTS.md) |
-| Gate relationship | UI delta is reported on its own line; it is **not** in the 11.5 ms total and never added to it; CPU-path frame gates are rows in `06-roadmap.md`, and the CPU-fallback **control share** is ≤ 2 ms (AM-4) | as reported in the PR: before/after numbers, both medians and p95s (AGENTS.md) |
+| UI-thread delta | **measured at M5** — this doc invents no threshold; the only system gate is the §5 `total active p95` row, whose gate number is recorded in `06-roadmap.md` (AM-11) | render-thread median/p95 with the UI loop running at the preview cadence (targets 60 fps, sheds to 30 only while the gate is exceeded), minus the same measurement with the UI loop suspended; plus UI-thread busy time per second from a monotonic clock inside the egui update, sampled without allocation; `cargo bench` (`benches/`, criterion) + per-stage histograms; median **and** p95 (AGENTS.md) |
+| Gate relationship | UI delta is reported on its own line; it is **not** part of the system-gate total (the row in `06-roadmap.md`, AM-11) and never added to it; CPU-path frame gates are rows in `06-roadmap.md`, and the CPU-fallback **control share** is ≤ 2 ms (AM-4) | as reported in the PR: before/after numbers, both medians and p95s (AGENTS.md) |
 | Preview drop policy | preview **targets 60 fps and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds** (AM-6); latest-frame-wins, drops counted in the diagnostics ring, never queued; preview cadence has no back-pressure on the pipeline (§2) | drop counter **and** shed counter in the diagnostics panel |
 | No-allocation rule | UI thread: no `Vec::new()`, no per-frame texture/buffer/bind-group/pipeline creation, no `format!`, no clone of frame data, no string building per frame — widgets own pre-sized state; text and labels are formatted at ≤4 Hz (AGENTS.md) | clippy + a UI-thread allocation counter asserted in tests (§10) |
 | Idle | with the window unfocused, preview cadence drops to 1 Hz; the pipeline is unaffected | cadence is a UI-thread constant |
@@ -145,11 +145,11 @@ is a different vocabulary (AM-9). The UI's I/O bar is the only place these are s
 | Accessibility | focus order covers all §3 controls; state labels non-colour-only; scale factor 1/1.5/2 layout snapshots |
 | Hardware/GPU (`#[ignore]`, real hardware only) | `#[ignore] v4l2loopback sink` — setup in comment: `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`; `#[ignore] PipeWire sink` (name in diagnostics, 01 §5); `#[ignore] macOS CMIO extension` — approve in System Settings › Privacy & Security › Camera; `#[ignore] Windows MF virtual camera` — register the media source, build ≥ 22000; `#[ignore] GPU device-lost recovery` — run with device-lost injection, window must stay live (unit tests use mock frames, AGENTS.md) |
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-11)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-12)
 
 | ID | Challenge | Status |
 | :--- | :--- | :--- |
-| OPEN-UI-1 | UI-thread delta target number | **resolved**: no threshold is invented in this doc — the UI-thread delta is **measured at M5**, and the only gate in the stack is `total active p95 ≤ 11.5 ms` (§9, design §5) |
+| OPEN-UI-1 | UI-thread delta target number | **resolved**: no threshold is invented in this doc — the UI-thread delta is **measured at M5**, and the only gate in the stack is the §5 `total active p95` system-gate row, whose number is recorded in `06-roadmap.md` (§9, AM-11) |
 | OPEN-UI-2 | `PipelineConfig` field-level schema (types, coalescing window, snapshot cadence) | **open, owned by M5** — map §2 freezes the rule (immutable snapshots), not the shape |
 | OPEN-UI-3 | Layer stack contract: `RenderPlan`/`DrawCommand` variant set | **resolved by AM-4**: the `#[repr(C)]` records are FROZEN in `greencam-core`, `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }` (map §2) |
 | OPEN-UI-4 | Texture budget ceiling numbers for the usage bar | **open, owned by M3** — render plane owns them; AM-5 keeps them proposed load-time ceilings verified at the M3 gate |

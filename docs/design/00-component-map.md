@@ -65,7 +65,7 @@ sketches are signatures, not implementations. Field and parameter detail lands w
 | `PluginState` | `greencam-plugin` | plugin boundary | **FROZEN** (AM-4) | Exactly `Enabled`, `Disabled`, `Trapped`, `Rejected(reason)`; an `api_version` mismatch is `Rejected(api_version)` with no conversion. |
 | `PipelineError` | the plane that raises it | control → render → ui | **FROZEN** (AM-3, AM-6) | Exactly `ModelLoadFailed` (`greencam-ai`), `ShaderRejected`, `PluginTrapped`, `ProviderUnavailable`, `AssetBudgetExceeded` (AM-6). Pipeline-side failures use `PipelineError`, never a sink state. |
 | `MatteEdge` | the render plane (`greencam-gpu`) | render ↔ ui | **FROZEN** (AM-3) | The one frozen shape `MatteEdge { feather_px: 0..=32, threshold: 0.0..=1.0 }`, owned by the render plane. |
-| `RawCaptureFormat` | `greencam-io` | input seam | **FROZEN** (AM-2, AM-5) | The ingest-side formats (YUYV, NV12, `kCVPixelFormatType_24RGB`, `24BGR`) live here, not in `FrameFormat`; the seam carries raw bytes + a stride-carrying `FrameLayout` (§8.2.1). |
+| `RawCaptureFormat` | `greencam-io` | input seam | **FROZEN** (AM-2, AM-1) | The ingest-side formats (YUYV, NV12, `kCVPixelFormatType_24RGB`, `24BGR`) live here, not in `FrameFormat`; the seam carries raw bytes + a stride-carrying `FrameLayout` (§8.2.1). |
 
 Genuinely **OPEN** after the §10 rulings — nothing below may be presented as settled: the per-sink
 format/stride table numbers (`01`, measured at M6), the TensorRT engine-cache cost, the `ort`
@@ -187,7 +187,8 @@ OS-blind rule (§9.1, §9.6):
   `capture-v4l2`, `capture-avf`, `capture-mf`, `sink-v4l2loopback`, `sink-pipewire`, `sink-mf`,
   `sink-cmio`, `bridge-ndi`, `bridge-syphon`, `dmabuf` (§8.2.3, §9.4).
 * Targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`,
-  `x86_64-pc-windows-msvc`; MSRV is **per crate** (AM-5), not one workspace floor, and a crate
+  `x86_64-pc-windows-msvc`; MSRV is **per crate** (§9.6 is the authority; AM-7 records the plugin-host
+  pin), not one workspace floor, and a crate
   **inherits the MSRV of what it links** (§9.6): `core`, `io`, `gpu`, `plugin` at 1.88;
   `greencam-ui` at **1.92** (`eframe` 0.35 MSRV 1.92 — advisor research pass, Dec 2026);
   `greencam-ai` at 1.92 (`ort` raises it — §8.2.5, C9); the app at 1.92. Note (AM-7): the plugin
@@ -236,7 +237,7 @@ Gate reporting rules are unchanged: median **and** p95 per stage (AGENTS.md), "n
 ## 6. Open challenges
 
 These were the conflicts found while mapping. The accepted rulings in design doc **§10 (AM-1 …
-AM-11)** are the authority: each row is marked **RESOLVED by AM-n** with the ruling name, or **open,
+AM-12)** are the authority: each row is marked **RESOLVED by AM-n** with the ruling name, or **open,
 owned by Mx**. Nothing here is re-litigated (AGENTS.md).
 
 ### C1 — `GpuFrame` sits in a crate that may not name `wgpu`
@@ -293,7 +294,7 @@ uniforms.
 
 ### C9 — workspace MSRV below a dependency's MSRV
 
-**RESOLVED by AM-5** (MSRV per crate, and a crate inherits the MSRV of what it links — §9.6):
+**RESOLVED by §9.6 + AM-7** (MSRV per crate, and a crate inherits the MSRV of what it links):
 `core`/`io`/`gpu`/`plugin` 1.88, `greencam-ui` 1.92 (`eframe` 0.35 — advisor research pass,
 Dec 2026), `greencam-ai` 1.92, the app 1.92, with the AM-7 pin — wasmtime **36.0.24** (MSRV 1.86,
 Apache-2.0 WITH LLVM-exception) recorded at M4, ladder re-checked at M0.

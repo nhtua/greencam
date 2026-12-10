@@ -25,7 +25,8 @@ device total `max_draw_commands` 128 = 8 plugins × 16; `max_layers` 32; `max_pl
 `max_pipelines` 192; `max_commands_ring` 4. Textures: 32 MiB/plugin, 256 MiB/process, 64 array
 layers. Model-input readback, one per frame in the 3-slot mapped ring: 196,608 B (256²) /
 786,432 B (512²); whole-frame 1080p CPU copies stay banned. MSRV per crate, inherited from what each
-crate links (§9.6, AM-5): core/io/gpu/plugin 1.88, greencam-ui 1.92 (`eframe` 0.35 — advisor research
+crate links (§9.6 is the authority for the per-crate MSRV; AM-7 records the wasmtime pin):
+  core/io/gpu/plugin 1.88, greencam-ui 1.92 (`eframe` 0.35 — advisor research
 pass, Dec 2026), greencam-ai 1.92, app 1.92. A crate directory appears in `crates/` only when its
 code lands and
 joins `[workspace] members` in the same commit (AGENTS.md).
