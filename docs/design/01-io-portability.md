@@ -33,7 +33,7 @@ pub trait Capture: Send {
 
 pub trait Output: Send {
     fn kind(&self) -> SinkKind;          // Preview | VirtualCamera | Bridge — preview is a sink like any other
-    fn state(&self) -> SinkState;        // AM-1's one enum, §6 below
+    fn state(&self) -> SinkState;        // AM-2/AM-9's one enum, §6 below
     fn start(&mut self, layout: FrameLayout) -> Result<(), HostError>;
     fn submit(&mut self, frame: &GpuFrame) -> Result<(), HostError>;  // render thread: no alloc, no block
 }
@@ -52,7 +52,7 @@ pub struct CapturedFrame { pub staging: BufferHandle, pub layout: FrameLayout }
 | `submit` on the render thread | no allocation, no blocking, no `Vec::new()`, no per-frame buffer/texture creation; drops by design if the sink is behind (§9.1) |
 | No allocation window | staging ring is pre-sized inside `IngestContext` at startup and reused for the process lifetime (AM-1) |
 | OS objects | a type naming an OS object (`CMSampleBuffer`, `ID3D12Resource`, a V4L2 buffer index) appears **only** inside a `greencam-io` backend module (§9.1 rule 1) |
-| HAL escape hatch | `Device::as_hal` / `Texture::as_hal` / `create_texture_from_hal`, only in `greencam-io` + `greencam-gpu` interop; backend mismatch is `HostError::BackendMismatch`, never a fallback (§9.1 rule 3) |
+| HAL escape hatch | `Device::as_hal` / `Texture::as_hal` / `create_texture_from_hal`, only in `greencam-io` + `greencam-gpu` interop; backend mismatch is `HostError::BackendMismatch`, never a fallback (§9.1 rule 3) — it surfaces in the UI as `SinkState::NeedsSystemInstall` naming the correct build (AM-9) |
 | Error shape | OS failures arrive as named `SinkState`/`HostError`, never raw `io::Error`; no panic crosses the seam (`catch_unwind` at every entry, §9.1 rule 4, AGENTS.md) |
 | In-app preview | `SinkKind::Preview` — the only sink with no install/signing/registration/permission step, so it is always the degradation target (§9.1 rule 2) |
 
@@ -112,13 +112,20 @@ Output direction uses the inverse passes: `pack_nv12` / `pack_yuyv` (WGSL comput
 | NDI bridge (`bridge-ndi`, feature flag) | SDK-side encoding of the packed frame | SDK-side, recorded per bridge | M10 |
 
 Gate note: every stride in this table is a number **measured at M6** on real hardware (AM-6); the
-measured values are recorded in the M6 gate row of `06-roadmap.md`, not here. Until that gate the
+measured values are recorded in the M6 gate row of `06-roadmap.md`, not here (AM-11). Until that gate the
 table is **OPEN**.
 
 Fallback ladder on every OS: **virtual camera → preview → "no output" with a remediation string** (§9.3).
 Preview is never a special case in code (`SinkKind::Preview`, §2).
 
-## 6. Host states — `SinkState` × OS (AM-2: one enum, 7 names, plus the `denied_by` detail)
+## 6. Host states — `SinkState` × OS (AM-2, AM-9: one UI enum, 7 names, plus the `denied_by` detail)
+
+AM-9 fixes the two vocabularies: `SinkState` (UI-facing, 7) = `Ready`, `PermissionDenied`,
+`NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `GpuDeviceLost`;
+`HostError` (seam-facing, 7) = `PermissionDenied`, `NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`,
+`ProducerNotConnected`, `BackendMismatch`, `GpuDeviceLost`. `HostError::BackendMismatch` (a
+build/config feature-selection failure, §8.2.6) surfaces below as `SinkState::NeedsSystemInstall`
+with a remediation naming the correct build — never as its own UI state.
 
 | `SinkState` | Linux | macOS | Windows | Remediation string the UI shows |
 | :--- | :--- | :--- | :--- | :--- |
@@ -163,7 +170,7 @@ crates/greencam-io/src/
 | Gate | `grep -rn 'cfg(target_os' crates/ --include='*.rs' \| grep -v 'crates/greencam-io/'` must be empty, as part of the AGENTS.md gates |
 | Link hygiene | per-OS deps are target-gated features of `greencam-io`: a Linux build never links `windows`, a Windows build never links `objc2-*` (§9.6, AGENTS.md) |
 | Targets | `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`; MSRV 1.88 (§9.6) |
-| `unsafe` | confined to `greencam-io` platform modules, `greencam-gpu` HAL interop, plugin FFI (AGENTS.md, AM-1); every block carries a `// SAFETY:` line; COM objects `#[repr(C)]` with compile-time size assertions and `catch_unwind` at every `extern "C"`/COM entry (§9.6) |
+| `unsafe` | confined to `greencam-io` platform modules, `greencam-gpu` HAL interop, plugin FFI (AM-10); every block carries a `// SAFETY:` line; COM objects `#[repr(C)]` with compile-time size assertions and `catch_unwind` at every `extern "C"`/COM entry (§9.6) |
 
 ## 8. Budget for this slice (§5, AGENTS.md)
 
@@ -204,7 +211,7 @@ Each spike ends as a written conclusion appended to §9 of the design doc; the z
 
 No CI exists in this repo: an unrun per-OS gate is a **reported gap**, never a pass (§9.6, AGENTS.md).
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-7)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-11)
 
 | # | Challenge | Ground | Status |
 | :--- | :--- | :--- | :--- |
@@ -217,6 +224,6 @@ No CI exists in this repo: an unrun per-OS gate is a **reported gap**, never a p
 | 7 | Win32 per-app camera prompts land only in Windows 11 Insider builds (26340.x): first-run UX is a moving target | §9.2, §9.8 | open, owned by M5 |
 | 8 | HKLM COM registration needs an admin installer step while `Access_CurrentUser` is our default — installer/shipping split is unresolved | §9.3, §9.8 | open, owned by M8 |
 | 9 | PipeWire secondary sink (`pw-v4l2` shim, `MEDIA_CLASS=Video/Source`) ownership is not assigned to a slice | §3 Stage 5, §8.2.2 | **resolved by AM-2**: a second Linux `Output` backend inside `greencam-io` `backend-linux` (`SinkKind::VirtualCamera`, named `pipewire`), not a new plane |
-| 10 | §9.1's four-state sink sketch vs the §9.5 seven named host states — needs a doc-owner ruling (§6) | §9.1, §9.5 | **resolved by AM-2**: `SinkState` is exactly the seven §9.5 names + `denied_by` (`policy` \| `tcc` \| `consent` \| `portal`); policy denial is a detail, not an extra state |
+| 10 | §9.1's four-state sink sketch vs the §9.5 seven named host states — needs a doc-owner ruling (§6) | §9.1, §9.5 | **resolved by AM-2/AM-9**: `SinkState` is exactly the seven §9.5 names + `denied_by` (`policy` \| `tcc` \| `consent` \| `portal`); policy denial is a detail, not an extra state; `HostError` is the seam-facing seven with `BackendMismatch` and no `Ready` |
 | 11 | DirectShow source filter as the Windows fallback is named but unspecified | §3 Stage 5 | open, owned by M8 — AM-2 keeps DirectShow unspecified until spike 9.7-2 reports numbers |
 | 12 | Preview-only dev builds on macOS leave the CMIO path untested in the common dev loop | §8.2.8, §9.3 | open, owned by M9 |

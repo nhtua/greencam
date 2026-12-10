@@ -10,13 +10,13 @@ Citations: `§n` → [`../greencam_architecture_design_document.md`](../greencam
 ## 1. Purpose, boundary types, budget share
 
 Executes the layer DAG (§3 Stage 4) over a two-texture ping-pong pair with zero per-frame allocation, owns every asset→VRAM path, and
-produces the frame that preview and the virtual-camera sinks consume. Owner crate `greencam-gpu`; edges gpu → core, io → gpu, ai → core + gpu (AM-1); links `wgpu`, no platform framework, no `#[cfg(target_os)]` (AGENTS.md, map §3).
+produces the frame that preview and the virtual-camera sinks consume. Owner crate `greencam-gpu`; edges gpu → core, io → gpu (AM-1), ai → core + gpu (AM-3); links `wgpu`, no platform framework, no `#[cfg(target_os)]` (AGENTS.md, map §3).
 
 | Edge | Type | Direction / owner | Source |
 | :--- | :--- | :--- | :--- |
 | defines | `GpuFrame` (opaque frame handle + `FrameLayout` + `FrameSeq`) | gpu defines, all planes carry | AM-1 |
 | defines | `IngestContext` (device + queue + pre-sized staging, built once at startup, reused) | gpu → io | AM-1 |
-| defines | `MaskHandle` (opaque `u32` + `FrameLayout`) | gpu defines, ai fills | AM-1 |
+| defines | `MaskHandle` (core record `{ handle: u32, layout: FrameLayout }`, its value allocated by this plane's texture manager) | core defines, gpu allocates, ai fills | AM-8 |
 | defines | `MatteEdge { feather_px: 0..=32, threshold: 0.0..=1.0 }` | this slice owns semantics + cost (AM-3: the render plane owns it) | §8 here |
 | defines | `RenderPlan`, `GpuLimits`, `TextureHandle` (opaque `u32`) | gpu | map §2 (the `#[repr(C)]` records are FROZEN by AM-4; `GpuLimits` ceilings are proposed, pending M3 — AM-5), CP §5 |
 | consumes | `DrawCommand`, `ParamBlock`, `ParamWrite`, `CommandBatch` as plain `#[repr(C)]` data, and validated batches — the render thread never validates; it consumes the batch and **writes the uniforms** (no plugin→gpu write path) | core → gpu; handle resolved by §5 | AM-4; CP §5 |
@@ -33,7 +33,7 @@ system gate p95 ≤ 11.5 ms. Detail in §10.
 | Cardinality | exactly one `Device` + one `Queue` per process; `greencam-ui` shares it for zero-copy preview (`TextureId::User` + `PaintCallback`, `update_buffers()`, pass `forget_lifetime`) | §3 Stage 5, §8.1 |
 | Exposure to io | `IngestContext { device, queue, staging }` handed to io backends at `Capture::open`; io writes raw capture bytes into pre-sized staging buffers, gpu runs the unpack compute | AM-1, map C4 (`OPEN`, CH-3) |
 | Submission policy | one `Queue::submit` per producer per frame: io submits the ingest command buffer, the render thread submits exactly one buffer holding all compositor passes + the pack compute; no submit per layer, count fixed per frame | §3 Stage 4, AGENTS.md hot-path rule |
-| `unsafe` | only in this plane's HAL interop module, every block carrying `// SAFETY:` | §9.1 rule 3, AM-4, map C6 (CH-4) |
+| `unsafe` | only in this plane's HAL interop module (`as_hal` / `create_texture_from_hal`), every block carrying `// SAFETY:` | §9.1 rule 3, AM-10, map C6 (CH-4) |
 
 Device-lost (`Device::on_device_lost` registered at startup, §7 + §8.2.6): the closure only sets an atomic flag and posts a state
 event on a core channel; the **render thread** rebuilds. (1) mark lost, stop submitting, drop in-flight frames (latest-frame-wins, never
@@ -139,7 +139,7 @@ Bounds checking is not loop protection (§7, §8.2.6), so the lint below runs at
 
 ## 8. `MatteEdge` (owned by this slice)
 
-Consumes a `MaskHandle` (opaque `u32` + `FrameLayout`, AM-1) and produces the composite alpha:
+Consumes a `MaskHandle` (core record `{ handle: u32, layout: FrameLayout }` whose value the texture manager allocates, AM-8) and produces the composite alpha:
 
 ```wgsl
 a1    = separable_box_blur(mask, r = feather_px)   // r == 0 → identity, no extra pass
@@ -181,26 +181,26 @@ test (map §5); (2) a unit test scans the frame-loop module source and fails if 
 | YUV→RGBA unpack (compute) | ~0.1 ms | §3 Stage 1, §8.2.1 |
 | Multi-layer compositing (5–10 layers, incl. `MatteEdge` variants in use) | 1.5–2.5 ms | §5 |
 | RGBA→NV12/YUYV pack + async readback | 1.0 ms | §5 |
-| System gate: total active frame time | p95 ≤ 11.5 ms (≥ 5 ms headroom) | §5 total, AM-3 |
-| CPU fallback: composite share | ≤ 5 ms of a 50 ms frame (256 px input, ≥ 20 FPS) | §8.2.10, AM-3 |
+| System gate: total active frame time | the §5 total row target; the p95 system-gate number lives in `docs/design/06-roadmap.md` | §5 total, AM-3, AM-11 |
+| CPU fallback: composite share | the §8.2.10 derived share (256 px input); the CPU-path gate row lives in `docs/design/06-roadmap.md` | §8.2.10, AM-3, AM-11 |
 
 Capture + upload (1.5 ms, §5) is io's row; this plane's half is the ~0.1 ms unpack. p95 method: per-stage frame-time histograms (capture →
 unpack → inference → composite → pack → output) plus criterion medians, median **and** p95 in every hot-path PR — no numbers, no merge (AGENTS.md).
-Synthetic headless (llvmpipe-class) numbers are reported labelled non-gate (map §5 M0). 16.67 ms is never quoted for the CPU path (§8.2.10).
+Synthetic headless (llvmpipe-class) numbers are reported labelled non-gate (docs/design/06-roadmap.md §4 (method)). 16.67 ms is never quoted for the CPU path (§8.2.10).
 
 ## 11. Test plan
 
 | Test | Kind | Gate |
 | :--- | :--- | :--- |
-| DAG over mock frames (`MockCapture`, synthetic `Rgba8Unorm`): chain, `matte_composite`, overlay, each `MatteEdge` band | `cargo test`, headless | per-stage median + p95, labelled non-gate (map §5 M0) |
+| DAG over mock frames (`MockCapture`, synthetic `Rgba8Unorm`): chain, `matte_composite`, overlay, each `MatteEdge` band | `cargo test`, headless | per-stage median + p95, labelled non-gate (docs/design/06-roadmap.md §4 (method)) |
 | Plan-build rejection: fan-out, merge, cycle, `layer_id` out of range, oversize batch | unit, no device | `PlanRejected` + counter, frame keeps running |
 | Texture manager: slot/generation lifecycle, invalid-handle drop, LRU eviction, reload invalidation, GIF slice selection + delay clamp | unit (CPU store + headless device) | exact handle semantics per §5 |
 | Loop lint: fixtures `unbounded_loop.wgsl`, `while.wgsl`, `uniform_bound.wgsl`, `bounded_ok.wgsl` | unit at load | reject with named lint id (§6); accepted shaders compile at load (§7, §8.2.6) |
 | Device-lost recovery | `#[ignore]`, hardware; comment: force a reset with `sudo cat /sys/kernel/debug/dri/0/amdgpu_gpu_recover` (debugfs name since Linux 4.16; run on a test-only GPU — it kills the display server). `amdgpu.gpu_recovery` is read-only at runtime and set at driver load; its `-1` auto default already enables recovery on current ASICs, so `gpu_recovery=1` matters only on legacy ones. Trigger per CH-8 | rebuild + resume + `GpuDeviceLost` reported, zero panics |
-| Pack + readback ring | `#[ignore]`, hardware; comment: `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1` | NV12 + YUYV frames visible in OBS, packing median ≤ 1.0 ms (map §5 M6) |
+| Pack + readback ring | `#[ignore]`, hardware; comment: `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1` | NV12 + YUYV frames visible in OBS, packing median ≤ 1.0 ms (§5 row; the M6 gate row lives in `docs/design/06-roadmap.md`) |
 | criterion: `unpack_1080p`, `composite_5layers_1080p`, `composite_10layers_1080p`, `matte_edge_bands_1080p`, `pack_nv12_1080p`, `pack_yuyv_1080p`, `readback_ring_1080p`, `render_loop_alloc` | `cargo bench` | median + p95 vs the recorded baseline (AGENTS.md) |
 
-## 12. Open challenges — reconciled with design doc §10 (AM-1 … AM-7)
+## 12. Open challenges — reconciled with design doc §10 (AM-1 … AM-11)
 
 | ID | Challenge | Owner |
 | :--- | :--- | :--- |

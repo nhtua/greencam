@@ -48,13 +48,13 @@ sketches are signatures, not implementations. Field and parameter detail lands w
 | `FrameFormat` | `greencam-core` | all planes | **FROZEN** | Exists in core; §8.2.1 settled that raw YUV never lives in a texture, so the ingest-side formats are decided. |
 | `FrameLayout` | `greencam-core` | all planes | **FROZEN** | Exists in core; width/height/stride/format is the only geometry any plane needs, and the readback ring depends on it. |
 | `GpuFrame` | `greencam-gpu` | io → gpu → io | **FROZEN** (AM-1) | Defined in `greencam-gpu`: a wgpu texture plus the `FrameLayout` from `greencam-core`. `greencam-core` is OS-blind **and** GPU-blind: data only. |
-| `MaskHandle` | `greencam-gpu` | inference → render | **FROZEN** (AM-3) | An opaque `u32` from the gpu texture manager plus `FrameLayout`. |
+| `MaskHandle` | `greencam-core` (record), value allocated by `greencam-gpu` | inference → render | **FROZEN** (AM-3, AM-8) | A plain core record `{ handle: u32, layout: FrameLayout }`; the `u32` value is allocated and resolved by the greencam-gpu texture manager (AM-8, same precedent as AM-4's `DrawCommand`). |
 | `Capture` | declared core, implemented io | input seam | **FROZEN** (AM-5) | Trait name and the three method names (`open`, `poll`, `permission`) are FROZEN from §9.1; `poll` returns `CapturedFrame` (below) — the payload question, challenge C4, is settled by AM-5. |
 | `CapturedFrame` | `greencam-io` | input seam | **FROZEN** (AM-5) | `{ staging: BufferHandle, layout: FrameLayout }`: raw bytes in a GPU buffer. The RGBA texture exists only after the unpack pass on the render thread. |
 | `Output` | declared core, implemented io | output seam | **FROZEN** | §9.1 signature is the contract, and §9.1 rule 2 (preview is a sink, always the degradation target) is the seam's most load-bearing rule. |
 | `SinkKind` | `greencam-core` | output seam | **FROZEN** | Exactly `Preview`, `VirtualCamera`, `Bridge`; §9.4 assigns every named technology to one of those three, so no fourth kind is admissible. |
-| `SinkState` | `greencam-core` | output seam | **FROZEN** (AM-2) | Exactly the seven §9.5 names — `Ready`, `PermissionDenied`, `NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `GpuDeviceLost` — plus the machine-readable `denied_by` detail (`policy` \| `tcc` \| `consent` \| `portal`). |
-| `HostError` | `greencam-core` | both seams | **FROZEN** (as a rule) | "OS failures arrive as named states, never raw `io::Error`; panics never cross the seam" (§9.1 rule 4, §9.5) is not negotiable; the variant list mirrors the seven §9.5 names (AM-2). |
+| `SinkState` | `greencam-core` | output seam | **FROZEN** (AM-2, AM-9) | Exactly the seven UI-facing names — `Ready`, `PermissionDenied`, `NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `GpuDeviceLost` (§9.5) — plus the machine-readable `denied_by` detail (`policy` \| `tcc` \| `consent` \| `portal`). |
+| `HostError` | `greencam-core` | both seams | **FROZEN** (as a rule) | "OS failures arrive as named states, never raw `io::Error`; panics never cross the seam" (§9.1 rule 4, §9.5) is not negotiable; AM-9 names the seam-facing set — `PermissionDenied`, `NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `BackendMismatch`, `GpuDeviceLost` — and maps `BackendMismatch` to the UI's `NeedsSystemInstall`. |
 | `PermissionState` | `greencam-core` | input seam | **OPEN** | §9.1 fixes the rule "queryable before opening, so the UI prompts deliberately"; the variants and their per-OS meaning (§9.2) are a slice-doc decision. |
 | `VisionModel` | `greencam-core` (trait), `greencam-ai` (impls) | inference seam | **FROZEN** | §3 Stage 2 gives the trait verbatim and the rule that the host owns inference so plugins never run ML on CPU. |
 | `RenderPlan`, `DrawCommand` | `greencam-core` (records), `greencam-gpu` (executes) | control → render | **FROZEN** (AM-4) | `DrawCommand`, `ParamBlock`, `ParamWrite` and `CommandBatch` are plain `#[repr(C)]` records in `greencam-core`; `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }` per plugin per frame. The gpu texture manager only RESOLVES opaque `u32` handles. Challenge C8 is settled by AM-4. |
@@ -104,27 +104,39 @@ pub trait Output: Send {
     fn submit(&mut self, frame: &GpuFrame) -> Result<(), HostError>; // no alloc, no block, drops by design
 }
 pub enum SinkKind { Preview, VirtualCamera, Bridge }
-// FROZEN by AM-2 — exactly the seven §9.5 names. Policy denial reports as PermissionDenied with a
-// machine-readable `denied_by` detail. policy denial is a detail on `PermissionDenied`, not an extra state.
+// FROZEN by AM-2/AM-9 — the seven UI-facing SinkState names: Ready, PermissionDenied,
+// NeedsSystemInstall, DeviceBusy, DeviceLost, ProducerNotConnected, GpuDeviceLost. Policy denial
+// reports as PermissionDenied with a machine-readable `denied_by` detail: policy denial is a detail
+// on `PermissionDenied`, not an extra state.
 pub enum SinkState { Ready, PermissionDenied /* carries denied_by + remediation string */,
                      NeedsSystemInstall /* carries remediation string */, DeviceBusy, DeviceLost,
                      ProducerNotConnected, GpuDeviceLost }
 pub enum DeniedBy { Policy, Tcc, Consent, Portal }   // FROZEN by AM-2: policy | tcc | consent | portal
 
 // ---- host state vocabulary (§9.5) -------------------------------------------
-// FROZEN as a named-state rule; AM-2 assigns the seven §9.5 names to SinkState, HostError mirrors them
+// FROZEN as a named-state rule; AM-9 names both vocabularies. SinkState (UI-facing, 7): Ready,
+// PermissionDenied, NeedsSystemInstall, DeviceBusy, DeviceLost, ProducerNotConnected, GpuDeviceLost.
+// HostError (seam-facing, 7): the six shared names + BackendMismatch, and no Ready.
+// HostError::BackendMismatch (build/config feature-selection failure, §8.2.6 HAL mismatch) surfaces
+// in the UI as SinkState::NeedsSystemInstall with a remediation naming the correct build; it is
+// never its own UI state.
 pub enum HostError { PermissionDenied, NeedsSystemInstall, DeviceBusy, DeviceLost,
                      ProducerNotConnected, BackendMismatch, GpuDeviceLost }
 pub enum PermissionState { Unknown, Granted, Denied, NotRequired }   // OPEN set
 
 // ---- inference seam (§3 Stage 2) --------------------------------------------
-// FROZEN — verbatim from the design doc
+// FROZEN — AM-8: a core signature names only core data plus opaque handles (no wgpu, OS, ort type).
+// `ModelInput.slot` is the model-input readback ring slot, resolved by greencam-gpu; `MaskHandle` is
+// a core record whose handle value the greencam-gpu texture manager allocates and resolves, and the
+// mask is written into the handle the render plane allocated.
 pub trait VisionModel: Send {
     fn id(&self) -> &str;
     fn input_spec(&self) -> TensorSpec;                      // e.g. 256x256 RGB
-    fn infer(&mut self, gpu_frame: &wgpu::Texture) -> Result<ModelOutput>;
+    fn infer(&self, input: &ModelInput, mask: &mut MaskHandle) -> Result<(), PipelineError>;
     fn reset_state(&mut self);                               // recurrent tensors on scene change
 }
+pub struct ModelInput { pub slot: u32, pub layout: FrameLayout }
+pub struct MaskHandle { pub handle: u32, pub layout: FrameLayout }
 
 // ---- control-plane ABI (§3 Stage 3) ----------------------------------------
 // manifest.toml keys (FROZEN set): id, version, params[], requires[], shaders[]
@@ -194,8 +206,9 @@ detail OPEN contracts; it may not re-open FROZEN ones.
 | `04-render-plane.md` | Render plane | `greencam-gpu`; `RenderPlan`, DAG, ping-pong pair, PNG/GIF array manager, device-lost recovery | §3 Stage 4, §5 compositing line, §8.1 (array textures, egui zero-copy), §8.2.1, §8.2.3 (DMA-BUF stays a spike) |
 | `05-ui-and-virtual-camera.md` | UI + output fan-out + host-state UX | `greencam-ui`; I/O bar, layer stack, inspector; sink lifecycle and the fallback ladder; the preview rule (AM-6): preview **targets** 60 fps and sheds to 30 fps only while the system gate is exceeded — the pipeline never sheds | §2 threading table, §4, §9.1 rule 2, §9.3 fallback ladder, §9.5 rules, §8.2.2, §8.2.8 |
 
-Cross-slice rules: the `GpuFrame` question (C1/C4) is **resolved by AM-1/AM-5** — `GpuFrame` and
-`MaskHandle` live in `greencam-gpu`, `Capture::poll` returns `CapturedFrame { staging: BufferHandle,
+Cross-slice rules: the `GpuFrame` question (C1/C4) is **resolved by AM-1/AM-5/AM-8** — `GpuFrame`
+lives in `greencam-gpu`, `MaskHandle` is a core record whose handle value that texture manager
+allocates and resolves, and `Capture::poll` returns `CapturedFrame { staging: BufferHandle,
 layout: FrameLayout }` from `greencam-io`. `RenderPlan`/`DrawCommand` (`04`) and the plugin ABI
 (`03`) are one negotiation, not two, and their vocabulary is settled by AM-4: the `#[repr(C)]`
 records, including `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }`,
@@ -206,7 +219,7 @@ are defined in `greencam-core`.
 ## 5. Roadmap and gates
 
 Milestones M0..M10 and their measured gates live in [`06-roadmap.md`](06-roadmap.md), the single
-gate source for this stack: no threshold is stated here, and no slice doc re-states one.
+gate source for this stack: no threshold is stated here, and no slice doc re-states one (AM-11).
 Gate reporting rules are unchanged: median **and** p95 per stage (AGENTS.md), "no numbers, no merge".
 
 
@@ -215,21 +228,25 @@ Gate reporting rules are unchanged: median **and** p95 per stage (AGENTS.md), "n
 ## 6. Open challenges
 
 These were the conflicts found while mapping. The accepted rulings in design doc **§10 (AM-1 …
-AM-7)** are the authority: each row is marked **RESOLVED by AM-n** with the ruling name, or **open,
+AM-11)** are the authority: each row is marked **RESOLVED by AM-n** with the ruling name, or **open,
 owned by Mx**. Nothing here is re-litigated (AGENTS.md).
 
 ### C1 — `GpuFrame` sits in a crate that may not name `wgpu`
 
-**RESOLVED by AM-1** (frame types in `greencam-gpu`): `GpuFrame`, `IngestContext` and `MaskHandle`
-are defined in `greencam-gpu`; `greencam-core` is OS-blind **and** GPU-blind (`FrameFormat`,
-`FrameLayout`, geometry only). The accepted `io → gpu` edge lets `greencam-io` call `device`/`queue`
-for ingest and readback without owning the `Device`.
+**RESOLVED by AM-1** (frame types in `greencam-gpu`) and **AM-8** (core signatures are blind):
+`GpuFrame` and `IngestContext` are defined in `greencam-gpu`; `MaskHandle` is a core record whose
+handle value that texture manager allocates and resolves; `greencam-core` is OS-blind **and**
+GPU-blind (`FrameFormat`, `FrameLayout`, geometry only). The accepted `io → gpu` edge lets
+`greencam-io` call `device`/`queue` for ingest and readback without owning the `Device`.
 
 ### C2 — `SinkState` (4) vs named host states (7)
 
-**RESOLVED by AM-2** (`SinkState` is exactly the seven §9.5 names): policy denial reports as
-`PermissionDenied` with the machine-readable `denied_by` detail (`policy` | `tcc` | `consent` |
-`portal`). policy denial is a detail, not an eighth state; `HostError` mirrors the same seven names.
+**RESOLVED by AM-2/AM-9**: `SinkState` is exactly the seven §9.5 names (`Ready`, `PermissionDenied`,
+`NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `GpuDeviceLost`);
+`HostError` is the seam-facing seven (the six shared names plus `BackendMismatch`, no `Ready`).
+Policy denial reports as `PermissionDenied` with the machine-readable `denied_by` detail
+(`policy` | `tcc` | `consent` | `portal`). policy denial is a detail, not an eighth state, and
+`BackendMismatch` surfaces in the UI as `NeedsSystemInstall`, never as its own UI state.
 
 ### C3 — CPU fallback has no budget row
 
@@ -250,9 +267,9 @@ recorded per device. The per-sink format/stride table is owned by `01` with a "m
 
 ### C6 — `unsafe` outside `greencam-io`
 
-**RESOLVED**: AGENTS.md names the `greencam-gpu` HAL interop (`as_hal` /
-`create_texture_from_hal`) alongside the `greencam-io` platform modules and the plugin FFI boundary,
-each block with a `// SAFETY:` line (AM-1, AM-6).
+**RESOLVED**: AM-10 records the ruling — unsafe is confined to `greencam-io` platform modules,
+`greencam-gpu` HAL interop (`as_hal` / `create_texture_from_hal`) and the plugin FFI boundary,
+each block with a `// SAFETY:` line; panics never cross `extern "C"` (`catch_unwind`).
 
 ### C7 — macOS handoff mechanism
 

@@ -71,9 +71,14 @@ Owned entirely by the `greencam` host so plugins never run heavy ML on the CPU.
   pub trait VisionModel: Send {
       fn id(&self) -> &str;
       fn input_spec(&self) -> TensorSpec; // e.g., 256x256 RGB
-      fn infer(&mut self, gpu_frame: &wgpu::Texture) -> Result<ModelOutput>;
+      // AM-8: a core signature names only core data plus opaque handles. `input.slot` is the
+      // model-input readback ring slot (the readback below), resolved by greencam-gpu; the mask
+      // is written into the handle the render plane allocated.
+      fn infer(&self, input: &ModelInput, mask: &mut MaskHandle) -> Result<(), PipelineError>;
       fn reset_state(&mut self); // Clears recurrent tensors on scene change
   }
+  pub struct ModelInput { pub slot: u32, pub layout: FrameLayout }
+  pub struct MaskHandle { pub handle: u32, pub layout: FrameLayout } // value allocated by greencam-gpu
   ```
 * **Matting Strategy:** Ship **MODNet (Apache-2.0)** as the built-in stateless default, and support **RVM (GPL-3.0)** as an optional user-loaded model plugin to preserve permissive licensing while offering flicker-free recurrent matting.
 * **Shared Capability Deduplication:** If multiple plugins declare `requires: ["face_landmarks"]`, the Inference Plane runs the model **once per frame** and broadcasts the small 1D keypoint array to all subscribed Wasm plugins, while keeping 2D spatial masks (like background alpha mattes) in VRAM.
@@ -447,12 +452,20 @@ The UI's I/O bar reports these; the pipeline treats them as recoverable, never a
 
 | State | Linux | macOS | Windows |
 | :--- | :--- | :--- | :--- |
+| `Ready` | sink open and streaming | sink stream accepting frames | MF virtual camera started |
 | `PermissionDenied` | node perms / portal denied | TCC denied (camera) | consent denied → `E_ACCESSDENIED`, also from `MFCreateVirtualCamera` |
 | `NeedsSystemInstall` | loopback module absent | extension not approved | media source not registered; pre-22000 OS |
 | `DeviceBusy` | `EBUSY` | device in another process | source already acquired |
 | `DeviceLost` | node vanished | Continuity Camera/sidecar disconnected | device-change / unplug |
 | `ProducerNotConnected` | — | sink stream not yet found (retry ~2 s cadence, app may start before the user approves the extension) | camera not `Start`ed |
 | `GpuDeviceLost` | `wgpu::DeviceLost` on all OS: rebuild pipelines, drop frames by design (§8.2.6) | | |
+
+AM-9 names the two vocabularies: the UI-facing `SinkState` is exactly the seven names in this table
+(`Ready` … `GpuDeviceLost`); the seam-facing `HostError` is `PermissionDenied`, `NeedsSystemInstall`,
+`DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `BackendMismatch`, `GpuDeviceLost`.
+`HostError::BackendMismatch` — a build/config feature-selection failure, the §8.2.6 HAL mismatch —
+surfaces in the UI as `SinkState::NeedsSystemInstall` with a remediation naming the correct build;
+it is never its own UI state.
 
 Rules: map every OS error into this set at the seam; the remediation string carries the exact
 command/entitlement (`sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`, "enable the extension
@@ -525,7 +538,7 @@ independent projects feeding `CMIOStreamCopyBufferQueue` + `CMSimpleQueueEnqueue
 
 ---
 
-## 10. Contract rulings (AM-1 … AM-7)
+## 10. Contract rulings (AM-1 … AM-11)
 
 The design docs in `docs/design/` implement these rulings. A ruling is the record of *what was
 frozen and where it is consumed*; re-opening one needs a new challenge entry in
@@ -541,6 +554,10 @@ measurements, never new thresholds.
 | AM-5 | Prohibitions stated as edges that must not exist: `core` depends on nothing; `plugin` never on `io`/`ai`/`gpu`; `gpu` never on `io`/`ai`/`plugin`; `io` never on `ai`/`plugin`/`ui`; `ai` never on `io`/`plugin`/`ui`. `Capture::poll` returns `CapturedFrame { staging: BufferHandle, layout: FrameLayout }` — raw bytes in a GPU buffer; the RGBA texture exists only after the unpack pass on the render thread. v2.0 is chain-only DAG (fan-out/merge → `PlanRejected`) and text rendering is out of scope. `Device::lose()` is a pre-M3 spike. Pipeline cache stays OPEN with churn measured at M3. `GpuLimits` and texture budgets are **proposed load-time ceilings verified at the M3 gate**, and the 50–62% PCIe saving is "to be measured at M6". | `00` §3, `01` §2, `04` §2–§6 |
 | AM-6 | Render-loop invariants: a pass reads read-only **source** textures (camera base, background, sticker) and writes the ping-pong target — no pass reads and writes the same target, which is what "chain-only" means. Device-lost rebuild re-issues `IngestContext` to `greencam-io` and republishes texture handles. All GPU memory is allocated by the render thread at startup and shared to sinks; sinks never allocate. Matte/filter uniforms live in a pre-sized dynamic uniform buffer written per frame (`Queue::write_buffer`); a plan rebuild happens on structural change, not on a slider. Preview targets 60 fps and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds. `PipelineError` gains `AssetBudgetExceeded`. The per-sink format/stride table is owned by `01` with a "measured at M6" gate. On the CPU fallback the preset is clamped to M256 (§8.2.10) and the clamp is shown in diagnostics; `PlanRejected` is not a preset mechanism. | `01` §7, `04` §2–§8, `05` §2–§4 |
 | AM-7 | Dependency facts from the advisor research pass: `wasmtime-latest` requires Rust 1.94, above the 1.88 crate gate, so the plugin host is pinned to a release with MSRV ≤ 1.88 and the pin is recorded at M4; `extism` is BSD-3-Clause (permissive, allowed, listed in the license inventory); `countme` is MIT/Apache-2.0 and stays a bench/dev dependency. macOS remediation strings name the Ventura+ pane (`System Settings` › Privacy & Security › Camera), never Login Items. GPU recovery is an amdgpu module parameter (`amdgpu.gpu_recovery`, read-only at runtime, so set at driver load; its `-1` auto default already enables recovery on current ASICs and `=1` matters only on legacy ones) — the test trigger is the debugfs read `/sys/kernel/debug/dri/N/amdgpu_gpu_recover`, never a `v4l2loopback` modprobe option. License inventory stays: MODNet Apache-2.0 bundled, RVM GPL-3.0 user-loaded, `virtualcam` AGPL-3.0 excluded, GStreamer LGPL/GPL rejected, NDI proprietary and bridge-only behind a feature flag. | `01` §6, `03` §3, `05` §5, `AGENTS.md` |
+| AM-8 | Core signatures are blind: a trait declared in `greencam-core` names only core data plus opaque handles — no `wgpu`, OS or `ort` type in a signature. `MaskHandle` is the plain core record `{ handle: u32, layout: FrameLayout }`, its value allocated and resolved by the `greencam-gpu` texture manager, and the model-input slot is `ModelInput { slot: u32, layout: FrameLayout }` naming the AM-3 readback ring slot, so `VisionModel::infer(&self, input: &ModelInput, mask: &mut MaskHandle) -> Result<(), PipelineError>` writes the mask into the handle the render plane allocated — the AM-4 `DrawCommand` precedent. | `00` §2 sketches, `02` §2, `04` §1, `04` §8 |
+| AM-9 | The two host vocabularies are distinct and each has an exact name set: `SinkState` (UI-facing, 7) = `Ready`, `PermissionDenied`, `NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `GpuDeviceLost`; `HostError` (seam-facing, 7) = `PermissionDenied`, `NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `BackendMismatch`, `GpuDeviceLost`. `HostError::BackendMismatch` (build/config feature-selection failure, the §8.2.6 HAL mismatch) surfaces in the UI as `SinkState::NeedsSystemInstall` with a remediation naming the correct build and is never its own UI state. | §9.5 table, `00` §2, `01` §6 |
+| AM-10 | Unsafe scope, recorded as a ruling: `unsafe` is confined to `greencam-io` platform modules, `greencam-gpu` HAL interop (`as_hal` / `create_texture_from_hal`) and the plugin FFI boundary, each block carrying a `// SAFETY:` line; panics never cross `extern "C"` (`catch_unwind` at every boundary). | `00` §3 C6, `01` §7, `04` §1, `AGENTS.md` |
+| AM-11 | Gate citation rule: a slice doc states its own §5 row targets and points to `docs/design/06-roadmap.md` for milestone gates; milestone/gate numbers live only in `06-roadmap.md`. | `00` §5, `01` §3–§5, `02` §7, `04` §10–§11 |
 
 ---
 

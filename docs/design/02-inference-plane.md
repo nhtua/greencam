@@ -10,8 +10,8 @@
 
 | Item | This plane |
 | :--- | :--- |
-| Owner crate | `greencam-ai` — impls of the core-declared `VisionModel`; host owns inference, plugins never run ML (§3 Stage 2, AM-1) |
-| Depends on | `greencam-core` (types) + `greencam-gpu` (mask placement, AM-1); never `io`, `plugin`, `ui` (map §3) |
+| Owner crate | `greencam-ai` — impls of the core-declared `VisionModel`; host owns inference, plugins never run ML (§3 Stage 2, AM-1, AM-8) |
+| Depends on | `greencam-core` (types) + `greencam-gpu` (the accepted `ai → gpu` edge, mask placement, AM-3, AM-8); never `io`, `plugin`, `ui` (map §3) |
 | Consumes | one `Rgba8Unorm` frame texture + its `FrameLayout` (§3 Stage 1 output) |
 | Exposes | mask **texture** + its `FrameLayout`, plus small 1D capability arrays; never mask bytes |
 | Budget share (§5) | the "AI Inference" row: 3.0–6.0 ms median, GPU-EP; decouple to 30 Hz above 8 ms |
@@ -27,7 +27,10 @@ FROZEN verbatim from §3 Stage 2 / map §2. Signatures only, no bodies.
 pub trait VisionModel: Send {
     fn id(&self) -> &str;
     fn input_spec(&self) -> TensorSpec;                      // e.g. 256x256 RGB
-    fn infer(&mut self, gpu_frame: &wgpu::Texture) -> Result<ModelOutput>;
+    /// AM-8: a core signature names only core data plus opaque handles — no wgpu, OS or ort type.
+    /// `input.slot` is the model-input readback ring slot, resolved by greencam-gpu; the mask is
+    /// written into the handle the render plane allocated.
+    fn infer(&self, input: &ModelInput, mask: &mut MaskHandle) -> Result<(), PipelineError>;
     fn reset_state(&mut self);                               // recurrent tensors on scene change
 }
 
@@ -35,7 +38,12 @@ pub trait VisionModel: Send {
 pub struct TensorSpec { pub width: u32, pub height: u32, pub channels: u32, pub dtype: DType }
 pub struct ModelOutput { pub mask: MaskHandle, pub mask_layout: FrameLayout,
                          pub capabilities: CapabilitySet, pub provider: EpName }
-pub struct MaskHandle { /* FROZEN by AM-3: opaque u32 from the greencam-gpu texture manager */ }
+/// AM-8: slot = the model-input readback ring slot (the one model-input readback, AM-3), resolved
+/// by the greencam-gpu texture manager.
+pub struct ModelInput { pub slot: u32, pub layout: FrameLayout }
+/// AM-8: a plain core record; the `handle` value is allocated and resolved by the greencam-gpu
+/// texture manager (AM-3), same precedent as AM-4's `DrawCommand`.
+pub struct MaskHandle { pub handle: u32, pub layout: FrameLayout }
 pub struct CapabilitySet { pub landmarks: &[f32] }           // 1D only, one array per frame
 pub enum EpName { TensorRt, Cuda, CoreMl, DirectMl, Cpu }
 // FROZEN by AM-3 — the one shape, owned by the render plane (greencam-gpu); inference only publishes it.
@@ -106,7 +114,7 @@ SessionBuilder::new()?
 | Tensor memory plan | input buffer sized once from `TensorSpec` (256×256×3 f32 = 786,432 B) and reused; the only CPU contact per frame is the **one model-input-sized readback** AM-3 allows — **196,608 B at 256²** (256²×3) and **786,432 B at 512²** (512²×3), alongside ingest staging and the 3-slot mapped ring; whole-frame 1080p copies stay banned (AGENTS.md); outputs bound to pre-allocated buffers where IO binding allows, otherwise ort-allocated outputs are logged as a per-frame allocation and measured (§11) |
 | Thread placement | dedicated inference thread owns the session; wgpu `Queue` is thread-safe, the render thread owns the `wgpu::Device` (§2 threading table via map C4); the render thread never blocks on inference |
 | Frame-drop | latest-frame-wins, never queue: on overrun drop the **stale** frame, keep the last good mask in VRAM, count mask-seq lag (§9.1 `poll` rule, map §2) |
-| Capability dedup + diagnostics | one run per frame per capability, the 1D landmark array broadcasts to all subscribers, 2D masks never leave VRAM (§3 Stage 2); per frame publish selected `EpName`, offloaded-op count, mask seq, provider-none flag, source decode mode (AM-2b: CPU JPEG/MJPEG decode is charged to the CPU row, never the GPU-EP row) |
+| Capability dedup + diagnostics | one run per frame per capability, the 1D landmark array broadcasts to all subscribers, 2D masks never leave VRAM (§3 Stage 2); per frame publish selected `EpName`, offloaded-op count, mask seq, provider-none flag, source decode mode (AM-2: CPU JPEG/MJPEG decode is charged to the CPU row, never the GPU-EP row) |
 
 ---
 
@@ -136,7 +144,7 @@ SessionBuilder::new()?
   **derived** from §5's "> 8 ms → decouple to 30 Hz" threshold; §5 records no p95 for this row (§11).
 * Never quote 16.67 ms for CPU. The CPU row has no §5 line (challenge C3): the 35 ms share and the 50 ms
   frame target are proposed for a §5 amendment, anchored on §8.2.10 (MODNet@256 ≈ 20 FPS, RVM@ratio 0.4 ≈
-  25–29 FPS). CPU-side JPEG/MJPEG decode is charged to this row only (AM-2b), decode mode visible in
+  25–29 FPS). CPU-side JPEG/MJPEG decode is charged to this row only (AM-2), decode mode visible in
   diagnostics. Report median **and** p95 (AGENTS.md); a hot-path PR ships with before/after numbers.
 
 ---
@@ -184,14 +192,14 @@ SessionBuilder::new()?
 
 ---
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-7)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-11)
 
 | # | Challenge | Owner | Status |
 | :--- | :--- | :--- | :--- |
 | 1 | AM-1 gives `greencam-ai` a `greencam-gpu` edge; map §3 listed "May depend on: core" only | lead (amendment in map §3) | **resolved by AM-3**: `greencam-ai → greencam-gpu` is an accepted edge; map §3 records it |
 | 2 | `MaskHandle`/`GpuFrame` placement: a `wgpu` type in a core-declared signature (inherited C1/C4) | lead | **resolved by AM-1/AM-3**: `MaskHandle` = opaque `u32` from the gpu texture manager + `FrameLayout`; `GpuFrame` in `greencam-gpu` |
 | 3 | GPU-EP zero-copy tensor binding: no portable wgpu↔ORT device-memory sharing, so §4 uses a small mapped readback, not a frame copy — tension with AGENTS "frames move GPU→GPU" | design doc §5/§8.1 | **resolved by AM-3**: ingest staging + the 3-slot ring + **one model-input-sized readback** (196,608 B at 256², 786,432 B at 512²) is the allowed CPU contact; the readback cost is a measured line in the M2 gate |
-| 4 | CPU fallback has no §5 row (inherited C3): the §7 numbers here are derived, not ruled | design doc §5 | **resolved by AM-4**: CPU-fallback **control** share ≤ 2 ms; the CPU-path frame gate is a gate row in `06-roadmap.md`, and §7 of this doc states no threshold |
+| 4 | CPU fallback has no §5 row (inherited C3): the §7 numbers here are derived, not ruled | design doc §5 | **resolved by AM-4**: CPU-fallback **control** share ≤ 2 ms; the CPU-path frame gate is a gate row in `06-roadmap.md` (AM-11), and §7 of this doc states no threshold |
 | 5 | MSRV split 1.92 (`ort`) vs 1.88 (rest) | design doc §9.6 | **resolved by AM-5**: MSRV per crate — `core`/`io`/`gpu`/`plugin`/`ui` 1.88, `greencam-ai` 1.92, app 1.92 |
 | 6 | `ort` IO-binding API shape for pre-allocated outputs unconfirmed against 2.0.0-rc.15 | spike at code time | **open** (genuinely OPEN list in map §2) |
 | 7 | No landmark model chosen; capability registry keys unassigned | design doc §3 Stage 2 | **resolved by AM-3**: keys `matting.modnet.v1` and `matting.rvm.v1`; `landmark.*` reserved and out of scope for v2.0 |
