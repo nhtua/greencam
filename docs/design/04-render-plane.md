@@ -89,7 +89,7 @@ supports a chain only: fan-out (one target read by two nodes), merge (a node rea
 ## 5. Texture manager
 
 PNG and GIF decode runs on a background worker thread with the `image` + `gif` crates; the host decodes, plugins never do (§3 Stage 4, CP §7).
-New-dep rule (AGENTS.md boundaries): license, MSRV, and build-time cost named in the PR; no GPL/AGPL dependency enters the Apache-2.0 core — `image`/`gif` license strings: `OPEN`, recorded at PR time.
+New-dep rule (AGENTS.md boundaries): license, MSRV, and build-time cost named in the PR; no GPL/AGPL dependency enters the Apache-2.0 core — closed by the advisor research pass, Dec 2026 (not by a spike): `image` MIT OR Apache-2.0; `gif` MIT OR Apache-2.0 (MSRV 1.62, `Decoder::read_next_frame` streams RGBA frames); `countme` MIT OR Apache-2.0 (bench/dev only). The §12 licensing `OPEN` on these crates is resolved.
 
 | Asset | VRAM storage | Selection |
 | :--- | :--- | :--- |
@@ -98,7 +98,7 @@ New-dep rule (AGENTS.md boundaries): license, MSRV, and build-time cost named in
 
 | Handle event | Action | Cost site |
 | :--- | :--- | :--- |
-| load | allocate slot, `u32` = slot index + generation, budget check (over budget → `PipelineError::AssetBudgetExceeded`, AM-6) | plugin load, off hot path |
+| load | allocate slot, `u32` = slot index + generation, budget check (over budget → the **pipeline-side** `PipelineError::AssetBudgetExceeded`, never a sink state — AM-6, AM-3, AM-9) + counter for the inspector | plugin load, off hot path |
 | frame use | resolve → array index; generation mismatch = invalid → command dropped + counter (CP §5) | one index in the frame loop |
 | evict | LRU within the owning plugin's byte budget, generation++ so outstanding handles invalidate | off hot path |
 | reload / unload | release slots, shader modules, uniform slots, texture handles (CP §6 unload row) | at unload |

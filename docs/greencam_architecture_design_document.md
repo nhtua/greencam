@@ -159,7 +159,10 @@ reported.
 This budget assumes a **GPU execution provider**. Published whole-pipeline CPU numbers (Intel i7-13620H, 640×480) are MODNet@256px ≈20 FPS, RVM@ratio 0.4 ≈25–29 FPS, BodyPix ≈10 FPS: a CPU-only fallback at 1080p60 is not reachable, so the CPU path gets its own stated target (256px input, ≥20 FPS) and the downscale ratio lives in configuration, not in code (§8.2.10).
 
 **CPU-fallback budget** — the same stages on the 256 px path with no GPU execution provider. The
-source of these per-stage shares is the Appendix A v1 measurements (§8.2.10), not a GPU profile.
+2/35/2/5/2 ms split is an **allocation** from the 50 ms/frame target (20 FPS), not a measured
+per-stage profile: §8.2.10's published v1 numbers (MODNet@256 px ≈20 FPS, RVM@ratio 0.4 ≈25–29 FPS,
+BodyPix ≈10 FPS) are whole-pipeline totals, not per-stage shares. The split is validated at the M-C1
+gate, and every share that fails there is re-baselined with a measured number.
 
 | Stage | Ceiling | Notes |
 | :--- | :--- | :--- |
@@ -198,7 +201,9 @@ framework, or a display server — it holds the pipeline graph, layer types, and
 `Capture`/`Output`/`VisionModel` traits. Platform frameworks are linked only in `greencam-io`,
 split by `#[cfg(target_os)]`, and per-OS dependencies are Cargo features, so a Linux build never
 links the `windows` crate and a Windows build never links `objc2-*` (§9.6). The macOS camera
-extension is a Swift/ObjC target outside the workspace, fed by `greencam-io` over shared memory.
+extension is a Swift/ObjC target outside the workspace, fed by `greencam-io` to the extension as
+IOSurface-backed `CMSampleBuffer`s (§9.3); whether the handoff is IOSurface or shared memory is the
+**open** spike §9.7-1 (§8.4), so no mechanism is claimed as settled here.
 
 ---
 
@@ -318,7 +323,7 @@ host-boundary research pass; the rulings that pass produced are recorded in §10
 | The creating app and the media source handshake via `IMFCameraSyncObject`; `IMFVirtualCamera::Start/Stop/Remove/Shutdown`; `E_ACCESSDENIED` when camera privacy denies access | Microsoft Learn | Confirmed |
 | `MFCreateDXGISurfaceBuffer` accepts `IID_ID3D11Texture2D`/`IID_ID3D12Resource` and returns an `IMFMediaBuffer` (`IMFDXGIBuffer`, `IMF2DBuffer2`), enabling zero-copy MF frames from GPU memory | Microsoft Learn | Confirmed API; frame-server acceptance for a software camera source → spike §9.7-2 |
 | windows-rs exposes `MFCreateVirtualCamera`, `IMFVirtualCamera`, `IMFCameraSyncObject`, `MFCreateDXGISurfaceBuffer`; no working Rust virtual-camera implementation found in the windows-rs ecosystem | docs.rs / windows-docs-rs, GitHub search | Confirmed bindings; repo gap → spike §9.7-2 |
-| macOS camera extensions expose a **source** stream (what clients open) and a **sink** stream (what the app writes); the app writes `CMSampleBuffer`s and the extension forwards them | Apple "Creating a camera extension with Core Media I/O", WWDC22 session 10057 | Confirmed |
+| macOS camera extensions expose a **source** stream (what clients open) and a **sink** stream (what the app writes); the app writes `CMSampleBuffer`s and the extension forwards them | Apple "Creating a camera extension with Core Media I/O", WWDC22 session 10022 (advisor research pass, Dec 2026; the session number an earlier draft cited does not resolve) | Confirmed |
 | Producer side: find the device by `kCMIODevicePropertyDeviceUID`, copy the queue with `CMIOStreamCopyBufferQueue`, enqueue with `CMSimpleQueueEnqueue`; the extension re-sends the same IOSurface on the source stream with no pixel copy | Three independent shipping CMIO sink implementations (SimulatorCamera architecture doc, BlackHole-2ch, ScreenDecimated `CMSink.m`) | Confirmed — mechanism is public and reproduced, not reverse-engineered guesswork |
 | XPC/Mach-service is not the frame path for a plain producer app (extension is sandboxed, runs as `_cmiodalassistants`; source/sink streams are the supported route) | Camera-extension developer threads quoting OBS's implementation notes | Confirmed as the rejected path (§9.3) |
 | Swift/ObjC bindings exist for the needed Apple types: `objc2-core-video` (incl. `CVMetalTextureCache`, `CVPixelBuffer`↔IOSurface interop), `objc2-core-media`, `objc2-io-surface`; `apple-cf-rs` ships `cm`, `cv`, `iosurface` | docs.rs + zed-industries/apple-cf-rs | Confirmed |
@@ -468,9 +473,12 @@ surfaces in the UI as `SinkState::NeedsSystemInstall` with a remediation naming 
 it is never its own UI state.
 
 Rules: map every OS error into this set at the seam; the remediation string carries the exact
-command/entitlement (`sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`, "enable the extension
-in System Settings › Privacy & Security › Camera", "register the media source"); no hot-loop retry
-— back off on a timer;
+command/entitlement (`sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`, "register the media
+source"); the macOS strings name the Camera pane — camera access (TCC) and camera-extension enable
+live in `System Settings` › Privacy & Security › Camera on macOS 13+, and `Security & Privacy` ›
+Privacy › Camera on macOS 12 and earlier (advisor research pass, Dec 2026) — never the
+login/background pane, which is `General` › Login Items & Extensions and is a different prompt for a
+different question; no hot-loop retry — back off on a timer;
 degrade to preview; never ask the user to run the app as root/admin, and use
 `MFVirtualCameraAccess_CurrentUser` by default.
 
@@ -485,9 +493,13 @@ degrade to preview; never ask the user to run the app as root/admin, and use
 
   | Crate set | MSRV | Source |
   | :--- | :--- | :--- |
-  | `core`, `io`, `gpu`, `plugin`, `ui` | 1.88 | §9.6 as previously stated |
+  | `core`, `io`, `gpu`, `plugin` | 1.88 | no linked crate raises it (AM-5) |
+  | `greencam-ui` | 1.92 | `egui`/`eframe` 0.35 MSRV 1.92 (advisor research pass, Dec 2026) |
   | `greencam-ai` | 1.92 | `ort` MSRV (§8.2.5) |
-  | shipped app (whole workspace) | 1.92 | the `greencam-ai` floor propagates |
+  | shipped app (whole workspace) | 1.92 | the `greencam-ai` and `greencam-ui` floors propagate |
+
+  Rule: a crate **inherits the MSRV of what it links**, so its floor is set by its own dependency
+  graph, never by a workspace convention (advisor research pass, Dec 2026).
 * Toolchain by OS: Linux — libc/ioctl only, no frameworks; macOS — full Xcode for the extension
   target, Homebrew `nasm` for nokhwa's `decoding` feature (§8.2.9), codesign/notarize in the release
   script; Windows — MSVC, the `windows` crate (MIT/Apache-2.0), `libclang` if bindgen is used.
@@ -553,7 +565,7 @@ measurements, never new thresholds.
 | AM-4 | `DrawCommand`, `ParamBlock`, `ParamWrite` and `CommandBatch` are plain `#[repr(C)]` records defined in `greencam-core`; the per-frame plugin return is `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }`, capacity checked against device limits at load, zero allocation per frame. `greencam-plugin → greencam-core` is its only crate edge. `PluginState` = `Enabled`, `Disabled`, `Trapped`, `Rejected(reason)`; an `api_version` mismatch is `Rejected(api_version)` with no conversion. v2.0 enforces no plugin signatures: installing is the user's act, and the local trust flag gates untrusted WGSL. CPU-fallback control share ≤ 2 ms. | `03` §2–§7, `05` §3 |
 | AM-5 | Prohibitions stated as edges that must not exist: `core` depends on nothing; `plugin` never on `io`/`ai`/`gpu`; `gpu` never on `io`/`ai`/`plugin`; `io` never on `ai`/`plugin`/`ui`; `ai` never on `io`/`plugin`/`ui`. `Capture::poll` returns `CapturedFrame { staging: BufferHandle, layout: FrameLayout }` — raw bytes in a GPU buffer; the RGBA texture exists only after the unpack pass on the render thread. v2.0 is chain-only DAG (fan-out/merge → `PlanRejected`) and text rendering is out of scope. `Device::lose()` is a pre-M3 spike. Pipeline cache stays OPEN with churn measured at M3. `GpuLimits` and texture budgets are **proposed load-time ceilings verified at the M3 gate**, and the 50–62% PCIe saving is "to be measured at M6". | `00` §3, `01` §2, `04` §2–§6 |
 | AM-6 | Render-loop invariants: a pass reads read-only **source** textures (camera base, background, sticker) and writes the ping-pong target — no pass reads and writes the same target, which is what "chain-only" means. Device-lost rebuild re-issues `IngestContext` to `greencam-io` and republishes texture handles. All GPU memory is allocated by the render thread at startup and shared to sinks; sinks never allocate. Matte/filter uniforms live in a pre-sized dynamic uniform buffer written per frame (`Queue::write_buffer`); a plan rebuild happens on structural change, not on a slider. Preview targets 60 fps and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds. `PipelineError` gains `AssetBudgetExceeded`. The per-sink format/stride table is owned by `01` with a "measured at M6" gate. On the CPU fallback the preset is clamped to M256 (§8.2.10) and the clamp is shown in diagnostics; `PlanRejected` is not a preset mechanism. | `01` §7, `04` §2–§8, `05` §2–§4 |
-| AM-7 | Dependency facts from the advisor research pass: `wasmtime-latest` requires Rust 1.94, above the 1.88 crate gate, so the plugin host is pinned to a release with MSRV ≤ 1.88 and the pin is recorded at M4; `extism` is BSD-3-Clause (permissive, allowed, listed in the license inventory); `countme` is MIT/Apache-2.0 and stays a bench/dev dependency. macOS remediation strings name the Ventura+ pane (`System Settings` › Privacy & Security › Camera), never Login Items. GPU recovery is an amdgpu module parameter (`amdgpu.gpu_recovery`, read-only at runtime, so set at driver load; its `-1` auto default already enables recovery on current ASICs and `=1` matters only on legacy ones) — the test trigger is the debugfs read `/sys/kernel/debug/dri/N/amdgpu_gpu_recover`, never a `v4l2loopback` modprobe option. License inventory stays: MODNet Apache-2.0 bundled, RVM GPL-3.0 user-loaded, `virtualcam` AGPL-3.0 excluded, GStreamer LGPL/GPL rejected, NDI proprietary and bridge-only behind a feature flag. | `01` §6, `03` §3, `05` §5, `AGENTS.md` |
+| AM-7 | Dependency facts from the advisor research pass (Dec 2026): wasmtime latest stable 51.0.1 has MSRV 1.97 (the 1.94 figure was 46.0.1 and is stale), so the plugin host is pinned to **36.0.24** — MSRV 1.86, Apache-2.0 WITH LLVM-exception — the maintained release meeting the 1.88 crate gate: pin recorded at M4, ladder re-checked at M0; `extism` 1.41.0 is BSD-3-Clause (permissive with attribution, allowed, listed in the license inventory, **not** Apache-2.0); `countme` 3.0.1 is MIT OR Apache-2.0 and stays a bench/dev dependency. macOS camera access (TCC) and camera-extension enable live in `System Settings` › Privacy & Security › Camera (macOS 13+; macOS 12 and earlier: `Security & Privacy` › Privacy › Camera), while login/background items live in `General` › Login Items & Extensions — two different prompts, so each remediation string names its own pane. GPU recovery is an amdgpu module parameter (`amdgpu.gpu_recovery`, read-only at runtime, so set at driver load; its `-1` auto default already enables recovery on current ASICs and `=1` matters only on legacy ones) — the test trigger is the debugfs read `/sys/kernel/debug/dri/N/amdgpu_gpu_recover`, never a `v4l2loopback` modprobe option. License inventory stays: MODNet Apache-2.0 bundled, RVM GPL-3.0 user-loaded, `virtualcam` AGPL-3.0 excluded, GStreamer LGPL/GPL rejected, NDI proprietary and bridge-only behind a feature flag. | `00` §3, `01` §6, `03` §3, `05` §5, `AGENTS.md` |
 | AM-8 | Core signatures are blind: a trait declared in `greencam-core` names only core data plus opaque handles — no `wgpu`, OS or `ort` type in a signature. `MaskHandle` is the plain core record `{ handle: u32, layout: FrameLayout }`, its value allocated and resolved by the `greencam-gpu` texture manager, and the model-input slot is `ModelInput { slot: u32, layout: FrameLayout }` naming the AM-3 readback ring slot, so `VisionModel::infer(&self, input: &ModelInput, mask: &mut MaskHandle) -> Result<(), PipelineError>` writes the mask into the handle the render plane allocated — the AM-4 `DrawCommand` precedent. | `00` §2 sketches, `02` §2, `04` §1, `04` §8 |
 | AM-9 | The two host vocabularies are distinct and each has an exact name set: `SinkState` (UI-facing, 7) = `Ready`, `PermissionDenied`, `NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `GpuDeviceLost`; `HostError` (seam-facing, 7) = `PermissionDenied`, `NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `BackendMismatch`, `GpuDeviceLost`. `HostError::BackendMismatch` (build/config feature-selection failure, the §8.2.6 HAL mismatch) surfaces in the UI as `SinkState::NeedsSystemInstall` with a remediation naming the correct build and is never its own UI state. | §9.5 table, `00` §2, `01` §6 |
 | AM-10 | Unsafe scope, recorded as a ruling: `unsafe` is confined to `greencam-io` platform modules, `greencam-gpu` HAL interop (`as_hal` / `create_texture_from_hal`) and the plugin FFI boundary, each block carrying a `// SAFETY:` line; panics never cross `extern "C"` (`catch_unwind` at every boundary). | `00` §3 C6, `01` §7, `04` §1, `AGENTS.md` |

@@ -38,7 +38,7 @@ Every control writes the same way: mutate a UI-thread draft, then **commit → p
 | Parameter widgets from manifest schema | `manifest.toml` `params[]` (03 §2–§4): `slider`→slider, `toggle`→checkbox, `choice`→dropdown, `color`→colour picker, `vec2`→2D pad | snapshot `param_values[id][index]`; host writes the pre-sized `ParamBlock` slot (03 §4); out-of-range write is dropped by the host, widget snaps back to last valid |
 | `MatteEdge` ranges | render plane (`04` owns semantics): `feather_px 0..=32`, `threshold 0.0..=1.0` (03 §4) | same path, as two widgets; ranges read from the descriptor, not hardcoded in the UI |
 | Reset to defaults | per-plugin defaults come from the manifest `default` field; global defaults from the settings file (§7) | snapshot rebuilt from defaults, published as one snapshot; counters are not reset |
-| Untrusted-shader gate | manifest `trusted` (derived, 03 §6) | list shows `untrusted WGSL` badge; enabling it is allowed only through the loop-lint path; a refusal surfaces inline as `PipelineError::ShaderRejected` with the plugin at `PluginState::Rejected(shader_lint)` — `denied_by` carries only `policy` \| `tcc` \| `consent` \| `portal` (AM-2) |
+| Untrusted-shader gate | manifest `trusted` (derived, 03 §6) | list shows `untrusted WGSL` badge; enabling it is allowed only through the loop-lint path; a refusal surfaces inline as `PipelineError::ShaderRejected` with the plugin at `PluginState::Rejected(shader_lint)` — `denied_by` carries only `policy` \| `tcc` \| `consent` \| `portal` (AM-2, AM-9) |
 | Layer stack (reorder, visibility, opacity, blend) | design §4; the `DrawCommand`/`CommandBatch` records are **FROZEN by AM-4** in map §2 (03 §5) | snapshot `layers[]`; reorder is validated by the host adapter before submit (03 §5) — **OPEN-UI-3, resolved by AM-4** |
 
 ## 4. Diagnostics panel
@@ -47,7 +47,7 @@ Every control writes the same way: mutate a UI-thread draft, then **commit → p
 | :--- | :--- | :--- |
 | Per-stage time | capture → preprocess → inference → wasm → composite → output, **median and p95** each (AGENTS.md) | render thread writes fixed-size `u32` durations (ns) into a pre-sized SPSC ring; UI thread folds the last 300-frame window into pre-bucketed histograms at the 30 Hz preview tick; median/p95 by bucket scan; strings formatted on the UI thread at ≤4 Hz |
 | System gate line | `total active p95 ≤ 11.5 ms` — one bar, green/amber/red + the number (design §5) | computed from the summed stage window; amber ≥ 90% of gate, red > gate |
-| Capture mode + decode mode | chosen capture path and decode path, **MJPEG decode visible** (AM-2b) | published by io in the status snapshot; UI prints it, never infers it |
+| Capture mode + decode mode | chosen capture path and decode path, **MJPEG decode visible** (AM-2) | published by io in the status snapshot; UI prints it, never infers it |
 | Provider chain in use | registered EP preference chain + the EP that won, per model | inference plane publishes the chain at load; `"GPU provider: none"` is a first-class state → CPU target 50 ms/frame, preview 20 Hz, gate line relabelled "CPU target" (§5) |
 | Plugin epoch-kill counters | per plugin: epoch-deadline kills, fuel exhausts, dropped commands (03 §5–§6) | control plane counters are `u64`s read at the preview tick; kill counter > 0 marks the row `Trapped` |
 | `PlanRejected` counter | plan-build rejections with the reason — fan-out, merge, cycle, layer ceiling (AM-5/AM-6, `04` §4) | render thread `u64` + last reason in a pre-sized slot; read at the preview tick. It is a counter, **not** a preset mechanism |
@@ -61,27 +61,29 @@ Every control writes the same way: mutate a UI-thread draft, then **commit → p
 
 ## 5. Host-state UX
 
-`SinkState` is the 7-name enum (AM-1). The UI's I/O bar is the only place these are shown; the pipeline treats them as recoverable, never as panics (§9.5). Remediation strings below are verbatim from [`01-io-portability.md`](01-io-portability.md) §6 and are **never retyped in code** — they are keys (§8).
+`SinkState` is the 7-name UI enum (AM-2, AM-9): `Ready`, `PermissionDenied`, `NeedsSystemInstall`,
+`DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `GpuDeviceLost` — the seam-facing `HostError` set
+is a different vocabulary (AM-9). The UI's I/O bar is the only place these are shown; the pipeline treats them as recoverable, never as panics (§9.5). Remediation strings below are verbatim from [`01-io-portability.md`](01-io-portability.md) §6 and are **never retyped in code** — they are keys (§8).
 
 | `SinkState` | OS | Seam meaning | Remediation string (verbatim) |
 | :--- | :--- | :--- | :--- |
 | `Ready` | Linux / macOS / Windows | `/dev/video10` streaming / source stream live / camera `Start`ed | "Virtual camera is live." |
 | `PermissionDenied` | Linux | node perms / portal denied | "Add the camera device: run `sudo usermod -aG video $USER`, then sign out and back in." |
-| `PermissionDenied` | macOS | TCC denied (camera) | "Camera access denied — approve GreenCam in System Settings › Privacy & Security › Camera, then relaunch." |
+| `PermissionDenied` | macOS | TCC denied (camera) | "Camera access denied — approve GreenCam in System Settings › Privacy & Security › Camera (macOS 13+; macOS 12 and earlier: Security & Privacy › Privacy › Camera), then relaunch." |
 | `PermissionDenied` | Windows | consent denied → `E_ACCESSDENIED`, also from `MFCreateVirtualCamera` | "Turn on Settings › Privacy & security › Camera › Let desktop apps access your camera." |
 | `NeedsSystemInstall` | Linux | loopback module absent | "`sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`" |
-| `NeedsSystemInstall` | macOS | extension not approved | "Approve the system extension in System Settings › Privacy & Security › Camera, then restart GreenCam." |
+| `NeedsSystemInstall` | macOS | extension not approved | "Approve the system extension in System Settings › Privacy & Security › Camera (macOS 13+; macOS 12 and earlier: Security & Privacy › Privacy › Camera), then restart GreenCam." |
 | `NeedsSystemInstall` | Windows | media source not registered; OS below build 22000 | "Register the GreenCam media source (`regsvr32 greencam_media_source.dll`, writes HKLM) — the installer does this; or require Windows 11 build 22000 or newer." |
 | `DeviceBusy` | Linux / macOS / Windows | `EBUSY` / device in another process / source already acquired | "The camera is in use by another app. Close it, then Retry." |
 | `DeviceLost` | Linux / macOS / Windows | node vanished / Continuity Camera–sidecar disconnected / device-change, unplug | "The camera disappeared. Reconnect it — GreenCam is retrying on a timer, not in a loop." |
-| `ProducerNotConnected` | macOS | sink stream not yet found; the app may start before the user approves the extension | "The camera extension is not ready yet. Approve it in System Settings › Privacy & Security › Camera; GreenCam retries every 2 s." |
+| `ProducerNotConnected` | macOS | sink stream not yet found; the app may start before the user approves the extension | "The camera extension is not ready yet. Approve it in System Settings › Privacy & Security › Camera (macOS 13+; macOS 12 and earlier: Security & Privacy › Privacy › Camera); GreenCam retries every 2 s." |
 | `ProducerNotConnected` | Windows | camera not `Start`ed | "Click Start in the I/O bar to bring up the virtual camera." |
 | `ProducerNotConnected` | Linux | never raised (n/a at the seam, §9.5) | none |
 | `GpuDeviceLost` | all | `wgpu::DeviceLost`: rebuild pipelines, drop frames by design (§8.2.6) | "The graphics device was lost. GreenCam is rebuilding pipelines and dropping frames; preview stays live." |
 
 | UX rule | Spec |
 | :--- | :--- |
-| `denied_by` detail | `PermissionDenied` prints its detail beside the string; the value is exactly one of the four frozen values (AM-2): `policy` (Linux node perms), `portal` (desktop portal), `tcc` (macOS), `consent` (Windows) |
+| `denied_by` detail | `PermissionDenied` prints its detail beside the string; the value is exactly one of the four frozen values (AM-2, AM-9): `policy` (Linux node perms), `portal` (desktop portal), `tcc` (macOS), `consent` (Windows) |
 | Copy-command affordance | when a string contains a command, a **Copy** button copies only the command text (`sudo modprobe …`, `regsvr32 …`). The app never runs it, never spawns a shell, and says so in the row |
 | Backoff timer | one shared retry timer per sink; **no hot-loop retry**. macOS `ProducerNotConnected` cadence = 2 s, shown as "retrying in Ns"; `DeviceBusy`/`DeviceLost` back off 2 s → 5 s → 15 s, capped (§9.5) |
 | Degrade ladder | virtual camera → **`SinkKind::Preview`** → "no output" + remediation string. Preview is not a code special case (01 §5, §9.3); the picker keeps showing the chosen sink and why it is not live |
@@ -143,7 +145,7 @@ Every control writes the same way: mutate a UI-thread draft, then **commit → p
 | Accessibility | focus order covers all §3 controls; state labels non-colour-only; scale factor 1/1.5/2 layout snapshots |
 | Hardware/GPU (`#[ignore]`, real hardware only) | `#[ignore] v4l2loopback sink` — setup in comment: `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`; `#[ignore] PipeWire sink` (name in diagnostics, 01 §5); `#[ignore] macOS CMIO extension` — approve in System Settings › Privacy & Security › Camera; `#[ignore] Windows MF virtual camera` — register the media source, build ≥ 22000; `#[ignore] GPU device-lost recovery` — run with device-lost injection, window must stay live (unit tests use mock frames, AGENTS.md) |
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-7)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-11)
 
 | ID | Challenge | Status |
 | :--- | :--- | :--- |
@@ -152,7 +154,7 @@ Every control writes the same way: mutate a UI-thread draft, then **commit → p
 | OPEN-UI-3 | Layer stack contract: `RenderPlan`/`DrawCommand` variant set | **resolved by AM-4**: the `#[repr(C)]` records are FROZEN in `greencam-core`, `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }` (map §2) |
 | OPEN-UI-4 | Texture budget ceiling numbers for the usage bar | **open, owned by M3** — render plane owns them; AM-5 keeps them proposed load-time ceilings verified at the M3 gate |
 | OPEN-UI-5 | egui fractional-scaling behaviour on Wayland (fractional scale + X11/XWayland) | **open, owned by M5** (measure) |
-| OPEN-UI-6 | the §9.1 four-state sink sketch: policy denial surfaces as `PermissionDenied` | **resolved by AM-2**: `SinkState` is exactly the seven §9.5 names and `denied_by` is frozen to `policy` \| `tcc` \| `consent` \| `portal` — `policy` is a frozen value, not provisional |
+| OPEN-UI-6 | the §9.1 four-state sink sketch: policy denial surfaces as `PermissionDenied` | **resolved by AM-2/AM-9**: `SinkState` is exactly the seven §9.5 names and `denied_by` is frozen to `policy` \| `tcc` \| `consent` \| `portal` — `policy` is a frozen value, not provisional |
 | OPEN-UI-7 | MJPEG decode visibility: the exact decode-mode label set | **resolved by AM-2**: the chosen decode mode is printed in diagnostics and CPU decode is charged to the CPU-fallback row; the label set belongs to `01` |
 | OPEN-UI-8 | NDI/Syphon (`SinkKind::Bridge`) picker UX behind the feature flag | **open** — AM-7 keeps NDI proprietary and bridge-only behind a feature flag |
 | OPEN-UI-9 | Preset naming authority (`P360…P2160`, `M256/M512`) | **open, owned by `02`** (slice B owns the table); AM-6 fixes only the CPU-path clamp to `M256` (§8.2.10) |

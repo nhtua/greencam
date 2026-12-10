@@ -130,7 +130,7 @@ with a remediation naming the correct build — never as its own UI state.
 | `SinkState` | Linux | macOS | Windows | Remediation string the UI shows |
 | :--- | :--- | :--- | :--- | :--- |
 | `Ready` | `/dev/video10` streaming | source stream live | camera `Start`ed | "Virtual camera is live." |
-| `PermissionDenied` | node perms / portal denied | TCC denied (camera) | consent denied → `E_ACCESSDENIED`, also from `MFCreateVirtualCamera` | Linux: "Add the camera device: run `sudo usermod -aG video $USER`, then sign out and back in." macOS: "Camera access denied — approve GreenCam in System Settings › Privacy & Security › Camera, then relaunch." Windows: "Turn on Settings › Privacy & security › Camera › Let desktop apps access your camera." (§9.5) |
+| `PermissionDenied` (carries `denied_by`: `policy` \| `tcc` \| `consent` \| `portal`) | node perms / portal denied | TCC denied (camera) | consent denied → `E_ACCESSDENIED`, also from `MFCreateVirtualCamera` | Linux: "Add the camera device: run `sudo usermod -aG video $USER`, then sign out and back in." macOS: "Camera access denied — approve GreenCam in System Settings › Privacy & Security › Camera (macOS 13+; macOS 12 and earlier: Security & Privacy › Privacy › Camera), then relaunch." Windows: "Turn on Settings › Privacy & security › Camera › Let desktop apps access your camera." (§9.5, AM-2, AM-9) |
 | `NeedsSystemInstall` | loopback module absent | extension not approved | media source not registered; OS below build 22000 | Linux: "`sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`". macOS: "Approve the system extension in System Settings › Privacy & Security › Camera, then restart GreenCam." Windows: "Register the GreenCam media source (`regsvr32 greencam_media_source.dll`, writes HKLM) — the installer does this; or require Windows 11 build 22000 or newer." (§9.5, §9.3) |
 | `DeviceBusy` | `EBUSY` | device in another process | source already acquired | "The camera is in use by another app. Close it, then Retry." (§9.5) |
 | `DeviceLost` | node vanished | Continuity Camera / sidecar disconnected | device-change / unplug | "The camera disappeared. Reconnect it — GreenCam is retrying on a timer, not in a loop." (§9.5) |
@@ -156,13 +156,13 @@ crates/greencam-io/src/
   mock.rs         # MockCapture + Preview sink: the headless backend, all OS
 ```
 
-| Feature | Pulls | Selected by |
-| :--- | :--- | :--- |
-| `backend-linux` | v4l2 ioctls via `libc`/`nix`, `nokhwa` input-native | Linux target (`greencam-io` manifest only) |
-| `backend-macos` | `nokhwa` input-native (AVFoundation), `objc2-core-video`/`objc2-core-media-io` (or `apple-cf-rs`), bindgen + `libclang` | macOS target |
-| `backend-windows` | `windows` crate (MIT/Apache-2.0) `Win32::Media::MediaFoundation::{MFCreateVirtualCamera, IMFVirtualCamera, IMFCameraSyncObject, MFCreateDXGISurfaceBuffer}` + COM impls of `IMFMediaSource`/`IMFActivate` | Windows target |
-| `backend-mock` | none | default for tests and headless CI-less runs |
-| `bridge-ndi`, `bridge-syphon` | `grafton-ndi`, Syphon | off by default; `SinkKind::Bridge` only (§9.4) |
+| Feature | Pulls | Selected by | License (advisor research pass, Dec 2026) |
+| :--- | :--- | :--- | :--- |
+| `backend-linux` | v4l2 ioctls via `libc`/`nix`, `nokhwa` input-native | Linux target (`greencam-io` manifest only) | `libc` MIT OR Apache-2.0; `nix` MIT; `nokhwa` — license: unverified in the review pass — verify at M1 |
+| `backend-macos` | `nokhwa` input-native (AVFoundation), `objc2-core-video`/`objc2-core-media-io` (or `apple-cf-rs`), bindgen + `libclang` | macOS target | `objc2-*` Zlib OR Apache-2.0 OR MIT; `nokhwa` — license: unverified in the review pass — verify at M1 |
+| `backend-windows` | `windows` crate `Win32::Media::MediaFoundation::{MFCreateVirtualCamera, IMFVirtualCamera, IMFCameraSyncObject, MFCreateDXGISurfaceBuffer}` + COM impls of `IMFMediaSource`/`IMFActivate` | Windows target | `windows` MIT OR Apache-2.0 (MSRV 1.74) |
+| `backend-mock` | none | default for tests and headless CI-less runs | none — no third party pulled |
+| `bridge-ndi`, `bridge-syphon` | `grafton-ndi`, Syphon | off by default; `SinkKind::Bridge` only (§9.4) | `grafton-ndi` Apache-2.0 AND MIT; `syphon-rs` MIT (bundled Syphon.framework BSD-3-Clause). The **NDI SDK/runtime is proprietary and non-redistributable** — user-installed, never bundled; the feature flag does not change that (§9.4) |
 
 | Rule | Spec |
 | :--- | :--- |

@@ -163,15 +163,18 @@ One-way, acyclic (§6). Accepted edges (AM-1, AM-3, AM-4, AM-5): `greencam-ui` �
 `io`/`ai`/`gpu`; `gpu` never on `io`/`ai`/`plugin`; `io` never on `ai`/`plugin`/`ui`; `ai` never on
 `io`/`plugin`/`ui`.
 
-| Crate | May depend on | Must never depend on | `#[cfg(target_os)]` | Platform framework linked | `unsafe` sites |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| `greencam-core` | nothing in the workspace | `wgpu`, `ort`, `wasmtime`, any camera/display/OS framework | no | none | none |
-| `greencam-io` | core, gpu (AM-1, AM-5: the accepted `io → gpu` edge, plus the frame handoff types of §9.3) | `greencam-ai`, `greencam-plugin`, `greencam-ui` | yes — the only crate where it appears | V4L2/`nix`, AVFoundation/CoreMediaIO via `objc2-*`+bindgen, `windows` (MF) | ioctls, COM, `as_hal` — each with `// SAFETY:` |
-| `greencam-ai` | core, gpu (AM-3: the accepted `ai → gpu` edge) | `greencam-io`, `greencam-plugin`, `greencam-ui` | no | ONNX Runtime via `ort` | `ort` FFI only |
-| `greencam-plugin` | core (its only crate edge, AM-4) | `greencam-io`, `greencam-ai`, `greencam-gpu` | no | `wasmtime`/`extism` | plugin FFI boundary |
-| `greencam-gpu` | core | `greencam-io`, `greencam-ai`, `greencam-plugin` (and `greencam-ui`: that edge points the other way) | no | `wgpu` (Vulkan/Metal/D3D12) | interop module only — see C6 |
-| `greencam-ui` | core, io, ai, plugin, gpu | — (binary crate, the only integration point) | no | `egui`/`eframe` over the shared `wgpu::Device` | none |
-| macOS camera extension | its own Swift/ObjC target, outside the workspace | Cargo workspace membership | n/a | CoreMediaIO, CoreVideo, IOSurface | n/a (not Rust) |
+| Crate | May depend on | Must never depend on | `#[cfg(target_os)]` | Platform framework linked | `unsafe` sites | License of the linked third party (advisor research pass, Dec 2026) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `greencam-core` | nothing in the workspace | `wgpu`, `ort`, `wasmtime`, any camera/display/OS framework | no | none | none | none — core links nothing |
+| `greencam-io` | core, gpu (AM-1, AM-5: the accepted `io → gpu` edge, plus the frame handoff types of §9.3) | `greencam-ai`, `greencam-plugin`, `greencam-ui` | yes — the only crate where it appears | V4L2/`nix`, AVFoundation/CoreMediaIO via `objc2-*`+bindgen, `windows` (MF) | ioctls, COM, `as_hal` — each with `// SAFETY:` | `nix` MIT; `windows` MIT OR Apache-2.0; `libc` MIT OR Apache-2.0; `objc2-*` Zlib OR Apache-2.0 OR MIT (per-crate rows in `01` §7) |
+| `greencam-ai` | core, gpu (AM-3: the accepted `ai → gpu` edge) | `greencam-io`, `greencam-plugin`, `greencam-ui` | no | ONNX Runtime via `ort` | `ort` FFI only | `ort` MIT OR Apache-2.0 (MSRV 1.88; ONNX Runtime itself MIT) |
+| `greencam-plugin` | core (its only crate edge, AM-4) | `greencam-io`, `greencam-ai`, `greencam-gpu` | no | `wasmtime`/`extism` | plugin FFI boundary | `wasmtime` Apache-2.0 WITH LLVM-exception (pin **36.0.24**, MSRV 1.86); `extism` BSD-3-Clause — permissive with attribution, **not** Apache-2.0 |
+| `greencam-gpu` | core | `greencam-io`, `greencam-ai`, `greencam-plugin` (and `greencam-ui`: that edge points the other way) | no | `wgpu` (Vulkan/Metal/D3D12) | interop module only — see C6 | `wgpu`/`wgpu-core` MIT OR Apache-2.0; `naga` MIT OR Apache-2.0 (MSRV 1.87) |
+| `greencam-ui` | core, io, ai, plugin, gpu | — (binary crate, the only integration point) | no | `egui`/`eframe` over the shared `wgpu::Device` | none | `egui`/`eframe` MIT OR Apache-2.0 (eframe 0.35 MSRV 1.92 → ui MSRV 1.92, §9.6) |
+| macOS camera extension | its own Swift/ObjC target, outside the workspace | Cargo workspace membership | n/a | CoreMediaIO, CoreVideo, IOSurface | n/a (not Rust) | Apple frameworks — not a Cargo dependency |
+| dev/bench only (never shipped) | `criterion`, `countme` | the runtime graph | no | none | n/a | `criterion` Apache-2.0 OR MIT (dev-dep only, MSRV 1.86); `countme` MIT OR Apache-2.0 (bench/dev only) |
+| **Excluded — `virtualcam`** | never linked, in any configuration | the Apache-2.0 core | n/a | n/a | n/a | AGPL-3.0 — must stay out; any link contaminates the Apache-2.0 core |
+| **Excluded — GStreamer** | never linked, in any configuration | the Apache-2.0 core | n/a | n/a | n/a | LGPL/GPL — rejected (§9.4) |
 
 OS-blind rule (§9.1, §9.6):
 
@@ -182,10 +185,12 @@ OS-blind rule (§9.1, §9.6):
   `capture-v4l2`, `capture-avf`, `capture-mf`, `sink-v4l2loopback`, `sink-pipewire`, `sink-mf`,
   `sink-cmio`, `bridge-ndi`, `bridge-syphon`, `dmabuf` (§8.2.3, §9.4).
 * Targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`,
-  `x86_64-pc-windows-msvc`; MSRV is **per crate** (AM-5), not one workspace floor: `core`, `io`,
-  `gpu`, `plugin`, `ui` at 1.88; `greencam-ai` at 1.92 (`ort` raises it — §8.2.5, C9); the app at
-  1.92. Note (AM-7): `wasmtime-latest` requires Rust 1.94, so the plugin host is pinned to a
-  release with MSRV ≤ 1.88, recorded at M4.
+  `x86_64-pc-windows-msvc`; MSRV is **per crate** (AM-5), not one workspace floor, and a crate
+  **inherits the MSRV of what it links** (§9.6): `core`, `io`, `gpu`, `plugin` at 1.88;
+  `greencam-ui` at **1.92** (`eframe` 0.35 MSRV 1.92 — advisor research pass, Dec 2026);
+  `greencam-ai` at 1.92 (`ort` raises it — §8.2.5, C9); the app at 1.92. Note (AM-7): the plugin
+  host is pinned to **36.0.24** (MSRV 1.86, Apache-2.0 WITH LLVM-exception) — the maintained release
+  meeting the 1.88 gate — recorded at M4, with the ladder re-checked at M0.
 * `MockCapture` (§9.6) is a `greencam-io` backend behind the same `Capture` trait, so pipeline
   logic is testable on any OS without hardware; every hardware test is `#[ignore]` with its setup
   command in the comment.
@@ -285,6 +290,7 @@ uniforms.
 
 ### C9 — workspace MSRV below a dependency's MSRV
 
-**RESOLVED by AM-5** (MSRV per crate): `core`/`io`/`gpu`/`plugin`/`ui` 1.88, `greencam-ai` 1.92, the
-app 1.92, with the AM-7 pin — the plugin host is a wasmtime release with MSRV ≤ 1.88, recorded at
-M4.
+**RESOLVED by AM-5** (MSRV per crate, and a crate inherits the MSRV of what it links — §9.6):
+`core`/`io`/`gpu`/`plugin` 1.88, `greencam-ui` 1.92 (`eframe` 0.35 — advisor research pass,
+Dec 2026), `greencam-ai` 1.92, the app 1.92, with the AM-7 pin — wasmtime **36.0.24** (MSRV 1.86,
+Apache-2.0 WITH LLVM-exception) recorded at M4, ladder re-checked at M0.
