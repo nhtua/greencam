@@ -4,3 +4,5 @@ target
 .worktrees
 *.onnx
 .env
+
+__pycache__/
