@@ -138,7 +138,7 @@ A plugin may **not**: run ML (host owns inference, §3 Stage 2); do file or netw
 | Space bounded | per-plugin linear-memory ceiling; command/uniform batch caps (§5, §6) | §3 Stage 3 |
 | Plugin crash = plugin removed | trapped, fuel-exhausted, epoch-overrun, or panicking plugin is dropped from the layer stack; **the frame keeps rendering** with the remaining layers, no restart, no device reset from the control plane | §3 Stage 3, §7 |
 | Loop-free shaders | lint at load rejects unbounded `loop`/`while` → `ShaderRejected` | §7, §8.2.6 |
-| Recovery is render-side | device-lost recovery is the render plane's (`on_device_lost`), not the plugin's | §7, slice D |
+| Recovery is render-side | device-lost recovery is the render plane's (`set_device_lost_callback`), not the plugin's | §7, slice D |
 
 `PluginState` shown to the UI — **FROZEN by AM-4, exactly four names**: `Enabled`, `Disabled`, `Trapped`, `Rejected(reason)`. An `api_version` mismatch is `Rejected(api_version)` with no conversion (OPEN-9 is closed by that rule). `Disabled` covers a user toggle and a policy/trust refusal; `Trapped` carries the trap counter as the `reason`. Transitions are host-side only; the UI reads the list, it never drives the lifecycle.
 

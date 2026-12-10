@@ -35,7 +35,7 @@ The system gate is a gate row in `06-roadmap.md` (AM-11), not restated here. Det
 | Submission policy | one `Queue::submit` per producer per frame: io submits the ingest command buffer, the render thread submits exactly one buffer holding all compositor passes + the pack compute; no submit per layer, count fixed per frame | §3 Stage 4, AGENTS.md hot-path rule |
 | `unsafe` | only in this plane's HAL interop module (`as_hal` / `create_texture_from_hal`), every block carrying `// SAFETY:` | §9.1 rule 3, AM-10, map C6 (CH-4) |
 
-Device-lost (`Device::on_device_lost` registered at startup, §7 + §8.2.6): the closure only sets an atomic flag and posts a state
+Device-lost (`Device::set_device_lost_callback` registered at startup — the current wgpu surface, taking `DeviceLostReason` + message; the pre-22 name was `Device::on_device_lost`, verified against the pinned wgpu at the M3 spike, §7 + §8.2.6): the closure only sets an atomic flag and posts a state
 event on a core channel; the **render thread** rebuilds. (1) mark lost, stop submitting, drop in-flight frames (latest-frame-wins, never
 queue); (2) drop targets, pipeline cache, shader modules, staging; (3) re-request adapter + device on the same backend, rebuild pair,
 pipelines, staging, rings; (4) **re-issue `IngestContext` (device + queue + pre-sized staging) to `greencam-io`** — io never owns the
@@ -101,10 +101,10 @@ New-dep rule (AGENTS.md boundaries): license, MSRV, and build-time cost named in
 | Handle event | Action | Cost site |
 | :--- | :--- | :--- |
 | load | allocate slot, `u32` = slot index + generation, budget check (over budget → the **pipeline-side** `PipelineError::AssetBudgetExceeded`, never a sink state — AM-6, AM-3, AM-9) + counter for the inspector | plugin load, off hot path |
-| frame use | resolve → array index; generation mismatch = invalid → command dropped + counter (CP §5) | one index in the frame loop |
+| frame use | resolve → array index; generation mismatch = invalid → command dropped + counter (CP §5); the same rule on the output seam: `Output::submit` with a stale `FrameHandle` returns `HostError::DeviceLost` → `SinkState::GpuDeviceLost` (AM-9, AM-12) | one index in the frame loop |
 | evict | LRU within the owning plugin's byte budget, generation++ so outstanding handles invalidate | off hot path |
 | reload / unload | release slots, shader modules, uniform slots, texture handles (CP §6 unload row) | at unload |
-| device-lost | generation unchanged, re-upload from the CPU-side decoded store (§2 step 4) | rebuild |
+| device-lost | **generation++ on every slot** — wgpu invalidates all device resources on loss, so the manager republishes handles and consumers re-read their indices (AM-6, AM-12) — then re-upload from the CPU-side decoded store (§2 step 5) | rebuild |
 
 Budgets (proposals, `OPEN` until M3): `max_texture_bytes_per_plugin` 32 MiB VRAM (slices at full RGBA), `max_texture_bytes_process` 256 MiB,
 `max_array_layers` 64, one GIF slice ≤ the active preset area; over budget at load → load rejected with `AssetBudgetExceeded`. GIF timeline:
@@ -213,6 +213,6 @@ Synthetic headless (llvmpipe-class) numbers are reported labelled non-gate (docs
 | CH-5 | v1 node-set limits: fan-out/merge need more than 2 targets (rejected via `PlanRejected`), and the set is text-free | design doc §3 Stage 4 — **resolved by AM-5**: v2.0 is chain-only DAG (fan-out/merge → `PlanRejected`) and text rendering is out of scope |
 | CH-6 | texture budgets (32 MiB/plugin, 256 MiB/process, 64 layers) and MatteEdge kernel + band costs | **open, owned by M3**: AM-5 keeps `GpuLimits` and texture budgets as proposed load-time ceilings verified at the M3 gate |
 | CH-7 | DMA-BUF export stays a spike behind the `dmabuf` feature flag; stock wgpu has no sound export path | **open, owned by M10** (spike) |
-| CH-8 | device-lost trigger: `Device::lose()` availability in the pinned wgpu unverified | **open, owned by the pre-M3 spike** (AM-5) |
+| CH-8 | the recovery path is named (`Device::set_device_lost_callback`, wgpu docs.rs, taking `DeviceLostReason` + message); what is unverified is a **test-side trigger** for loss — `Device::lose()` is not in the public surface, so `device_lost_recovery` drives it via the driver reset (`amdgpu_gpu_recover`) on a test GPU | **open, owned by the pre-M3 spike** (AM-5) |
 | CH-9 | per-sink format/stride table (which consumer wants NV12 vs. YUYV; v4l2loopback stride alignment) | **resolved by AM-6**: the table is owned by `01` with a "measured at M6" gate |
 | CH-10 | pipeline-cache growth under slider and preset churn (`max_pipelines` eviction policy) | **open** (genuinely OPEN list in map §2): churn measured at M3 (AM-5) |

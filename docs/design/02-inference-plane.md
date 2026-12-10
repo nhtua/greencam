@@ -15,7 +15,7 @@
 | Consumes | one `Rgba8Unorm` frame texture + its `FrameLayout` (§3 Stage 1 output) |
 | Exposes | mask **texture** + its `FrameLayout`, plus small 1D capability arrays; never mask bytes |
 | Budget share (§5) | the "AI Inference" row: 3.0–6.0 ms median, GPU-EP; decouple to 30 Hz above 8 ms |
-| MSRV, OS-blind, unsafe | **1.92** for `greencam-ai` (`ort` MSRV 1.92, §8.2.5) and `greencam-ui` (`eframe` 0.35), **1.88** for `core`/`io`/`gpu`/`plugin` (§9.6: a crate inherits the MSRV of what it links); no `#[cfg(target_os)]` — EP choice is data (§9.1 rule 1); `unsafe` = `ort` FFI only (map §3) |
+| MSRV, OS-blind, unsafe | **1.92** for `greencam-ai` (`ort` **2.0.0-rc.15** MSRV 1.92 — version-specific, §8.2.5) and `greencam-ui` (`eframe` 0.35), **1.88** for `core`/`io`/`gpu`/`plugin` (§9.6: a crate inherits the MSRV of what it links); no `#[cfg(target_os)]` — EP choice is data (§9.1 rule 1); `unsafe` = `ort` FFI only (map §3) |
 
 ---
 

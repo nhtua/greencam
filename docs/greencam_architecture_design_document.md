@@ -209,7 +209,7 @@ IOSurface-backed `CMSampleBuffer`s (§9.3); whether the handoff is IOSurface or 
 
 ## 7. Key Risks & Mitigations
 
-* **GPU Driver Hangs (TDR) from Plugin Shaders:** `wgpu` validates and instruments accesses, so out-of-bounds VRAM reads are caught — but that is not loop protection, and a `loop`/`while` in a third-party WGSL shader can freeze the GPU. *Mitigation:* lint each shader at plugin load and reject unbounded loops, keep the plugin trust/signing flag for untrusted shaders, and register `Device::on_device_lost` to recreate the render pipeline (recovery drops frames by design — §8.2.6, §8.3).
+* **GPU Driver Hangs (TDR) from Plugin Shaders:** `wgpu` validates and instruments accesses, so out-of-bounds VRAM reads are caught — but that is not loop protection, and a `loop`/`while` in a third-party WGSL shader can freeze the GPU. *Mitigation:* lint each shader at plugin load and reject unbounded loops, keep the plugin trust/signing flag for untrusted shaders, and register `Device::set_device_lost_callback` (the current wgpu surface, taking `DeviceLostReason` + message; the pre-22 name was `on_device_lost`) to recreate the render pipeline (recovery drops frames by design — §8.2.6, §8.3).
 * **Licensing Contamination (GPL vs. Apache-2.0):** Bundling RVM weights directly in the binary forces GPL-3.0. *Mitigation:* Keep `greencam` Apache-2.0, ship MODNet by default, and load RVM dynamically from a user-selected directory at runtime.
 * **Virtual Camera Pixel Format Mismatches:** Some Linux apps reject `RGBA` on `v4l2loopback` and only accept `YUYV` or `NV12`. *Mitigation:* Perform the `RGBA` $\rightarrow$ `YUYV`/`NV12` conversion in a final WGSL compute pass before readback so the CPU never touches pixel-format conversion.
 * **Licensing Contamination in the Output Layer:** The `virtualcam` crate is AGPL-3.0 and has no macOS backend; Rust OBS plugin bindings (`obs-wrapper`, GPL-2.0) have been dormant since 2022. *Mitigation:* write the v4l2loopback and CMIO backends in-house under the `Output` trait; if an OBS plugin is ever needed, hand-write the FFI (`crate-type = ["cdylib"]`, `#[repr(C)]` with compile-time size assertions, `catch_unwind` at every `extern "C"` boundary) — §8.2.7.
@@ -277,7 +277,12 @@ host-boundary research pass; the rulings that pass produced are recorded in §10
    `ORT_LIB_PATH` at it. `is_available()` reports what the linked runtime was compiled with; it
    does not guarantee the EP is usable for a given model, and ort falls back to CPU silently when
    every EP fails to register — surface that as a user-visible "GPU provider: none" state.
-   `ort` 2.0.0-rc.15 targets ONNX Runtime 1.31, edition 2024, **MSRV 1.92**.
+   `ort` 2.0.0-rc.15 targets ONNX Runtime 1.31, edition 2024, **MSRV 1.92**. The pin is forced, not
+   chosen (advisor research pass, Dec 2026, index.crates.io + crates.io API): no stable `ort` 2.x
+   exists (`max_stable_version` is null) and the highest 1.x, 1.16.3, is **yanked**; MSRV is
+   release-specific inside the RC line — rc.11/12/13 declare 1.88, rc.14/15 declare 1.92 — so every
+   claim about the 1.92 floor must name `2.0.0-rc.15`. License `MIT OR Apache-2.0`; ONNX Runtime
+   itself `MIT`.
 6. **§7 TDR mitigation is incomplete:** bounds checking (wgpu validates and instruments accesses)
    is not loop protection. Add a WGSL lint gate at plugin load that rejects unbounded
    `loop`/`while`, register `Device::on_device_lost` recovery, and keep the trust flag.
@@ -506,7 +511,7 @@ extension approved but switched off.
   | :--- | :--- | :--- |
   | `core`, `io`, `gpu`, `plugin` | 1.88 | no linked crate raises it (AM-5) |
   | `greencam-ui` | 1.92 | `egui`/`eframe` 0.35 MSRV 1.92 (advisor research pass, Dec 2026); **pin `egui = 0.35`** — 0.36+ declare MSRV 1.95, so an egui upgrade raises the UI and app floors to 1.95 and needs a new MSRV row |
-  | `greencam-ai` | 1.92 | `ort` MSRV (§8.2.5) |
+  | `greencam-ai` | 1.92 | `ort` **2.0.0-rc.15** MSRV 1.92 — version-specific (rc.11–13 declare 1.88, rc.14–15 declare 1.92); the pin is **forced**, not chosen: `ort` has no stable 2.x release and 1.16.3 is yanked (§8.2.5, roadmap M0 ladder) |
   | shipped app (whole workspace) | 1.92 | the `greencam-ai` and `greencam-ui` floors propagate |
 
   Rule: a crate **inherits the MSRV of what it links**, so its floor is set by its own dependency
@@ -581,7 +586,7 @@ measurements, never new thresholds.
 | AM-9 | The two host vocabularies are distinct and each has an exact name set: `SinkState` (UI-facing, 7) = `Ready`, `PermissionDenied`, `NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `GpuDeviceLost`; `HostError` (seam-facing, 7) = `PermissionDenied`, `NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `BackendMismatch`, `GpuDeviceLost`. `HostError::BackendMismatch` (build/config feature-selection failure, the §8.2.6 HAL mismatch) surfaces in the UI as `SinkState::NeedsSystemInstall` with a remediation naming the correct build and is never its own UI state. | §9.5 table, `00` §2, `01` §6 |
 | AM-10 | Unsafe scope, recorded as a ruling: `unsafe` is confined to `greencam-io` platform modules, `greencam-gpu` HAL interop (`as_hal` / `create_texture_from_hal`) and the plugin FFI boundary, each block carrying a `// SAFETY:` line; panics never cross `extern "C"` (`catch_unwind` at every boundary). | `00` §3 C6, `01` §7, `04` §1, `AGENTS.md` |
 | AM-11 | Gate citation rule: a slice doc states its own §5 row targets and points to `docs/design/06-roadmap.md` for milestone gates; milestone/gate numbers live only in `06-roadmap.md`. | `00` §5, `01` §3–§5, `02` §7, `04` §10–§11 |
-| AM-12 | AM-8 extends to the output seam: no `greencam-gpu` type appears in a core signature, so `Output::submit` takes `FrameHandle { handle: u32, layout: FrameLayout }` — a plain `greencam-core` record whose value the `greencam-gpu` texture manager allocates and resolves, the precedent already set by `BufferHandle` (AM-5) and `MaskHandle` (AM-8). `GpuFrame` stays the gpu-side object that `greencam-io` receives from `IngestContext` and hands to sinks through the interop module. | `00` §2–§3, `01` §2, `04` §1, design doc §9.1 |
+| AM-12 | AM-8 extends to the output seam: no `greencam-gpu` type appears in a core signature, so `Output::submit` takes `FrameHandle { handle: u32, layout: FrameLayout }` — a plain `greencam-core` record whose value the `greencam-gpu` **texture manager** allocates and resolves; the precedents are `BufferHandle` (AM-5, allocated by the gpu **staging/buffer** manager, not the texture manager) and `MaskHandle` (AM-8). Output slots are a **pre-allocated stable pool** — the ping-pong pair and the 3-slot ring, allocated at startup (`04` §3, §7): `submit` resolves an existing slot and allocates nothing per frame. A handle generation bumps on evict/reload and **on device-lost: the manager bumps generation and republishes every handle**, so a stale handle is caught at resolve time — a `submit` carrying a stale `FrameHandle` returns `HostError::DeviceLost`, which surfaces as `SinkState::GpuDeviceLost` (AM-9); no new error name is added to the frozen set. `GpuFrame` stays the gpu-side object that `greencam-io` receives from `IngestContext` and hands to sinks through the interop module. | `00` §2–§3, `01` §2, `04` §1, §2, §5, design doc §9.1 |
 
 ---
 

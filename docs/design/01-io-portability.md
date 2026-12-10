@@ -54,6 +54,8 @@ pub struct CapturedFrame { pub staging: BufferHandle, pub layout: FrameLayout }
 | :--- | :--- |
 | Latest-frame-wins | `poll` hands back the newest frame only; stale frames are dropped, never queued (§9.1, §9.8 CMIO stall) |
 | `submit` on the render thread | no allocation, no blocking, no `Vec::new()`, no per-frame buffer/texture creation; drops by design if the sink is behind (§9.1) |
+| Output slots are pre-allocated (AM-12) | the frames a sink submits are slots in the `greencam-gpu` **stable pool** (the ping-pong pair + the 3-slot NV12 ring, allocated at startup): `submit` resolves an existing slot index, so the no-allocation rule above is structural, not a promise |
+| Stale `FrameHandle` (AM-12, AM-9) | generation mismatch at resolve = the device was lost or the slot was evicted → `submit` returns `HostError::DeviceLost`, surfacing as `SinkState::GpuDeviceLost` with the rebuild remediation; sinks re-read their indices after republish, and no new `HostError` name is invented |
 | No allocation window | staging ring is pre-sized inside `IngestContext` at startup and reused for the process lifetime (AM-1) |
 | OS objects | a type naming an OS object (`CMSampleBuffer`, `ID3D12Resource`, a V4L2 buffer index) appears **only** inside a `greencam-io` backend module (§9.1 rule 1) |
 | HAL escape hatch | `Device::as_hal` / `Texture::as_hal` / `create_texture_from_hal`, only in `greencam-io` + `greencam-gpu` interop (**AM-10** names this scope); backend mismatch is `HostError::BackendMismatch`, never a fallback (§9.1 rule 3) — it surfaces in the UI as `SinkState::NeedsSystemInstall` naming the correct build (AM-9) |
