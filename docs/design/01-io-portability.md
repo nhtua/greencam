@@ -27,7 +27,7 @@ Traits are declared in `greencam-core` (no OS type in any signature, §9.1) and 
 ```rust
 pub trait Capture: Send {
     fn open(&mut self, req: CaptureReq) -> Result<FrameLayout, HostError>;  // enumerate, open, negotiate
-    fn poll(&mut self) -> Result<Option<GpuFrame>, HostError>;              // never blocks; latest-frame-wins
+    fn poll(&mut self) -> Result<Option<CapturedFrame>, HostError>;         // never blocks; latest-frame-wins
     fn permission(&self) -> PermissionState;                                // queryable BEFORE open (UI prompts deliberately)
 }
 
@@ -41,6 +41,9 @@ pub trait Output: Send {
 // greencam-gpu (AM-1), consumed by io:
 pub struct GpuFrame { /* wgpu::Texture + FrameLayout (§9.1 rule 1) */ }
 pub struct IngestContext { /* device + queue + pre-sized staging; created by the render plane */ }
+// AM-5: poll hands back raw bytes in a GPU buffer, defined in greencam-io. The RGBA texture exists
+// only after the unpack pass on the render thread.
+pub struct CapturedFrame { pub staging: BufferHandle, pub layout: FrameLayout }
 ```
 
 | Seam rule | Spec |
@@ -65,7 +68,8 @@ pub struct IngestContext { /* device + queue + pre-sized staging; created by the
 
 **Ingest rule (all three OS, §8.2.1 / §3 Stage 1):** raw bytes land in a `wgpu::Buffer` (`Queue::write_buffer`) and unpack to
 `Rgba8Unorm` in a WGSL compute pass. **No YUV texture upload**: `Nv12` is multi-planar and sample-only (no `COPY_DST`, no compute
-writes, every view needs a `TextureAspect`), and `YUYV` is not a wgpu texture format at all — measured ~0.1 ms either way (§8.2.1).
+writes, every view needs a `TextureAspect`), and `YUYV` is not a wgpu texture format at all — **an
+estimate of** ~0.1 ms either way (§8.2.1), not a measured number: the measured ingest cost is a gate row in `06-roadmap.md` (M1).
 
 `nokhwa`'s default `decoding` feature is gated explicitly: it pulls mozjpeg, which needs `nasm`, and Xcode's bundled nasm is too
 old (Homebrew nasm on macOS) — §3 Stage 1, §8.2.9. MJPEG decode is a **CPU** cost and is excluded from the §8 ingest budget.
@@ -83,7 +87,7 @@ old (Homebrew nasm on macOS) — §3 Stage 1, §8.2.9. MJPEG decode is a **CPU**
 | `Mjpg` | all three | variable (~0.15–1.0) | `mjpeg_decode` (CPU, not a shader) | entropy-coded, so no per-px budget applies; decode lands as `Rgba8` then the §3 ingest path (see §3 gate note, `OPEN`) |
 | `Rgba8` (mock/test) | mock backend | 4.0 | none (identity) | `MockCapture` feeds this so §2 traits are testable with no shader on any OS |
 
-Output direction uses the inverse passes: `pack_nv12` / `pack_yuyv` (WGSL compute) cut the readback bandwidth by 50–62% (§3 Stage 5).
+Output direction uses the inverse passes: `pack_nv12` / `pack_yuyv` (WGSL compute) cut the readback bandwidth by 50–62% (§3 Stage 5) — **to be measured at M6** (AM-5): a proposed saving with a written number, not an assumed one.
 
 ## 5. Output side per OS
 
@@ -97,25 +101,39 @@ Output direction uses the inverse passes: `pack_nv12` / `pack_yuyv` (WGSL comput
 | CPU fallback path | same mapped ring; WGSL `pack_yuyv` → DQBUF/QBUF | `CVPixelBufferCreateWithIOSurface` filled by the readback ring | `MFCreate2DMediaBuffer` NV12 filled by the readback ring (§9.3) |
 | Readback ring | 3 slots of mapped `wgpu::Buffer`; read frame N−1 while the GPU renders frame N — no PCIe stall, sink runs 1 frame behind by design (§3 Stage 5) | same ring | same ring |
 
+### Per-sink format and stride (table owned by `01`, AM-6)
+
+| Sink | Wire format | Stride source | Measured |
+| :--- | :--- | :--- | :--- |
+| `v4l2loopback` (`sink-v4l2loopback`) | `YUYV` / `NV12` from `pack_yuyv` / `pack_nv12` | `FrameLayout::min_row_bytes` for the negotiated `S_FMT` | M6 |
+| CMIO sink stream (`sink-cmio`) | `NV12` carried by IOSurface (`CVMetalTextureCacheCreateTextureFromImage`) | the IOSurface bytes-per-row, reported by the extension and mirrored into `FrameLayout` | M6 |
+| MF virtual camera (`sink-mf`) | `NV12` via `MFCreateDXGISurfaceBuffer` (`bottom_up`) | the surface pitch from `IMF2DBuffer2`, mirrored into `FrameLayout` | M6 (spike 9.7-2) |
+| Preview (`SinkKind::Preview`) | `Rgba8Unorm`, zero-copy into egui — no pack pass, no readback | row padding of the ping-pong target texture | M5 |
+| NDI bridge (`bridge-ndi`, feature flag) | SDK-side encoding of the packed frame | SDK-side, recorded per bridge | M10 |
+
+Gate note: every stride in this table is a number **measured at M6** on real hardware (AM-6); the
+measured values are recorded in the M6 gate row of `06-roadmap.md`, not here. Until that gate the
+table is **OPEN**.
+
 Fallback ladder on every OS: **virtual camera → preview → "no output" with a remediation string** (§9.3).
 Preview is never a special case in code (`SinkKind::Preview`, §2).
 
-## 6. Host states — `SinkState` × OS (AM-1: one enum, 7 names)
+## 6. Host states — `SinkState` × OS (AM-2: one enum, 7 names, plus the `denied_by` detail)
 
 | `SinkState` | Linux | macOS | Windows | Remediation string the UI shows |
 | :--- | :--- | :--- | :--- | :--- |
 | `Ready` | `/dev/video10` streaming | source stream live | camera `Start`ed | "Virtual camera is live." |
 | `PermissionDenied` | node perms / portal denied | TCC denied (camera) | consent denied → `E_ACCESSDENIED`, also from `MFCreateVirtualCamera` | Linux: "Add the camera device: run `sudo usermod -aG video $USER`, then sign out and back in." macOS: "Camera access denied — approve GreenCam in System Settings › Privacy & Security › Camera, then relaunch." Windows: "Turn on Settings › Privacy & security › Camera › Let desktop apps access your camera." (§9.5) |
-| `NeedsSystemInstall` | loopback module absent | extension not approved | media source not registered; OS below build 22000 | Linux: "`sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`". macOS: "Approve the system extension in System Settings › Login Items, then restart GreenCam." Windows: "Register the GreenCam media source (`regsvr32 greencam_media_source.dll`, writes HKLM) — the installer does this; or require Windows 11 build 22000 or newer." (§9.5, §9.3) |
+| `NeedsSystemInstall` | loopback module absent | extension not approved | media source not registered; OS below build 22000 | Linux: "`sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`". macOS: "Approve the system extension in System Settings › Privacy & Security › Camera, then restart GreenCam." Windows: "Register the GreenCam media source (`regsvr32 greencam_media_source.dll`, writes HKLM) — the installer does this; or require Windows 11 build 22000 or newer." (§9.5, §9.3) |
 | `DeviceBusy` | `EBUSY` | device in another process | source already acquired | "The camera is in use by another app. Close it, then Retry." (§9.5) |
 | `DeviceLost` | node vanished | Continuity Camera / sidecar disconnected | device-change / unplug | "The camera disappeared. Reconnect it — GreenCam is retrying on a timer, not in a loop." (§9.5) |
-| `ProducerNotConnected` | — (n/a) | sink stream not yet found (retry ~2 s cadence; the app may start before the user approves the extension) | camera not `Start`ed | macOS: "The camera extension is not ready yet. Approve it in System Settings › Login Items; GreenCam retries every 2 s." Windows: "Click Start in the I/O bar to bring up the virtual camera." (§9.5) |
+| `ProducerNotConnected` | — (n/a) | sink stream not yet found (retry ~2 s cadence; the app may start before the user approves the extension) | camera not `Start`ed | macOS: "The camera extension is not ready yet. Approve it in System Settings › Privacy & Security › Camera; GreenCam retries every 2 s." Windows: "Click Start in the I/O bar to bring up the virtual camera." (§9.5) |
 | `GpuDeviceLost` | `wgpu::DeviceLost` — all OS: rebuild pipelines, drop frames by design (§8.2.6) | same | same | "The graphics device was lost. GreenCam is rebuilding pipelines and dropping frames; preview stays live." (§9.5) |
 
 | Rule | Spec |
 | :--- | :--- |
 | Mapping | every OS error maps into this 7-name set **at the seam**; nothing upstream sees an OS code (§9.5) |
-| One enum only | `DisabledByPolicy` appears in the §9.1 sketch comment but not in AM-1's enum → policy denial surfaces as `PermissionDenied`; flagged in §11 as **OPEN** for the doc owner |
+| One enum only | the §9.1 four-state sketch is superseded by the seven §9.5 names: policy denial surfaces as `PermissionDenied`; flagged in §11 as **OPEN** for the doc owner |
 | Backoff | retry on a timer (macOS cadence ~2 s); **no hot-loop retry** (§9.5) |
 | Degrade | virtual camera → preview → no output, with the remediation string in the I/O bar (§4, §9.3) |
 | Privilege | never ask the user to run the app as root/admin; `MFVirtualCameraAccess_CurrentUser` by default; the app never loads kernel modules (§9.5, §3 Stage 5) |
@@ -180,25 +198,25 @@ Each spike ends as a written conclusion appended to §9 of the design doc; the z
 | `RawCaptureFormat` → shader mapping vectors | unit, all OS | each §4 row against mock frames: byte_len vs `FrameLayout` (core lib.rs), stride rejection, NV12 odd-height pad |
 | `SinkState` mapping table | unit, all OS | each §6 row reachable from a mock backend; `HostError` never carries a raw `io::Error` |
 | `v4l2loopback_write_yuyv_1080p60` | `#[ignore]` | setup: `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1` (comment in the test, §9.6, §9.7-3) |
-| `cmio_sink_stream_1080p60` | `#[ignore]` | setup: signed+notarized app in `/Applications`, extension approved in System Settings › Login Items, camera TCC grant (§9.3) |
+| `cmio_sink_stream_1080p60` | `#[ignore]` | setup: signed+notarized app in `/Applications`, extension approved in System Settings › Privacy & Security › Camera, camera TCC grant (§9.3) |
 | `mf_virtual_camera_1080p60` | `#[ignore]` | setup: `regsvr32 greencam_media_source.dll` (HKLM, admin), build ≥ 22000, camera consent on (§9.3) |
 | Hot-plug / `DeviceLost` | `#[ignore]` | unplug mid-run on each OS; asserts backoff-timer retry and degrade to preview (§6 rules) |
 
 No CI exists in this repo: an unrun per-OS gate is a **reported gap**, never a pass (§9.6, AGENTS.md).
 
-## 11. Open challenges (list, not fixed)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-7)
 
-| # | Challenge | Ground |
-| :--- | :--- | :--- |
-| 1 | CMIO multi-client buffer-queue stalls when a third client attaches at a different cadence — the design must drop, not queue | §9.8, §3 latest-frame-wins |
-| 2 | Frame-server acceptance of a `MFCreateDXGISurfaceBuffer` (GPU) buffer for a software camera source is unproven | §9.3, spike 9.7-2 |
-| 3 | wgpu has no stable external-memory **export** API (import-only via `as_hal`/`create_texture_from_hal`; wgpu-native #621) — every OS handoff is hand-built interop | §9.8 |
-| 4 | DMA-BUF export has no sound wgpu path; stays a spike behind a feature flag | §8.2.3, §3 Stage 5 |
-| 5 | Apple `24` pixel format: 24RGB vs 24BGR is not stated in §9.2, so the swizzle row in §4 is unverified — **OPEN** | §9.2 |
-| 6 | MJPEG decode is CPU work (mozjpeg + nasm on macOS) with no §8 budget line; needs a stated ingest exception — **OPEN** | §8.2.9, §3 Stage 1 |
-| 7 | Win32 per-app camera prompts land only in Windows 11 Insider builds (26340.x): first-run UX is a moving target | §9.2, §9.8 |
-| 8 | HKLM COM registration needs an admin installer step while `Access_CurrentUser` is our default — installer/shipping split is unresolved | §9.3, §9.8 |
-| 9 | PipeWire secondary sink (`pw-v4l2` shim, `MEDIA_CLASS=Video/Source`) ownership is not assigned to a slice | §3 Stage 5, §8.2.2 |
-| 10 | §9.1's sketch lists `DisabledByPolicy`, absent from AM-1's enum — needs a doc-owner ruling (§6) | §9.1, §9.5 |
-| 11 | DirectShow source filter as the Windows fallback is named but unspecified | §3 Stage 5 |
-| 12 | Preview-only dev builds on macOS leave the CMIO path untested in the common dev loop | §8.2.8, §9.3 |
+| # | Challenge | Ground | Status |
+| :--- | :--- | :--- | :--- |
+| 1 | CMIO multi-client buffer-queue stalls when a third client attaches at a different cadence — the design must drop, not queue | §9.8, §3 latest-frame-wins | open, owned by M9 |
+| 2 | Frame-server acceptance of a `MFCreateDXGISurfaceBuffer` (GPU) buffer for a software camera source is unproven | §9.3, spike 9.7-2 | open, owned by M8 |
+| 3 | wgpu has no stable external-memory **export** API (import-only via `as_hal`/`create_texture_from_hal`; wgpu-native #621) — every OS handoff is hand-built interop | §9.8 | open, owned by M10 |
+| 4 | DMA-BUF export has no sound wgpu path; stays a spike behind a feature flag | §8.2.3, §3 Stage 5 | open, owned by M10 |
+| 5 | Apple `24` pixel format: 24RGB vs 24BGR is not stated in §9.2, so the swizzle row in §4 is unverified | §9.2 | **resolved by AM-2**: both `kCVPixelFormatType_24RGB` and `24BGR` are accepted ingest formats, byte order recorded per device |
+| 6 | MJPEG decode is CPU work (mozjpeg + nasm on macOS) with no §8 budget line; needs a stated ingest exception | §8.2.9, §3 Stage 1 | **resolved by AM-2**: CPU decode is charged to the CPU-fallback row only, and the chosen decode mode is printed in diagnostics |
+| 7 | Win32 per-app camera prompts land only in Windows 11 Insider builds (26340.x): first-run UX is a moving target | §9.2, §9.8 | open, owned by M5 |
+| 8 | HKLM COM registration needs an admin installer step while `Access_CurrentUser` is our default — installer/shipping split is unresolved | §9.3, §9.8 | open, owned by M8 |
+| 9 | PipeWire secondary sink (`pw-v4l2` shim, `MEDIA_CLASS=Video/Source`) ownership is not assigned to a slice | §3 Stage 5, §8.2.2 | **resolved by AM-2**: a second Linux `Output` backend inside `greencam-io` `backend-linux` (`SinkKind::VirtualCamera`, named `pipewire`), not a new plane |
+| 10 | §9.1's four-state sink sketch vs the §9.5 seven named host states — needs a doc-owner ruling (§6) | §9.1, §9.5 | **resolved by AM-2**: `SinkState` is exactly the seven §9.5 names + `denied_by` (`policy` \| `tcc` \| `consent` \| `portal`); policy denial is a detail, not an extra state |
+| 11 | DirectShow source filter as the Windows fallback is named but unspecified | §3 Stage 5 | open, owned by M8 — AM-2 keeps DirectShow unspecified until spike 9.7-2 reports numbers |
+| 12 | Preview-only dev builds on macOS leave the CMIO path untested in the common dev loop | §8.2.8, §9.3 | open, owned by M9 |

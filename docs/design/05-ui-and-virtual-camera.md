@@ -20,7 +20,7 @@ Slice E. Owner: [`../greencam_architecture_design_document.md`](../greencam_arch
 | Preview path | Composited texture → `egui` `TextureId::User` → `PaintCallback`; `egui_wgpu::Renderer::render` draws into the **caller-owned** render pass; `update_buffers()` is called first, pass is `forget_lifetime`'d. No copy, no IPC (design §8.1, §4 "no IPC serialization") |
 | Zero copies | The preview widget never reads back pixels, never converts pixel formats, never scales on CPU; scaling is the compositor's shader work |
 | Handle churn | `TextureId::User` ids are registered once per handle; on `GpuDeviceLost` the UI drops its user ids and re-registers when `gpu` publishes new handles — the window stays up (§9.5, §8.2.6) |
-| Frame-rate policy | **Preview caps at 30 Hz; the pipeline stays 60 Hz.** Preview uses latest-frame-wins (drop, never queue). Preview cadence never throttles the pipeline. CPU path: preview 20 Hz (≥20 FPS, 50 ms/frame, §5) |
+| Frame-rate policy | **Preview targets 60 fps and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds** (AM-6). Preview uses latest-frame-wins (drop, never queue). Preview cadence never throttles the pipeline. Shedding is reported in diagnostics; the gate is `total active p95 ≤ 11.5 ms` (§5, `06-roadmap.md`) |
 | Thread rule | UI thread is **control-only**. No per-frame UI allocation; no UI work inside the render loop; **no blocking call from the render thread to the UI thread**, in either direction, ever |
 
 ## 3. Control surface
@@ -31,15 +31,15 @@ Every control writes the same way: mutate a UI-thread draft, then **commit → p
 | :--- | :--- | :--- |
 | Model picker (MODNet default, RVM user-loaded) | inference plane (slice B); GPL weights stay out-of-tree (AGENTS.md) | snapshot field `model_id`; RVM path picked via OS file picker, never bundled |
 | Preset picker — frame size | `P360 P720 P1080 P1440 P2160`; owns capture request + output format | snapshot `preset.size`; capture restarts on the io thread, UI keeps painting |
-| Preset picker — model input | `M256 M512`; CPU path is `M256`-only (§5, AM) | snapshot `preset.model_input`; ratio lives in config, not code (§8.2.10) |
+| Preset picker — model input | `M256 M512`; on the CPU path the preset is **clamped to `M256` by configuration** (design §8.2.10, AM-6) and the clamp is shown in diagnostics | snapshot `preset.model_input`; ratio lives in config, not code (§8.2.10). `PlanRejected` is a plan-build counter, **not** a preset mechanism (AM-6) |
 | Sink picker | `SinkKind::Preview` / v4l2loopback / CMIO extension / MF virtual camera / NDI bridge (feature flag, `SinkKind::Bridge`, §9.4) | snapshot `sink`; Start/Stop is an io-thread action; **Preview is always selectable and is the degrade target on every OS** (01 §5) |
 | Capture picker | device + resolution + FPS, from `Capture` enumeration (slice A) | snapshot `capture`; device-change → `DeviceLost` at the seam (§9.5) |
 | Plugin list + enable/disable | control plane (`PluginState`: `Enabled`, `Disabled`, `Trapped`, `Rejected(reason)`, AM-4) | snapshot `plugins: {id: bool}`; `Trapped`/`Rejected` render as state text + counters, never as a modal |
 | Parameter widgets from manifest schema | `manifest.toml` `params[]` (03 §2–§4): `slider`→slider, `toggle`→checkbox, `choice`→dropdown, `color`→colour picker, `vec2`→2D pad | snapshot `param_values[id][index]`; host writes the pre-sized `ParamBlock` slot (03 §4); out-of-range write is dropped by the host, widget snaps back to last valid |
 | `MatteEdge` ranges | render plane (`04` owns semantics): `feather_px 0..=32`, `threshold 0.0..=1.0` (03 §4) | same path, as two widgets; ranges read from the descriptor, not hardcoded in the UI |
 | Reset to defaults | per-plugin defaults come from the manifest `default` field; global defaults from the settings file (§7) | snapshot rebuilt from defaults, published as one snapshot; counters are not reset |
-| Untrusted-shader gate | manifest `trusted` (derived, 03 §6) | list shows `untrusted WGSL` badge; enabling it is allowed only through the loop-lint path; `PermissionDenied { denied_by: "untrusted-shader-loop" }` surfaces inline |
-| Layer stack (reorder, visibility, opacity, blend) | design §4; `RenderPlan`/`DrawCommand` set is OPEN in map §2 (03 §5) | snapshot `layers[]`; reorder is validated by the host adapter before submit (03 §5) — **OPEN-UI-3** |
+| Untrusted-shader gate | manifest `trusted` (derived, 03 §6) | list shows `untrusted WGSL` badge; enabling it is allowed only through the loop-lint path; a refusal surfaces inline as `PipelineError::ShaderRejected` with the plugin at `PluginState::Rejected(shader_lint)` — `denied_by` carries only `policy` \| `tcc` \| `consent` \| `portal` (AM-2) |
+| Layer stack (reorder, visibility, opacity, blend) | design §4; the `DrawCommand`/`CommandBatch` records are **FROZEN by AM-4** in map §2 (03 §5) | snapshot `layers[]`; reorder is validated by the host adapter before submit (03 §5) — **OPEN-UI-3, resolved by AM-4** |
 
 ## 4. Diagnostics panel
 
@@ -50,6 +50,11 @@ Every control writes the same way: mutate a UI-thread draft, then **commit → p
 | Capture mode + decode mode | chosen capture path and decode path, **MJPEG decode visible** (AM-2b) | published by io in the status snapshot; UI prints it, never infers it |
 | Provider chain in use | registered EP preference chain + the EP that won, per model | inference plane publishes the chain at load; `"GPU provider: none"` is a first-class state → CPU target 50 ms/frame, preview 20 Hz, gate line relabelled "CPU target" (§5) |
 | Plugin epoch-kill counters | per plugin: epoch-deadline kills, fuel exhausts, dropped commands (03 §5–§6) | control plane counters are `u64`s read at the preview tick; kill counter > 0 marks the row `Trapped` |
+| `PlanRejected` counter | plan-build rejections with the reason — fan-out, merge, cycle, layer ceiling (AM-5/AM-6, `04` §4) | render thread `u64` + last reason in a pre-sized slot; read at the preview tick. It is a counter, **not** a preset mechanism |
+| `PipelineCacheMiss` | plan-cache misses per second + cache occupancy against `max_pipelines` (eviction policy OPEN, churn measured M3/M5) | render thread counters in the pre-sized diagnostics ring |
+| Texture-handle invalidations | handle generations invalidated per plugin and the UI re-registrations they caused — the device-lost republish path (AM-6) | gpu counters; the §2 "Handle churn" row is the UI-side mirror |
+| `AssetBudgetExceeded` | load-time asset-budget rejections with the plugin id (proposals in `04` §5, AM-6) | control-plane counter + last rejected plugin id; the row shows `Rejected(asset_budget)` |
+| CPU preset clamp | preset clamped to `M256` on the CPU path, and the clamp reason (design §8.2.10, AM-6) | configuration publishes the clamp; the preset picker shows the clamp badge next to the picker |
 | Texture budget usage | live texture handles / issued ceiling, plus decoded-asset bytes (assets ceiling 32 MiB trusted, 16 trusted=untrusted 6, 03 §6) | gpu texture manager counts; ceiling value **OPEN-UI-4** (render plane) |
 | Pipeline-cache hits/evictions | WGSL pipeline cache + Wasm module cache (64 modules LRU, 03 §6) hit/evict counters | counters only; no per-frame logging |
 | Sampling rule | **no per-frame string formatting, no allocation, no file write in the render loop** (AGENTS.md) | the ring and histograms are allocated once at startup and reused |
@@ -65,18 +70,18 @@ Every control writes the same way: mutate a UI-thread draft, then **commit → p
 | `PermissionDenied` | macOS | TCC denied (camera) | "Camera access denied — approve GreenCam in System Settings › Privacy & Security › Camera, then relaunch." |
 | `PermissionDenied` | Windows | consent denied → `E_ACCESSDENIED`, also from `MFCreateVirtualCamera` | "Turn on Settings › Privacy & security › Camera › Let desktop apps access your camera." |
 | `NeedsSystemInstall` | Linux | loopback module absent | "`sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`" |
-| `NeedsSystemInstall` | macOS | extension not approved | "Approve the system extension in System Settings › Login Items, then restart GreenCam." |
+| `NeedsSystemInstall` | macOS | extension not approved | "Approve the system extension in System Settings › Privacy & Security › Camera, then restart GreenCam." |
 | `NeedsSystemInstall` | Windows | media source not registered; OS below build 22000 | "Register the GreenCam media source (`regsvr32 greencam_media_source.dll`, writes HKLM) — the installer does this; or require Windows 11 build 22000 or newer." |
 | `DeviceBusy` | Linux / macOS / Windows | `EBUSY` / device in another process / source already acquired | "The camera is in use by another app. Close it, then Retry." |
 | `DeviceLost` | Linux / macOS / Windows | node vanished / Continuity Camera–sidecar disconnected / device-change, unplug | "The camera disappeared. Reconnect it — GreenCam is retrying on a timer, not in a loop." |
-| `ProducerNotConnected` | macOS | sink stream not yet found; the app may start before the user approves the extension | "The camera extension is not ready yet. Approve it in System Settings › Login Items; GreenCam retries every 2 s." |
+| `ProducerNotConnected` | macOS | sink stream not yet found; the app may start before the user approves the extension | "The camera extension is not ready yet. Approve it in System Settings › Privacy & Security › Camera; GreenCam retries every 2 s." |
 | `ProducerNotConnected` | Windows | camera not `Start`ed | "Click Start in the I/O bar to bring up the virtual camera." |
 | `ProducerNotConnected` | Linux | never raised (n/a at the seam, §9.5) | none |
 | `GpuDeviceLost` | all | `wgpu::DeviceLost`: rebuild pipelines, drop frames by design (§8.2.6) | "The graphics device was lost. GreenCam is rebuilding pipelines and dropping frames; preview stays live." |
 
 | UX rule | Spec |
 | :--- | :--- |
-| `denied_by` detail | `PermissionDenied` prints its detail beside the string: `policy` (Linux node perms), `portal` (desktop portal), `tcc` (macOS), `consent` (Windows) (AM-3) |
+| `denied_by` detail | `PermissionDenied` prints its detail beside the string; the value is exactly one of the four frozen values (AM-2): `policy` (Linux node perms), `portal` (desktop portal), `tcc` (macOS), `consent` (Windows) |
 | Copy-command affordance | when a string contains a command, a **Copy** button copies only the command text (`sudo modprobe …`, `regsvr32 …`). The app never runs it, never spawns a shell, and says so in the row |
 | Backoff timer | one shared retry timer per sink; **no hot-loop retry**. macOS `ProducerNotConnected` cadence = 2 s, shown as "retrying in Ns"; `DeviceBusy`/`DeviceLost` back off 2 s → 5 s → 15 s, capped (§9.5) |
 | Degrade ladder | virtual camera → **`SinkKind::Preview`** → "no output" + remediation string. Preview is not a code special case (01 §5, §9.3); the picker keeps showing the chosen sink and why it is not live |
@@ -88,7 +93,7 @@ Every control writes the same way: mutate a UI-thread draft, then **commit → p
 
 **Linux** — 1 preview starts on MockCapture/real camera. 2 loopback is a system prerequisite: absent → `NeedsSystemInstall` with the modprobe string + Copy. 3 after the module loads, sink picker lists `v4l2loopback (/dev/video10)`. 4 Start → `Ready`; pick "GreenCam" in OBS (V4L2 capture source); if a V4L2 app sees no camera, diagnostics shows the `pw-v4l2` note (01 §5).
 
-**macOS** — 1 preview-first: the app is fully usable on `SinkKind::Preview` while the extension is unapproved (dev builds never require it). 2 Start → `ProducerNotConnected` + the 2 s retry line. 3 user approves: System Settings › Login Items (admin approval, codesign + notarize, app in `/Applications`) (§9.3). 4 `Ready`; consumers see the CMIO device (Zoom, Teams, OBS, Chrome, Safari, FaceTime). 5 denied camera → `PermissionDenied { denied_by: "tcc" }`.
+**macOS** — 1 preview-first: the app is fully usable on `SinkKind::Preview` while the extension is unapproved (dev builds never require it). 2 Start → `ProducerNotConnected` + the 2 s retry line. 3 user approves: System Settings › Privacy & Security › Camera (admin approval, codesign + notarize, app in `/Applications`) (§9.3). 4 `Ready`; consumers see the CMIO device (Zoom, Teams, OBS, Chrome, Safari, FaceTime). 5 denied camera → `PermissionDenied { denied_by: "tcc" }`.
 
 **Windows** — 1 preview starts. 2 installer registers the media source machine-wide (HKLM); app itself runs as `CurrentUser` (01 §5). 3 state "media source registered" / "not registered" shown in the picker; unregistered → `NeedsSystemInstall`. 4 first `Start` raises the OS consent prompt; denied → `PermissionDenied { denied_by: "consent" }`. 5 `Ready`; friendly name shows with the pipeline-appended "Windows Virtual Camera" suffix (§9.3). 6 any failure path → preview fallback, pipeline keeps running.
 
@@ -119,9 +124,9 @@ Every control writes the same way: mutate a UI-thread draft, then **commit → p
 
 | Item | Target | Method |
 | :--- | :--- | :--- |
-| UI-thread delta (established at M5) | **number OPEN-UI-1** — baseline recorded at M5, then a regression gate of +10% | render-thread median/p95 with the UI loop running at the 30 Hz preview cadence, minus the same measurement with the UI loop suspended; plus UI-thread busy time per second from a monotonic clock inside the egui update, sampled without allocation; `cargo bench` (`benches/`, criterion) + per-stage histograms; median **and** p95 (AGENTS.md) |
-| Gate relationship | UI delta is reported on its own line; it is **not** in the 11.5 ms total and never added to it; CPU path target stays 50 ms/frame (§5) | as reported in the PR: before/after numbers, both medians and p95s (AGENTS.md) |
-| Preview drop policy | preview 30 Hz cap, latest-frame-wins; drops are counted in the diagnostics ring, never queued; preview cadence has no back-pressure on the pipeline (§2) | drop counter in the diagnostics panel |
+| UI-thread delta | **measured at M5** — this doc invents no threshold; the only system gate is `total active p95 ≤ 11.5 ms` (design §5, gate rows in `06-roadmap.md`) | render-thread median/p95 with the UI loop running at the preview cadence (targets 60 fps, sheds to 30 only while the gate is exceeded), minus the same measurement with the UI loop suspended; plus UI-thread busy time per second from a monotonic clock inside the egui update, sampled without allocation; `cargo bench` (`benches/`, criterion) + per-stage histograms; median **and** p95 (AGENTS.md) |
+| Gate relationship | UI delta is reported on its own line; it is **not** in the 11.5 ms total and never added to it; CPU-path frame gates are rows in `06-roadmap.md`, and the CPU-fallback **control share** is ≤ 2 ms (AM-4) | as reported in the PR: before/after numbers, both medians and p95s (AGENTS.md) |
+| Preview drop policy | preview **targets 60 fps and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds** (AM-6); latest-frame-wins, drops counted in the diagnostics ring, never queued; preview cadence has no back-pressure on the pipeline (§2) | drop counter **and** shed counter in the diagnostics panel |
 | No-allocation rule | UI thread: no `Vec::new()`, no per-frame texture/buffer/bind-group/pipeline creation, no `format!`, no clone of frame data, no string building per frame — widgets own pre-sized state; text and labels are formatted at ≤4 Hz (AGENTS.md) | clippy + a UI-thread allocation counter asserted in tests (§10) |
 | Idle | with the window unfocused, preview cadence drops to 1 Hz; the pipeline is unaffected | cadence is a UI-thread constant |
 
@@ -136,22 +141,22 @@ Every control writes the same way: mutate a UI-thread draft, then **commit → p
 | String table integrity | keys in §5, §8 and §6 exist and are the only string source; a lint test rejects inline literals in the panel modules |
 | Allocation budget | UI-thread allocation counter is flat over 1 000 preview ticks at 30 Hz (uses the same counter as the no-allocation rule, §9) |
 | Accessibility | focus order covers all §3 controls; state labels non-colour-only; scale factor 1/1.5/2 layout snapshots |
-| Hardware/GPU (`#[ignore]`, real hardware only) | `#[ignore] v4l2loopback sink` — setup in comment: `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`; `#[ignore] PipeWire sink` (name in diagnostics, 01 §5); `#[ignore] macOS CMIO extension` — approve in System Settings › Login Items; `#[ignore] Windows MF virtual camera` — register the media source, build ≥ 22000; `#[ignore] GPU device-lost recovery` — run with device-lost injection, window must stay live (unit tests use mock frames, AGENTS.md) |
+| Hardware/GPU (`#[ignore]`, real hardware only) | `#[ignore] v4l2loopback sink` — setup in comment: `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`; `#[ignore] PipeWire sink` (name in diagnostics, 01 §5); `#[ignore] macOS CMIO extension` — approve in System Settings › Privacy & Security › Camera; `#[ignore] Windows MF virtual camera` — register the media source, build ≥ 22000; `#[ignore] GPU device-lost recovery` — run with device-lost injection, window must stay live (unit tests use mock frames, AGENTS.md) |
 
-## 11. Open challenges (listed, not fixed)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-7)
 
-| ID | Challenge |
-| :--- | :--- |
-| OPEN-UI-1 | UI-thread delta target number: none exists; establish at M5 (§9) |
-| OPEN-UI-2 | `PipelineConfig` field-level schema (types, coalescing window, snapshot cadence) — joint with core/slice D in map §2 |
-| OPEN-UI-3 | Layer stack contract: `RenderPlan`/`DrawCommand` variant set is OPEN in map §2 (03 §5), so reorder/blend UI is provisional |
-| OPEN-UI-4 | Texture budget ceiling numbers for the usage bar — render plane (`04`) owns them |
-| OPEN-UI-5 | egui fractional-scaling behaviour on Wayland (fractional scale + X11/XWayland) — measure at M5 |
-| OPEN-UI-6 | `DisabledByPolicy` is not in AM-1's enum: policy denial surfaces as `PermissionDenied` (01 §6, flagged OPEN there) — the `policy` detail label is provisional |
-| OPEN-UI-7 | MJPEG decode visibility: the exact decode-mode label set is slice A's (AM-2b) |
-| OPEN-UI-8 | NDI/Syphon (`SinkKind::Bridge`) picker UX behind the feature flag — proprietary SDK, product restrictions (§9.4) |
-| OPEN-UI-9 | Preset naming authority (`P360…P2160`, `M256/M512`) — slice B owns the table; cross-link to `02-inference-plane.md` is outside this slice's link set |
-| OPEN-UI-10 | Diagnostics histogram depth/window (300 frames assumed here) — confirm at M5 |
+| ID | Challenge | Status |
+| :--- | :--- | :--- |
+| OPEN-UI-1 | UI-thread delta target number | **resolved**: no threshold is invented in this doc — the UI-thread delta is **measured at M5**, and the only gate in the stack is `total active p95 ≤ 11.5 ms` (§9, design §5) |
+| OPEN-UI-2 | `PipelineConfig` field-level schema (types, coalescing window, snapshot cadence) | **open, owned by M5** — map §2 freezes the rule (immutable snapshots), not the shape |
+| OPEN-UI-3 | Layer stack contract: `RenderPlan`/`DrawCommand` variant set | **resolved by AM-4**: the `#[repr(C)]` records are FROZEN in `greencam-core`, `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }` (map §2) |
+| OPEN-UI-4 | Texture budget ceiling numbers for the usage bar | **open, owned by M3** — render plane owns them; AM-5 keeps them proposed load-time ceilings verified at the M3 gate |
+| OPEN-UI-5 | egui fractional-scaling behaviour on Wayland (fractional scale + X11/XWayland) | **open, owned by M5** (measure) |
+| OPEN-UI-6 | the §9.1 four-state sink sketch: policy denial surfaces as `PermissionDenied` | **resolved by AM-2**: `SinkState` is exactly the seven §9.5 names and `denied_by` is frozen to `policy` \| `tcc` \| `consent` \| `portal` — `policy` is a frozen value, not provisional |
+| OPEN-UI-7 | MJPEG decode visibility: the exact decode-mode label set | **resolved by AM-2**: the chosen decode mode is printed in diagnostics and CPU decode is charged to the CPU-fallback row; the label set belongs to `01` |
+| OPEN-UI-8 | NDI/Syphon (`SinkKind::Bridge`) picker UX behind the feature flag | **open** — AM-7 keeps NDI proprietary and bridge-only behind a feature flag |
+| OPEN-UI-9 | Preset naming authority (`P360…P2160`, `M256/M512`) | **open, owned by `02`** (slice B owns the table); AM-6 fixes only the CPU-path clamp to `M256` (§8.2.10) |
+| OPEN-UI-10 | Diagnostics histogram depth/window (300 frames assumed here) | **open, owned by M5** |
 
 ## 12. v2.0 out of scope
 

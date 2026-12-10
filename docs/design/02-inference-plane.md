@@ -35,10 +35,11 @@ pub trait VisionModel: Send {
 pub struct TensorSpec { pub width: u32, pub height: u32, pub channels: u32, pub dtype: DType }
 pub struct ModelOutput { pub mask: MaskHandle, pub mask_layout: FrameLayout,
                          pub capabilities: CapabilitySet, pub provider: EpName }
-pub struct MaskHandle { /* gpu-owned texture id + view; placement OPEN (C1) */ }
+pub struct MaskHandle { /* FROZEN by AM-3: opaque u32 from the greencam-gpu texture manager */ }
 pub struct CapabilitySet { pub landmarks: &[f32] }           // 1D only, one array per frame
 pub enum EpName { TensorRt, Cuda, CoreMl, DirectMl, Cpu }
-pub enum MatteEdge { Hard, Feather { radius_px: u32 } }      // §6: a parameter, not a filter
+// FROZEN by AM-3 — the one shape, owned by the render plane (greencam-gpu); inference only publishes it.
+#[repr(C)] pub struct MatteEdge { pub feather_px: u32 /* 0..=32 */, pub threshold: f32 /* 0.0..=1.0 */ }
 pub trait ModelAdapter: VisionModel { fn load(cfg: &ModelConfig) -> Result<Self> where Self: Sized; }
 ```
 
@@ -102,7 +103,7 @@ SessionBuilder::new()?
 | Availability source | `ep::X::is_available()` reports what the **linked ONNX Runtime binary** was built with — not the Cargo feature, not a probe guess (§8.2.5) |
 | Prebuilt set + no provider | Windows ships DirectML, macOS ships CoreML, CUDA+TensorRT ship together, `cuda`+`webgpu` is a compile error, MIGraphX absent → AMD needs a self-built ONNX Runtime + `ORT_LIB_PATH`; if every registration fails `ort` runs CPU silently and this plane publishes "GPU provider: none" for the UI (§8.2.5) |
 | Per-operator fallback | preference order gives automatic per-op fallback to CPU (§8.1): an unsupported operator degrades, it never fails the frame. Count offloaded operators per run and publish the count; if the CPU-offloaded share pushes the row past 8 ms, decouple to 30 Hz (§5) |
-| Tensor memory plan | input buffer sized once from `TensorSpec` (256×256×3 f32 = 786 KiB) and reused; outputs bound to pre-allocated buffers where IO binding allows, otherwise ort-allocated outputs are logged as a per-frame allocation and measured (§11) |
+| Tensor memory plan | input buffer sized once from `TensorSpec` (256×256×3 f32 = 786,432 B) and reused; the only CPU contact per frame is the **one model-input-sized readback** AM-3 allows — **196,608 B at 256²** (256²×3) and **786,432 B at 512²** (512²×3), alongside ingest staging and the 3-slot mapped ring; whole-frame 1080p copies stay banned (AGENTS.md); outputs bound to pre-allocated buffers where IO binding allows, otherwise ort-allocated outputs are logged as a per-frame allocation and measured (§11) |
 | Thread placement | dedicated inference thread owns the session; wgpu `Queue` is thread-safe, the render thread owns the `wgpu::Device` (§2 threading table via map C4); the render thread never blocks on inference |
 | Frame-drop | latest-frame-wins, never queue: on overrun drop the **stale** frame, keep the last good mask in VRAM, count mask-seq lag (§9.1 `poll` rule, map §2) |
 | Capability dedup + diagnostics | one run per frame per capability, the 1D landmark array broadcasts to all subscribers, 2D masks never leave VRAM (§3 Stage 2); per frame publish selected `EpName`, offloaded-op count, mask seq, provider-none flag, source decode mode (AM-2b: CPU JPEG/MJPEG decode is charged to the CPU row, never the GPU-EP row) |
@@ -119,7 +120,7 @@ SessionBuilder::new()?
 | Write path | one compute dispatch, storage write, `TEXTURE_BINDING`, sized at load, reused |
 | Render-plane sampling | sampled only (`SAMPLED` + `TEXTURE_BINDING`), filter `Linear`, address `ClampToEdge`, uv through the §4 letterbox transform |
 | `COPY_DST` on mask | present for tests and diagnostics only, never on the hot path |
-| Edge treatment | `MatteEdge` **parameter** on `PipelineConfig`: `Hard` or `Feather { radius_px }`, default `Feather { radius_px: 2 }`; the render plane reads the parameter — no hardcoded filter in either plane (parameter set OPEN, §11) |
+| Edge treatment | `MatteEdge` **parameter** on `PipelineConfig`, FROZEN by AM-3 as `MatteEdge { feather_px: 0..=32, threshold: 0.0..=1.0 }` with the default `feather_px: 2`; **owned by the render plane** — the render plane reads the parameter, no hardcoded filter in either plane (the parameter set question in §11 is resolved by AM-3) |
 
 ---
 
@@ -149,8 +150,10 @@ SessionBuilder::new()?
   reload the render plane keeps compositing the last good mask — the frame never blanks.
 * Warm-up: the first run after load is measured separately and excluded from steady-state numbers (§9).
 * Failure path: corrupt weights, missing ONNX Runtime, all-EP registration failure, session-commit error
-  → a **named host state with a remediation string** (§9.1 rule 4, §9.5), e.g. `set model.user_path to a
-  readable .onnx file`; never raw `io::Error`, never a panic across the seam. Variant name OPEN (§11).
+  → the pipeline-side failure **`PipelineError::ModelLoadFailed`** (AM-3), raised with a remediation string
+  (§9.1 rule 4, §9.5), e.g. `set model.user_path to a readable .onnx file`; never raw `io::Error`, never a
+  panic across the seam. **`greencam-ai` owns this error and no new host state is added** — `SinkState`
+  stays the seven §9.5 names, and pipeline failures never use a sink state. The UI reports it on the I/O bar.
 
 ---
 
@@ -181,18 +184,18 @@ SessionBuilder::new()?
 
 ---
 
-## 11. Open challenges (listed, not fixed)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-7)
 
-| # | Challenge | Owner |
-| :--- | :--- | :--- |
-| 1 | AM-1 gives `greencam-ai` a `greencam-gpu` edge; map §3 lists "May depend on: core" only | lead (amendment in map §3) |
-| 2 | `MaskHandle`/`GpuFrame` placement: a `wgpu` type in a core-declared signature (inherited C1/C4); this slice uses the frozen `VisionModel` signature as written | lead |
-| 3 | GPU-EP zero-copy tensor binding: no portable wgpu↔ORT device-memory sharing, so §4 uses a small mapped readback (786 KiB, not a frame copy) — tension with AGENTS "frames move GPU→GPU" | design doc §5/§8.1 |
-| 4 | CPU fallback has no §5 row (inherited C3): 35 ms share + 50 ms frame target need a written §5 line; §5 records no p95, so §7's 8 ms gate is derived | design doc §5 |
-| 5 | MSRV split 1.92 (`ort`) vs 1.88 (rest): workspace build needs 1.92 from M2 (inherited C9) | design doc §9.6 |
-| 6 | `ort` IO-binding API shape for pre-allocated outputs unconfirmed against 2.0.0-rc.15 | spike at code time |
-| 7 | No landmark model chosen; capability registry keys unassigned | design doc §3 Stage 2 |
-| 8 | Named host state for model-load failure (`ModelLoadFailed`?) absent from the §9.5 seven | design doc §9.5 + `01-io-portability.md` |
-| 9 | `MatteEdge` parameter set and radius bounds unspec'd | `04-render-plane.md` (joint) |
-| 10 | Scene-change trigger that calls `reset_state()` has no owner | lead |
-| 11 | TensorRT engine-cache persistence across runs unmeasured | `spike/` branch |
+| # | Challenge | Owner | Status |
+| :--- | :--- | :--- | :--- |
+| 1 | AM-1 gives `greencam-ai` a `greencam-gpu` edge; map §3 listed "May depend on: core" only | lead (amendment in map §3) | **resolved by AM-3**: `greencam-ai → greencam-gpu` is an accepted edge; map §3 records it |
+| 2 | `MaskHandle`/`GpuFrame` placement: a `wgpu` type in a core-declared signature (inherited C1/C4) | lead | **resolved by AM-1/AM-3**: `MaskHandle` = opaque `u32` from the gpu texture manager + `FrameLayout`; `GpuFrame` in `greencam-gpu` |
+| 3 | GPU-EP zero-copy tensor binding: no portable wgpu↔ORT device-memory sharing, so §4 uses a small mapped readback, not a frame copy — tension with AGENTS "frames move GPU→GPU" | design doc §5/§8.1 | **resolved by AM-3**: ingest staging + the 3-slot ring + **one model-input-sized readback** (196,608 B at 256², 786,432 B at 512²) is the allowed CPU contact; the readback cost is a measured line in the M2 gate |
+| 4 | CPU fallback has no §5 row (inherited C3): the §7 numbers here are derived, not ruled | design doc §5 | **resolved by AM-4**: CPU-fallback **control** share ≤ 2 ms; the CPU-path frame gate is a gate row in `06-roadmap.md`, and §7 of this doc states no threshold |
+| 5 | MSRV split 1.92 (`ort`) vs 1.88 (rest) | design doc §9.6 | **resolved by AM-5**: MSRV per crate — `core`/`io`/`gpu`/`plugin`/`ui` 1.88, `greencam-ai` 1.92, app 1.92 |
+| 6 | `ort` IO-binding API shape for pre-allocated outputs unconfirmed against 2.0.0-rc.15 | spike at code time | **open** (genuinely OPEN list in map §2) |
+| 7 | No landmark model chosen; capability registry keys unassigned | design doc §3 Stage 2 | **resolved by AM-3**: keys `matting.modnet.v1` and `matting.rvm.v1`; `landmark.*` reserved and out of scope for v2.0 |
+| 8 | Named host state for model-load failure (`ModelLoadFailed`?) absent from the §9.5 seven | design doc §9.5 + `01-io-portability.md` | **resolved by AM-3**: `PipelineError::ModelLoadFailed` owned by `greencam-ai`; no new host state |
+| 9 | `MatteEdge` parameter set and radius bounds unspec'd | `04-render-plane.md` (joint) | **resolved by AM-3**: one frozen shape, owned by the render plane |
+| 10 | Scene-change trigger that calls `reset_state()` has no owner | lead | **open, owned by lead** |
+| 11 | TensorRT engine-cache persistence across runs unmeasured | `spike/` branch | **open** — AM-3 fixes only the location: the cache lives in the OS app-config dir, never the repo |
