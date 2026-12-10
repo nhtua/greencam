@@ -21,12 +21,60 @@ and joins `[workspace] members` in the same commit.
   `#[cfg(target_os)]`. No other crate links a platform framework directly. Design doc **§9** is the
   host-boundary contract (per-OS capture, virtual camera, named host states, the OS-blind rule).
 * `docs/` holds design and research documents; `docs/greencam_architecture_design_document.md` owns
-  the architecture. `boneyard/docs/` belongs to the v1 app and its image links — leave it there.
+  the architecture. **Every** document lives under `docs/` with its metadata block — see
+  **Documents and their metadata** below. `boneyard/docs/` belongs to the v1 app and its image
+  links — leave it there.
 * `boneyard/` is the frozen JS/BodyPix app: bug fixes only, never features. Every new capability
   is Rust.
 * `netlify.toml` (repo root) publishes `boneyard/dist/` — the live v1 site. Deploy settings are in
   the repo, so anything that moves v1 files moves that file in the same commit.
 * Model weights, ONNX runtimes, and captured frames are downloaded artifacts — never committed.
+
+## Documents and their metadata
+
+* **Every document lives under `docs/` and is tracked in git**, added in the same commit that
+  creates it. No design doc, spec, plan, UI/UX sheet, research note, or decision record goes in the
+  repo root, in `crates/`, in a chat log, or in an email. Root `README.md` and `AGENTS.md` are
+  tool/app files and are exempt — `docs/README.md` is **not** exempt: it is a document, carries the
+  block below, and is the index of everything under `docs/`.
+* **Every file under `docs/` opens with a 6-line metadata block**: nothing before line 1, keys
+  lowercase in this order, one value per line, blank line 7, the `#` title on line 8.
+
+  ```markdown
+  ---
+  type: architecture | spec | plan | ui-ux | research | process
+  summary: one sentence — what this document decides
+  status: drafting
+  date: 2026-12-09
+  ---
+  ```
+
+* `status` vocabulary — the pre-PR value is the author's, the rest are reserved:
+
+  | Status | Who sets it | Meaning |
+  | :--- | :--- | :--- |
+  | `drafting` (or any free value the author writes) | author or agent, locally | pre-PR work; anything before a pull request |
+  | `await-reviewing` | CI on merge, **only** when the PR carries the `submit-for-review` label | merged, but more people must read it before it enters development |
+  | `approved` | CI on merge, when the PR has no `submit-for-review` label | accepted as authority; changing it takes an amendment |
+  | `WIP` | human | **the feature the document describes is in progress — in development** (not a statement about the document being edited) |
+  | `Done` | human | the feature it describes is in the mainline |
+  | `Outdated` | **human only** | the document is no longer true; CI never sets it and never overwrites it |
+
+* `date` is the **last material change** (`yyyy-mm-dd`, the UTC day). A material change, a status
+  transition and the date bump go in the **same commit** — a document with a stale block is not done.
+* `WIP` and `Done` describe the state of the **feature** the document describes; `drafting`,
+  `await-reviewing` and `approved` describe the review state of the **document**. The plain-language
+  legend lives in `docs/README.md`.
+* `.github/workflows/docs-status.yml` is the only status CI writes: on a merge to `main`/`master` it
+  sets `approved`, or `await-reviewing` when the pull request carries the `submit-for-review` label,
+  and it bumps `date`. Documents that must pass through several people before development starts
+  travel with that label. Humans own `WIP`, `Done` and `Outdated`.
+* CI reads the PR's labels **when it runs** (at merge time), not as a snapshot: labels moved after a
+  merge are picked up by the next run. Accepted trade-off — an edge case is corrected by hand, which
+  is what the human-owned statuses are for. Do not build label-timestamp matching for it.
+* Agents read the block **before** the body: it says what the document is for and whether it is
+  allowed to change. `python3 scripts/check-docs.py` is the gate for the block (plus tables, links
+  and line citations) — a missing or malformed block is a failed gate, not a style note.
 
 ## Skills to invoke (superpowers + ponytail)
 
@@ -60,8 +108,9 @@ make a change smaller by dropping measurement, the per-frame budget, or the plug
   one commit per plan task, each one buildable and formatted. No secrets, no generated artifacts,
   no "wip".
 * Keep `main` linear: `git rebase origin/main`, integrate through a PR, never force-push `main`.
-* Do not use `[skip ci]` (it appears in this repo's history and there is no CI to skip — the local
-  gates below are the only gates).
+* Do not use `[skip ci]`. The one workflow CI runs (`docs-status`) is the rule that keeps document
+  status honest, and the local gates below are the code gates; skipping CI on a docs commit is
+  silently skipping the status rule.
 * PRs that touch the hot path must include measured frame-time numbers before and after. No
   numbers, no merge.
 
@@ -109,13 +158,16 @@ cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --workspace
 cargo bench   # compare against the recorded baseline
+python3 scripts/check-docs.py   # metadata block + tables + links + line citations on docs/**.md
 rayloc scan --staged
 ```
 
 Capture, v4l2loopback, PipeWire, and camera-extension tests need real hardware: keep them behind
 `#[ignore]`, put the exact setup command in the test's comment
 (e.g. `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`), and unit-test logic against mock
-frames. There is no CI in this repo — a gate skipped locally ships unverified.
+frames. CI in this repo is exactly one workflow — `docs-status`, the document status writer (see
+**Documents and their metadata**). Every code gate is still local: a gate skipped locally ships
+unverified, and a green CI tab is not a code gate.
 
 ## Boundaries
 
