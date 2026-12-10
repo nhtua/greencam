@@ -1,3 +1,10 @@
+---
+type: spec
+summary: Capture and sink adapters per OS, host states with remediation strings, ingest formats, spikes
+status: await-reviewing
+date: 2026-12-09
+---
+
 # Slice A — IO portability (`greencam-io`)
 
 Spec sheet for the OS-facing seam. Normative source: [architecture design document](../greencam_architecture_design_document.md)
@@ -215,7 +222,8 @@ Each spike ends as a written conclusion appended to §9 of the design doc; the z
 | `mf_virtual_camera_1080p60` | `#[ignore]` | setup: `regsvr32 greencam_media_source.dll` (HKLM, admin), build ≥ 22000, camera consent on (§9.3) |
 | Hot-plug / `DeviceLost` | `#[ignore]` | unplug mid-run on each OS; asserts backoff-timer retry and degrade to preview (§6 rules) |
 
-No CI exists in this repo: an unrun per-OS gate is a **reported gap**, never a pass (§9.6, AGENTS.md).
+CI here is exactly one workflow — `docs-status`, the document-status writer — and it runs no code
+gate: an unrun per-OS gate is a **reported gap**, never a pass (§9.6, AGENTS.md).
 
 ## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-12)
 

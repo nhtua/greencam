@@ -1,3 +1,10 @@
+---
+type: architecture
+summary: Pipeline stages, crate boundaries, host contracts, and the AM-1…AM-12 rulings that own them
+status: await-reviewing
+date: 2026-12-09
+---
+
 # Architecture Design Document: `greencam` Real-Time Video Processing Engine
 
 ## 1. System Overview & Performance Targets
@@ -524,8 +531,8 @@ extension approved but switched off.
   `catch_unwind` at every `extern "C"`/COM entry.
 * Headless testing: a `MockCapture` backend feeds synthetic frames through the same traits, so
   pipeline logic is testable on any OS; every hardware test is `#[ignore]` with its setup command in
-  the comment (§9.3 column 3). Per-OS gate scripts run the AGENTS.md gates on each platform — there
-  is no CI, so an unrun gate is a reported gap, not a pass.
+  the comment (§9.3 column 3). Per-OS gate scripts run the AGENTS.md gates on each platform — CI here
+  is only the `docs-status` status writer, so an unrun gate is a reported gap, not a pass.
 
 ### 9.7 Spikes to settle the seam (measured numbers, written conclusions)
 
@@ -621,7 +628,8 @@ without help. No features land here — fixes only. Every path below is inside `
   file in the same commit. Known quirk, not fixed: the script's `rsync -rv * dist --exclude ./dist`
   pattern does not match the source path, so `dist/dist/` is created — dead weight in the publish
   dir, harmless to the site.
-* There is no CI in this repo, so nothing verifies the v1 build after a change to it.
+* The repo's one CI workflow writes document status only, so nothing verifies the v1 build after a
+  change to it.
 * OBS side: the OBS Browser source needs `--enable-gpu --enable-media-stream` on the OBS launch
   command (on Linux, the `Exec=` line of its `.desktop` file), and Chroma Key with
   **Key Color Type = Green**.

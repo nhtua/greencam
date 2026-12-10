@@ -1,3 +1,10 @@
+---
+type: spec
+summary: Device ownership, layer DAG, ping-pong targets, asset→VRAM, device-lost recovery
+status: await-reviewing
+date: 2026-12-09
+---
+
 # 04 — Render plane (`greencam-gpu`)
 
 **Status: design phase — specs and tables, nothing implemented.** Owner: Wave 2, slice D. Siblings:

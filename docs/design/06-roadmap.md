@@ -1,3 +1,10 @@
+---
+type: plan
+summary: Milestones M0–M10 and M-C1 with exit tests, measured gates, spikes, amendment ledger
+status: await-reviewing
+date: 2026-12-09
+---
+
 # 06 — Roadmap: milestones, gates, spikes
 
 ## 1. What this file is, and the rule that goes with it
@@ -138,13 +145,13 @@ Rows are kept verbatim below as the record of what the review found.
 
 | # | File:line | Now | Required change |
 | :--- | :--- | :--- | :--- |
-| L1 | `docs/design/03-control-plane.md:125` | draw commands per frame: `32` trusted / `8` untrusted | trusted default **32 → 16** (AM-4 per-plugin `M=16`); note that 128 is the device total (8 plugins × 16) and lives in `GpuLimits` |
-| L2 | `docs/design/04-render-plane.md:122` | `max_draw_commands 128` in the proposals list | keep **128 as the device total** and state the per-plugin ceiling 16 beside it (8 × 16 = 128) |
-| L3 | `docs/design/01-io-portability.md:86` | "cut the readback bandwidth by 50–62%" | label as an **estimate to be measured at M6** (the measured byte ratio, median + p95) |
-| L4 | `docs/design/01-io-portability.md:68` | "measured ~0.1 ms either way (§8.2.1)" | label as an **estimate**; the number is measured at the M1 (unpack) and M3 (composite) gates |
-| L5 | `docs/design/02-inference-plane.md:105` | "256×256×3 f32 = 786 KiB" | fix the KiB/byte slip: state **196,608 B (256² model-input readback)** and 786,432 B (512²); the f32 tensor is 786,432 B = 768 KiB |
-| L6 | `docs/design/05-ui-and-virtual-camera.md:49` | "amber ≥ 90% of gate, red > gate" | drop the invented 90% bar: bar states derive from the **11.5 ms system gate** only |
-| L7 | `docs/design/05-ui-and-virtual-camera.md:122` | "baseline recorded at M5, then a regression gate of +10%" | drop the invented +10%: M5 records the **measured UI-thread delta** and reports it on its own line, outside the 11.5 ms system gate |
+| L1 | `docs/design/03-control-plane.md:132` | draw commands per frame: `32` trusted / `8` untrusted | trusted default **32 → 16** (AM-4 per-plugin `M=16`); note that 128 is the device total (8 plugins × 16) and lives in `GpuLimits` |
+| L2 | `docs/design/04-render-plane.md:135` | `max_draw_commands 128` in the proposals list | keep **128 as the device total** and state the per-plugin ceiling 16 beside it (8 × 16 = 128) |
+| L3 | `docs/design/01-io-portability.md:103` | "cut the readback bandwidth by 50–62%" | label as an **estimate to be measured at M6** (the measured byte ratio, median + p95) |
+| L4 | `docs/design/01-io-portability.md:85` | "measured ~0.1 ms either way (§8.2.1)" | label as an **estimate**; the number is measured at the M1 (unpack) and M3 (composite) gates |
+| L5 | `docs/design/02-inference-plane.md:123` | "256×256×3 f32 = 786 KiB" | fix the KiB/byte slip: state **196,608 B (256² model-input readback)** and 786,432 B (512²); the f32 tensor is 786,432 B = 768 KiB |
+| L6 | `docs/design/05-ui-and-virtual-camera.md:56` | "amber ≥ 90% of gate, red > gate" | drop the invented 90% bar: bar states derive from the **11.5 ms system gate** only |
+| L7 | `docs/design/05-ui-and-virtual-camera.md:136` | "baseline recorded at M5, then a regression gate of +10%" | drop the invented +10%: M5 records the **measured UI-thread delta** and reports it on its own line, outside the 11.5 ms system gate |
 | L8 | `docs/design/00-component-map.md` §5 (milestone table, lines ~177–192) | full milestone table, CPU fallback excluded | replace the table with a **pointer to this file**; keep the map's frozen-constants row |
 | L9 | `docs/greencam_architecture_design_document.md` §5 | no CPU-fallback row | add the CPU row (2 / 35 / 2 / 5 / 2 ms of a 50 ms frame, 256 px, ≥ 20 FPS) so M-C1's gate cites a §5 row, not a proposal |
 

@@ -1,3 +1,10 @@
+---
+type: ui-ux
+summary: Control surfaces, diagnostics, host-state UX, per-OS onboarding for the virtual camera
+status: await-reviewing
+date: 2026-12-09
+---
+
 # 05 — UI and virtual camera (`greencam-ui`)
 
 Slice E. Owner: [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md) §4 (UI), §8.1 (egui/wgpu), §9.3 (outputs), §9.5 (host states). Contracts consumed: [`01-io-portability.md`](01-io-portability.md) §5–§6, [`03-control-plane.md`](03-control-plane.md) §2–§6, [`00-component-map.md`](00-component-map.md). Gates: [`../../AGENTS.md`](../../AGENTS.md).

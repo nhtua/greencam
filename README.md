@@ -81,6 +81,7 @@ signed, notarized system extension, so unsigned dev builds use the in-app previe
 | Read next | |
 | :--- | :--- |
 | Architecture, decisions, and what research verified | [`docs/greencam_architecture_design_document.md`](docs/greencam_architecture_design_document.md) |
+| Every document under `docs/` and its status, including the v2 design stack | [`docs/README.md`](docs/README.md) |
 | Host-OS boundary: capture, virtual cameras, install and permission states (design doc §9) | same document, §9 |
 | contributor and coding-agent workflow | [`AGENTS.md`](AGENTS.md) |
 | Frozen v1 app (bug fixes only) | [`boneyard/README.md`](boneyard/README.md) |

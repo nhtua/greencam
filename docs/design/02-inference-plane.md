@@ -1,3 +1,10 @@
+---
+type: spec
+summary: VisionModel and the execution-provider chain, the readback budget, CPU fallback, model registry
+status: await-reviewing
+date: 2026-12-09
+---
+
 # 02 — Inference plane (`greencam-ai`)
 
 **Status: Design phase — for human review, nothing implemented.** Wave 2 slice B. Contract sources:

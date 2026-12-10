@@ -1,3 +1,10 @@
+---
+type: spec
+summary: Crates, frozen contract rows, dependency direction, slice assignments, conflicts C1–C9
+status: await-reviewing
+date: 2026-12-09
+---
+
 # 00 — Component map
 
 **Status: Design phase — for human review, nothing implemented.**
@@ -199,7 +206,8 @@ OS-blind rule (§9.1, §9.6):
 * `MockCapture` (§9.6) is a `greencam-io` backend behind the same `Capture` trait, so pipeline
   logic is testable on any OS without hardware; every hardware test is `#[ignore]` with its setup
   command in the comment.
-* No CI exists (AGENTS.md): a gate that was not run locally is a reported gap, never a pass.
+* No CI runs the code gates (AGENTS.md): the only workflow is `docs-status`, which writes document
+  status on merge. A gate that was not run locally is a reported gap, never a pass.
 
 ---
 
