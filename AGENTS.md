@@ -36,7 +36,8 @@ and joins `[workspace] members` in the same commit.
   creates it. No design doc, spec, plan, UI/UX sheet, research note, or decision record goes in the
   repo root, in `crates/`, in a chat log, or in an email. Root `README.md` and `AGENTS.md` are
   tool/app files and are exempt — `docs/README.md` is **not** exempt: it is a document, carries the
-  block below, and is the index of everything under `docs/`.
+  block below, and is the process index of everything under `docs/`. A `docs/` subdirectory may carry
+  its own `README.md` index (e.g. `docs/design/README.md` for the v2 stack); it carries a block too.
 * **Every file under `docs/` opens with a 6-line metadata block**: nothing before line 1, keys
   lowercase in this order, one value per line, blank line 7, the `#` title on line 8.
 

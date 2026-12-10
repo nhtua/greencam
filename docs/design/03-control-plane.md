@@ -195,7 +195,7 @@ Mock frames come from `MockCapture` (map §3), so every row above the last runs 
 
 | ID | Challenge | Owner |
 | :--- | :--- | :--- |
-| OPEN-1 | uniforms vs draw commands: §3 Stage 3 says `update() -> UniformBytes`, the docs index (`docs/README.md`) describes plugins as emitting draw commands (map C8) | this slice + `04` (joint) — **resolved by AM-4**: `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }`, records in `greencam-core`, render thread writes the uniforms |
+| OPEN-1 | uniforms vs draw commands: §3 Stage 3 says `update() -> UniformBytes`, the design stack index (`docs/design/README.md`) describes plugins as emitting draw commands (map C8) | this slice + `04` (joint) — **resolved by AM-4**: `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }`, records in `greencam-core`, render thread writes the uniforms |
 | OPEN-2 | plugin → gpu edge needed for `DrawCommand` types | map §3 (lead) — **resolved by AM-4/AM-5**: the records are defined in `greencam-core`, so `greencam-plugin → greencam-core` is its only crate edge; map §3 records the prohibition |
 | OPEN-3 | per-frame Wasm → uniform serialization cost at 60 Hz across 8 plugins is unmeasured (§8.3); the 0.5 ms row is unvalidated | **open, owned by M4** measurement |
 | OPEN-4 | shader lint is static; a hostile shader can still cost a device reset and recovery drops frames (§8.3, §8.2.6) | **open, owned by M3** (`04` device-lost recovery) |
