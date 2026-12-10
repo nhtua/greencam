@@ -130,6 +130,12 @@ to the design doc, not a merged branch**. Spike branches are never merged into `
 
 Written here only; this roadmap changes no other file. Owners are the Wave 4b–4f writers.
 
+**Status after the review waves (lead, Dec 2026):** L1, L3, L4, L5, L7, L8 and L9 are **applied** in
+the files named; L2 is applied in the sense the row requires — `04` keeps `max_draw_commands` **128 as
+the device total** and `03` §5 states the per-plugin ceiling **16** beside it (8 × 16, AM-4); L6 is
+**applied** — the invented 90 % bar is gone and the bar states derive from the gate row in this file.
+Rows are kept verbatim below as the record of what the review found.
+
 | # | File:line | Now | Required change |
 | :--- | :--- | :--- | :--- |
 | L1 | `docs/design/03-control-plane.md:125` | draw commands per frame: `32` trusted / `8` untrusted | trusted default **32 → 16** (AM-4 per-plugin `M=16`); note that 128 is the device total (8 plugins × 16) and lives in `GpuLimits` |

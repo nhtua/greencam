@@ -125,7 +125,7 @@ Bounds checking is not loop protection (§7, §8.2.6), so the lint below runs at
 * Pipeline cache key: `(layer-set hash, MatteEdge band, src format, dst format, blend op, preset)`; built at plan
   rebuild, plugin load, and preset change; frame-time lookups are read-only (§9).
 * `GpuLimits` (gpu-owned, read by the control plane for `limits.max_draw_commands`, CP §5) — proposals, `OPEN` until
-  M3: `max_layers` 32, `max_draw_commands` 128, `max_plugin_shaders` 8, `max_pipelines` 192, `max_array_layers` 64, `max_array_len`
+  M3: `max_layers` 32, `max_draw_commands` 128 (**device total**: 8 plugins × the 16 per-plugin ceiling AM-4 fixes, `03` §5), `max_plugin_shaders` 8, `max_pipelines` 192, `max_array_layers` 64, `max_array_len`
   (the array-length ceiling the §6 `ARRAY_OVER_LIMIT` lint enforces — proposed ceiling, **no number before M3**, AM-5), `max_commands_ring` 4.
 
 ## 7. YUV pack + readback

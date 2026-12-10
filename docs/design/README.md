@@ -26,6 +26,39 @@ these docs implement are recorded in the design doc's §10 (AM-1 … AM-12): con
 seven `SinkState` names, `denied_by`, `PluginState`, `PipelineError`, `MatteEdge`, the per-frame
 `CommandBatch` shape, gate rules, and the v2.0 scope decisions.
 
+## Review path
+
+Suggested reading order: this file → `00-component-map.md` §2 (the frozen contract rows) and §6
+(conflicts C1–C9) → the design doc **§10** (AM-1 … AM-12, the rulings everything reconciles to) →
+each slice doc `01`…`05` → `06-roadmap.md` last, because its milestones and gate numbers are the
+only place numbers live (AM-11).
+
+**Needs your decision** — the items the stack deliberately leaves to the human:
+
+* `PermissionState` variants: `00:59` and `00:127` carry four proposed names as an **OPEN** set;
+  §9.1 fixes only the rule ("queryable before `open`"), not the names.
+* `Fmt24` byte order: `01:89` — §9.2 lists `24` without saying 24RGB vs 24BGR, so the swizzle is
+  unverified and marked OPEN.
+* The per-sink format/stride table (`01:120`): owned by `01`, values measured at M6, not ruled now.
+* Scene-change trigger ownership (`02:212`): currently "lead", i.e. unassigned in code terms.
+* Windows install split (`01:229`): the COM media source needs a machine-wide (admin) registration
+  while `MFVirtualCameraAccess_CurrentUser` is our runtime default — installer shape is unresolved.
+* Feature-flag names (`00:186`) and the DirectShow fallback shape (`01:233`): proposals, not settled.
+* Milestone shape and every gate number: `06-roadmap.md` M0–M10 + the consumer-app milestone.
+* v2.0 scope decisions: chain-only compositing, bridges behind feature flags, no GPL/AGPL dependency
+  in the Apache-2.0 core, RVM weights out-of-tree (`03`, `04`, AGENTS.md boundaries).
+
+**Reported gaps, not hidden ones:** `cargo bench` has no criterion targets and no baseline (AGENTS.md:
+no baseline, no merge) — the first baseline is recorded at M1; nokhwa's license is recorded as
+"unverified in the review pass — verify at M1" in the `01` backend license column (`01:165-166`);
+capture and virtual-camera tests stay `#[ignore]` with their setup command in the comment, and there
+is no CI.
+
+**Review record:** nine review waves closed over the stack — contract, fact and citation passes by
+`@advisor` and `@advisor-contract`, ending in `CONTRACT CLEAN` (192 AM-citation sites checked, 0
+mismatches; 0 malformed table rows; 36 relative links resolve). Amendments are AM-1 … AM-12 in the
+design doc §10; the change ledger is `06-roadmap.md` §"amendment ledger".
+
 ## Doc conventions
 
 * **`**FROZEN**` / `**OPEN**` markers** on every contract row. FROZEN means a slice doc must match
