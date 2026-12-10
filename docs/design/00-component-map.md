@@ -213,9 +213,10 @@ detail OPEN contracts; it may not re-open FROZEN ones.
 | `04-render-plane.md` | Render plane | `greencam-gpu`; `RenderPlan`, DAG, ping-pong pair, PNG/GIF array manager, device-lost recovery | §3 Stage 4, §5 compositing line, §8.1 (array textures, egui zero-copy), §8.2.1, §8.2.3 (DMA-BUF stays a spike) |
 | `05-ui-and-virtual-camera.md` | UI + output fan-out + host-state UX | `greencam-ui`; I/O bar, layer stack, inspector; sink lifecycle and the fallback ladder; the preview rule (AM-6): preview **targets** 60 fps and sheds to 30 fps only while the system gate is exceeded — the pipeline never sheds | §2 threading table, §4, §9.1 rule 2, §9.3 fallback ladder, §9.5 rules, §8.2.2, §8.2.8 |
 
-Cross-slice rules: the `GpuFrame` question (C1/C4) is **resolved by AM-1/AM-5/AM-8** — `GpuFrame`
-lives in `greencam-gpu`, `MaskHandle` is a core record whose handle value that texture manager
-allocates and resolves, and `Capture::poll` returns `CapturedFrame { staging: BufferHandle,
+Cross-slice rules: the `GpuFrame` question (C1/C4) is **resolved by AM-1/AM-5/AM-8/AM-12** —
+`GpuFrame` lives in `greencam-gpu`, `MaskHandle` and `FrameHandle` are core records whose handle
+values that texture manager allocates and resolves (an io sink resolves through the `io → gpu`
+edge, §9.1 rule 3), and `Capture::poll` returns `CapturedFrame { staging: BufferHandle,
 layout: FrameLayout }` from `greencam-io`. `RenderPlan`/`DrawCommand` (`04`) and the plugin ABI
 (`03`) are one negotiation, not two, and their vocabulary is settled by AM-4: the `#[repr(C)]`
 records, including `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }`,
