@@ -374,6 +374,10 @@ pub trait Capture: Send {
 /// `poll` hands back staged raw bytes; the render thread unpacks them into the RGBA texture.
 pub struct CapturedFrame { pub staging: BufferHandle, pub layout: FrameLayout }
 
+/// Core signatures name core data plus opaque handles only (AM-8, AM-12). The value behind
+/// `FrameHandle` is allocated and resolved by `greencam-gpu`, as with `BufferHandle`.
+pub struct FrameHandle { pub handle: u32, pub layout: FrameLayout }
+
 pub trait Output: Send {
     /// Preview | VirtualCamera | Bridge — the in-app preview is a sink like any other.
     fn kind(&self) -> SinkKind;
@@ -382,7 +386,7 @@ pub trait Output: Send {
     fn state(&self) -> SinkState;
     fn start(&mut self, layout: FrameLayout) -> Result<(), HostError>;
     /// Render-thread handoff: no allocation, no blocking, drops by design if the sink is behind.
-    fn submit(&mut self, frame: &GpuFrame) -> Result<(), HostError>;
+    fn submit(&mut self, frame: FrameHandle) -> Result<(), HostError>;
 }
 ```
 
@@ -393,7 +397,8 @@ Five rules make the seam real rather than decorative:
    `greencam-gpu`**: a `wgpu` texture plus the `FrameLayout` from `greencam-core`. `Capture::poll`
    hands back `CapturedFrame { staging: BufferHandle, layout: FrameLayout }` — raw bytes uploaded
    into a GPU buffer, not a texture; the RGBA texture exists only after the unpack pass on the
-   render thread.
+   render thread. `Output::submit` names `FrameHandle`, never `GpuFrame` (AM-12): an opaque index
+   whose texture `greencam-gpu` allocates and resolves, the same precedent as `BufferHandle`.
 2. The in-app preview is a `SinkKind::Preview`, not a special case. It is the only sink with no
    install, signing, registration, or permission step — so it is always the degradation target.
 3. OS-to-GPU interop uses `wgpu::Device::as_hal` / `Texture::as_hal` / `Device::create_texture_from_hal`
@@ -570,6 +575,7 @@ measurements, never new thresholds.
 | AM-9 | The two host vocabularies are distinct and each has an exact name set: `SinkState` (UI-facing, 7) = `Ready`, `PermissionDenied`, `NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `GpuDeviceLost`; `HostError` (seam-facing, 7) = `PermissionDenied`, `NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `BackendMismatch`, `GpuDeviceLost`. `HostError::BackendMismatch` (build/config feature-selection failure, the §8.2.6 HAL mismatch) surfaces in the UI as `SinkState::NeedsSystemInstall` with a remediation naming the correct build and is never its own UI state. | §9.5 table, `00` §2, `01` §6 |
 | AM-10 | Unsafe scope, recorded as a ruling: `unsafe` is confined to `greencam-io` platform modules, `greencam-gpu` HAL interop (`as_hal` / `create_texture_from_hal`) and the plugin FFI boundary, each block carrying a `// SAFETY:` line; panics never cross `extern "C"` (`catch_unwind` at every boundary). | `00` §3 C6, `01` §7, `04` §1, `AGENTS.md` |
 | AM-11 | Gate citation rule: a slice doc states its own §5 row targets and points to `docs/design/06-roadmap.md` for milestone gates; milestone/gate numbers live only in `06-roadmap.md`. | `00` §5, `01` §3–§5, `02` §7, `04` §10–§11 |
+| AM-12 | AM-8 extends to the output seam: no `greencam-gpu` type appears in a core signature, so `Output::submit` takes `FrameHandle { handle: u32, layout: FrameLayout }` — a plain `greencam-core` record whose value the `greencam-gpu` texture manager allocates and resolves, the precedent already set by `BufferHandle` (AM-5) and `MaskHandle` (AM-8). `GpuFrame` stays the gpu-side object that `greencam-io` receives from `IngestContext` and hands to sinks through the interop module. | `00` §2–§3, `01` §2, `04` §1, design doc §9.1 |
 
 ---
 

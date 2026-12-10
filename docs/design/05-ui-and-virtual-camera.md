@@ -7,7 +7,7 @@ Slice E. Owner: [`../greencam_architecture_design_document.md`](../greencam_arch
 | Item | Spec |
 | :--- | :--- |
 | Owner crate | `greencam-ui` — the desktop app binary that wires all crates (design §6) |
-| Depends on | {`io`, `ai`, `plugin`, `gpu`} → `core`, one-way and acyclic (design §6, AM-1) |
+| Depends on | {`io`, `ai`, `plugin`, `gpu`} → `core`, one-way and acyclic (design §6, AM-5) |
 | May | draw via the render plane's shared `wgpu::Device`; show the composited texture; publish immutable `PipelineConfig` snapshots; read diagnostics counters; drive sink/capture/plugin actions |
 | May not | own a `wgpu::Device`/`Queue` (AM-1, §8.1); link an OS capture/sink framework or carry `#[cfg(target_os)]` (§9.6, AM-1); execute plugin code (host owns wasmtime, 03 §7); load models (slice B); touch raw frame memory (AGENTS.md ABI rule) |
 | Budget note | UI cost = **UI-thread delta**, measured and reported separately. It is **not** part of the 11.5 ms system gate (design §5). Never quoted against 16.67 ms on CPU (§5) |

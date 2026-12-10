@@ -35,8 +35,12 @@ pub trait Output: Send {
     fn kind(&self) -> SinkKind;          // Preview | VirtualCamera | Bridge — preview is a sink like any other
     fn state(&self) -> SinkState;        // AM-2/AM-9's one enum, §6 below
     fn start(&mut self, layout: FrameLayout) -> Result<(), HostError>;
-    fn submit(&mut self, frame: &GpuFrame) -> Result<(), HostError>;  // render thread: no alloc, no block
+    fn submit(&mut self, frame: FrameHandle) -> Result<(), HostError>;  // render thread: no alloc, no block
 }
+
+// AM-12: the core signature names the opaque handle, never GpuFrame (AM-8 blindness);
+// greencam-gpu allocates and resolves the index.
+pub struct FrameHandle { pub handle: u32, pub layout: FrameLayout }
 
 // greencam-gpu (AM-1), consumed by io:
 pub struct GpuFrame { /* wgpu::Texture + FrameLayout (§9.1 rule 1) */ }

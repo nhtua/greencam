@@ -3,14 +3,14 @@
 **Status: design phase — markdown only, nothing implemented.** Wave 2, slice C.
 
 * Citations `§n`, `§8.2.n`, `§8.3` → [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md). `AGENTS.md: …` → [`../../AGENTS.md`](../../AGENTS.md). `map §n` → [`00-component-map.md`](00-component-map.md).
-* **FROZEN** = AM-1 + AM-2 + AM-3 and the frozen rows of map §2–§3, followed verbatim; **OPEN** = not grounded in a section, listed in §11, not decided here.
+* **FROZEN** = AM-1 … AM-12 and the frozen rows of map §2–§3, followed verbatim; **OPEN** = not grounded in a section, listed in §11, not decided here.
 * Links are relative to `docs/design/` and resolve in the integrated v2 tree.
 
 ## 1. Purpose, owner crate, boundary types, budget share
 
 Owner crate: `greencam-plugin` (§3 Stage 3, map §1). Control plane = Wasm plugin logic under fuel/epoch limits; parameters in, draw commands out.
 
-| Rule (AM-1, FROZEN) | Statement |
+| Rule (AM-1 … AM-12, FROZEN) | Statement |
 | :--- | :--- |
 | Never runs ML | Host owns inference; plugins never run models on CPU (§3 Stage 2, map §2 `VisionModel`) |
 | Never touches frame bytes | AGENTS.md: plugins never touch raw frame memory; landmarks/masks stay in VRAM (§3 Stage 2) |
@@ -27,11 +27,11 @@ Owner crate: `greencam-plugin` (§3 Stage 3, map §1). Control plane = Wasm plug
 | Exposes | `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }` per plugin per frame; the **render thread** consumes it and writes the uniforms | plugin → host adapter → render thread | §3 Stage 3, map §2 (AM-4) |
 | Exposes | `PluginState` list (plugin health for the UI) | plugin → ui | §4 I/O Bar, this doc §7 |
 
-The control plane raises no sink state: `SinkKind`/`SinkState` (7-name enum, AM-3) belong to `01`/`05`.
+The control plane raises no sink state: `SinkKind`/`SinkState` (7-name enum, AM-2/AM-9) belong to `01`/`05`.
 
 ## 2. `PluginManifest`
 
-Package format (FROZEN, §3 Stage 3): a **`.gcplug`** package (folder or zip) whose metadata file is **`manifest.toml`** — TOML. Layout: `manifest.toml`, `plugin.wasm`, `shaders/*.wgsl`, `assets/`. Key set `id`, `version`, `params[]`, `requires[]`, `shaders[]` is FROZEN (map §2); AM-2 adds `api_version`, resource limits, trust flag.
+Package format (FROZEN, §3 Stage 3): a **`.gcplug`** package (folder or zip) whose metadata file is **`manifest.toml`** — TOML. Layout: `manifest.toml`, `plugin.wasm`, `shaders/*.wgsl`, `assets/`. Key set `id`, `version`, `params[]`, `requires[]`, `shaders[]` is FROZEN (map §2); AM-4 adds `api_version` (an `api_version` mismatch is `Rejected(api_version)`, no conversion), the per-plugin resource ceilings, and the trust rule (v2.0 enforces no plugin signatures).
 
 | Field | Type | Validation rule | Versioned |
 | :--- | :--- | :--- | :--- |
@@ -55,7 +55,7 @@ Package format (FROZEN, §3 Stage 3): a **`.gcplug`** package (folder or zip) wh
 | validate — manifest | schema + `api_version` range + `requires` resolvable | `PipelineError::ProviderUnavailable` (provider cannot be made available); plugin not loaded |
 | validate — ABI size asserts | compile-time `size_of` checks of every `#[repr(C)]` ABI struct at load (AGENTS.md) | `PipelineError::ProviderUnavailable`; plugin not loaded |
 | validate — shader lint | `naga` parse + loop lint at load, never on the hot thread (§3 Stage 3, §7, §8.2.6) | unbounded `loop`/`while` → `PipelineError::ShaderRejected`; whole plugin refused |
-| load | build wasmtime `Store` with fuel + epoch + memory ceiling; instantiate; compile WGSL; pre-size uniform buffers and command slots (§4, §5). AM-7: the plugin host is a **wasmtime release with MSRV ≤ 1.88** — `wasmtime-latest` needs Rust 1.94, and the pin is recorded at M4 | engine/fuel setup or WGSL compile failure → `PipelineError::ProviderUnavailable` / `PipelineError::ShaderRejected` |
+| load | build wasmtime `Store` with fuel + epoch + memory ceiling; instantiate; compile WGSL; pre-size uniform buffers and command slots (§4, §5). AM-7: the plugin host is the **wasmtime 36.0.24** pin (MSRV 1.86, Apache-2.0 WITH LLVM-exception) — latest stable 51.0.1 needs Rust 1.97, so the pin is load-bearing for the 1.88 crate gate; the pin is recorded at M4 and the ladder re-checked at M0 | engine/fuel setup or WGSL compile failure → `PipelineError::ProviderUnavailable` / `PipelineError::ShaderRejected` |
 | `update()` per frame | params + landmarks in, uniform bytes + draw commands out (§4, §5) | fuel exhausted, epoch deadline, panic, malformed output → `PipelineError::PluginTrapped` |
 | unload | drop store, release shader modules, uniform slots, texture handles | none named; a store that will not drop → `PluginTrapped` counter, forced unload |
 
@@ -148,7 +148,7 @@ A plugin may **not**: run ML (host owns inference, §3 Stage 2); do file or netw
 | :--- | :--- | :--- | :--- |
 | Wasm `update()` — all active plugins | ≤ **0.5 ms** at 8 active plugins | reported, not re-baselined | §5 row; gate defined at `06-roadmap.md` M4 |
 | One plugin's `update()` | ≤ 0.0625 ms (0.5 ms / 8) | reported | derived from the §5 row, reporting only |
-| Shader passes of plugins | charged to the compositing row (1.5–2.5 ms) | reported | AM-2, §5 compositing row |
+| Shader passes of plugins | charged to the compositing row (1.5–2.5 ms) | reported | §5 compositing row (AM-11: the gate lives in `06-roadmap.md`) |
 | Command validation + uniform write | inside the control row's 0.5 ms | reported | this doc §5 |
 | CPU-fallback **control share** | ≤ **2 ms** (AM-4) | reported | AM-4; the CPU frame target and its stage gates are gate rows in `06-roadmap.md` — this doc states no threshold and never quotes 16.67 ms for CPU |
 
@@ -184,7 +184,7 @@ No per-kind mechanism: all three are `params in → uniform bytes + `DrawCommand
 
 Mock frames come from `MockCapture` (map §3), so every row above the last runs on any OS without hardware (AGENTS.md, map §3).
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-7)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-12)
 
 | ID | Challenge | Owner |
 | :--- | :--- | :--- |

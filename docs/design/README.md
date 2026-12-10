@@ -22,7 +22,7 @@ line of Rust.
 | [`06-roadmap.md`](06-roadmap.md) | 4 | Milestones M0–M10 + M-C1, exit tests, measured gates, methods, spikes, amendment ledger | Written — for review |
 
 `06-roadmap.md` is the **single** milestone/gate table; the component map points at it. The rulings
-these docs implement are recorded in the design doc's §10 (AM-1 … AM-7): contract ownership, the
+these docs implement are recorded in the design doc's §10 (AM-1 … AM-12): contract ownership, the
 seven `SinkState` names, `denied_by`, `PluginState`, `PipelineError`, `MatteEdge`, the per-frame
 `CommandBatch` shape, gate rules, and the v2.0 scope decisions.
 

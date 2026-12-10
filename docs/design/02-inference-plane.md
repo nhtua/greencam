@@ -10,12 +10,12 @@
 
 | Item | This plane |
 | :--- | :--- |
-| Owner crate | `greencam-ai` — impls of the core-declared `VisionModel`; host owns inference, plugins never run ML (§3 Stage 2, AM-1, AM-8) |
+| Owner crate | `greencam-ai` — impls of the core-declared `VisionModel`; host owns inference, plugins never run ML (§3 Stage 2 — that rule is §3's; AM-8 keeps the signature blind) |
 | Depends on | `greencam-core` (types) + `greencam-gpu` (the accepted `ai → gpu` edge, mask placement, AM-3, AM-8); never `io`, `plugin`, `ui` (map §3) |
 | Consumes | one `Rgba8Unorm` frame texture + its `FrameLayout` (§3 Stage 1 output) |
 | Exposes | mask **texture** + its `FrameLayout`, plus small 1D capability arrays; never mask bytes |
 | Budget share (§5) | the "AI Inference" row: 3.0–6.0 ms median, GPU-EP; decouple to 30 Hz above 8 ms |
-| MSRV, OS-blind, unsafe | **1.92** for `greencam-ai` (`ort` MSRV, §8.2.5), every other crate **1.88** (§9.6 as written); no `#[cfg(target_os)]` — EP choice is data (§9.1 rule 1); `unsafe` = `ort` FFI only (map §3) |
+| MSRV, OS-blind, unsafe | **1.92** for `greencam-ai` (`ort` MSRV 1.92, §8.2.5) and `greencam-ui` (`eframe` 0.35), **1.88** for `core`/`io`/`gpu`/`plugin` (§9.6: a crate inherits the MSRV of what it links); no `#[cfg(target_os)]` — EP choice is data (§9.1 rule 1); `unsafe` = `ort` FFI only (map §3) |
 
 ---
 
@@ -34,7 +34,9 @@ pub trait VisionModel: Send {
     fn reset_state(&mut self);                               // recurrent tensors on scene change
 }
 
-// Payload shapes this slice owns (TensorSpec, ModelOutput are slice-level per map §4):
+// Records consumed here that are defined elsewhere: ModelInput/MaskHandle are greencam-core
+// records whose values greencam-gpu allocates (AM-8); MatteEdge belongs to the render plane
+// (AM-4). TensorSpec and ModelOutput are slice-level (map §4):
 pub struct TensorSpec { pub width: u32, pub height: u32, pub channels: u32, pub dtype: DType }
 pub struct ModelOutput { pub mask: MaskHandle, pub mask_layout: FrameLayout,
                          pub capabilities: CapabilitySet, pub provider: EpName }
@@ -142,9 +144,11 @@ SessionBuilder::new()?
 * GPU-EP median band is §5 as written; the per-stage split sums to it and is **proposed by this slice** —
   the histogram measures it, the design doc owns the row (AGENTS.md: no quiet re-baseline). p95 is
   **derived** from §5's "> 8 ms → decouple to 30 Hz" threshold; §5 records no p95 for this row (§11).
-* Never quote 16.67 ms for CPU. The CPU row has no §5 line (challenge C3): the 35 ms share and the 50 ms
-  frame target are proposed for a §5 amendment, anchored on §8.2.10 (MODNet@256 ≈ 20 FPS, RVM@ratio 0.4 ≈
-  25–29 FPS). CPU-side JPEG/MJPEG decode is charged to this row only (AM-2), decode mode visible in
+* Never quote 16.67 ms for CPU. The CPU row has a §5 line: design doc §5's **CPU-fallback budget**
+  carries the 50 ms/frame target (≥ 20 FPS) and the 35 ms inference share at 256 px with no GPU
+  execution provider. That split is an **allocation** anchored on §8.2.10 (MODNet@256 ≈ 20 FPS, RVM@ratio 0.4 ≈
+  25–29 FPS), not a measured per-stage profile; it is validated at the CPU-fallback gate recorded in
+  `06-roadmap.md`. CPU-side JPEG/MJPEG decode is charged to this row only (AM-2), decode mode visible in
   diagnostics. Report median **and** p95 (AGENTS.md); a hot-path PR ships with before/after numbers.
 
 ---
@@ -197,10 +201,10 @@ SessionBuilder::new()?
 | # | Challenge | Owner | Status |
 | :--- | :--- | :--- | :--- |
 | 1 | AM-1 gives `greencam-ai` a `greencam-gpu` edge; map §3 listed "May depend on: core" only | lead (amendment in map §3) | **resolved by AM-3**: `greencam-ai → greencam-gpu` is an accepted edge; map §3 records it |
-| 2 | `MaskHandle`/`GpuFrame` placement: a `wgpu` type in a core-declared signature (inherited C1/C4) | lead | **resolved by AM-1/AM-3**: `MaskHandle` = opaque `u32` from the gpu texture manager + `FrameLayout`; `GpuFrame` in `greencam-gpu` |
+| 2 | `MaskHandle`/`GpuFrame` placement: a `wgpu` type in a core-declared signature (inherited C1/C4) | lead | **resolved by AM-8/AM-12**: `MaskHandle` and `FrameHandle` are core records whose values the gpu texture manager allocates; `GpuFrame` lives in `greencam-gpu` and never appears in a core signature |
 | 3 | GPU-EP zero-copy tensor binding: no portable wgpu↔ORT device-memory sharing, so §4 uses a small mapped readback, not a frame copy — tension with AGENTS "frames move GPU→GPU" | design doc §5/§8.1 | **resolved by AM-3**: ingest staging + the 3-slot ring + **one model-input-sized readback** (196,608 B at 256², 786,432 B at 512²) is the allowed CPU contact; the readback cost is a measured line in the M2 gate |
 | 4 | CPU fallback has no §5 row (inherited C3): the §7 numbers here are derived, not ruled | design doc §5 | **resolved by AM-4**: CPU-fallback **control** share ≤ 2 ms; the CPU-path frame gate is a gate row in `06-roadmap.md` (AM-11), and §7 of this doc states no threshold |
-| 5 | MSRV split 1.92 (`ort`) vs 1.88 (rest) | design doc §9.6 | **resolved by AM-5**: MSRV per crate — `core`/`io`/`gpu`/`plugin`/`ui` 1.88, `greencam-ai` 1.92, app 1.92 |
+| 5 | MSRV split 1.92 (`ort`, `eframe`) vs 1.88 (rest) | design doc §9.6 | **resolved by AM-5**: MSRV per crate — `core`/`io`/`gpu`/`plugin` 1.88, `greencam-ui` 1.92 (`eframe` 0.35), `greencam-ai` 1.92 (`ort`, §8.2.5), app 1.92 |
 | 6 | `ort` IO-binding API shape for pre-allocated outputs unconfirmed against 2.0.0-rc.15 | spike at code time | **open** (genuinely OPEN list in map §2) |
 | 7 | No landmark model chosen; capability registry keys unassigned | design doc §3 Stage 2 | **resolved by AM-3**: keys `matting.modnet.v1` and `matting.rvm.v1`; `landmark.*` reserved and out of scope for v2.0 |
 | 8 | Named host state for model-load failure (`ModelLoadFailed`?) absent from the §9.5 seven | design doc §9.5 + `01-io-portability.md` | **resolved by AM-3**: `PipelineError::ModelLoadFailed` owned by `greencam-ai`; no new host state |

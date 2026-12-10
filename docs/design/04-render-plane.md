@@ -14,7 +14,7 @@ produces the frame that preview and the virtual-camera sinks consume. Owner crat
 
 | Edge | Type | Direction / owner | Source |
 | :--- | :--- | :--- | :--- |
-| defines | `GpuFrame` (opaque frame handle + `FrameLayout` + `FrameSeq`) | gpu defines, all planes carry | AM-1 |
+| defines | `GpuFrame` (the gpu-side texture + `FrameLayout` + `FrameSeq`) | gpu defines; other planes pass the `FrameHandle` index (AM-12) | AM-1, AM-12 |
 | defines | `IngestContext` (device + queue + pre-sized staging, built once at startup, reused) | gpu → io | AM-1 |
 | defines | `MaskHandle` (core record `{ handle: u32, layout: FrameLayout }`, its value allocated by this plane's texture manager) | core defines, gpu allocates, ai fills | AM-8 |
 | defines | `MatteEdge { feather_px: 0..=32, threshold: 0.0..=1.0 }` | this slice owns semantics + cost (AM-3: the render plane owns it) | §8 here |
@@ -31,7 +31,7 @@ system gate p95 ≤ 11.5 ms. Detail in §10.
 | :--- | :--- | :--- |
 | Creation | `Instance` → `request_adapter` → `request_device` on the render thread, once, at startup; the render thread owns the `Device` | map C4 (§2 threading table) |
 | Cardinality | exactly one `Device` + one `Queue` per process; `greencam-ui` shares it for zero-copy preview (`TextureId::User` + `PaintCallback`, `update_buffers()`, pass `forget_lifetime`) | §3 Stage 5, §8.1 |
-| Exposure to io | `IngestContext { device, queue, staging }` handed to io backends at `Capture::open`; io writes raw capture bytes into pre-sized staging buffers, gpu runs the unpack compute | AM-1, map C4 (`OPEN`, CH-3) |
+| Exposure to io | `IngestContext { device, queue, staging }` handed to io backends at `Capture::open`; io writes raw capture bytes into pre-sized staging buffers, gpu runs the unpack compute | AM-1, AM-10 (HAL interop); map C4 **RESOLVED by AM-5** (CH-3) |
 | Submission policy | one `Queue::submit` per producer per frame: io submits the ingest command buffer, the render thread submits exactly one buffer holding all compositor passes + the pack compute; no submit per layer, count fixed per frame | §3 Stage 4, AGENTS.md hot-path rule |
 | `unsafe` | only in this plane's HAL interop module (`as_hal` / `create_texture_from_hal`), every block carrying `// SAFETY:` | §9.1 rule 3, AM-10, map C6 (CH-4) |
 

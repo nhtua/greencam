@@ -51,6 +51,7 @@ sketches are signatures, not implementations. Field and parameter detail lands w
 | `MaskHandle` | `greencam-core` (record), value allocated by `greencam-gpu` | inference → render | **FROZEN** (AM-3, AM-8) | A plain core record `{ handle: u32, layout: FrameLayout }`; the `u32` value is allocated and resolved by the greencam-gpu texture manager (AM-8, same precedent as AM-4's `DrawCommand`). |
 | `Capture` | declared core, implemented io | input seam | **FROZEN** (AM-5) | Trait name and the three method names (`open`, `poll`, `permission`) are FROZEN from §9.1; `poll` returns `CapturedFrame` (below) — the payload question, challenge C4, is settled by AM-5. |
 | `CapturedFrame` | `greencam-io` | input seam | **FROZEN** (AM-5) | `{ staging: BufferHandle, layout: FrameLayout }`: raw bytes in a GPU buffer. The RGBA texture exists only after the unpack pass on the render thread. |
+| `FrameHandle` | `greencam-core` (record), value allocated by `greencam-gpu` | render → output seam | **FROZEN** (AM-12) | `{ handle: u32, layout: FrameLayout }`: the `Output::submit` payload. A core signature may not name `GpuFrame` (AM-8 blindness); the texture manager resolves the index. |
 | `Output` | declared core, implemented io | output seam | **FROZEN** | §9.1 signature is the contract, and §9.1 rule 2 (preview is a sink, always the degradation target) is the seam's most load-bearing rule. |
 | `SinkKind` | `greencam-core` | output seam | **FROZEN** | Exactly `Preview`, `VirtualCamera`, `Bridge`; §9.4 assigns every named technology to one of those three, so no fourth kind is admissible. |
 | `SinkState` | `greencam-core` | output seam | **FROZEN** (AM-2, AM-9) | Exactly the seven UI-facing names — `Ready`, `PermissionDenied`, `NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `GpuDeviceLost` (§9.5) — plus the machine-readable `denied_by` detail (`policy` \| `tcc` \| `consent` \| `portal`). |
@@ -96,12 +97,13 @@ pub struct CaptureReq { /* device id, width, height, fps, requested FrameFormat 
 pub struct CapturedFrame { pub staging: BufferHandle, pub layout: FrameLayout }
 
 // ---- output seam (§9.1) -----------------------------------------------------
-// FROZEN
+// FROZEN. AM-12: a core signature names the opaque handle, never GpuFrame (AM-8 blindness).
+pub struct FrameHandle { pub handle: u32, pub layout: FrameLayout } // value allocated by greencam-gpu
 pub trait Output: Send {
     fn kind(&self) -> SinkKind;
     fn state(&self) -> SinkState;
     fn start(&mut self, layout: FrameLayout) -> Result<(), HostError>;
-    fn submit(&mut self, frame: &GpuFrame) -> Result<(), HostError>; // no alloc, no block, drops by design
+    fn submit(&mut self, frame: FrameHandle) -> Result<(), HostError>; // no alloc, no block, drops by design
 }
 pub enum SinkKind { Preview, VirtualCamera, Bridge }
 // FROZEN by AM-2/AM-9 — the seven UI-facing SinkState names: Ready, PermissionDenied,
@@ -167,7 +169,7 @@ One-way, acyclic (§6). Accepted edges (AM-1, AM-3, AM-4, AM-5): `greencam-ui` �
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `greencam-core` | nothing in the workspace | `wgpu`, `ort`, `wasmtime`, any camera/display/OS framework | no | none | none | none — core links nothing |
 | `greencam-io` | core, gpu (AM-1, AM-5: the accepted `io → gpu` edge, plus the frame handoff types of §9.3) | `greencam-ai`, `greencam-plugin`, `greencam-ui` | yes — the only crate where it appears | V4L2/`nix`, AVFoundation/CoreMediaIO via `objc2-*`+bindgen, `windows` (MF) | ioctls, COM, `as_hal` — each with `// SAFETY:` | `nix` MIT; `windows` MIT OR Apache-2.0; `libc` MIT OR Apache-2.0; `objc2-*` Zlib OR Apache-2.0 OR MIT (per-crate rows in `01` §7) |
-| `greencam-ai` | core, gpu (AM-3: the accepted `ai → gpu` edge) | `greencam-io`, `greencam-plugin`, `greencam-ui` | no | ONNX Runtime via `ort` | `ort` FFI only | `ort` MIT OR Apache-2.0 (MSRV 1.88; ONNX Runtime itself MIT) |
+| `greencam-ai` | core, gpu (AM-3: the accepted `ai → gpu` edge) | `greencam-io`, `greencam-plugin`, `greencam-ui` | no | ONNX Runtime via `ort` | `ort` FFI only | `ort` MIT OR Apache-2.0 (MSRV 1.92, §8.2.5; ONNX Runtime itself MIT) |
 | `greencam-plugin` | core (its only crate edge, AM-4) | `greencam-io`, `greencam-ai`, `greencam-gpu` | no | `wasmtime`/`extism` | plugin FFI boundary | `wasmtime` Apache-2.0 WITH LLVM-exception (pin **36.0.24**, MSRV 1.86); `extism` BSD-3-Clause — permissive with attribution, **not** Apache-2.0 |
 | `greencam-gpu` | core | `greencam-io`, `greencam-ai`, `greencam-plugin` (and `greencam-ui`: that edge points the other way) | no | `wgpu` (Vulkan/Metal/D3D12) | interop module only — see C6 | `wgpu`/`wgpu-core` MIT OR Apache-2.0; `naga` MIT OR Apache-2.0 (MSRV 1.87) |
 | `greencam-ui` | core, io, ai, plugin, gpu | — (binary crate, the only integration point) | no | `egui`/`eframe` over the shared `wgpu::Device` | none | `egui`/`eframe` MIT OR Apache-2.0 (eframe 0.35 MSRV 1.92 → ui MSRV 1.92, §9.6) |
