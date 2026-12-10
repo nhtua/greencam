@@ -190,10 +190,12 @@ OS-blind rule (§9.1, §9.6):
   `x86_64-pc-windows-msvc`; MSRV is **per crate** (§9.6 is the authority; AM-7 records the plugin-host
   pin), not one workspace floor, and a crate
   **inherits the MSRV of what it links** (§9.6): `core`, `io`, `gpu`, `plugin` at 1.88;
-  `greencam-ui` at **1.92** (`eframe` 0.35 MSRV 1.92 — advisor research pass, Dec 2026);
+  `greencam-ui` at **1.92** (`eframe` 0.35 MSRV 1.92 — advisor research pass, Dec 2026, **pinned:
+  `egui = 0.35`**; 0.36+ declare MSRV 1.95, so an egui upgrade raises the UI and app floors);
   `greencam-ai` at 1.92 (`ort` raises it — §8.2.5, C9); the app at 1.92. Note (AM-7): the plugin
-  host is pinned to **36.0.24** (MSRV 1.86, Apache-2.0 WITH LLVM-exception) — the maintained release
-  meeting the 1.88 gate — recorded at M4, with the ladder re-checked at M0.
+  host is pinned to **36.0.24** (MSRV 1.86, Apache-2.0 WITH LLVM-exception) — the most recently
+  patched release meeting the 1.88 gate (37.0.3 = 1.87 and 38.0.4 = 1.88 also qualify) — recorded at
+  M4, with the ladder re-checked at M0.
 * `MockCapture` (§9.6) is a `greencam-io` backend behind the same `Capture` trait, so pipeline
   logic is testable on any OS without hardware; every hardware test is `#[ignore]` with its setup
   command in the comment.
@@ -266,11 +268,11 @@ Policy denial reports as `PermissionDenied` with the machine-readable `denied_by
 
 **RESOLVED by AM-5** (staged raw bytes): `Capture::poll` returns `CapturedFrame { staging:
 BufferHandle, layout: FrameLayout }`; the RGBA texture exists only after the unpack pass on the
-render thread. `greencam-gpu` runs the unpack compute (AM-1, AM-6).
+render thread. `greencam-gpu` runs the unpack compute (AM-1, AM-5).
 
 ### C5 — ingest formats outside `FrameFormat`
 
-**RESOLVED by AM-2/AM-6**: raw bytes + a stride-carrying `FrameLayout`, unpacked in compute
+**RESOLVED by AM-2/AM-5**: raw bytes + a stride-carrying `FrameLayout`, unpacked in compute
 (§8.2.1); `kCVPixelFormatType_24RGB` and `24BGR` are accepted ingest formats with the byte order
 recorded per device. The per-sink format/stride table is owned by `01` with a "measured at M6" gate.
 
@@ -295,6 +297,7 @@ uniforms.
 ### C9 — workspace MSRV below a dependency's MSRV
 
 **RESOLVED by §9.6 + AM-7** (MSRV per crate, and a crate inherits the MSRV of what it links):
-`core`/`io`/`gpu`/`plugin` 1.88, `greencam-ui` 1.92 (`eframe` 0.35 — advisor research pass,
+`core`/`io`/`gpu`/`plugin` 1.88, `greencam-ui` 1.92 (`eframe` 0.35, pinned — advisor research pass,
 Dec 2026), `greencam-ai` 1.92, the app 1.92, with the AM-7 pin — wasmtime **36.0.24** (MSRV 1.86,
-Apache-2.0 WITH LLVM-exception) recorded at M4, ladder re-checked at M0.
+Apache-2.0 WITH LLVM-exception, the most recently patched release meeting the 1.88 gate) recorded at
+M4, ladder re-checked at M0.
