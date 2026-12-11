@@ -2,7 +2,7 @@
 type: spec
 summary: Wasm plugin host, manifest, parameter and draw-command ABI, trust and shader-lint gates
 status: await-reviewing
-date: 2026-12-09
+date: 2026-12-11
 ---
 
 # 03 — Control plane (`greencam-plugin`)
@@ -10,7 +10,7 @@ date: 2026-12-09
 **Status: design phase — markdown only, nothing implemented.** Wave 2, slice C.
 
 * Citations `§n`, `§8.2.n`, `§8.3` → [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md). `AGENTS.md: …` → [`../../AGENTS.md`](../../AGENTS.md). `map §n` → [`00-component-map.md`](00-component-map.md).
-* **FROZEN** = AM-1 … AM-12 and the frozen rows of map §2–§3, followed verbatim; **OPEN** = not grounded in a section, listed in §11, not decided here.
+* **FROZEN** = AM-1 … AM-24 and the frozen rows of map §2–§3, followed verbatim; **OPEN** = not grounded in a section, listed in §11, not decided here.
 * Links are relative to `docs/design/` and resolve in the integrated v2 tree.
 
 ## 1. Purpose, owner crate, boundary types, budget share
@@ -63,10 +63,10 @@ Package format (FROZEN, §3 Stage 3): a **`.gcplug`** package (folder or zip) wh
 | validate — ABI size asserts | compile-time `size_of` checks of every `#[repr(C)]` ABI struct at load (AGENTS.md) | `PipelineError::ProviderUnavailable`; plugin not loaded |
 | validate — shader lint | `naga` parse + loop lint at load, never on the hot thread (§3 Stage 3, §7, §8.2.6) | unbounded `loop`/`while` → `PipelineError::ShaderRejected`; whole plugin refused |
 | load | build wasmtime `Store` with fuel + epoch + memory ceiling; instantiate; compile WGSL; pre-size uniform buffers and command slots (§4, §5). AM-7: the plugin host is the **wasmtime 36.0.24** pin (MSRV 1.86, Apache-2.0 WITH LLVM-exception) — latest stable 51.0.1 needs Rust 1.97, so the pin is load-bearing for the 1.88 crate gate; the pin is recorded at M4 and the ladder re-checked at M0 | engine/fuel setup or WGSL compile failure → `PipelineError::ProviderUnavailable` / `PipelineError::ShaderRejected` |
-| `update()` per frame | params + landmarks in, uniform bytes + draw commands out (§4, §5) | fuel exhausted, epoch deadline, panic, malformed output → `PipelineError::PluginTrapped` |
+| `update()` per frame | params + landmarks in, **uniform bytes out** in v2.0 (AM-20; draw commands are the post-1.0 appendix) (§4, §5) | fuel exhausted, epoch deadline, panic, malformed output → `PipelineError::PluginTrapped` |
 | unload | drop store, release shader modules, uniform slots, texture handles | none named; a store that will not drop → `PluginTrapped` counter, forced unload |
 
-`PipelineError` vocabulary (AM-3 + AM-6, no more variants): `ModelLoadFailed`, `ShaderRejected`, `PluginTrapped`, `ProviderUnavailable`, `AssetBudgetExceeded`. `ModelLoadFailed` is never raised by `greencam-plugin` — it is the inference plane's load failure (slice B). Policy denial is not a `PipelineError`: it is `PermissionDenied` with a `denied_by` detail whose value is exactly one of `policy` | `tcc` | `consent` | `portal` (AM-2, §9.5 named-state rule).
+`PipelineError` vocabulary (AM-3 + AM-6, closed by AM-18 with **exactly one** added variant): `ModelLoadFailed`, `ModelRunFailed(EpName)` (AM-18, raised by `greencam-ai`), `ShaderRejected`, `PluginTrapped`, `ProviderUnavailable`, `AssetBudgetExceeded`. The canonical list is `00` §2, which this doc follows. `ModelLoadFailed` is never raised by `greencam-plugin` — it is the inference plane's load failure (slice B). Policy denial is not a `PipelineError`: it is `PermissionDenied` with a `denied_by` detail whose value is exactly one of `policy` | `tcc` | `consent` | `portal` (AM-2, §9.5 named-state rule).
 
 ## 4. Parameter plane
 
@@ -97,7 +97,7 @@ Per-frame parameter update path (no allocation in the render loop):
 
 1. UI mutates a parameter value on the UI thread; the host writes it into the plugin's **pre-sized `ParamBlock` slot** (double-buffered, index parity per frame).
 2. At the frame boundary the host copies the block into the plugin's pre-allocated Wasm staging buffer (fixed offset per plugin, sized at load) — copy, never a fresh allocation.
-3. `update(dt, ui_params, ai_landmarks)` returns uniform bytes; the host validates `magic`/`abi_version`/`byte_len` and writes them into the render plane's **pre-sized uniform buffer ring** (`Queue::write_buffer`, §8.2.1).
+3. `update(dt, ui_params, ai_landmarks)` returns uniform bytes; the host validates `magic`/`abi_version`/`byte_len` **against `GpuLimits.max_uniform_bytes` = 65,536 B per plugin per frame (AM-27: an over-run drops the write and counts `PluginTrapped`++, the same shape as the post-1.0 command validation)** and writes them into the render plane's **pre-sized uniform buffer ring** (`Queue::write_buffer`, §8.2.1).
 4. Unknown param index, out-of-range value, or bad header → the parameter write is dropped, the previous block is reused, and the `PluginTrapped` counter increments.
 5. Landmark input is the 1D capability output only (§3 Stage 2); no mask pixels cross the boundary.
 
@@ -142,7 +142,7 @@ A plugin may **not**: run ML (host owns inference, §3 Stage 2); do file or netw
 | :--- | :--- | :--- |
 | No panic crosses the FFI | `catch_unwind` at every `extern "C"` entry; the boundary returns a named error, never a panic | AGENTS.md, §8.2.7 |
 | Time bounded | fuel consumed per `update()` + epoch deadline enforced by the host ticker | §3 Stage 3 |
-| Space bounded | per-plugin linear-memory ceiling; command/uniform batch caps (§5, §6) | §3 Stage 3 |
+| Space bounded | per-plugin linear-memory ceiling; the v2.0 uniform-output ceiling `max_uniform_bytes` 65,536 B per plugin per frame (AM-27, §5); command/uniform batch caps move with the post-1.0 machinery (AM-20) | §3 Stage 3 |
 | Plugin crash = plugin removed | trapped, fuel-exhausted, epoch-overrun, or panicking plugin is dropped from the layer stack; **the frame keeps rendering** with the remaining layers, no restart, no device reset from the control plane | §3 Stage 3, §7 |
 | Loop-free shaders | lint at load rejects unbounded `loop`/`while` → `ShaderRejected` | §7, §8.2.6 |
 | Recovery is render-side | device-lost recovery is the render plane's (`set_device_lost_callback`), not the plugin's | §7, slice D |
@@ -170,10 +170,10 @@ Overrun path: epoch deadline fires → ticker kills the store → plugin removed
 | kind | chained colour/geometry pass | time-driven multi-pass transform | alpha-blended asset quad(s) |
 | params | manifest `params[]` (e.g. compound `MatteEdge`, §4 example owned by slice D) | manifest `params[]` + `dt` from `update()` | manifest `params[]`: anchor id, rect, scale, opacity |
 | shader passes | 1 declared in `shaders[]` | 1..`limits.max_shader_passes` declared in `shaders[]` | 0 (built-in quad blit) or 1 declared pass |
-| commands | 1 `DrawCommand` (`SrcOver`/`Replace`) | N commands, ≤ `max_draw_commands` | 1..N commands with asset handle + `rect` + `SrcOver` |
+| commands | 1 `DrawCommand` (`SrcOver`/`Replace`) | N commands, ≤ `max_draw_commands` (post-1.0 machinery, AM-20) | 1..N commands with asset handle + `rect` + `SrcOver`; **in v2.0 sticker/overlay geometry arrives through `PipelineConfig`, not through this row (AM-20)** |
 | lands in | §5 compositing row | §5 compositing row | §5 compositing row |
 
-No per-kind mechanism: all three are `params in → uniform bytes + `DrawCommand` out` (§4, §5); asset handles come from the gpu texture manager (PNG uploaded once, GIF as a 2D array with a delay table, §3 Stage 4, §8.1), and the host picks the active slice — plugins never decode.
+No per-kind mechanism: v2.0 is `params in → uniform bytes out` (AM-20); `DrawCommand` emission is the post-1.0 appendix (§4, §5); asset handles come from the gpu texture manager (PNG uploaded once, GIF as a 2D array with a delay table, §3 Stage 4, §8.1), and the host picks the active slice — plugins never decode.
 
 ## 10. Test plan
 

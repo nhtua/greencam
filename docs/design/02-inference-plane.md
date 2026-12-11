@@ -2,7 +2,7 @@
 type: spec
 summary: VisionModel and the execution-provider chain, the readback budget, CPU fallback, model registry
 status: await-reviewing
-date: 2026-12-09
+date: 2026-12-11
 ---
 
 # 02 — Inference plane (`greencam-ai`)
@@ -84,16 +84,20 @@ pub trait ModelAdapter: VisionModel { fn load(cfg: &ModelConfig) -> Result<Self>
 | Step | Where | In | Out |
 | :--- | :--- | :--- | :--- |
 | Fit frame → model input | WGSL compute, 1 dispatch | `Rgba8Unorm` texture (sample-only) | `Rgba8Unorm` at `TensorSpec` size, letterboxed |
-| Normalize → tensor | same dispatch, storage write | `Rgba8Unorm` (model size) | `wgpu::Buffer` of `f32` NCHW, pre-allocated |
-| Tensor → host | mapped buffer readback ring | `wgpu::Buffer` | CPU `f32` slice owned by the inference thread |
+| Slot write | same dispatch, storage write | `Rgba8Unorm` (model size) | RGB8 bytes (`w·h·3`) written into the **model-input ring (2 slots ping-pong, `04` §7, AM-13)** |
+| Slot → host | mapped slot read (inference thread maps the slot it owns) | model-input ring slot | CPU `u8` slice (196,608 B at 256², 786,432 B at 512²) owned by the inference thread |
+| Normalize → tensor | CPU, inference thread, pre-allocated buffer | CPU `u8` slice | `f32` NCHW tensor (256²×3×4 = 786,432 B) assembled **CPU-side, never crossing the bus** (AM-13) |
 
 * Letterbox: keep aspect, constant-color pad, record pad offsets so the render plane can un-pad and
   sample the mask. No crop, no stretch.
-* Buffer reuse (AGENTS.md hot path): intermediate texture, storage buffer and readback ring are sized at
-  model load and reused — **nothing allocates per frame**.
-* Format path: `Rgba8Unorm` → `Rgba8Unorm` → `f32` NCHW. No YUV in a texture (§8.2.1): Stage 1 already
-  delivered `Rgba8Unorm`, so this plane takes no YUV path. CPU-fallback preprocess runs the same math on
-  the CPU slice, charged to the CPU row in §7.
+* Buffer reuse (AGENTS.md hot path): intermediate texture, the 2-slot model-input ring, the CPU-side
+  f32 tensor buffer and the mask upload buffer are sized at model load and reused — **nothing
+  allocates per frame**.
+* Format path: `Rgba8Unorm` → **RGB8 slot** (the only bytes that cross the bus) → CPU-side `f32`
+  NCHW, per AM-13 (the f32-vs-slot contradiction this doc's §4 once carried is closed there). No YUV
+  in a texture (§8.2.1): Stage 1 already delivered `Rgba8Unorm`, so this plane takes no YUV path. The
+  CPU-side normalize is charged to the §7 preprocess share. CPU-fallback preprocess runs the same math
+  on the CPU slice, charged to the CPU row in §7.
 
 ---
 
@@ -120,10 +124,11 @@ SessionBuilder::new()?
 | Availability source | `ep::X::is_available()` reports what the **linked ONNX Runtime binary** was built with — not the Cargo feature, not a probe guess (§8.2.5) |
 | Prebuilt set + no provider | Windows ships DirectML, macOS ships CoreML, CUDA+TensorRT ship together, `cuda`+`webgpu` is a compile error, MIGraphX absent → AMD needs a self-built ONNX Runtime + `ORT_LIB_PATH`; if every registration fails `ort` runs CPU silently and this plane publishes "GPU provider: none" for the UI (§8.2.5) |
 | Per-operator fallback | preference order gives automatic per-op fallback to CPU (§8.1): an unsupported operator degrades, it never fails the frame. Count offloaded operators per run and publish the count; if the CPU-offloaded share pushes the row past 8 ms, decouple to 30 Hz (§5) |
-| Tensor memory plan | input buffer sized once from `TensorSpec` (256×256×3 f32 = 786,432 B) and reused; the only CPU contact per frame is the **one model-input-sized readback** AM-3 allows — **196,608 B at 256²** (256²×3) and **786,432 B at 512²** (512²×3), alongside ingest staging and the 3-slot mapped ring; whole-frame 1080p copies stay banned (AGENTS.md); outputs bound to pre-allocated buffers where IO binding allows, otherwise ort-allocated outputs are logged as a per-frame allocation and measured (§11) |
-| Thread placement | dedicated inference thread owns the session; wgpu `Queue` is thread-safe, the render thread owns the `wgpu::Device` (§2 threading table via map C4); the render thread never blocks on inference |
+| Tensor memory plan | The f32 tensor buffer (256×256×3×4 = 786,432 B at 256²) is sized once from `TensorSpec` and assembled **CPU-side from the RGB8 slot** — f32 never crosses the bus (AM-13). Per-frame CPU contact for this plane is two of the four contacts §3 Stage 2 lists: the **model-input slot read** (**196,608 B at 256²** = 256²×3, **786,432 B at 512²**, from the **2-slot ping-pong ring** — while inference maps one slot, render writes the other, which is what makes "the render thread never blocks on inference" implementable) and the **mask upload** (`ort` CPU output → mask texture: 65,536 B MODNet `R8Unorm` at 256² → 1,048,576 B RVM `Rgba8Unorm` at 512²); alongside ingest staging and the 3-slot sink ring, whole-frame 1080p copies stay banned (AGENTS.md, design doc §3 Stage 2); outputs bound to pre-allocated buffers where IO binding allows, otherwise ort-allocated outputs are logged as a per-frame allocation and measured (§11) |
+| Thread placement | dedicated inference thread owns the session; wgpu `Queue` is thread-safe (internally mutexed — design §2, AM-24), the render thread owns the `wgpu::Device` (§2 threading table via map C4); the inference thread maps its slot and issues the mask upload as its own `Queue::submit`; the render thread never blocks on inference |
 | Frame-drop | latest-frame-wins, never queue: on overrun drop the **stale** frame, keep the last good mask in VRAM, count mask-seq lag (§9.1 `poll` rule, map §2) |
-| Capability dedup + diagnostics | one run per frame per capability, the 1D landmark array broadcasts to all subscribers, 2D masks never leave VRAM (§3 Stage 2); per frame publish selected `EpName`, offloaded-op count, mask seq, provider-none flag, source decode mode (AM-2: CPU JPEG/MJPEG decode is charged to the CPU row, never the GPU-EP row) |
+| Mid-run EP failure | `infer` returns `PipelineError::ModelRunFailed(EpName)` (AM-18) — an EP that dies mid-run (TDR, CUDA OOM, CoreML blow-up), which `ModelLoadFailed`/`ProviderUnavailable` cannot name: keep the last good mask (row above), relabel "GPU provider: none", rebuild the session on the inference thread; pipeline-side, never a sink state (AM-3) |
+| Capability dedup + diagnostics | one run per frame per capability, the 1D landmark array broadcasts to all subscribers, 2D masks never leave VRAM (§3 Stage 2); per frame publish selected `EpName`, offloaded-op count, mask seq, provider-none flag, source decode mode (AM-2 visibility stands; charging per AM-14: MJPG 1080p60 decode belongs to the §5 MJPG row on the GPU-EP path, to the CPU row on the fallback) |
 
 ---
 
@@ -155,8 +160,10 @@ SessionBuilder::new()?
   carries the 50 ms/frame target (≥ 20 FPS) and the 35 ms inference share at 256 px with no GPU
   execution provider. That split is an **allocation** anchored on §8.2.10 (MODNet@256 ≈ 20 FPS, RVM@ratio 0.4 ≈
   25–29 FPS), not a measured per-stage profile; it is validated at the CPU-fallback gate recorded in
-  `06-roadmap.md`. CPU-side JPEG/MJPEG decode is charged to this row only (AM-2), decode mode visible in
-  diagnostics. Report median **and** p95 (AGENTS.md); a hot-path PR ships with before/after numbers.
+  `06-roadmap.md`. CPU-side JPEG/MJPEG decode is charged to this row on the CPU path (AM-14 —
+  superseding AM-2's "only"); on GPU-EP hardware the §5 **MJPG row** carries the decode, measured at
+  M1. Decode mode is visible in diagnostics (AM-2). Report median **and** p95 (AGENTS.md); a hot-path
+  PR ships with before/after numbers.
 
 ---
 
@@ -173,6 +180,11 @@ SessionBuilder::new()?
   (§9.1 rule 4, §9.5), e.g. `set model.user_path to a readable .onnx file`; never raw `io::Error`, never a
   panic across the seam. **`greencam-ai` owns this error and no new host state is added** — `SinkState`
   stays the seven §9.5 names, and pipeline failures never use a sink state. The UI reports it on the I/O bar.
+* Mid-run failure path (AM-18): an EP that dies during a run (TDR, CUDA OOM, CoreML blow-up) returns from
+  `VisionModel::infer` as **`PipelineError::ModelRunFailed(EpName)`**: the render plane keeps compositing
+  the last good mask, the plane relabels "GPU provider: none", and the session is rebuilt on the inference
+  thread — same off-render-thread rule as reload above, no sink state, no new vocabulary beyond the one
+  AM-18 variant.
 
 ---
 
@@ -203,13 +215,13 @@ SessionBuilder::new()?
 
 ---
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-12)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-24)
 
 | # | Challenge | Owner | Status |
 | :--- | :--- | :--- | :--- |
 | 1 | AM-3 accepted a `greencam-ai → greencam-gpu` edge the map §3 row listed as "May depend on: core" only | lead (amendment in map §3) | **resolved by AM-3**: `greencam-ai → greencam-gpu` is an accepted edge; map §3 records it |
 | 2 | `MaskHandle`/`GpuFrame` placement: a `wgpu` type in a core-declared signature (inherited C1/C4) | lead | **resolved by AM-8/AM-12**: `MaskHandle` and `FrameHandle` are core records whose values the gpu texture manager allocates; `GpuFrame` lives in `greencam-gpu` and never appears in a core signature |
-| 3 | GPU-EP zero-copy tensor binding: no portable wgpu↔ORT device-memory sharing, so §4 uses a small mapped readback, not a frame copy — tension with AGENTS "frames move GPU→GPU" | design doc §5/§8.1 | **resolved by AM-3**: ingest staging + the 3-slot ring + **one model-input-sized readback** (196,608 B at 256², 786,432 B at 512²) is the allowed CPU contact; the readback cost is a measured line in the M2 gate |
+| 3 | GPU-EP zero-copy tensor binding: no portable wgpu↔ORT device-memory sharing, so §4 uses a small mapped readback, not a frame copy — tension with AGENTS "frames move GPU→GPU" | design doc §5/§8.1 | **resolved by AM-3 + AM-13**: ingest staging + the 3-slot ring + **the RGB8 model-input ring (2 slots)** + **the mask upload** is the allowed CPU contact; slot bytes (196,608 B at 256², 786,432 B at 512²) and upload cost are measured lines in the M2 gate |
 | 4 | CPU fallback had no §5 row (inherited C3) | design doc §5 — the **CPU-fallback budget** rows | **resolved**: §5 now carries the CPU-fallback budget (the 2/35/2/5/2 split, stated as an allocation), the CPU control share ≤ 2 ms is AM-4, and the CPU-path frame gate is a gate row in `06-roadmap.md` (AM-11); §7 of this doc states no threshold |
 | 5 | MSRV split 1.92 (`ort`, `eframe`) vs 1.88 (rest) | design doc §9.6 | **resolved by §9.6 + AM-7** (the pin): MSRV per crate — `core`/`io`/`gpu`/`plugin` 1.88, `greencam-ui` 1.92 (`eframe` 0.35), `greencam-ai` 1.92 (`ort`, §8.2.5), app 1.92 |
 | 6 | `ort` IO-binding API shape for pre-allocated outputs unconfirmed against 2.0.0-rc.15 | spike at code time | **open** (genuinely OPEN list in map §2) |
@@ -218,3 +230,6 @@ SessionBuilder::new()?
 | 9 | `MatteEdge` parameter set and radius bounds unspec'd | `04-render-plane.md` (joint) | **resolved by AM-3**: one frozen shape, owned by the render plane |
 | 10 | Scene-change trigger that calls `reset_state()` has no owner | lead | **open, owned by lead** |
 | 11 | TensorRT engine-cache persistence across runs unmeasured | `spike/` branch | **open** — AM-3 fixes only the location: the cache lives in the OS app-config dir, never the repo |
+| 12 | §4 said the tensor crossing the ring is `f32` NCHW (786,432 B at 256²) while `04` §7/AM-3 priced the slot as RGB8 (196,608 B) — a 4× contradiction in the only per-frame readback; the single slot also serialized render→inference, and the mask upload was an unlisted CPU contact | map C10 | **resolved by AM-13**: RGB8 slot (the bus number), CPU-side f32 assembly, 2-slot ping-pong ring, mask upload enumerated as the fourth contact |
+| 13 | MJPG 1080p60 — the only 60 Hz mode USB2 webcams offer — had its CPU decode excluded from the GPU-EP budget (AM-2 "CPU row only"), leaving the 16.67 ms gate measured against hardware most users don't own | map C11 | **resolved by AM-14**: §5 carries an MJPG decode + upload row (proposed ≤ 5.0 ms, measured at M1); the system gate is measured with the row in play on MJPG hardware |
+| 14 | An EP dying mid-run had no fitting `PipelineError` variant — `ModelLoadFailed` is load-scoped, `ProviderUnavailable` registration-scoped — inviting a raw error at the seam AM-3 bans | map C15 | **resolved by AM-18**: `PipelineError::ModelRunFailed(EpName)` + keep-last-good-mask policy + session rebuild on the inference thread |
