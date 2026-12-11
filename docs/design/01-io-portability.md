@@ -2,7 +2,7 @@
 type: spec
 summary: Capture and sink adapters per OS, host states with remediation strings, ingest formats, spikes
 status: await-reviewing
-date: 2026-12-09
+date: 2026-12-11
 ---
 
 # Slice A — IO portability (`greencam-io`)
@@ -85,22 +85,32 @@ writes, every view needs a `TextureAspect`), and `YUYV` is not a wgpu texture fo
 estimate of** ~0.1 ms either way (§8.2.1), not a measured number: the measured ingest cost is a gate row in `06-roadmap.md` (M1).
 
 `nokhwa`'s default `decoding` feature is gated explicitly: it pulls mozjpeg, which needs `nasm`, and Xcode's bundled nasm is too
-old (Homebrew nasm on macOS) — §3 Stage 1, §8.2.9. MJPEG decode is a **CPU** cost and is excluded from the §8 ingest budget.
+old (Homebrew nasm on macOS) — §3 Stage 1, §8.2.9. **USB bandwidth decides the capture mode** (AM-14): raw NV12/YUYV 1080p60 is
+≈ 248.8 MB/s, above the USB2 high-speed **isochronous** ceiling of 24.6 MB/s (3 × 1024 B × 8000 microframes; the ~35 MB/s bulk figure does not apply to UVC), so **on a USB2 webcam the only 1080p60 mode is MJPG**. MJPEG decode is a **CPU** cost
+and is **priced**: on the GPU-EP path it is charged to the design §5 **MJPG 1080p60** row (AM-14 — superseding "excluded from the
+ingest budget"), on the CPU fallback to the §8 CPU row. Decode via libjpeg-turbo/mozjpeg, never a pure-Rust baseline decoder on
+the hot path; chosen decode mode prints in diagnostics (AM-2).
 
 ## 4. `RawCaptureFormat` → unpack-shader mapping
 
 | `RawCaptureFormat` | OS | bytes/px | Shader pass | Note |
 | :--- | :--- | :--- | :--- | :--- |
-| `Yuyv` | Linux, Windows (`Yuy2`) | 2.0 | `unpack_yuyv` | 2 px per thread; YUY2 is the same byte layout, so it shares the pass |
-| `Nv12` | Linux, Windows | 1.5 | `unpack_nv12` | bi-planar: luma plane + half-height interleaved UV (`FrameLayout::byte_len`, core lib.rs) |
-| `Fmt420v` | macOS | 1.5 | `unpack_nv12` + `range = Video` | same plane layout as NV12, video-range (60–255) luma coefficients |
+| `Yuyv` | Linux, Windows (`Yuy2`) | 2.0 | `unpack_yuyv` | 2 px per thread; YUY2 is the same byte layout, so it shares the pass. V4L2/MSMF deliver **limited-range (60–255)**; matrix uniform BT.709 for ≥720p sources, BT.601 for legacy SD (AM-17) |
+| `Nv12` | Linux, Windows | 1.5 | `unpack_nv12` | bi-planar: luma plane + half-height interleaved UV (`FrameLayout::byte_len`, core lib.rs). Same limited-range + matrix-uniform rule as `Yuyv` (AM-17) |
+| `Fmt420v` | macOS | 1.5 | `unpack_nv12` + `range = Video` | same plane layout as NV12, video-range (60–255) luma coefficients — the precedent for the uniform rule |
 | `Fmt420y` | macOS | 1.5 | `unpack_nv12` + `range = Full` | full-range (0–255) coefficients; the flag is a uniform, not a second shader |
 | `Fmt24` | macOS | 3.0 | `swizzle_rgb` | 8-bit packed triple; **OPEN** — §9.2 lists `24` without saying 24RGB vs 24BGR, so the swizzle order is unverified |
 | `Rgb32` | Windows | 4.0 | `swizzle_rgba` | 8BPP; byte order to `Rgba8Unorm` in the shader |
-| `Mjpg` | all three | variable (~0.15–1.0) | `mjpeg_decode` (CPU, not a shader) | entropy-coded, so no per-px budget applies; decode lands as `Rgba8` then the §3 ingest path (see §3 gate note, `OPEN`) |
+| `Mjpg` | all three | variable (~0.15–1.0) | `mjpeg_decode` (CPU, not a shader) | entropy-coded, so no per-px budget applies; decode lands as `Rgba8` then the §3 ingest path — charged to the design §5 **MJPG 1080p60** row, measured at M1 (AM-14) |
 | `Rgba8` (mock/test) | mock backend | 4.0 | none (identity) | `MockCapture` feeds this so §2 traits are testable with no shader on any OS |
 
-Output direction uses the inverse passes: `pack_nv12` / `pack_yuyv` (WGSL compute) cut the readback bandwidth by 50–62% (§3 Stage 5) — **to be measured at M6** (AM-5): a proposed saving with a written number, not an assumed one.
+Range/matrix rule (AM-17): limited-range (60–255) is the default for every YUV row, full-range only
+where the OS says so (`Fmt420y`); matrix is BT.709 for ≥720p, BT.601 for legacy V4L2 SD. Range and
+matrix ride as **uniforms in one shader** — the `Fmt420v`/`Fmt420y` precedent generalized, not new
+shader variants. Getting this wrong shows up as washed-out preview, clipped highlights, and preview
+pixels that disagree with what OBS reads from the same stream.
+
+Output direction uses the inverse passes: `pack_nv12` / `pack_yuyv` (WGSL compute) cut the readback bandwidth by 50–62% (§3 Stage 5) — **to be measured at M6** (AM-5): a proposed saving with a written number, not an assumed one. The pack passes carry the **same range/matrix uniform** as the unpack side (AM-17), so the sink sees exactly what the preview shows.
 
 ## 5. Output side per OS
 
@@ -118,7 +128,7 @@ Output direction uses the inverse passes: `pack_nv12` / `pack_yuyv` (WGSL comput
 
 | Sink | Wire format | Stride source | Measured |
 | :--- | :--- | :--- | :--- |
-| `v4l2loopback` (`sink-v4l2loopback`) | `YUYV` / `NV12` from `pack_yuyv` / `pack_nv12` | `FrameLayout::min_row_bytes` for the negotiated `S_FMT` | M6 |
+| `v4l2loopback` (`sink-v4l2loopback`) | `YUYV` primary — **NV12 is kernel-header conditional** (the format is `#ifdef`-gated in `v4l2loopback_formats.h`, AM-24; YUYV is unconditional): negotiate YUYV at spike 9.7-3, keep NV12 behind a build-time check | `FrameLayout::min_row_bytes` for the negotiated `S_FMT` | M6 |
 | CMIO sink stream (`sink-cmio`) | `NV12` carried by IOSurface (`CVMetalTextureCacheCreateTextureFromImage`) | the IOSurface bytes-per-row, reported by the extension and mirrored into `FrameLayout` | M6 |
 | MF virtual camera (`sink-mf`) | `NV12` via `MFCreateDXGISurfaceBuffer` (`bottom_up`) | the surface pitch from `IMF2DBuffer2`, mirrored into `FrameLayout` | M6 (spike 9.7-2) |
 | Preview (`SinkKind::Preview`) | `Rgba8Unorm`, zero-copy into egui — no pack pass, no readback | row padding of the ping-pong target texture | M5 |
@@ -126,7 +136,7 @@ Output direction uses the inverse passes: `pack_nv12` / `pack_yuyv` (WGSL comput
 
 Gate note: every stride in this table is a number **measured at M6** on real hardware (AM-6); the
 measured values are recorded in the M6 gate row of `06-roadmap.md`, not here (AM-11). Until that gate the
-table is **OPEN**.
+table is **OPEN**. The M6 gate line also records the consumer-side queue depth (v4l2loopback `max_buffers`: **default 2**, cap 32, a module parameter — it is the consumer half of the latency floor) and the end-to-end capture→sink latency of design doc §5's latency block (AM-15).
 
 Fallback ladder on every OS: **virtual camera → preview → "no output" with a remediation string** (§9.3).
 Preview is never a special case in code (`SinkKind::Preview`, §2).
@@ -171,8 +181,8 @@ crates/greencam-io/src/
 
 | Feature | Pulls | Selected by | License (advisor research pass, Dec 2026) |
 | :--- | :--- | :--- | :--- |
-| `backend-linux` | v4l2 ioctls via `libc`/`nix`, `nokhwa` input-native | Linux target (`greencam-io` manifest only) | `libc` MIT OR Apache-2.0; `nix` MIT; `nokhwa` — license: unverified in the review pass — verify at M1 |
-| `backend-macos` | `nokhwa` input-native (AVFoundation), `objc2-core-video`/`objc2-core-media-io` (or `apple-cf-rs`), bindgen + `libclang` | macOS target | `objc2-*` Zlib OR Apache-2.0 OR MIT; `nokhwa` — license: unverified in the review pass — verify at M1 |
+| `backend-linux` | v4l2 ioctls via `libc`/`nix`, `nokhwa` input-native | Linux target (`greencam-io` manifest only) | `libc` MIT OR Apache-2.0; `nix` MIT; `nokhwa` **Apache-2.0 from 0.5.1** (0.5.0 and every 0.4.x are **MPL-2.0** — crates.io version list; latest 0.10.11, AM-24 closes the "verify at M1" gap, pin `≥ 0.5.1`) |
+| `backend-macos` | `nokhwa` input-native (AVFoundation), `objc2-core-video`/`objc2-core-media-io` (or `apple-cf-rs`), bindgen + `libclang` | macOS target | `objc2-*` Zlib OR Apache-2.0 OR MIT; `nokhwa` **Apache-2.0 from 0.5.1** (0.5.0 and every 0.4.x are **MPL-2.0** — crates.io version list; latest 0.10.11, AM-24 closes the "verify at M1" gap, pin `≥ 0.5.1`) |
 | `backend-windows` | `windows` crate `Win32::Media::MediaFoundation::{MFCreateVirtualCamera, IMFVirtualCamera, IMFCameraSyncObject, MFCreateDXGISurfaceBuffer}` + COM impls of `IMFMediaSource`/`IMFActivate` | Windows target | `windows` MIT OR Apache-2.0 (MSRV 1.74) |
 | `backend-mock` | none | default for tests and headless CI-less runs | none — no third party pulled |
 | `bridge-ndi`, `bridge-syphon` | `grafton-ndi`, Syphon | off by default; `SinkKind::Bridge` only (§9.4) | `grafton-ndi` Apache-2.0 AND MIT; `syphon-rs` MIT (bundled Syphon.framework BSD-3-Clause). The **NDI SDK/runtime is proprietary** (Vizrt NDI AB): its terms **permit** bundling the NDI binaries/redist inside your own installer, keeping the DLLs in the application folder, with obligations — a link to ndi.video wherever NDI is used, and the notice "NDI® is a registered trademark of Vizrt NDI AB"; NDI **Tools** may not be redistributed. GreenCam's install model is **our policy, not the license**: the runtime is user-installed and never bundled (§9.4) |
@@ -189,7 +199,8 @@ crates/greencam-io/src/
 
 | Path | capture + ingest | output (pack + readback) | gate |
 | :--- | :--- | :--- | :--- |
-| GPU-EP machine, 1080p60 | ≤ 1.5 ms | ≤ 1.0 ms | §5: report **median AND p95** per stage, never one run; §5 total 7.5–11.5 ms of 16.67 ms |
+| GPU-EP machine, 1080p60, raw NV12/YUYV (USB3-class) | ≤ 1.5 ms | ≤ 1.0 ms | §5: report **median AND p95** per stage, never one run; §5 total 7.5–11.5 ms of 16.67 ms |
+| GPU-EP machine, 1080p60 **captured** as MJPG (the USB2 mainstream) | ≤ 5.0 ms decode + full-frame upload — **proposed, measured at M1** (AM-14) | ≤ 1.0 ms | the same rows sum to 12.5–16.5 ms, so this is a **30 Hz output path** (AM-25): gate p95 ≤ 22 ms of a 33.3 ms period, median **and** p95, decode mode printed (AM-2). Quoting 60 fps for this row is a doc defect |
 | CPU fallback, 256×256 model input | ≤ 2 ms | ≤ 2 ms | **50 ms total (≥ 20 FPS)**; §5: MODNet@256px ≈ 20 FPS, RVM@0.4 ≈ 25–29 FPS, BodyPix ≈ 10 FPS (i7-13620H, 640×480) |
 
 | Rule | Spec |
@@ -225,7 +236,7 @@ Each spike ends as a written conclusion appended to §9 of the design doc; the z
 CI here is exactly one workflow — `docs-status`, the document-status writer — and it runs no code
 gate: an unrun per-OS gate is a **reported gap**, never a pass (§9.6, AGENTS.md).
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-12)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-24)
 
 | # | Challenge | Ground | Status |
 | :--- | :--- | :--- | :--- |
@@ -234,7 +245,10 @@ gate: an unrun per-OS gate is a **reported gap**, never a pass (§9.6, AGENTS.md
 | 3 | wgpu has no stable external-memory **export** API (import-only via `as_hal`/`create_texture_from_hal`; wgpu-native #621) — every OS handoff is hand-built interop | §9.8 | open, owned by M10 |
 | 4 | DMA-BUF export has no sound wgpu path; stays a spike behind a feature flag | §8.2.3, §3 Stage 5 | open, owned by M10 |
 | 5 | Apple `24` pixel format: 24RGB vs 24BGR is not stated in §9.2, so the swizzle row in §4 is unverified | §9.2 | **resolved by AM-2**: both `kCVPixelFormatType_24RGB` and `24BGR` are accepted ingest formats, byte order recorded per device |
-| 6 | MJPEG decode is CPU work (mozjpeg + nasm on macOS) with no §8 budget line; needs a stated ingest exception | §8.2.9, §3 Stage 1 | **resolved by AM-2**: CPU decode is charged to the CPU-fallback row only, and the chosen decode mode is printed in diagnostics |
+| 6 | MJPEG decode is CPU work (mozjpeg + nasm on macOS) with no §8 budget line; needs a stated ingest exception | §8.2.9, §3 Stage 1 | **resolved by AM-2 (visibility) + AM-14 (charging)**: MJPG 1080p60 decode + upload is a design §5 **GPU-EP row** (proposed ≤ 5.0 ms, measured at M1) — AM-2's "CPU row only" clause superseded; decode mode prints in diagnostics |
+| 13 | `Yuyv`/`Nv12` carried no YUV range/matrix rule (only the macOS 420v/420y rows did): washed-out preview, clipped highlights, preview≠sink pixels | §4, design doc §3 Stage 1 | **resolved by AM-17**: limited-range default, BT.709 ≥720p / BT.601 legacy SD, range+matrix as uniforms in one shader, identical matrix in `pack_nv12`/`pack_yuyv` |
+| 14 | v4l2loopback NV12 support is kernel-header-conditional (`#ifdef`), not guaranteed | §5, §9.3 | **resolved by AM-24**: YUYV primary (unconditional), NV12 behind a build-time check; spike 9.7-3 negotiates YUYV |
+| 15 | End-to-end latency (glass-to-glass) was unbudgeted; §5 rows are busy-time only, and pipeline depth (ring, sink queue) inflates user-visible latency to several frame periods | design doc §5, §9.3 | **resolved by AM-15**: §5 latency block (median ≤ 3, p95 ≤ 4 frame periods at the design's own depth, frame-stamp echo; the 2-period figure is an M6 stretch measurement at ring depth 2 with `max_buffers = 2`), recorded at the M6 gate line, re-run M8/M9 |
 | 7 | Win32 per-app camera prompts land only in Windows 11 Insider builds (26340.x): first-run UX is a moving target | §9.2, §9.8 | open, owned by M5 |
 | 8 | HKLM COM registration needs an admin installer step while `Access_CurrentUser` is our default — installer/shipping split is unresolved | §9.3, §9.8 | open, owned by M8 |
 | 9 | PipeWire secondary sink (`pw-v4l2` shim, `MEDIA_CLASS=Video/Source`) ownership is not assigned to a slice | §3 Stage 5, §8.2.2 | **resolved by AM-2**: a second Linux `Output` backend inside `greencam-io` `backend-linux` (`SinkKind::VirtualCamera`, named `pipewire`), not a new plane |

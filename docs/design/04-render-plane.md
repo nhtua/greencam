@@ -2,7 +2,7 @@
 type: spec
 summary: Device ownership, layer DAG, ping-pong targets, asset→VRAM, device-lost recovery
 status: await-reviewing
-date: 2026-12-09
+date: 2026-12-11
 ---
 
 # 04 — Render plane (`greencam-gpu`)
@@ -12,7 +12,7 @@ date: 2026-12-09
 ("CP", the `DrawCommand` vocabulary this plane consumes).
 
 Citations: `§n` → [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md); `AGENTS.md: …` → [`../../AGENTS.md`](../../AGENTS.md).
-**FROZEN** rows (map §2, AM-1 … AM-12) are followed exactly, not re-opened; **OPEN** rows are proposals; unanchored claims are marked `OPEN`.
+**FROZEN** rows (map §2, AM-1 … AM-24) are followed exactly, not re-opened; **OPEN** rows are proposals; unanchored claims are marked `OPEN`.
 
 ## 1. Purpose, boundary types, budget share
 
@@ -26,7 +26,7 @@ produces the frame that preview and the virtual-camera sinks consume. Owner crat
 | defines | `MaskHandle` (core record `{ handle: u32, layout: FrameLayout }`, its value allocated by this plane's texture manager) | core defines, gpu allocates, ai fills | AM-8 |
 | defines | `MatteEdge { feather_px: 0..=32, threshold: 0.0..=1.0 }` | this slice owns semantics + cost (AM-3: the render plane owns it) | §8 here |
 | defines | `RenderPlan`, `GpuLimits`, `TextureHandle` (opaque `u32`) | gpu | map §2 (the `#[repr(C)]` records are FROZEN by AM-4; `GpuLimits` ceilings are proposed, pending M3 — AM-5), CP §5 |
-| consumes | `DrawCommand`, `ParamBlock`, `ParamWrite`, `CommandBatch` as plain `#[repr(C)]` data, and validated batches — the render thread never validates; it consumes the batch and **writes the uniforms** (no plugin→gpu write path) | core → gpu; handle resolved by §5 | AM-4; CP §5 |
+| consumes | v2.0: **uniform bytes from the Control Thread** (`update() -> UniformBytes`, AM-20) — the render thread consumes validated output and writes the uniforms; post-1.0 appendix (AM-20): `DrawCommand`, `ParamBlock`, `ParamWrite`, `CommandBatch` as plain `#[repr(C)]` data, validated batches — the render thread never validates in any version | core → gpu; handle resolved by §5 | AM-4 (records, now post-1.0), AM-16, AM-20; CP §5 |
 | exposes | HAL interop module: `as_hal`, `create_texture_from_hal` | gpu → io | §9.1 rule 3, map C6 (AGENTS.md names this module) |
 
 Budget share (§5 rows, FROZEN per map §2): unpack ~0.1 ms, compositing 1.5–2.5 ms, pack + async readback 1.0 ms.
@@ -62,9 +62,11 @@ preset change, and plan rebuild — never in the frame loop (AGENTS.md: "Nothing
 | `P360` | 640×360 | 345,600 B | startup |
 | `P720` | 1280×720 | 1,382,400 B | startup |
 | `P1080` | 1920×1080 | 3,110,400 B | startup |
-| `P1440` | 2560×1440 | 5,529,600 B | preset change |
-| `P2160` | 3840×2160 | 12,441,600 B | preset change |
 | `M256` / `M512` (model input, RGB8) | 256×256 / 512×512 | 196,608 B / 786,432 B | model load |
+
+Preset scope (AM-22): v2.0 ships `P360 P720 P1080`. `P1440` (5,529,600 B/slot) and `P2160`
+(12,441,600 B/slot) are **post-1.0** — a webcam app whose sink is OBS at ≤1080p does not carry 4K
+ring slots, their preset-change allocations, or gate rows for them in v2.0.
 
 * Resize: preset changes arrive only as immutable `PipelineConfig` snapshots from the UI (map §2, FROZEN as a rule); apply = drop old
   pair, allocate new — two allocations per snapshot event, off the hot path, ≤ 2 preset pairs live.
@@ -73,26 +75,26 @@ preset change, and plan rebuild — never in the frame loop (AGENTS.md: "Nothing
 
 ## 4. Layer DAG
 
-One node = one pass; execution is topological and ascending in `layer_id` (`0..=31`, CP §5), base layer first (§3 Stage 4 order). The v1 node set is text-free (no glyph node, CH-5).
+One node = one pass; execution is topological and ascending in `layer_id` (`0..=31`, assigned by the `RenderPlan` from `PipelineConfig.layers[]` in v2.0 — AM-20), base layer first (§3 Stage 4 order). The v1 node set is text-free (no glyph node, CH-5).
 
 | Node kind | Reads | Writes | Uniform source |
 | :--- | :--- | :--- | :--- |
 | `background` | unpacked frame (dim/blur of it) | TexB | radius, level |
 | `camera_base` | unpacked `GpuFrame` | TexA | none |
 | `matte_composite` | **read-only source textures**: `MaskHandle`, `camera_base`, `background` — each written by an earlier pass and read-only after the swap | the ping-pong target | `MatteEdge` (§8) |
-| `filter_pass` | read-only source texture (the chain output so far) | the ping-pong target | uniforms written by the **render thread** from the plugin's `CommandBatch` (LUT index, grade params) — plugins never write gpu uniforms (AM-4) |
-| `overlay` (PNG / animated GIF / sticker quad) | TexA + `TextureHandle` slice | TexB | rect, scale, opacity, landmark anchor |
+| `filter_pass` | read-only source texture (the chain output so far) | the ping-pong target | uniforms written by the **render thread** from the **Control Thread's validated `UniformBytes`** (AM-16, AM-20) (LUT index, grade params) — plugins never write gpu uniforms (AM-4) |
+| `overlay` (PNG / animated GIF / sticker quad) | TexA + `TextureHandle` slice | TexB | rect, scale, opacity — manifest params through `PipelineConfig` (AM-20); landmark anchors are post-1.0 (out of v2.0 scope, `02` §11 #7) |
 
 Ping-pong rule: node *k* reads TexA, writes TexB, targets swap after the pass — no per-layer render target (§3 Stage 4). Invariant (AM-6):
 **no pass reads and writes the same target** — every pass reads read-only **source** textures (camera base, background, sticker) and writes
 the ping-pong target, which is precisely what "chain-only" means. A 2-texture pair
 supports a chain only: fan-out (one target read by two nodes), merge (a node reading two non-adjacent targets), and cycles are rejected at plan build with `PlanRejected` + counter; `camera_base` is the implicit chain head (CH-5).
 
-| DrawCommand → pass step | Where | Rule |
+| Pass step | Where | Rule |
 | :--- | :--- | :--- |
-| validate batch | control thread | FROZEN CP §5: unknown/zero handle, out-of-range `rect`/`param_index`/`blend_op`, unowned `layer_id`, oversize batch → command dropped + `PluginTrapped`++; valid commands in the same batch still submit, frame keeps rendering |
-| hand off | `CommandBatch` → pre-sized fixed-capacity command ring (`GpuLimits`) | bounded depth, no allocation |
-| resolve, record | render thread: `(layer_id, pipeline key)` → pre-created pipeline + bind-group set; append pass, swap TexA/TexB | lookup only, a miss drops the command + `PipelineCacheMiss`++ (no creation mid-frame); one `Queue::submit` per frame (§2) |
+| validate | **Control Thread** (AM-16) | v2.0: the host adapter validates the plugin's uniform output — bad header, unknown param index, out-of-range value (CP §4): the write is dropped, the previous block is reused, `PluginTrapped`++; valid output in the same frame still lands, frame keeps rendering. Post-1.0 appendix (AM-20): the CP §5 **command** validation (unknown/zero handle, out-of-range `rect`/`param_index`/`blend_op`, unowned `layer_id`, oversize batch) runs on the same thread. The render thread never validates |
+| hand off | validated uniform bytes → pre-sized uniform buffer ring (`GpuLimits`); post-1.0: `CommandBatch` → pre-sized fixed-capacity command ring | bounded depth, no allocation |
+| resolve, record | render thread: `(layer_id, pipeline key)` → pre-created pipeline + bind-group set; append pass, swap TexA/TexB | lookup only, a miss drops the pass update + `PipelineCacheMiss`++ (no creation mid-frame); one `Queue::submit` per frame (§2) |
 | finish | append pack compute + ring copy at chain end (§7) | pack runs once, after the chain |
 
 ## 5. Texture manager
@@ -119,10 +121,9 @@ Budgets (proposals, `OPEN` until M3): `max_texture_bytes_per_plugin` 32 MiB VRAM
 
 ## 6. Shader pipeline
 
-Shaders are parsed and validated with `naga` and compiled by `create_shader_module` at plugin load, never on the hot render thread (§3 Stage 3).
-Bounds checking is not loop protection (§7, §8.2.6), so the lint below runs at load; rejection is a load-time error naming function and lint id, and the shader never reaches the device.
+Shaders are parsed and validated with `naga` and compiled by `create_shader_module` at plugin load, never on the hot render thread (§3 Stage 3). **The loop lint below is a v2.0 gate, on every plugin (AM-21)**: `03` §6 validates every shader at load and applies the stricter static-trip-count rule to unsigned packages, and v2.0 has unsigned (therefore untrusted) packages because AM-4 enforces no signatures — the adversary exists today, so the lint is not deferrable. Rejection is a load-time error naming function and lint id, and the shader never reaches the device. What moves post-1.0 with signing is the trust root and the wider ceilings (`03` §6), not the lint. Bounds checking is not loop protection (§7, §8.2.6); device-lost recovery (§2, §8.2.6) is the backstop, not the answer.
 
-| Lint id | Rejects | Rule |
+| Lint id (v2.0 load gate, AM-21) | Rejects | Rule |
 | :--- | :--- | :--- |
 | `LOOP_UNBOUNDED` | `loop` with no `break` guarded by a scalar counter compared to a module constant | counter update must be a literal `+= 1`; declared trip bound ≤ 1024 |
 | `WHILE_NOT_ALLOWED` | any `while` | bounded `loop` shape only |
@@ -131,20 +132,26 @@ Bounds checking is not loop protection (§7, §8.2.6), so the lint below runs at
 
 * Pipeline cache key: `(layer-set hash, MatteEdge band, src format, dst format, blend op, preset)`; built at plan
   rebuild, plugin load, and preset change; frame-time lookups are read-only (§9).
-* `GpuLimits` (gpu-owned, read by the control plane for `limits.max_draw_commands`, CP §5) — proposals, `OPEN` until
-  M3: `max_layers` 32, `max_draw_commands` 128 (**device total**: 8 plugins × the 16 per-plugin ceiling AM-4 fixes, `03` §5), `max_plugin_shaders` 8, `max_pipelines` 192, `max_array_layers` 64, `max_array_len`
-  (the array-length ceiling the §6 `ARRAY_OVER_LIMIT` lint enforces — proposed ceiling, **no number before M3**, AM-5), `max_commands_ring` 4.
+* `GpuLimits` (gpu-owned) — proposals, `OPEN` until M3 (AM-5, AM-23: numeric ceilings are OPEN
+  proposals, not frozen numbers): `max_layers` 32, `max_plugin_shaders` 8, `max_pipelines` 192,
+  `max_array_layers` 64. **Post-1.0** with the machinery they price (AM-20, AM-21):
+  `max_draw_commands` 128 (device total: 8 plugins × the 16 per-plugin ceiling AM-4 fixes, `03` §5),
+  `max_array_len` (the array-length ceiling the §6 `ARRAY_OVER_LIMIT` lint enforces),
+  `max_uniform_bytes` **65,536 B per plugin per frame (AM-27 — the ceiling AM-20 removed; frozen now, not OPEN)**,
+  `max_commands_ring` 4.
 
 ## 7. YUV pack + readback
 
 | Item | Spec | Source |
 | :--- | :--- | :--- |
-| Pack compute | `Rgba8Unorm` → `NV12` (Y plane + interleaved UV) and `YUYV` (packed 4:2:2), one workgroup per 8×8 tile, writing into the ring slot; the CPU never does pixel-format conversion | §3 Stage 5, §7 mitigation |
+| Pack compute | `Rgba8Unorm` → `NV12` (Y plane + interleaved UV) and `YUYV` (packed 4:2:2), one workgroup per 8×8 tile, writing into the ring slot; the CPU never does pixel-format conversion. The pack side carries the **same range/matrix uniform as the unpack** (limited-range default, BT.709 ≥720p — AM-17), so preview and sink pixels match | §3 Stage 1, §3 Stage 5, §7 mitigation, AM-17 |
 | Bandwidth claim | packing on the GPU cuts PCIe bandwidth by **50–62%** versus shipping RGBA; M6 reports the measured byte ratio with median + p95 | §3 Stage 5 (measurement `OPEN`) |
 | Ring | depth **3**, one mapped `wgpu::Buffer` per slot, **allocated by the render thread at startup together with the ping-pong targets and shared to sinks** — a sink never allocates GPU memory, `Output::start(layout)` only receives the shared slots (AM-6); stride = target `FrameLayout.stride_bytes` (NV12 `w*h*3/2` rounded to the sink stride, YUYV `w*2`); sizes fixed per preset, reused every frame | §3 Stage 5, AGENTS.md pre-size rule, AM-6 |
 | Pipelining | GPU writes slot `N mod 3` while the sink thread reads slot `(N-1) mod 3`: `map_async` on the read slot, `BufferView` reused, no allocation, no PCIe sync stall | §3 Stage 5 |
-| Model-input slot | one dedicated mapped slot for `greencam-ai`, RGB8: 256×256×3 = 196,608 B, 512×512×3 = 786,432 B | §3 Stage 2, AM-3 |
-| Ordering + CPU contact | latest-frame-wins: slots are overwritten, never queued, the sink takes the newest complete slot; per frame the CPU touches only ingest staging, the 3-slot ring, and one model-input readback — whole-frame 1080p CPU copies stay banned | §3 Stage 5, map §2 `Output::submit`, AM-3 |
+| Slot ownership (AM-26) | a slot belongs to the **render thread until published** as `(slot, frame_seq, complete)`, then to the **sink thread until released**; render's wrap-around **skips held slots**, so a stalled consumer never sees a torn frame and never blocks render; render never touches a published slot. `Output::submit` on the render thread, drain on the output thread, no per-frame mutex (§9) | §3 Stage 5, design doc AM-26 |
+| Model-input ring | **2-slot ping-pong** mapped ring for `greencam-ai`, RGB8: 256×256×3 = 196,608 B, 512×512×3 = 786,432 B per slot. Inference maps one slot while render writes the other — the render thread never blocks on inference (AM-13) | §3 Stage 2, AM-3, AM-13 |
+| Mask upload | the inverse direction, enumerated as the fourth CPU contact (AM-13): `ort`'s CPU output is written into a pre-allocated storage buffer (`Queue::write_buffer`) and one compute dispatch fills the mask texture (`02` §6) — 65,536 B (MODNet `R8Unorm` at 256²) to 1,048,576 B (RVM `Rgba8Unorm` at 512²) | §3 Stage 2, AM-13 |
+| Ordering + CPU contact | latest-frame-wins: slots are overwritten, never queued, the sink takes the newest complete slot; per frame the CPU touches **exactly the four contacts §3 Stage 2 lists** — ingest staging, the 3-slot sink ring, the model-input ring read, the mask upload (AM-13) — whole-frame 1080p CPU copies stay banned | §3 Stage 5, map §2 `Output::submit`, AM-3, AM-13 |
 
 ## 8. `MatteEdge` (owned by this slice)
 
@@ -178,8 +185,7 @@ out   = mix(background, camera_rgba, alpha)
 | pipeline-cache insert mid-frame; new `BufferView` in `map_async` callbacks | read-only lookup (a miss drops the command + counter, §4); reuse the mapped view per ring slot |
 | `Box::new`, `Rc`, per-frame `Mutex::lock` | atomics + core channels |
 
-Pre-size and reuse: every per-frame structure is sized once from `GpuLimits` — targets, staging, the 3-slot ring, model slot, uniform
-slots, command ring, bind groups, pipeline cache (AGENTS.md: "Pre-size and reuse the ping-pong targets"). Enforcement: (1)
+Pre-size and reuse: every per-frame structure is sized once from `GpuLimits` — targets, staging, the 3-slot ring, the 2-slot model-input ring, uniform slots, bind groups, pipeline cache (the command ring is post-1.0, AM-20) (AGENTS.md: "Pre-size and reuse the ping-pong targets"). Enforcement: (1)
 `benches/render_loop.rs` pushes 300 mock frames with a crate-allocator counter (`countme`) asserting **zero per-frame growth** — the M0 exit
 test (map §5); (2) a unit test scans the frame-loop module source and fails if any `create_*` constructor appears in it; (3) criterion reports median + p95 per stage (§10).
 
@@ -202,14 +208,14 @@ Synthetic headless (llvmpipe-class) numbers are reported labelled non-gate (docs
 | Test | Kind | Gate |
 | :--- | :--- | :--- |
 | DAG over mock frames (`MockCapture`, synthetic `Rgba8Unorm`): chain, `matte_composite`, overlay, each `MatteEdge` band | `cargo test`, headless | per-stage median + p95, labelled non-gate (docs/design/06-roadmap.md §4 (method)) |
-| Plan-build rejection: fan-out, merge, cycle, `layer_id` out of range, oversize batch | unit, no device | `PlanRejected` + counter, frame keeps running |
+| Plan-build rejection: fan-out, merge, cycle, `layer_id` out of range, layer ceiling | unit, no device | `PlanRejected` + counter, frame keeps running |
 | Texture manager: slot/generation lifecycle, invalid-handle drop, LRU eviction, reload invalidation, GIF slice selection + delay clamp | unit (CPU store + headless device) | exact handle semantics per §5 |
-| Loop lint: fixtures `unbounded_loop.wgsl`, `while.wgsl`, `uniform_bound.wgsl`, `bounded_ok.wgsl` | unit at load | reject with named lint id (§6); accepted shaders compile at load (§7, §8.2.6) |
+| Shader load gate: fixtures `unbounded_loop.wgsl`, `while.wgsl`, `uniform_bound.wgsl`, `bounded_ok.wgsl` | unit at load | v2.0: `naga` parse + validate **and the loop lint** — accepted shaders compile at load, an unbounded loop is rejected naming function + lint id and the plugin is refused (`ShaderRejected`, `03` §6, AM-21) |
 | Device-lost recovery | `#[ignore]`, hardware; comment: force a reset with `sudo cat /sys/kernel/debug/dri/0/amdgpu_gpu_recover` (debugfs name since Linux 4.16; run on a test-only GPU — it kills the display server). `amdgpu.gpu_recovery` is read-only at runtime and set at driver load; its `-1` auto default already enables recovery on current ASICs, so `gpu_recovery=1` matters only on legacy ones. Trigger per CH-8 | rebuild + resume + `GpuDeviceLost` reported, zero panics |
 | Pack + readback ring | `#[ignore]`, hardware; comment: `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1` | NV12 + YUYV frames visible in OBS, packing median ≤ 1.0 ms (§5 row; the M6 gate row lives in `docs/design/06-roadmap.md`) |
 | criterion: `unpack_1080p`, `composite_5layers_1080p`, `composite_10layers_1080p`, `matte_edge_bands_1080p`, `pack_nv12_1080p`, `pack_yuyv_1080p`, `readback_ring_1080p`, `render_loop_alloc` | `cargo bench` | median + p95 vs the recorded baseline (AGENTS.md) |
 
-## 12. Open challenges — reconciled with design doc §10 (AM-1 … AM-12)
+## 12. Open challenges — reconciled with design doc §10 (AM-1 … AM-24)
 
 | ID | Challenge | Owner |
 | :--- | :--- | :--- |
@@ -223,3 +229,5 @@ Synthetic headless (llvmpipe-class) numbers are reported labelled non-gate (docs
 | CH-8 | the recovery path is named (`Device::set_device_lost_callback`, wgpu docs.rs, taking `DeviceLostReason` + message); what is unverified is a **test-side trigger** for loss — `Device::lose()` is not in the public surface, so `device_lost_recovery` drives it via the driver reset (`amdgpu_gpu_recover`) on a test GPU | **open, owned by the pre-M3 spike** (AM-5) |
 | CH-9 | per-sink format/stride table (which consumer wants NV12 vs. YUYV; v4l2loopback stride alignment) | **resolved by AM-6**: the table is owned by `01` with a "measured at M6" gate |
 | CH-10 | pipeline-cache growth under slider and preset churn (`max_pipelines` eviction policy) | **open** (genuinely OPEN list in map §2): churn measured at M3 (AM-5) |
+| CH-11 | model-input path: single mapped slot serialized render→inference, and `02` §4's f32 crossing (786,432 B at 256²) contradicted §7's RGB8 slot (196,608 B) 4×; the mask upload was unenumerated | map C10 — **resolved by AM-13**: 2-slot ping-pong ring, RGB8 slot is the bus number, f32 assembled CPU-side, mask upload enumerated as the fourth contact (§7) |
+| CH-12 | 4K presets and the command-channel ceilings priced consumers v2.0 excludes | map C17 — **resolved by AM-20/AM-22/AM-27**: presets cut to P360/P720/P1080, command machinery moved to the post-1.0 appendix **with its ceilings**, and `max_uniform_bytes` 65,536 B restored as the v2.0 output ceiling (§3, §6). The loop lint is **not** part of the cut: AM-21 keeps it in v2.0, because AM-4 leaves unsigned plugins untrusted today |
