@@ -1,8 +1,8 @@
 ---
 type: architecture
-summary: Pipeline stages, crate boundaries, host contracts, and the AM-1…AM-12 rulings that own them
+summary: Pipeline stages, crate boundaries, host contracts, and the AM-1…AM-27 rulings that own them
 status: await-reviewing
-date: 2026-12-09
+date: 2026-12-11
 ---
 
 # Architecture Design Document: `greencam` Real-Time Video Processing Engine
@@ -48,27 +48,41 @@ To sustain **1080p @ 60 FPS**, the entire end-to-end pipeline must operate withi
 
 ### Threading & Concurrency Model
 
-To prevent UI interactions, slow AI models, or blocking camera I/O from causing frame drops, the engine is split into five decoupled threads communicating via bounded, lock-free channels (`crossbeam-channel` / triple-buffered `arc-swap`):
+To prevent UI interactions, slow AI models, or blocking camera I/O from causing frame drops, the engine is split into six decoupled threads communicating via bounded, lock-free channels (`crossbeam-channel` / triple-buffered `arc-swap`):
 
 | Thread | Responsibility | Cadence |
 | :--- | :--- | :--- |
 | **Capture Thread** | Reads raw frames from hardware camera (`nokhwa` / `v4l` / `pipewire-rs`), drops stale frames if the pipeline is behind (latest-frame-wins). | Camera native FPS (30/60 Hz) |
 | **Inference Thread** | Runs ONNX models (`ort`) on downscaled GPU frames. Maintains recurrent state (e.g., RVM hidden tensors). Can run decoupled at 30 Hz while Render runs at 60 Hz. | 30–60 Hz (Async) |
-| **Render Thread** | Owns the `wgpu::Device` & `wgpu::Queue`. Executes Wasm `update()`, uploads uniforms, dispatches the WGSL render graph, and schedules virtual camera readback. | Locked 60 Hz |
-| **Output Thread** | Drains completed frames from the GPU staging ring buffer (or DMA-BUF handles) and writes YUYV/NV12/RGB frames to the virtual camera sink. | Locked 60 Hz |
+| **Control Thread** | Runs Wasm `update()` under fuel/epoch limits, validates plugin command/uniform output, hosts the epoch ticker (AM-16). The render thread consumes validated output and never validates (03 §5). | Same cadence as capture arrival; §5 control row (0.5 ms) is this thread's budget |
+| **Render Thread** | Owns the `wgpu::Device` & `wgpu::Queue`. Uploads uniforms, dispatches the WGSL render graph, and schedules virtual camera readback. | Pipeline cadence = capture arrival (AM-19); §5 compositing row is its budget |
+| **Output Thread** | Drains completed frames from the GPU staging ring buffer (or DMA-BUF handles) and writes YUYV/NV12/RGB frames to the virtual camera sink. | Sink-paced (DQBUF / client consumption); §5 output row is its budget |
 | **UI Thread** | Runs the desktop control surface (`egui`/`iced`), handles user sliders, layer reordering, and asset loading. Sends immutable `PipelineConfig` snapshots to the Render Thread. | Monitor refresh rate |
+
+Pacing rule (AM-19): the pipeline is paced by **capture arrival** — the camera's negotiated FPS is
+the pipeline's cadence; 30 Hz cameras are first-class, not an edge case. No thread owns a 60 Hz
+clock; preview cadence is the UI thread's own (05 §2), and sinks pace themselves via their buffer
+queues. The earlier "Locked 60 Hz" cadences described the 1080p60 test case, not a contract.
+
+"Lock-free" bounds the channels, not `wgpu`: `wgpu::Queue` is internally mutexed, and four threads
+submit to it per frame — io (ingest), ai (mask upload), render (all compositor passes + pack), UI
+(preview) (AM-24). Four submits/frame is an accepted cost, recorded here so the claim is precise;
+the render-loop allocation bans apply on top of it.
 
 ---
 
 ## 3. Pipeline Stages & Technical Design
 
 ### Stage 1: Capture & GPU Ingest
-* **Capture:** Use `nokhwa` (cross-platform) or native `v4l` / `pipewire-rs` on Linux for lowest latency. Request raw `NV12` or `YUYV` at 1080p60 (avoiding `MJPEG` CPU decoding overhead when USB bandwidth permits). Gate `nokhwa`'s default `decoding` feature explicitly: it pulls in mozjpeg, which needs `nasm` on x86, and Xcode's bundled `nasm` is too old (Homebrew nasm on macOS) — see §8.2.9.
+* **Capture:** Use `nokhwa` (cross-platform) or native `v4l` / `pipewire-rs` on Linux for lowest latency. Request raw `NV12` or `YUYV` at 1080p60 (avoiding `MJPEG` CPU decoding overhead when USB bandwidth permits). USB bandwidth decides what "permits" means (AM-14): raw 1080p60 is 4.15 MB/frame ≈ 249 MB/s, beyond USB2 (~35 MB/s usable), so **on a USB2 webcam the only 1080p60 mode is MJPG** — its CPU decode is a priced §5 row, not an excluded cost, and the decode library is libjpeg-turbo/mozjpeg, never a pure-Rust baseline decoder on the hot path. Gate `nokhwa`'s default `decoding` feature explicitly: it pulls in mozjpeg, which needs `nasm` on x86, and Xcode's bundled `nasm` is too old (Homebrew nasm on macOS) — see §8.2.9.
 * **Color Conversion:** Land the raw YUV bytes in a `wgpu::Buffer` (`Queue::write_buffer`), then
   unpack `NV12`/`YUYV` $\rightarrow$ `Rgba8Unorm` in a **WGSL Compute Shader**. Uploading raw YUV
   into a staging *texture* is not available in stock `wgpu`: `NV12` is multi-planar and
   sample-only (no `COPY_DST`, no compute writes, every view needs a `TextureAspect`), and `YUYV`
   is not a `wgpu` texture format at all — see §8.2.1 ($\sim 0.1\text{ ms}$ either way).
+  Range/matrix rule (AM-17): V4L2 and MSMF deliver **limited-range** (60–255) YUV, 1080p HD
+  sources are BT.709, legacy V4L2 SD is BT.601; range and matrix ride as uniforms in the unpack
+  *and* pack shaders (`01` §4, `04` §7) so preview and the sink's read of the same stream match.
 
 ### Stage 2: Inference Plane (Model-Agnostic AI)
 Owned entirely by the `greencam` host so plugins never run heavy ML on the CPU.
@@ -89,11 +103,18 @@ Owned entirely by the `greencam` host so plugins never run heavy ML on the CPU.
   ```
 * **Matting Strategy:** Ship **MODNet (Apache-2.0)** as the built-in stateless default, and support **RVM (GPL-3.0)** as an optional user-loaded model plugin to preserve permissive licensing while offering flicker-free recurrent matting.
 * **Shared Capability Deduplication:** If multiple plugins declare `requires: ["face_landmarks"]`, the Inference Plane runs the model **once per frame** and broadcasts the small 1D keypoint array to all subscribed Wasm plugins, while keeping 2D spatial masks (like background alpha mattes) in VRAM.
-* **Model-input readback (the honest CPU-contact rule):** per-frame CPU contact is exactly three
-  things — ingest staging of raw capture bytes, the 3-slot mapped readback ring to CPU sinks, and
-  **one** model-input-sized mapped readback feeding the inference plane (196,608 B at 256²,
-  786,432 B at 512²). Whole-frame 1080p CPU copies stay banned; the readback's cost is a measured
-  line in the M2 gate, not an assumption.
+* **Model-input readback (the honest CPU-contact rule, AM-13):** per-frame CPU contact is exactly
+  four things — ingest staging of raw capture bytes; the 3-slot mapped readback ring to CPU sinks;
+  the **model-input ring of 2 ping-pong RGB8 slots** feeding the inference plane (slot bytes
+  $w \cdot h \cdot 3$: 196,608 B at 256², 786,432 B at 512²); and the **mask upload** from the CPU
+  side of `ort`'s output into the mask texture (65,536 B for MODNet `R8Unorm` at 256², 262,144 B
+  for RVM `Rgba8Unorm` at 256²; `02` §6's write-path input, enumerated here so the count is
+  honest). The f32 tensor `ort` consumes (256²×3×4 = 786,432 B) is assembled **CPU-side from the
+  RGB8 slot** by the inference thread — f32 never crosses the bus, so the slot byte count is the
+  bus number (this closes the f32-vs-RGB8 contradiction in `02` §4). The second slot is what makes
+  "`the render thread never blocks on inference`" (`02` §5) true: while inference maps one slot,
+  render writes the other. Whole-frame 1080p CPU copies stay banned; the readback and mask-upload
+  costs are measured lines in the M2 gate, not assumptions.
 
 ### Stage 3: Control Plane (Wasm Plugin Sandbox)
 * **Runtime:** `wasmtime` (or `extism` built on `wasmtime`) with fuel/epoch interruption enabled so a misbehaving plugin cannot stall the 16.67 ms render loop.
@@ -131,7 +152,16 @@ The Render Plane executes a **Directed Acyclic Graph (DAG)** using two **Ping-Po
     **COM-registered custom media source** (machine-wide registration, admin), so shipping is app +
     registered source DLL. §9.3 is the contract; the DirectShow source filter (OBS's own route) is
     the fallback.
-  * **Async Readback (Avoiding Pipeline Stalls):** For sinks that require CPU memory (like `v4l2loopback`), run a WGSL compute shader to pack `Rgba8` $\rightarrow$ `NV12`/`YUYV` on the GPU (cutting bandwidth by 50–62%, to be measured at M6), then copy into a **3-slot ring buffer of mapped `wgpu::Buffer`s**. Reading frame $N-1$ while the GPU renders frame $N$ eliminates PCIe synchronization stalls. This ring is one of only three per-frame CPU contacts (the Stage 2 model-input readback is the second, ingest staging the third); whole-frame 1080p CPU copies stay banned.
+  * **Async Readback (Avoiding Pipeline Stalls):** For sinks that require CPU memory (like `v4l2loopback`), run a WGSL compute shader to pack `Rgba8` $\rightarrow$ `NV12`/`YUYV` on the GPU (cutting bandwidth by 50–62%, to be measured at M6), then copy into a **3-slot ring buffer of mapped `wgpu::Buffer`s**. Reading frame $N-1$ while the GPU renders frame $N$ eliminates PCIe synchronization stalls. This ring is one of the four per-frame CPU contacts (the Stage 2 model-input ring and the mask upload it pairs with, and ingest staging, are the others — AM-13); whole-frame 1080p CPU copies stay banned.
+  * **Slot ownership (AM-26):** a slot belongs to the **render thread until published**, then to
+    the **sink thread until released**; a publish is `(slot, frame_seq, complete)`. A stalled
+    consumer keeps the slot it holds and render's wrap-around **skips held slots**, writing the next
+    free one — so a consumer that never calls `DQBUF` never sees a torn frame and never blocks
+    render (latest-frame-wins on the write side, not on the read side). The render thread never
+    touches a published slot; the sink thread is the only reader of slot memory. Thread split of
+    the frozen `Output` trait: `submit` runs on the render thread (it names the published slot),
+    drain runs on the output thread, which reads only published slots — no `Output` method that
+    locks a mutex per frame, which `04` §9 bans.
   * **DMA-BUF is a spike, not v1:** stock `wgpu` imports external DMA-BUFs (Vulkan, single-plane) but has no sound export path for a texture it allocated — see §8.2.3. Ship the async-readback path as default and put DMA-BUF behind a feature flag with its own milestone.
 
 ---
@@ -152,16 +182,31 @@ The Render Plane executes a **Directed Acyclic Graph (DAG)** using two **Ping-Po
 
 | Stage | Target Time | Notes |
 | :--- | :--- | :--- |
-| Camera Capture + Upload + YUV$\rightarrow$RGB | $\sim 1.5\text{ ms}$ | Hardware DMA + WGSL compute shader |
+| Camera Capture + Upload + YUV$\rightarrow$RGB | $\sim 1.5\text{ ms}$ | Hardware DMA + WGSL compute shader; **raw NV12/YUYV at 1080p60 requires USB3-class bandwidth** (AM-14) |
+| MJPG 1080p60 decode + full-frame upload | $\le 5.0\text{ ms}$ (proposed; measured at M1) | The USB2 mainstream: MJPG is the only 1080p60 mode most installed webcams offer. libjpeg-turbo/mozjpeg decode 2–5 ms + 8.3 MB/frame upload, charged to **this row** (AM-14), never excluded from the GPU-EP budget. Printed as its own stage in the per-stage histogram; the 16.67 ms claim is conditional on camera class, which is the truth |
 | AI Inference (Matting / Landmarks) | $\sim 3.0\text{--}6.0\text{ ms}$ | GPU EP (`ort`); decoupled to 30 Hz if $> 8\text{ ms}$ |
-| Wasm `update()` (All Active Plugins) | $\sim 0.5\text{ ms}$ | Pure math + uniform serialization |
+| Wasm `update()` (All Active Plugins) | $\sim 0.5\text{ ms}$ | Pure math + uniform serialization; executed and validated on the Control Thread (AM-16) |
 | Multi-Layer WGSL Compositing (5–10 layers) | $\sim 1.5\text{--}2.5\text{ ms}$ | Ping-pong VRAM textures, zero copies |
 | Virtual Camera Packing + Async Readback | $\sim 1.0\text{ ms}$ | Pipelined 1 frame behind via ring buffer |
-| **Total Active Frame Time** | **$\sim 7.5\text{--}11.5\text{ ms}$** | **$\sim 5+\text{ ms}$ headroom** before dropping a frame |
+| **Total Active Frame Time — raw NV12/YUYV (USB3-class)** | **$\sim 7.5\text{--}11.5\text{ ms}$** | **$\sim 5+\text{ ms}$ headroom** before dropping a frame: the 11.5 ms system gate |
+| **Total Active Frame Time — MJPG 1080p60 (USB2 mainstream)** | **$\sim 12.5\text{--}16.5\text{ ms}$** | **No headroom at 60 fps** (AM-25): 12.5 ms of busy time leaves 2.0 ms for inference against the 3.0–6.0 ms band, so this path **targets 30 Hz output** (33.3 ms period, ~17–21 ms headroom) |
 
-System gate = total active frame time p95 ≤ 11.5 ms (the total-active ceiling above, preserving the
-≥5 ms headroom rule). Per-stage median gates are the rows above; per-stage p95 is measured and
-reported.
+System gate = total active frame time p95 ≤ 11.5 ms **on the raw-YUV capture path**, preserving the
+≥5 ms headroom rule. **The gate is per capture class (AM-25):** the same rows with the MJPG row in
+play sum to 12.5–16.5 ms, which exceeds both the 11.5 ms gate and (at the ceiling) one 60 fps
+period. So 1080p60 **MJPG is ruled a 30 Hz path**, gate p95 ≤ 22 ms of a 33.3 ms period (the same
+≥11 ms headroom rule). The 60 fps claim is a USB3-class claim, never a mainstream-camera claim.
+Per-stage median gates are the rows above; per-stage p95 is measured and reported.
+
+**End-to-end latency (AM-15)** — the rows above are *busy time*; they are not the number a user in a
+call feels. Pipeline depth (output designed 1 frame behind, the 3-slot ring, the sink's own buffer
+queue) inflates glass-to-glass to several frame periods, and no §5 row priced that until now.
+
+| Metric | Target | Notes |
+| :--- | :--- | :--- |
+| Glass-to-glass latency, capture→v4l2loopback out | median ≤ **3 frame periods** (50.0 ms at 60 fps; 100.0 ms at a 30 Hz camera), p95 ≤ 4 periods | The floor is arithmetic, not a wish: output is designed 1 frame behind + ring in-flight 1 + consumer queue ⇒ **≥3 periods at the design's own depth**. Measured by frame-stamp echo (carrier: a test-mode seq watermark in the packed frame's first row, off in release; release builds pair by frame content-hash), reported at the M6 gate (spike 9.7-3), re-run M8/M9 (rows in `06-roadmap.md`) |
+| Stretch target | 2 periods (33.3 ms at 60 fps) — reachable **only** with ring depth 2 *and* the consumer queue at the v4l2loopback default (`max_buffers = 2`, cap 32, a module parameter) | Recorded as an M6 variant measurement, **not** a v2.0 gate: the 2-period target is unreachable at depth 3 with any consumer queue ≥2, so it is not promised (AM-15) |
+| Depth rules | Ring depth stays 3; the ring is pipelining, not a queue — the sink always takes the newest complete slot (latest-frame-wins). v4l2loopback queue depth is consumer-side: default 2, raisable only by module parameter, recorded at M6 | Depth beyond the in-flight pair buys no latency; it hides the stall this row measures |
 
 This budget assumes a **GPU execution provider**. Published whole-pipeline CPU numbers (Intel i7-13620H, 640×480) are MODNet@256px ≈20 FPS, RVM@ratio 0.4 ≈25–29 FPS, BodyPix ≈10 FPS: a CPU-only fallback at 1080p60 is not reachable, so the CPU path gets its own stated target (256px input, ≥20 FPS) and the downscale ratio lives in configuration, not in code (§8.2.10).
 
@@ -216,7 +261,7 @@ IOSurface-backed `CMSampleBuffer`s (§9.3); whether the handoff is IOSurface or 
 
 ## 7. Key Risks & Mitigations
 
-* **GPU Driver Hangs (TDR) from Plugin Shaders:** `wgpu` validates and instruments accesses, so out-of-bounds VRAM reads are caught — but that is not loop protection, and a `loop`/`while` in a third-party WGSL shader can freeze the GPU. *Mitigation:* lint each shader at plugin load and reject unbounded loops, keep the plugin trust/signing flag for untrusted shaders, and register `Device::set_device_lost_callback` (the current wgpu surface, taking `DeviceLostReason` + message; the pre-22 name was `on_device_lost`) to recreate the render pipeline (recovery drops frames by design — §8.2.6, §8.3).
+* **GPU Driver Hangs (TDR) from Plugin Shaders:** `wgpu` validates and instruments accesses, so out-of-bounds VRAM reads are caught — but that is not loop protection, and a `loop`/`while` in a third-party WGSL shader can freeze the GPU. *Mitigation:* lint **every** shader at load and reject unbounded loops — `03` §6 validates all plugins and applies the stricter static-trip-count rule to unsigned packages, and v2.0 **has** unsigned (therefore untrusted) packages because AM-4 enforces no signatures: the adversary is present in v2.0, so the lint ships in v2.0 (AM-21). Keep the trust flag for the wider resource ceilings, and register `Device::set_device_lost_callback` (the current wgpu surface, taking `DeviceLostReason` + message; the pre-22 name was `on_device_lost`) to recreate the render pipeline (recovery drops frames by design — §8.2.6, §8.3).
 * **Licensing Contamination (GPL vs. Apache-2.0):** Bundling RVM weights directly in the binary forces GPL-3.0. *Mitigation:* Keep `greencam` Apache-2.0, ship MODNet by default, and load RVM dynamically from a user-selected directory at runtime.
 * **Virtual Camera Pixel Format Mismatches:** Some Linux apps reject `RGBA` on `v4l2loopback` and only accept `YUYV` or `NV12`. *Mitigation:* Perform the `RGBA` $\rightarrow$ `YUYV`/`NV12` conversion in a final WGSL compute pass before readback so the CPU never touches pixel-format conversion.
 * **Licensing Contamination in the Output Layer:** The `virtualcam` crate is AGPL-3.0 and has no macOS backend; Rust OBS plugin bindings (`obs-wrapper`, GPL-2.0) have been dormant since 2022. *Mitigation:* write the v4l2loopback and CMIO backends in-house under the `Output` trait; if an OBS plugin is ever needed, hand-write the FFI (`crate-type = ["cdylib"]`, `#[repr(C)]` with compile-time size assertions, `catch_unwind` at every `extern "C"` boundary) — §8.2.7.
@@ -449,7 +494,9 @@ Ingest rule from §8.2.1 applies everywhere: raw bytes land in a `wgpu::Buffer` 
 
 Fallback ladder on every OS: **virtual camera → preview → "no output" with a remediation string**.
 macOS also needs a placeholder frame on the source stream when no producer is feeding it, so the
-device never shows black-and-dead in a client's camera picker.
+device never shows black-and-dead in a client's camera picker. The **extension target produces that
+placeholder itself** (AM-24): it owns the source stream, so it enqueues its own frame when the sink
+stream has been quiet past a set interval — `greencam-io` never injects frames into the extension.
 
 ### 9.4 No, not these
 
@@ -573,12 +620,15 @@ independent projects feeding `CMIOStreamCopyBufferQueue` + `CMSimpleQueueEnqueue
 
 ---
 
-## 10. Contract rulings (AM-1 … AM-12)
+## 10. Contract rulings (AM-1 … AM-27)
 
 The design docs in `docs/design/` implement these rulings. A ruling is the record of *what was
 frozen and where it is consumed*; re-opening one needs a new challenge entry in
 `docs/design/00-component-map.md`, not an edit to this table. Numbers below are §5 rows or
-measurements, never new thresholds.
+measurements, never new thresholds; AM-15, AM-25 and AM-27 therefore write their number
+into §5 (a gate row, a target row, a ceiling) and §10 only quotes it. AM-1 … AM-12 closed the wave-2 contract reviews; AM-13 … AM-27
+are the lead's rulings on the 2026-12-11 architecture review (PR #22) and on the adversarial audit of
+that review, opened as challenge rows **C10 … C18** in `00` §6 before being ruled here.
 
 | Ruling | What it froze | Consumed by |
 | :--- | :--- | :--- |
@@ -594,6 +644,21 @@ measurements, never new thresholds.
 | AM-10 | Unsafe scope, recorded as a ruling: `unsafe` is confined to `greencam-io` platform modules, `greencam-gpu` HAL interop (`as_hal` / `create_texture_from_hal`) and the plugin FFI boundary, each block carrying a `// SAFETY:` line; panics never cross `extern "C"` (`catch_unwind` at every boundary). | `00` §3 C6, `01` §7, `04` §1, `AGENTS.md` |
 | AM-11 | Gate citation rule: a slice doc states its own §5 row targets and points to `docs/design/06-roadmap.md` for milestone gates; milestone/gate numbers live only in `06-roadmap.md`. | `00` §5, `01` §3–§5, `02` §7, `04` §10–§11 |
 | AM-12 | AM-8 extends to the output seam: no `greencam-gpu` type appears in a core signature, so `Output::submit` takes `FrameHandle { handle: u32, layout: FrameLayout }` — a plain `greencam-core` record whose value the `greencam-gpu` **texture manager** allocates and resolves; the precedents are `BufferHandle` (AM-5, allocated by the gpu **staging/buffer** manager, not the texture manager) and `MaskHandle` (AM-8). Output slots are a **pre-allocated stable pool** — the ping-pong pair and the 3-slot ring, allocated at startup (`04` §3, §7): `submit` resolves an existing slot and allocates nothing per frame. A handle generation bumps on evict/reload and **on device-lost: the manager bumps generation and republishes every handle**, so a stale handle is caught at resolve time — a `submit` carrying a stale `FrameHandle` returns `HostError::DeviceLost`, which surfaces as `SinkState::GpuDeviceLost` (AM-9); no new error name is added to the frozen set. `GpuFrame` stays the gpu-side object that `greencam-io` receives from `IngestContext` and hands to sinks through the interop module. | `00` §2–§3, `01` §2, `04` §1, §2, §5, design doc §9.1 |
+| AM-13 | Model-input readback reconciled to one honest number and a non-blocking ring (challenge C10): the slot crossing the bus is **RGB8** — `w·h·3` = 196,608 B at 256², 786,432 B at 512² (`04` §7's numbers, §3 Stage 2) — and the f32 NCHW tensor `ort` consumes (786,432 B at 256²) is assembled **CPU-side from the slot** by the inference thread, never crossing the bus; the model-input ring is **2 slots ping-pong**, so render never blocks while inference maps a slot (`02` §5's rule, made implementable); the **mask upload** (`ort` CPU output → mask texture, 65,536 B MODNet `R8Unorm` at 256² → 1,048,576 B RVM `Rgba8Unorm` at 512²) is enumerated as the fourth allowed per-frame CPU contact. §3 Stage 2 carries the four-contact list; `02` §4 carries the format path. Readback + upload costs are measured lines at the M2 gate. | `02` §4–§5, `04` §7, `06` §1–§2 (M2), design doc §3 Stage 2 |
+| AM-14 | MJPG 1080p60 is the mainstream capture mode and is priced in the §5 **GPU-EP** budget: a decode + full-frame-upload row (proposed ≤ 5.0 ms, measured at M1, its own stage in the per-stage histogram), decode via libjpeg-turbo/mozjpeg, chosen decode mode printed in diagnostics (the AM-2 visibility rule stands). The AM-2 clause "charged to the CPU-fallback row **only**" is superseded. Raw 1080p60 needs USB3-class bandwidth: YUYV/NV12 1080p60 ≈ 248.8 MB/s against the USB2 high-speed isochronous ceiling of 24.6 MB/s (3 × 1024 B × 8000 microframes). What the row costs the total is AM-25's ruling, not a footnote. (Challenge C11.) | `01` §3, §8, `02` §5, `06` §1–§2 (M1, M-C1), design doc §3 Stage 1, §5 |
+| AM-15 | §5 gains an **end-to-end latency** block: glass-to-glass capture→v4l2loopback, measured by frame-stamp echo, **median ≤ 3 frame periods, p95 ≤ 4** at the design's own depth — 50.0 ms median at 60 fps, 100.0 ms at a 30 Hz camera. The floor is arithmetic, not a wish: output 1 frame behind + ring in-flight 1 + the consumer's own queue ⇒ ≥ 3 periods. The 2-period figure is kept as an **M6 stretch measurement**, reachable only at ring depth 2 with the consumer queue at the v4l2loopback default (`max_buffers = 2`, cap 32, a module parameter); it is not a v2.0 gate. Ring depth stays 3 — pipelining, not a queue: the sink takes the newest complete slot; queue depth is recorded at M6. The busy-time rows and this latency row are different metrics; passing one says nothing about the other. (Challenge C12.) | `01` §5, `06` §1–§2 (M6, M8, M9), design doc §5 |
+| AM-16 | The thread census is **six**: §2 gains the **Control Thread**, which runs Wasm `update()` under fuel/epoch, validates command/uniform output, and hosts the epoch ticker; the §5 0.5 ms control row is its budget. The render thread consumes validated output and never validates, which is what `03` §5's "control thread" always named — it is now a §2 row, and `03` §7's ticker has a home. No thread census outside §2. (Challenge C13.) | `03` §1, §5, §7, `05` §2, design doc §2 |
+| AM-17 | The YUV range/matrix rule covers every ingest format, not just the macOS rows: **limited-range (60–255) default**; BT.709 matrix for ≥720p sources, BT.601 for legacy V4L2 SD; range and matrix are **uniforms in one shader**, not variant shaders (`01` §4's 420v/420y precedent generalized); the identical matrix applies to `pack_nv12`/`pack_yuyv` so preview and sink pixels agree. (Challenge C14.) | `01` §4, `04` §7, design doc §3 Stage 1 |
+| AM-18 | The closed `PipelineError` set (AM-3, AM-6) gains exactly one variant: `ModelRunFailed(EpName)` — an execution provider failing **during** a run (TDR, CUDA OOM, CoreML blow-up), which `ModelLoadFailed` and `ProviderUnavailable` cannot name. Policy: keep the last good mask (`02` §5 already composites it), relabel "GPU provider: none", rebuild the session on the inference thread; pipeline-side, never a sink state. (Challenge C15.) | `02` §2, §5, §8, `03` §3, `00` §2 |
+| AM-19 | Pacing is **capture-arrival-driven**: the camera's negotiated FPS is the pipeline cadence, 30 Hz cameras are first-class, and no thread owns a 60 Hz clock — "Locked 60 Hz" leaves §2's cadence column. Preview cadence is the UI thread's own (`05` §2 shedding rule); sinks pace via their own buffer queues. (Challenge C16.) | design doc §2, `04` §2, `05` §2, `06` §1 |
+| AM-20 | The v2.0 plugin ABI is **uniforms-only**: `update(dt, ui_params, ai_landmarks) -> UniformBytes` (§3 Stage 3's own contract). `DrawCommand`, `ParamBlock`, `ParamWrite`, `CommandBatch` (AM-4) move to a **post-1.0 appendix, unfrozen** — their per-frame consumer (landmark-anchored overlays, `02` §11 #7 out of v2.0 scope) is out of v2.0 scope, so v2.0 ships four frozen records no plugin emits. v2.0 sticker/overlay geometry is manifest params through `PipelineConfig`; the command-validation spec and the 128-command device-total arithmetic go with the appendix. (Challenge C17.) | `00` §2, §4, `03` §1–§6, §9, §11, `04` §1, §4, §6, `05` §3, §11, `06` §1–§2, §6 |
+| AM-21 | The WGSL bounded-loop lint ships **in v2.0, on every plugin**: `03` §6 validates all shaders at load and applies the stricter static-trip-count rule to unsigned packages, and v2.0 **has** unsigned (therefore untrusted) packages because AM-4 enforces no signatures — the adversary the lint guards is present in v2.0, so the lint is not deferrable. Post-1.0 signing adds the trust root and the wider resource ceilings (`03` §6), never the lint. v2.0 shader gate: `naga` parse + validate + loop lint at load, wgpu runtime access checks, device-lost recovery. (Challenge C17.) | `03` §2–§3, §6–§7, §10, `04` §6, §11–§12, `06` §2 (M3), design doc §7 |
+| AM-22 | v2.0 presets are `P360 P720 P1080`; `P1440/P2160` are post-1.0 (a webcam app whose sink is OBS at ≤1080p does not carry 12.4 MB ring slots and preset-change allocations in v2.0). Milestone order: the M6 system-gate exit is measured **with the control plane feature-gated off**, and re-run at M7 with plugin layers active — the gate is proven before the plugin host (its three example plugins) can inflate it. (Challenge C17.) | `04` §3, `05` §3, §11, `06` §2, design doc §5 |
+| AM-23 | What FROZEN means, stated: crate edges and dependency prohibitions, trait names plus the blind-signature rule (AM-8), the two state vocabularies (AM-9), and the §5 budget rows. **Record internals are OPEN proposals verified at gates** (AM-5's precedent): array sizes, numeric ceilings, `MatteEdge` bounds, texture budgets. A FROZEN record shape freezes its names and layout semantics, not its numbers; the amendment ledger's churn (L1–L9, then C10–C17) is the evidence. | `00` §2, `02` §2, §6, `04` §5–§6, §8, `06` §1, §6 |
+| AM-24 | Facts verified 2026-12-11, then re-verified against source the same day, which corrected three of them: `nokhwa` is **Apache-2.0 from 0.5.1** — 0.5.0 and every 0.4.x are **MPL-2.0** (crates.io version list; latest 0.10.11), so the pin is `≥ 0.5.1`; **v4l2loopback NV12 is `#ifdef` kernel-header conditional, YUYV unconditional** — M6/spike 9.7-3 negotiates YUYV; `wgpu::Queue` is internally mutexed with four submitters per frame (§2 note, so "lock-free" is scoped to channels); the macOS placeholder frame is produced by the extension target, not injected by `greencam-io` (§9.3). **wgpu 31 NV12 usages:** `guaranteed_format_features` grants NV12 `COPY_SRC \| COPY_DST \| TEXTURE_BINDING \| RENDER_ATTACHMENT \| TRANSIENT_ATTACHMENT` with no storage flags, so §8.2.1's "no `COPY_DST`" is a wgpu-25 fact and is corrected; the buffer+compute ingest stays ruled on the surviving reasons — no storage bindings (compute cannot write a NV12 texture), multi-planar views need an explicit aspect, and YUYV is not a wgpu format at all. | `01` §5, §7, `04` §7, `06` §2 (M0), design doc §2, §8.2.1, §9.3 |
+| AM-25 | **Capture class decides the gate.** The §5 rows sum to 7.5–11.5 ms on raw NV12/YUYV and to 12.5–16.5 ms on MJPG 1080p60, so MJPG 1080p60 is ruled a **30 Hz output path**: gate p95 ≤ 22 ms of a 33.3 ms period, keeping the ≥11 ms headroom rule. The 11.5 ms system gate is the raw-YUV gate. Quoting 60 fps / 16.67 ms without naming the capture class is a doc defect, not a style issue. (Challenge C18.) | design doc §5, `01` §3, §8, `02` §5, `06` §1–§2 (M1, M6, M-C1) |
+| AM-26 | **Sink-ring slot ownership:** a slot belongs to the render thread until published as `(slot, frame_seq, complete)`, then to the sink thread until released. Render's wrap-around **skips held slots**, so a consumer that stalls never sees a torn frame and never blocks render; the render thread never touches a published slot. `Output::submit` runs on the render thread, drain on the output thread, and no `Output` method locks a mutex per frame (`04` §9). The same rule the model-input ring got in AM-13, applied to the sink ring. (Challenge C18.) | design doc §3 Stage 5, §9.1, `01` §2, §5, `04` §7, `00` §2–§3 |
+| AM-27 | AM-20 removed the caps that bounded plugin output, so the ceiling is restored where the v2.0 ABI lives: `GpuLimits.max_uniform_bytes` = **65,536 B per plugin per frame** (the `03` §4 64 KiB argument cap; device total 8 × 64 KiB), and `UniformBytes.byte_len` is validated against it — an over-run drops the write and counts `PluginTrapped`++, the same shape as the post-1.0 command validation. `03` §7's "Space bounded" evidence has no v2.0 referent until this number exists. (Challenge C17.) | `00` §2, `03` §4–§5, §7, §9, `04` §6, `06` §2 (M3) |
 
 ---
 
