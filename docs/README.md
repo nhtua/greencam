@@ -2,17 +2,16 @@
 type: process
 summary: How documents live in this repo — the metadata block, the status vocabulary, the layout, and the doc gate
 status: await-reviewing
-date: 2026-12-09
+date: 2026-12-11
 ---
 
 # GreenCam docs — process
 
-This file is the **process** document for `docs/`: where a document belongs, what its header says,
-who may change its status, and which gate checks it. It indexes every document in the repo; it
-deliberately contains **no technical design content** — that lives in the documents it indexes.
-
-The rule itself is owned by [`../AGENTS.md`](../AGENTS.md) § "Documents and their metadata". This
-file is the human-facing version: the legend, the layout, the conventions.
+This file is the **process** document for `docs/` and it **owns** the rules stated here: where a
+document belongs, what its header says, who may change its status, and which gate checks it.
+[`../AGENTS.md`](../AGENTS.md) § "Documents" keeps only the pointer to this file; the code gates and
+the engineering process stay there. It indexes every document in the repo; it deliberately contains
+**no technical design content** — that lives in the documents it indexes.
 
 ## The metadata block
 
@@ -51,13 +50,14 @@ describe the review state of the **document**. `Outdated` is the human veto over
 merge to `main`/`master` it resolves the merged pull request from the pushed commit, reads its
 labels, and sets `approved` — or `await-reviewing` when the PR carries `submit-for-review`, for
 documents that must pass through several people before development starts. Labels are read live, not
-as a snapshot: an edge case is corrected by hand, which is what the human-owned statuses are for.
+as a snapshot: an edge case is corrected by hand, which is what the human-owned statuses are for —
+do not build label-timestamp matching for it.
 
 ## Layout
 
 | Path | What lives there |
 | :--- | :--- |
-| [`greencam_architecture_design_document.md`](greencam_architecture_design_document.md) | `architecture` — the source of truth: pipeline stages, crate boundaries, host contracts, §8 research record, §9 OS boundaries, §10 contract rulings AM-1 … AM-12 |
+| [`greencam_architecture_design_document.md`](greencam_architecture_design_document.md) | `architecture` — the source of truth: pipeline stages, crate boundaries, host contracts, §8 research record, §9 OS boundaries, §10 contract rulings AM-1 … AM-27 |
 | [`design/README.md`](design/README.md) | `process` — index of the v2 design stack: reading order, decisions left to the human, review record, reported gaps |
 | [`design/`](design/) | `spec` / `ui-ux` / `plan` — the v2 design stack: component map, five slice specs, roadmap. Specs only: no crate, Cargo entry, test, or line of Rust |
 | `research/`, `decisions/` | reserved for `type: research` notes and `type: process` decision records when they land; same block, same gate |
@@ -68,11 +68,14 @@ its image links.
 
 ## Doc conventions
 
+* **Every document lives under `docs/`, tracked in git**: no design doc, spec, plan, UI/UX sheet,
+  research note, or decision record goes in the repo root, in `crates/`, in a chat log, or in an
+  email. Root `README.md` and `AGENTS.md` are tool/app files and are exempt.
 * **Every document carries the metadata block above**, added with the document, and its `date` moves
   with every material change.
-* **Documents do not re-state the rules.** Ownership is singular: architecture is owned by the design
-  document, process and gates by `AGENTS.md`, status semantics by `AGENTS.md` and this file. A
-  document points at its owner instead of copying it.
+* **Documents do not re-state the rules.** Ownership is singular: architecture is owned by the
+  design document, the document rules by this file, the code gates and contributor process by
+  `AGENTS.md`. A document points at its owner instead of copying it.
 * **Design content lives in the design document it belongs to**, not in an index. Index files list,
   order, and report status; they carry no technical claims of their own.
 * Tables stay well-formed: header, separator, and every row with the same cell count.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Doc gate: metadata block, table shape, relative links, line citations.
 
-Rules live in AGENTS.md, "Documents and their documents metadata". This script is the gate:
+Rules live in docs/README.md (AGENTS.md "Documents" points there). This script is the gate:
 exit 0 = pass (warnings allowed), exit 1 = findings. No third-party imports.
 
     python3 scripts/check-docs.py            # every file under docs/
@@ -17,7 +17,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOCS = "docs"
 KEYS = ["type", "summary", "status", "date"]
 TYPES = {"architecture", "spec", "plan", "ui-ux", "research", "process"}
-# drafting (and any free value) is a pre-PR state; the rest are reserved by AGENTS.md.
+# drafting (and any free value) is a pre-PR state; the rest are reserved by docs/README.md.
 RESERVED = {"await-reviewing", "approved", "WIP", "Done", "Outdated"}
 SLICE_RE = re.compile(r"\b(0[0-9]):(\d+)(?:-(\d+))?\b")
 PATH_RE = re.compile(r"\b([\w./-]+\.md):(\d+)(?:-(\d+))?\b")

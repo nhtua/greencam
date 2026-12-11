@@ -16,7 +16,7 @@ component contracts, slice assignments and a roadmap, written as **specs only �
 this phase**. No file here creates a crate, a Cargo.toml entry, a test, or a line of Rust.
 
 Repo-wide document rules — the metadata block, the status vocabulary, the doc gate — are owned by
-[`../README.md`](../README.md) and [`../../AGENTS.md`](../../AGENTS.md); this file only indexes the
+[`../README.md`](../README.md) (`../../AGENTS.md` points there); this file only indexes the
 stack and records its review state.
 
 ## Index
