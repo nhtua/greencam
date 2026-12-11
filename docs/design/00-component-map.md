@@ -2,7 +2,7 @@
 type: spec
 summary: Crates, frozen contract rows, dependency direction, slice assignments, conflicts C1–C9
 status: await-reviewing
-date: 2026-12-09
+date: 2026-12-11
 ---
 
 # 00 — Component map
@@ -65,12 +65,12 @@ sketches are signatures, not implementations. Field and parameter detail lands w
 | `HostError` | `greencam-core` | both seams | **FROZEN** (as a rule) | "OS failures arrive as named states, never raw `io::Error`; panics never cross the seam" (§9.1 rule 4, §9.5) is not negotiable; AM-9 names the seam-facing set — `PermissionDenied`, `NeedsSystemInstall`, `DeviceBusy`, `DeviceLost`, `ProducerNotConnected`, `BackendMismatch`, `GpuDeviceLost` — and maps `BackendMismatch` to the UI's `NeedsSystemInstall`. |
 | `PermissionState` | `greencam-core` | input seam | **OPEN** | §9.1 fixes the rule "queryable before opening, so the UI prompts deliberately"; the variants and their per-OS meaning (§9.2) are a slice-doc decision. |
 | `VisionModel` | `greencam-core` (trait), `greencam-ai` (impls) | inference seam | **FROZEN** | §3 Stage 2 gives the trait verbatim and the rule that the host owns inference so plugins never run ML on CPU. |
-| `RenderPlan`, `DrawCommand` | `greencam-core` (records), `greencam-gpu` (executes) | control → render | **FROZEN** (AM-4) | `DrawCommand`, `ParamBlock`, `ParamWrite` and `CommandBatch` are plain `#[repr(C)]` records in `greencam-core`; `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }` per plugin per frame. The gpu texture manager only RESOLVES opaque `u32` handles. Challenge C8 is settled by AM-4. |
-| `PluginManifest` + uniform ABI | `greencam-plugin` | plugin boundary | **FROZEN** (invariants) | ABI invariants are AGENTS.md boundaries, not style: plain `#[repr(C)]`, compile-time size assertions, `catch_unwind` at every `extern "C"`, plugins never touch raw frame memory, fuel/epoch limits, shaders validated at load. Byte layout, parameter encoding, versioning: OPEN. |
-| Stage budget constants | `greencam-core` | all planes | **FROZEN** | The §5 numbers (1.5 / 3–6 / 0.5 / 1.5–2.5 / 1.0 ms, 16.67 ms total) are the gate; moving one is a design-doc change with a written number (AGENTS.md). |
+| `RenderPlan`, `DrawCommand` | `greencam-core` (records), `greencam-gpu` (executes) | control → render | **FROZEN** (AM-4); record internals **OPEN** (AM-23); machinery **post-1.0** (AM-20) | `DrawCommand`, `ParamBlock`, `ParamWrite` and `CommandBatch` are plain `#[repr(C)]` records in `greencam-core`; `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }` per plugin per frame. The gpu texture manager only RESOLVES opaque `u32` handles. Challenge C8 is settled by AM-4. |
+| `PluginManifest` + uniform ABI | `greencam-plugin` | plugin boundary | **FROZEN** (invariants); `UniformBytes` ceiling **FROZEN** by AM-27 | ABI invariants are AGENTS.md boundaries, not style: plain `#[repr(C)]`, compile-time size assertions, `catch_unwind` at every `extern "C"`, plugins never touch raw frame memory, fuel/epoch limits, shaders validated at load. Byte layout, parameter encoding, versioning: OPEN. |
+| Stage budget constants | `greencam-core` | all planes | **FROZEN** | The §5 numbers (1.5 / ≤5.0 MJPG / 3–6 / 0.5 / 1.5–2.5 / 1.0 ms) are the gate, and the gate is **per capture class** (AM-25): 11.5 ms p95 on raw NV12/YUYV, 22 ms p95 on MJPG 1080p60, which is a 30 Hz path; §5 also carries the end-to-end latency rows (AM-15). Moving one is a design-doc change with a written number (AGENTS.md). |
 | `PipelineConfig` | `greencam-core` | ui → render | **FROZEN** (as a rule) | §2 threading table: the UI sends immutable snapshots to the render thread; the type's exact shape is a slice-doc decision, mutability is not. |
 | `PluginState` | `greencam-plugin` | plugin boundary | **FROZEN** (AM-4) | Exactly `Enabled`, `Disabled`, `Trapped`, `Rejected(reason)`; an `api_version` mismatch is `Rejected(api_version)` with no conversion. |
-| `PipelineError` | the plane that raises it | control → render → ui | **FROZEN** (AM-3, AM-6) | Exactly `ModelLoadFailed` (`greencam-ai`), `ShaderRejected`, `PluginTrapped`, `ProviderUnavailable`, `AssetBudgetExceeded` (AM-6). Pipeline-side failures use `PipelineError`, never a sink state. |
+| `PipelineError` | the plane that raises it | control → render → ui | **FROZEN** (AM-3, AM-6, AM-18) | Exactly `ModelLoadFailed` (`greencam-ai`), `ModelRunFailed(EpName)` (`greencam-ai`, AM-18), `ShaderRejected`, `PluginTrapped`, `ProviderUnavailable`, `AssetBudgetExceeded` (AM-6). `EpName` (`TensorRt \| Cuda \| CoreMl \| DirectMl \| Cpu`) is core vocabulary: it crosses the seam in `ModelOutput.provider` and is the payload of `ModelRunFailed`. Pipeline-side failures use `PipelineError`, never a sink state. |
 | `MatteEdge` | the render plane (`greencam-gpu`) | render ↔ ui | **FROZEN** (AM-3) | The one frozen shape `MatteEdge { feather_px: 0..=32, threshold: 0.0..=1.0 }`, owned by the render plane. |
 | `RawCaptureFormat` | `greencam-io` | input seam | **FROZEN** (AM-2, AM-1) | The ingest-side formats (YUYV, NV12, `kCVPixelFormatType_24RGB`, `24BGR`) live here, not in `FrameFormat`; the seam carries raw bytes + a stride-carrying `FrameLayout` (§8.2.1). |
 
@@ -246,8 +246,8 @@ Gate reporting rules are unchanged: median **and** p95 per stage (AGENTS.md), "n
 
 ## 6. Open challenges
 
-These were the conflicts found while mapping. The accepted rulings in design doc **§10 (AM-1 …
-AM-12)** are the authority: each row is marked **RESOLVED by AM-n** with the ruling name, or **open,
+These were the conflicts found while mapping, plus the challenges the 2026-12-11 architecture review (PR #22) and its adversarial audit opened as C10 … C18. The accepted rulings in design doc **§10 (AM-1 …
+AM-27)** are the authority: each row is marked **RESOLVED by AM-n** with the ruling name, or **open,
 owned by Mx**. Nothing here is re-litigated (AGENTS.md).
 
 ### C1 — `GpuFrame` sits in a crate that may not name `wgpu`
@@ -309,3 +309,54 @@ uniforms.
 Dec 2026), `greencam-ai` 1.92, the app 1.92, with the AM-7 pin — wasmtime **36.0.24** (MSRV 1.86,
 Apache-2.0 WITH LLVM-exception, the most recently patched release meeting the 1.88 gate) recorded at
 M4, ladder re-checked at M0.
+
+### C10 — the model-input readback had two sizes and one slot
+
+**RESOLVED by AM-13**: the slot crossing the bus is RGB8 (`w·h·3` = 196,608 B at 256², 786,432 B at 512²) and
+the f32 NCHW tensor `ort` consumes is assembled CPU-side from it, so `02` §4's 786,432 B and `04` §7's 196,608 B
+are the same path measured at different points, not two numbers; the ring is 2 slots ping-pong so render never
+blocks; the mask upload is enumerated as the fourth CPU contact.
+
+### C11 — MJPG 1080p60 decode was excluded from the GPU-EP budget
+
+**RESOLVED by AM-14 + AM-25**: raw YUV 1080p60 needs 248.8 MB/s, above the USB2 isochronous ceiling (24.6 MB/s),
+so MJPG is the mainstream 60 Hz capture mode and §5 carries its decode + upload as a row.
+
+### C12 — §5 measured busy time and promised nothing about latency
+
+**RESOLVED by AM-15**: §5 carries glass-to-glass targets (median ≤ 3 frame periods, p95 ≤ 4) whose floor follows
+from the design's own depth plus the consumer queue, with the 2-period figure as an M6 stretch measurement at
+ring depth 2 and `max_buffers = 2`.
+
+### C13 — the thread census had no thread to run `update()` in
+
+**RESOLVED by AM-16**: §2 gains the Control Thread (fuel/epoch, validation, ticker); render consumes validated
+output and never validates.
+
+### C14 — YUV range and matrix were stated only for the macOS formats
+
+**RESOLVED by AM-17**: limited-range default, BT.709 ≥720p / BT.601 legacy SD, range + matrix as uniforms in the
+unpack **and** pack shaders, so preview and the sink agree.
+
+### C15 — an EP dying mid-run had no name
+
+**RESOLVED by AM-18**: `PipelineError::ModelRunFailed(EpName)` + keep-last-good-mask + session rebuild on the
+inference thread; the variant list in §2 of this map is the canonical set.
+
+### C16 — "Locked 60 Hz" made a 30 Hz camera an edge case
+
+**RESOLVED by AM-19**: pacing is capture-arrival-driven; no thread owns a 60 Hz clock.
+
+### C17 — v2.0 froze machinery whose consumer is out of v2.0 scope, and dropped the caps with it
+
+**RESOLVED by AM-20 + AM-21 + AM-22 + AM-27**: `DrawCommand` / `ParamBlock` / `ParamWrite` / `CommandBatch` move
+to a post-1.0 appendix (the overlay/sticker path keeps its v2.0 geometry through `PipelineConfig`); the WGSL
+loop lint **stays in v2.0** because AM-4 leaves unsigned plugins untrusted *today*; `P1440`/`P2160` move
+post-1.0; and `GpuLimits.max_uniform_bytes` = 65,536 B per plugin per frame restores the ceiling AM-20 deleted.
+
+### C18 — the gate, the sink ring and the verified facts were left unstated
+
+**RESOLVED by AM-24 + AM-25 + AM-26**: facts recorded against source (nokhwa Apache-2.0 from 0.5.1, 0.5.0 and
+0.4.x MPL-2.0; v4l2loopback NV12 `#ifdef`-conditional, YUYV unconditional; wgpu 31 NV12 *does* grant `COPY_DST`,
+so §8.2.1's "no `COPY_DST`" is a wgpu-25 fact corrected here; `wgpu::Queue` is mutexed); gates stated per
+capture class; sink-ring slot ownership ruled (publish/release, render skips held slots).

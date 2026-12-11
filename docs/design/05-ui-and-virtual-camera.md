@@ -2,7 +2,7 @@
 type: ui-ux
 summary: Control surfaces, diagnostics, host-state UX, per-OS onboarding for the virtual camera
 status: await-reviewing
-date: 2026-12-09
+date: 2026-12-11
 ---
 
 # 05 — UI and virtual camera (`greencam-ui`)
@@ -27,7 +27,7 @@ Slice E. Owner: [`../greencam_architecture_design_document.md`](../greencam_arch
 | Preview path | Composited texture → `egui` `TextureId::User` → `PaintCallback`; `egui_wgpu::Renderer::render` draws into the **caller-owned** render pass; `update_buffers()` is called first, pass is `forget_lifetime`'d. No copy, no IPC (design §8.1, §4 "no IPC serialization") |
 | Zero copies | The preview widget never reads back pixels, never converts pixel formats, never scales on CPU; scaling is the compositor's shader work |
 | Handle churn | `TextureId::User` ids are registered once per handle; on `GpuDeviceLost` the UI drops its user ids and re-registers when `gpu` publishes new handles — the window stays up (§9.5, §8.2.6) |
-| Frame-rate policy | **Preview targets 60 fps and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds** (AM-6). Preview uses latest-frame-wins (drop, never queue). Preview cadence never throttles the pipeline. Shedding is reported in diagnostics; the gate is §5's `total active p95` system-gate row, whose number is recorded in `06-roadmap.md` (AM-11) |
+| Frame-rate policy | **Preview targets the pipeline cadence — capture arrival (AM-19) — capped at 60 fps, and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds** (AM-6, AM-19). Preview uses latest-frame-wins (drop, never queue). Preview cadence never throttles the pipeline. Shedding is reported in diagnostics; the gate is §5's `total active p95` system-gate row, whose number is recorded in `06-roadmap.md` (AM-11) |
 | Thread rule | UI thread is **control-only**. No per-frame UI allocation; no UI work inside the render loop; **no blocking call from the render thread to the UI thread**, in either direction, ever |
 
 ## 3. Control surface
@@ -37,7 +37,7 @@ Every control writes the same way: mutate a UI-thread draft, then **commit → p
 | Control | Source of truth | Write path |
 | :--- | :--- | :--- |
 | Model picker (MODNet default, RVM user-loaded) | inference plane (slice B); GPL weights stay out-of-tree (AGENTS.md) | snapshot field `model_id`; RVM path picked via OS file picker, never bundled |
-| Preset picker — frame size | `P360 P720 P1080 P1440 P2160`; owns capture request + output format | snapshot `preset.size`; capture restarts on the io thread, UI keeps painting |
+| Preset picker — frame size | `P360 P720 P1080` (AM-22: `P1440`/`P2160` are post-1.0); owns capture request + output format | snapshot `preset.size`; capture restarts on the io thread, UI keeps painting |
 | Preset picker — model input | `M256 M512`; on the CPU path the preset is **clamped to `M256` by configuration** (design §8.2.10, AM-6) and the clamp is shown in diagnostics | snapshot `preset.model_input`; ratio lives in config, not code (§8.2.10). `PlanRejected` is a plan-build counter, **not** a preset mechanism (AM-6) |
 | Sink picker | `SinkKind::Preview` / v4l2loopback / CMIO extension / MF virtual camera / NDI bridge (feature flag, `SinkKind::Bridge`, §9.4) | snapshot `sink`; Start/Stop is an io-thread action; **Preview is always selectable and is the degrade target on every OS** (01 §5) |
 | Capture picker | device + resolution + FPS, from `Capture` enumeration (slice A) | snapshot `capture`; device-change → `DeviceLost` at the seam (§9.5) |
@@ -62,7 +62,7 @@ Every control writes the same way: mutate a UI-thread draft, then **commit → p
 | Texture-handle invalidations | handle generations invalidated per plugin and the UI re-registrations they caused — the device-lost republish path (AM-6) | gpu counters; the §2 "Handle churn" row is the UI-side mirror |
 | `AssetBudgetExceeded` | load-time asset-budget rejections with the plugin id (proposals in `04` §5, AM-6) | control-plane counter + last rejected plugin id; the row shows `Rejected(asset_budget)` |
 | CPU preset clamp | preset clamped to `M256` on the CPU path, and the clamp reason (design §8.2.10, AM-6) | configuration publishes the clamp; the preset picker shows the clamp badge next to the picker |
-| Texture budget usage | live texture handles / issued ceiling, plus decoded-asset bytes (assets ceiling 32 MiB trusted, 16 trusted=untrusted 6, 03 §6) | gpu texture manager counts; ceiling value **OPEN-UI-4** (render plane) |
+| Texture budget usage | live texture handles / issued ceiling, plus decoded-asset bytes against the `03` §6 ceiling — 64 assets / 32 MiB decoded total trusted, 16 assets untrusted; the `04` §5 numbers are per-plugin VRAM texture bytes, a different ceiling) | gpu texture manager counts; ceiling value **OPEN-UI-4** (render plane) |
 | Pipeline-cache hits/evictions | WGSL pipeline cache + Wasm module cache (64 modules LRU, 03 §6) hit/evict counters | counters only; no per-frame logging |
 | Sampling rule | **no per-frame string formatting, no allocation, no file write in the render loop** (AGENTS.md) | the ring and histograms are allocated once at startup and reused |
 
@@ -164,9 +164,9 @@ is a different vocabulary (AM-9). The UI's I/O bar is the only place these are s
 | OPEN-UI-6 | the §9.1 four-state sink sketch: policy denial surfaces as `PermissionDenied` | **resolved by AM-2/AM-9**: `SinkState` is exactly the seven §9.5 names and `denied_by` is frozen to `policy` \| `tcc` \| `consent` \| `portal` — `policy` is a frozen value, not provisional |
 | OPEN-UI-7 | MJPEG decode visibility: the exact decode-mode label set | **resolved by AM-2**: the chosen decode mode is printed in diagnostics and CPU decode is charged to the CPU-fallback row; the label set belongs to `01` |
 | OPEN-UI-8 | NDI/Syphon (`SinkKind::Bridge`) picker UX behind the feature flag | **open** — AM-7 keeps NDI proprietary and bridge-only behind a feature flag |
-| OPEN-UI-9 | Preset naming authority (`P360…P2160`, `M256/M512`) | **open, owned by `02`** (slice B owns the table); AM-6 fixes only the CPU-path clamp to `M256` (§8.2.10) |
+| OPEN-UI-9 | Preset naming authority (`P360…P1080`, `M256/M512` — AM-22 cuts `P1440`/`P2160`) | **open, owned by `02`** (slice B owns the table); AM-6 fixes only the CPU-path clamp to `M256` (§8.2.10) |
 | OPEN-UI-10 | Diagnostics histogram depth/window (300 frames assumed here) | **open, owned by M5** |
 
 ## 12. v2.0 out of scope
 
-Text rendering in the compositor (no text layers in v2.0). Plugin signing and the trust root (local trust only; the `trusted` flag gates untrusted WGSL, 03 §6). DirectShow consumer fallback — unspecified until spike 9.7-2 reports frame-server acceptance (§9.3). Landmark/face-model pipelines (matting only). NDI by default (`SinkKind::Bridge` stays a feature flag, §9.4). Syphon (macOS `Bridge` only). Web/webview UI. Layer stack beyond the §3 rows. GPU-provider CPU target above 50 ms/frame.
+Text rendering in the compositor (no text layers in v2.0). Plugin signing and the trust root (local trust only; the `trusted` flag gates untrusted WGSL, 03 §6). DirectShow consumer fallback — unspecified until spike 9.7-2 reports frame-server acceptance (§9.3). Landmark/face-model pipelines (matting only). NDI by default (`SinkKind::Bridge` stays a feature flag, §9.4). Syphon (macOS `Bridge` only). Web/webview UI. Layer stack beyond the §3 rows. GPU-provider CPU target above 50 ms/frame. **Post-1.0 (AM-20/AM-22): `P1440`/`P2160`, the command channel (`DrawCommand`, `ParamBlock`, `ParamWrite`, `CommandBatch`) and landmark-anchored overlays — v2.0 sticker geometry arrives through `PipelineConfig` (AM-20), so the sticker tool's UI is a manifest/params editor, not a command emitter.**

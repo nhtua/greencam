@@ -2,7 +2,7 @@
 type: process
 summary: Index of the v2 design stack — reading order, decisions left to the human, review record, reported gaps
 status: await-reviewing
-date: 2026-12-09
+date: 2026-12-11
 ---
 
 # GreenCam v2 — design documents
@@ -47,27 +47,42 @@ place numbers live (AM-11).
 
 * `PermissionState` variants: `00:66` and `00:134` carry four proposed names as an **OPEN** set;
   §9.1 fixes only the rule ("queryable before `open`"), not the names.
-* `Fmt24` byte order: `01:98` — §9.2 lists `24` without saying 24RGB vs 24BGR, so the swizzle is
+* `Fmt24` byte order: `01:102` — §9.2 lists `24` without saying 24RGB vs 24BGR, so the swizzle is
   unverified and marked OPEN.
 * The per-sink format/stride table (`01:129`): owned by `01`, values measured at M6, not ruled now.
-* Scene-change trigger ownership (`02:219`): currently "lead", i.e. unassigned in code terms.
-* Windows install split (`01:238`): the COM media source needs a machine-wide (admin) registration
+* Scene-change trigger ownership (`02:231`): currently "lead", i.e. unassigned in code terms.
+* Windows install split (`01:121`): the COM media source needs a machine-wide (admin) registration
   while `MFVirtualCameraAccess_CurrentUser` is our runtime default — installer shape is unresolved.
-* Feature-flag names (`00:193`) and the DirectShow fallback shape (`01:241`): proposals, not settled.
+* Feature-flag names (`00:194`) and the DirectShow fallback shape (`01:256`): proposals, not settled.
 * Milestone shape and every gate number: `06-roadmap.md` M0–M10 + the consumer-app milestone.
 * v2.0 scope decisions: chain-only compositing, bridges behind feature flags, no GPL/AGPL dependency
   in the Apache-2.0 core, RVM weights out-of-tree (`03`, `04`, AGENTS.md boundaries).
 
 **Reported gaps, not hidden ones:** `cargo bench` has no criterion targets and no baseline (AGENTS.md:
-no baseline, no merge) — the first baseline is recorded at M1; nokhwa's license is recorded as
-"unverified in the review pass — verify at M1" in the `01` backend license column (`01:174-175`);
-capture and virtual-camera tests stay `#[ignore]` with their setup command in the comment. CI is one
-workflow, `docs-status` — it writes document status on merge and runs no code gate.
+no baseline, no merge) — the first baseline is recorded at M1; capture and virtual-camera tests stay
+`#[ignore]` with their setup command in the comment. **Closed by AM-24:** nokhwa's license is verified
+(Apache-2.0 **from 0.5.1**; 0.5.0 and every 0.4.x are MPL-2.0, pin `≥ 0.5.1`). CI is one workflow,
+`docs-status` — it writes document status on merge and runs no code gate.
 
 **Review record:** nine review waves closed over the stack — contract, fact and citation passes by
 `@advisor` and `@advisor-contract`, ending in `CONTRACT CLEAN` (192 AM-citation sites checked, 0
-mismatches; 0 malformed table rows; 41 relative links resolve). Amendments are AM-1 … AM-12 in the
-design doc §10; the change ledger is `06-roadmap.md` §"amendment ledger".
+mismatches; 0 malformed table rows; 41 relative links resolve). Amendments AM-1 … AM-12 close those waves; the change
+ledger is `06-roadmap.md` §"amendment ledger".
+
+**Tenth wave — architecture review of the whole stack (2026-12-11, PR #22), then an adversarial audit
+of that review.** The review posted three Criticals (model-input readback shape and size; MJPG 1080p60
+decode excluded from the GPU-EP budget; §5 measuring busy time with no end-to-end latency), a set of
+required/consider items, and a dated external-fact pass. The audit confirmed the three Criticals and
+every quote, and rejected parts of the prescriptions: the MJPG row added 5 ms to a budget that then
+cannot meet its own 11.5 ms gate (**AM-25** rules the gate per capture class and makes MJPG 1080p60 a
+30 Hz path), a 2-frame-period latency target unreachable at the design's own depth (**AM-15** states
+median ≤ 3 · p95 ≤ 4 periods with the 2-period figure as a stretch measurement), and a proposal to
+defer the WGSL loop lint that rested on the false premise that v2.0 has no untrusted plugins (**AM-21**
+keeps the lint in v2.0). The audit also found the omissions the review had: sink-ring slot ownership
+(**AM-26**), the plugin output ceiling AM-20 deleted with the command caps (**AM-27**), and three
+verified facts stated loosely (nokhwa's license boundary, the USB2 isochronous ceiling, wgpu 31 NV12
+granting `COPY_DST` — **AM-24** records all three). Rulings are AM-13 … AM-27 in design doc §10, opened
+as challenges C10 … C18 in `00` §6; ledger rows L10–L14 record the roadmap fixes they require.
 
 ## Doc conventions
 
