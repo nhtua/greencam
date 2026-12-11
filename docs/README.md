@@ -1,0 +1,99 @@
+---
+type: process
+summary: How documents live in this repo — the metadata block, the status vocabulary, the layout, and the doc gate
+status: await-reviewing
+date: 2026-12-11
+---
+
+# GreenCam docs — process
+
+This file is the **process** document for `docs/` and it **owns** the rules stated here: where a
+document belongs, what its header says, who may change its status, and which gate checks it.
+[`../AGENTS.md`](../AGENTS.md) § "Documents" keeps only the pointer to this file; the code gates and
+the engineering process stay there. It indexes every document in the repo; it deliberately contains
+**no technical design content** — that lives in the documents it indexes.
+
+## The metadata block
+
+Every file under `docs/` opens with this block in its **first 6 lines**: nothing before line 1, keys
+lowercase in this order, one value per line, blank line 7, the `#` title on line 8.
+
+```markdown
+---
+type: architecture | spec | plan | ui-ux | research | process
+summary: one sentence — what this document decides
+status: drafting
+date: 2026-12-09
+---
+```
+
+`date` is the **last material change** (`yyyy-mm-dd`, the UTC day). A material change, a status
+transition and the date bump go in the **same commit**. Read the block before the body: it says what
+the document is for and whether it is allowed to change. Adding a document means adding its block in
+the same commit.
+
+## Status legend
+
+| Status | Plain meaning | Who sets it |
+| :--- | :--- | :--- |
+| `drafting` | pre-PR work; the author's own words are allowed in this field | author / agent, locally |
+| `await-reviewing` | merged, and named reviewers still have to read it before development starts | CI on merge, when the PR carries `submit-for-review` |
+| `approved` | accepted as authority; changes need an amendment | CI on merge, no `submit-for-review` label |
+| `WIP` | **the feature this document describes is in progress — in development** | human |
+| `Done` | the feature this document describes is in the mainline | human |
+| `Outdated` | the document is no longer true | **human only** — CI never sets it and never overwrites it |
+
+`WIP` and `Done` describe the state of the **feature**; `drafting`, `await-reviewing` and `approved`
+describe the review state of the **document**. `Outdated` is the human veto over both.
+
+`.github/workflows/docs-status.yml` writes exactly the two CI statuses above and bumps `date`: on a
+merge to `main`/`master` it resolves the merged pull request from the pushed commit, reads its
+labels, and sets `approved` — or `await-reviewing` when the PR carries `submit-for-review`, for
+documents that must pass through several people before development starts. Labels are read live, not
+as a snapshot: an edge case is corrected by hand, which is what the human-owned statuses are for —
+do not build label-timestamp matching for it.
+
+## Layout
+
+| Path | What lives there |
+| :--- | :--- |
+| [`greencam_architecture_design_document.md`](greencam_architecture_design_document.md) | `architecture` — the source of truth: pipeline stages, crate boundaries, host contracts, §8 research record, §9 OS boundaries, §10 contract rulings AM-1 … AM-27 |
+| [`design/README.md`](design/README.md) | `process` — index of the v2 design stack: reading order, decisions left to the human, review record, reported gaps |
+| [`design/`](design/) | `spec` / `ui-ux` / `plan` — the v2 design stack: component map, five slice specs, roadmap. Specs only: no crate, Cargo entry, test, or line of Rust |
+| `research/`, `decisions/` | reserved for `type: research` notes and `type: process` decision records when they land; same block, same gate |
+
+A subdirectory of `docs/` may carry its own `README.md` index; it is a document like any other and
+carries the block. The v1 app's docs stay in `boneyard/docs/` — they belong to the shipped site and
+its image links.
+
+## Doc conventions
+
+* **Every document lives under `docs/`, tracked in git**: no design doc, spec, plan, UI/UX sheet,
+  research note, or decision record goes in the repo root, in `crates/`, in a chat log, or in an
+  email. Root `README.md` and `AGENTS.md` are tool/app files and are exempt.
+* **Every document carries the metadata block above**, added with the document, and its `date` moves
+  with every material change.
+* **Documents do not re-state the rules.** Ownership is singular: architecture is owned by the
+  design document, the document rules by this file, the code gates and contributor process by
+  `AGENTS.md`. A document points at its owner instead of copying it.
+* **Design content lives in the design document it belongs to**, not in an index. Index files list,
+  order, and report status; they carry no technical claims of their own.
+* Tables stay well-formed: header, separator, and every row with the same cell count.
+* Links are relative and must resolve; the link set is checked, not assumed.
+* Cross-references by `file:line` are recomputed whenever a document's line numbers move — a header
+  insertion shifts every line, and a stale citation is a defect, not noise.
+* Slice- and stack-level conventions (`**FROZEN**` / `**OPEN**` markers, the open-challenges format,
+  "specs only") belong to the stack they govern; see
+  [`design/README.md`](design/README.md) § "Doc conventions".
+
+## Gates that apply to these docs
+
+`python3 scripts/check-docs.py` runs over `docs/**.md` and is listed in AGENTS.md "Verification
+gates": it fails on a missing or malformed metadata block, a ragged table, an unresolved relative
+link, or a `file:line` citation that points past the end of its target. Exit 0 is a pass, exit 1 is a
+finding; `--strict` makes a pre-PR free-text status a finding too.
+
+CI runs only `docs-status` (the status writer above), so **code gates are local**:
+`cargo fmt`/`clippy`/`test`, `cargo bench`, `rayloc scan --staged` apply from M0 onward, and a gate
+skipped locally is a reported gap, never a pass. Contributor and agent process rules live in
+[`../AGENTS.md`](../AGENTS.md).

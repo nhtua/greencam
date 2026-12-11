@@ -1,58 +1,93 @@
-# GreenCam
-[![Netlify Status](https://api.netlify.com/api/v1/badges/4ccf5f3b-b414-4da1-bf50-97955adbd300/deploy-status)](https://greencam.netlify.app) 👈 Try it here!
+# GreenCam v2
 
-## 🎉🎉🎉 Version 1.0.0 is OUT now
+**GreenCam turns a webcam into a composited video source you can send to OBS, Zoom, Discord and
+friends** — background replaced, mattes kept, stickers animated, filters stacked, at 1080p60, and
+published as a *virtual camera* other apps can open.
 
-The online version which is hosted on Netlify is always up to date. Latest version is `v1.0.0`. This new version gives you abitlity to control GreenCam parameters, play with it back and forth until you satisfy with GreenCam's output. Just remember, I picked the best parameters by default for you. Try it first in Chrome for the best result. At the end of home page, you'll get a generated URL, which will hide all other controller, make you a clean output for OBS. You can consume this URL in OBS Browser plugin or open in a new tab. 
+v2 is the Rust rewrite of the v1 browser app. One process, GPU-resident frames, real matting
+models, and a plugin system that cannot stall the frame loop.
 
-👏 Big shout-out to [@Shahin Sorkh](https://github.com/ShahinSorkh) with their great improvemnet for GreenCam UI.
-and off course, lot of love to contributors [@Christopher Lee](https://github.com/CCInc) [@Eduard Reñé Claramunt](https://github.com/edurenye) and [@Linus Schlumberger](https://github.com/Killusions).
-
-## What is GreenCam?
-
-GreenCam is **a virtual green backdrop** for OBS Studio. Yep! You are not crazy. It basically replaces every thing around you by green color. So that you can use the Chroma Key filter in OBS Studio to put yourself in any other video. GreenCam is powered by a machine learning technology called [Tensorflow](https://github.com/tensorflow/tfjs) and its public model [BodyPix](https://github.com/tensorflow/tfjs-models/tree/master/body-pix).
-
-I do a lot of live streaming at home. There is a small living room, a lot of messy stuffs that needs to hide, not much spaces (and *budget) to setup a standard professional studio. I found there are some applications, like XSplit VCam or Chroma Cam, which removes/changes the background of your video, but I don't want to pay them since I can do exactly the same thing for FREE!!
-
-![Demo GreenCam](docs/images/demo-GreenCam01.gif)
-
-## How to use GreenCam with OBS Studio
-
-
-### Follow steps below to setup:
-You have 2 ways to use GreenCam, with some trading-offs
-
-1. 🚲[The easy way](docs/the-easiest-way-to-use-greencam.md)
-2. 🏍️[The hard way](docs/how-to-use-browser-in-obs.md)
-
-**Congrats!** You have your new webcam with background removed.
-
-## Development
-
-**Prerequisite**
-
-I tested GreenCam with my OBS Studio 26. But you should able to run GreenCam in any version support Browser plugin.
-
-- OBS Studio with Browser plugin enabled
-- NodeJS Erbium (12 LTS) or later
-- A webcam
-
-**Contribute your idea**
-
-You need install GreenCam's dependencies first
+```text
+webcam ─▶ capture ─▶ YUV→RGBA in VRAM ─▶ matting (MODNet / RVM) ─▶ WGSL compositor ─▶ preview
+   (+ Wasm plugins: state, animation curves, physics → uniforms only)         │
+                                                                            ├─ v4l2loopback (Linux)
+                                                                            ├─ CMIO Camera Extension (macOS)
+                                                                            └─ Media Foundation (Windows)
 ```
-$ npm install
+
+## Why rewrite
+
+The v1 app ran BodyPix in TensorFlow.js through HTML canvases. The frame loop did `drawImage` →
+hidden canvas → `segmentPerson` → `toMask` → `drawMask` — a CPU readback and re-upload on every
+frame — and published the result by asking OBS to screenshot a browser tab. Published CPU
+numbers (i7-13620H, 640×480) tell the rest: **BodyPix ≈10 FPS**, MODNet@256px ≈20 FPS,
+RVM@ratio 0.4 ≈25–29 FPS. v1 is frozen in [`boneyard/`](boneyard/) and keeps publishing at
+<https://greencam.netlify.app>.
+
+## How v2 is built
+
+* **Frames stay in VRAM.** One frame type through the pipeline, GPU→GPU, with zero allocations in
+  the render loop. CPU contact happens only at camera ingest and in the mapped readback ring.
+* **Matting behind a trait.** MODNet (Apache-2.0) ships by default; RVM (recurrent, flicker-free)
+  is user-loaded because its weights are GPL-3.0 and stay out of the Apache-2.0 tree.
+* **Inference via `ort`** (ONNX Runtime) with an execution-provider chain — TensorRT/CUDA →
+  CoreML (Apple Neural Engine) → DirectML → CPU — so an unsupported operator falls back instead of
+  failing the frame.
+* **Compositing in `wgpu`** (Metal / Vulkan / D3D12): a layer DAG over two ping-pong
+  `Rgba8Unorm` textures — background, filters, stickers, GIF slices.
+* **Plugins are two planes, not one.** Wasm (`wasmtime`, fuel + epoch limits) is the brain: state,
+  animation curves, physics, UI parameters, *what* to draw. WGSL shader passes are the muscle:
+  pixel math and blending in VRAM. Plugins receive parameters and emit draw commands; they never
+  touch raw frame memory.
+* **Outputs fan out** behind one trait, so the in-app preview and the virtual camera coexist:
+  v4l2loopback on Linux, CMIO Camera Extension on macOS, MF virtual camera on Windows.
+* **One codebase, three OSes.** The OS-facing seam is a single pair of traits: V4L2, AVFoundation and
+  Media Foundation on the input side, v4l2loopback / CMIO camera extension / `MFCreateVirtualCamera`
+  on the output side, with the frame handoff done natively per OS (mapped buffer ring, IOSurface,
+  DXGI surface). PipeWire is a Linux backend behind that seam — it is a Linux-only project and is not
+  the abstraction. `#[cfg(target_os)]` is allowed only in `greencam-io`. Design doc §9 is the contract.
+
+Per-frame budget at 1080p60: **16.67 ms total, ~7.5–11.5 ms active**, GPU-provider assumption.
+The CPU fallback has its own stated target (256px input, ≥20 FPS) — 1080p60 is not reachable on CPU.
+
+## Status
+
+| Crate | What it will own | Today |
+| :--- | :--- | :--- |
+| `greencam-core` | frame geometry, pixel formats, pipeline types | **exists** — `FrameFormat`, `FrameLayout`, 4 tests |
+| `greencam-io` | camera capture + virtual-camera sinks (the only place a platform framework links) | not started |
+| `greencam-ai` | `ort` wrapper, model adapters (MODNet / RVM) | not started |
+| `greencam-gpu` | wgpu device, ping-pong compositor, PNG/GIF texture manager | not started |
+| `greencam-plugin` | Wasmtime host, manifest parser, uniform ABI | not started |
+| `greencam-ui` | desktop app (egui) wiring the crates | not started |
+
+A crate directory appears only when its code lands.
+
+## Working on it
+
+Rust **1.88 or newer**. Targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`,
+`x86_64-apple-darwin`, `x86_64-pc-windows-msvc`. Gates:
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --workspace
 ```
-GreenCam is written in vanilla Javascript, you don't need to build/transpile any thing.
-Open `index.html` in your favorite browser and make some change as you wish.
 
-✌️ All Pull Requests are welcome!!
+Two toolchain gotchas up front: `nokhwa`'s default `decoding` feature pulls in mozjpeg, which
+needs `nasm` on x86 (Xcode's copy is too old — use Homebrew), and macOS virtual cameras need a
+signed, notarized system extension, so unsigned dev builds use the in-app preview.
 
-**Road-map**
+| Read next | |
+| :--- | :--- |
+| Architecture, decisions, and what research verified | [`docs/greencam_architecture_design_document.md`](docs/greencam_architecture_design_document.md) |
+| The docs process: metadata block, status vocabulary, the doc gate | [`docs/README.md`](docs/README.md) |
+| The v2 design stack: component map, five plane specs, roadmap | [`docs/design/README.md`](docs/design/README.md) |
+| Host-OS boundary: capture, virtual cameras, install and permission states (design doc §9) | same document, §9 |
+| contributor and coding-agent workflow | [`AGENTS.md`](AGENTS.md) |
+| Frozen v1 app (bug fixes only) | [`boneyard/README.md`](boneyard/README.md) |
 
-It is a hack I did at the midnight, then some errors or incompatible problems will happens in your machine. Also, there are a lot of features that may be included in next version of GreenCam, like:
+## License
 
-- [ ] ⬆Top priority, to improve `initMLModel()` and `transformFrame()` which is the bottle-neck for video output frame-rate
-- [x] Add an editor that can run in browser to test customized parameters and generate a link to run in OBS
-- [ ] Custom background color, video
-
+Apache-2.0, same as v1. GPL-3.0 model weights (RVM) are never bundled: they are user-loaded at
+runtime. `boneyard/` and the published v1 site stay Apache-2.0 too.

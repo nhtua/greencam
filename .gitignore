@@ -1,2 +1,8 @@
 node_modules
 dist
+target
+.worktrees
+*.onnx
+.env
+
+__pycache__/
