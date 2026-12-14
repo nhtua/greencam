@@ -1,15 +1,15 @@
 ---
 type: spec
-summary: VisionModel and the execution-provider chain, the readback budget, CPU fallback, model registry
+summary: Demand-driven multi-capability VisionModel, low-tier EP chain, ROI scheduling, CPU-EP fallback, model registry
 status: await-reviewing
-date: 2026-12-11
+date: 2026-12-14
 ---
 
 # 02 — Inference plane (`greencam-ai`)
 
 **Status: Design phase — for human review, nothing implemented.** Wave 2 slice B. Contract sources:
 [`00-component-map.md`](00-component-map.md) (FROZEN rows, inherited not re-opened),
-[`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md) (§3 Stage 2, §5, §8.1, §8.2.4, §8.2.5, §8.2.10, §9.1), [`../../AGENTS.md`](../../AGENTS.md).
+[`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md) (§1, §3 Stage 2, §5, §8.1, §8.2.4, §8.2.5, §8.2.10, §9.1, §10 AM-1…AM-33), [`../../AGENTS.md`](../../AGENTS.md).
 
 ---
 
@@ -17,45 +17,47 @@ date: 2026-12-11
 
 | Item | This plane |
 | :--- | :--- |
-| Owner crate | `greencam-ai` — impls of the core-declared `VisionModel`; host owns inference, plugins never run ML (§3 Stage 2 — that rule is §3's; AM-8 keeps the signature blind) |
-| Depends on | `greencam-core` (types) + `greencam-gpu` (the accepted `ai → gpu` edge, mask placement, AM-3, AM-8); never `io`, `plugin`, `ui` (map §3) |
-| Consumes | one `Rgba8Unorm` frame texture + its `FrameLayout` (§3 Stage 1 output) |
-| Exposes | mask **texture** + its `FrameLayout`, plus small 1D capability arrays; never mask bytes |
-| Budget share (§5) | the "AI Inference" row: 3.0–6.0 ms median, GPU-EP; decouple to 30 Hz above 8 ms |
-| MSRV, OS-blind, unsafe | **1.92** for `greencam-ai` (`ort` **2.0.0-rc.15** MSRV 1.92 — version-specific, §8.2.5) and `greencam-ui` (`eframe` 0.35), **1.88** for `core`/`io`/`gpu`/`plugin` (§9.6: a crate inherits the MSRV of what it links); no `#[cfg(target_os)]` — EP choice is data (§9.1 rule 1); `unsafe` = `ort` FFI only (map §3) |
+| Owner crate | `greencam-ai` — impls of the core-declared `VisionModel` + demand-driven capability scheduler; host owns inference, plugins never run ML (§3 Stage 2, AM-31) |
+| Pay-for-what-you-use (AM-28, AM-31) | Every capability (including `matting`, `hands`, future `face`/`pose`) runs **only** when ≥1 enabled layer declares it in `requires[]`. **0 subscribers = 0 ms** (model sleeps, no downscale readback, no mask upload) |
+| Depends on | **`greencam-core` only** (AM-29 removes the `ai → gpu` edge — `greencam-ai` never links `wgpu` or calls `Queue::submit`); never `io`, `plugin`, `gpu`, `ui` (map §3) |
+| Consumes | RGB8 downscaled byte slices (`&[u8]`, 256² or 512²) + `FrameLayout` + monotonic capture `pts_ns` from the Render-managed 2-slot model-input ring (AM-29, AM-31) |
+| Exposes | Typed `ModelOutput` (`Mask` `u8` buffer for Render's `Queue::write_texture`, or `Hands` landmarks + `GestureFlags` + `pts_ns` in `TrackingFrame`) |
+| Budget share (§5) | "AI Inference" row: 3.0–6.0 ms median (GPU-EP); decouple to 15–30 Hz above 8 ms; multi-model scheduling uses independent cadences + ROI tracking for hands (AM-31) |
+| MSRV, OS-blind, unsafe | Unified workspace MSRV **1.92** (`ort` **2.0.0-rc.15**, AM-32); no `#[cfg(target_os)]` — EP choice is data (§9.1 rule 1); `unsafe` = `ort` FFI only (map §3) |
 
 ---
 
-## 2. `VisionModel` trait sketch
+## 2. `VisionModel` trait sketch (AM-31, supersedes AM-8)
 
-FROZEN verbatim from §3 Stage 2 / map §2. Signatures only, no bodies.
+FROZEN from §3 Stage 2 / map §2 (AM-31). Signatures only, no bodies.
 
 ```rust
+pub enum CapabilityId { Matting, Hands, Face, Pose }
+
 pub trait VisionModel: Send {
     fn id(&self) -> &str;
-    fn input_spec(&self) -> TensorSpec;                      // e.g. 256x256 RGB
-    /// AM-8: a core signature names only core data plus opaque handles — no wgpu, OS or ort type.
-    /// `input.slot` is the model-input readback ring slot, resolved by greencam-gpu; the mask is
-    /// written into the handle the render plane allocated.
-    fn infer(&self, input: &ModelInput, mask: &mut MaskHandle) -> Result<(), PipelineError>;
-    fn reset_state(&mut self);                               // recurrent tensors on scene change
+    fn capability(&self) -> CapabilityId;
+    fn input_spec(&self) -> TensorSpec;                       // e.g. 256x256 RGB8 or hand ROI
+    /// Demand-driven, GPU-blind inference: consumes RGB8 slice + capture timestamp (`pts_ns`),
+    /// returns typed ModelOutput reusing pre-allocated buffers (AM-29, AM-31).
+    fn infer(&mut self, input: &[u8], layout: FrameLayout, pts_ns: u64)
+        -> Result<ModelOutput, PipelineError>;
+    fn reset_state(&mut self);                                // recurrent tensors on resize/reconnect
 }
 
-// Records consumed here that are defined elsewhere: ModelInput/MaskHandle are greencam-core
-// records whose values greencam-gpu allocates (AM-8); MatteEdge belongs to the render plane
-// (AM-4). TensorSpec and ModelOutput are slice-level (map §4):
 pub struct TensorSpec { pub width: u32, pub height: u32, pub channels: u32, pub dtype: DType }
-pub struct ModelOutput { pub mask: MaskHandle, pub mask_layout: FrameLayout,
-                         pub capabilities: CapabilitySet, pub provider: EpName }
-/// AM-8: slot = the model-input readback ring slot (the one model-input readback, AM-3), resolved
-/// by the greencam-gpu texture manager.
-pub struct ModelInput { pub slot: u32, pub layout: FrameLayout }
-/// AM-8: a plain core record; the `handle` value is allocated and resolved by the greencam-gpu
-/// texture manager (AM-3), same precedent as AM-4's `DrawCommand`.
-pub struct MaskHandle { pub handle: u32, pub layout: FrameLayout }
-pub struct CapabilitySet { pub landmarks: &[f32] }           // 1D only, one array per frame
-pub enum EpName { TensorRt, Cuda, CoreMl, DirectMl, Cpu }
-// FROZEN by AM-3 — the one shape, owned by the render plane (greencam-gpu); inference only publishes it.
+pub enum ModelOutput {
+    Mask { data: Vec<u8>, layout: FrameLayout, pts_ns: u64 }, // pre-allocated u8 buffer reused
+    Hands { hands: [Option<HandLandmarks>; 2], gestures: GestureFlags, pts_ns: u64 },
+}
+pub struct TrackingFrame {
+    pub hands: [Option<HandLandmarks>; 2],                    // 21 (x,y,z) pts + confidence + handedness
+    pub gestures: GestureFlags,                               // host hints: PalmHold, PalmOpen, Pinch, Fist
+    pub pts_ns: u64,                                          // capture timestamp for Δpos/Δt velocity
+    pub provider: EpName,
+}
+pub enum EpName { TensorRt, Cuda, CoreMl, DirectMl, OpenVino, Xnnpack, Cpu } // AM-28
+// FROZEN by AM-3 — owned by the render plane (greencam-gpu); NEVER triggers an ONNX model reload (AM-31).
 #[repr(C)] pub struct MatteEdge { pub feather_px: u32 /* 0..=32 */, pub threshold: f32 /* 0.0..=1.0 */ }
 pub trait ModelAdapter: VisionModel { fn load(cfg: &ModelConfig) -> Result<Self> where Self: Sized; }
 ```
@@ -64,46 +66,36 @@ pub trait ModelAdapter: VisionModel { fn load(cfg: &ModelConfig) -> Result<Self>
 
 ## 3. Model registry
 
-| Model | License | Shipping | Model input | Mask output | State |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| MODNet | Apache-2.0 (§8.2.7) | bundled default (§3 Stage 2) | 256×256 RGB | 1-ch alpha → `R8Unorm` | stateless |
-| RVM | GPL-3.0 weights (§8.2.7) | user-loaded at runtime, never bundled | 256×256 RGB (ratio in config, §8.2.10) | 3-ch fgv/mgv/bgv → `Rgba8Unorm` | recurrent tensors |
+| Capability | Model | License | Shipping | Model input | Output | State |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `matting.modnet.v1` | MODNet | Apache-2.0 (§8.2.7) | bundled default (opt-in active only when a layer requires `matting`, AM-31) | 256×256 RGB8 | 1-ch alpha `u8` → `R8Unorm` | stateless |
+| `matting.rvm.v1` | RVM | GPL-3.0 weights (§8.2.7) | user-loaded at runtime, never bundled | 256×256 RGB8 (ratio in config, §8.2.10) | 4-ch `u8` → `Rgba8Unorm` | recurrent tensors |
+| `hands.mediapipe.v1` *(v2.1 / M7)* | Palm Detector + Hand Landmarks (ROI-tracked) | Apache-2.0 | optional downloaded artifact; runs **only** when an enabled interactive plugin declares `requires: ["hands"]` | 192²/256² full frame (detect) → cropped hand ROI (track) | 21 3D keypoints/hand + `GestureFlags` + `pts_ns` | ROI tracker state |
 
-* Bundled: `models/modnet/*.onnx`, fetched as a downloaded artifact — weights, ONNX runtimes and captured
-  frames are **never committed** (AGENTS.md).
-* User-loaded: absolute path in config key `model.user_path`, resolved at runtime, validated (exists,
-  readable `.onnx`, sha256 in diagnostics); default none → MODNet only. RVM never enters the tree, the
-  package, or git (AGENTS.md: no GPL/AGPL dependency in the Apache-2.0 core).
-* Adding a model = adapter struct implementing `ModelAdapter` + one registry entry (`id`, `TensorSpec`,
-  EP preferences, mask packing). **No `greencam-core` change**, no new trait, no plugin-side hook.
+* Bundled/downloaded weights: fetched as artifacts — weights, ONNX runtimes and captured frames are **never committed** (AGENTS.md).
+* User-loaded: absolute path in config key `model.user_path`, resolved at runtime, validated (exists, readable `.onnx`, sha256 in diagnostics); RVM never enters the tree, package, or git.
+* Adding a model = adapter struct implementing `ModelAdapter` + one registry entry (`id`, `capability`, `TensorSpec`, EP preferences). **No `greencam-core` change**, no plugin-side hook.
 
 ---
 
-## 4. Preprocess spec (GPU only)
+## 4. Preprocess spec (GPU downscale → mapped ring → CPU normalize, AM-29)
 
 | Step | Where | In | Out |
 | :--- | :--- | :--- | :--- |
-| Fit frame → model input | WGSL compute, 1 dispatch | `Rgba8Unorm` texture (sample-only) | `Rgba8Unorm` at `TensorSpec` size, letterboxed |
-| Slot write | same dispatch, storage write | `Rgba8Unorm` (model size) | RGB8 bytes (`w·h·3`) written into the **model-input ring (2 slots ping-pong, `04` §7, AM-13)** |
-| Slot → host | mapped slot read (inference thread maps the slot it owns) | model-input ring slot | CPU `u8` slice (196,608 B at 256², 786,432 B at 512²) owned by the inference thread |
-| Normalize → tensor | CPU, inference thread, pre-allocated buffer | CPU `u8` slice | `f32` NCHW tensor (256²×3×4 = 786,432 B) assembled **CPU-side, never crossing the bus** (AM-13) |
+| Demand check | Render Thread | active `requires[]` union | if 0 capabilities active or no free model-input slot → **skip dispatch completely** (0 GPU cost, AM-29, AM-31) |
+| Fit frame → model input | Render Thread, WGSL compute | `camera_base` (`Rgba8Unorm`) | letterboxed RGB8 written into a GPU-only `STORAGE \| COPY_SRC` scratch buffer |
+| Staging copy | Render Thread, same encoder | GPU scratch buffer | `copy_buffer_to_buffer` into a free slot of the **2-slot `MAP_READ \| COPY_DST` model-input ring** (AM-29: `MAP_READ` never combines with `STORAGE`) |
+| Slot → host | Render Thread (`Device::poll`) → Inference Thread | mapped `u8` slice (196,608 B at 256², 786,432 B at 512²) | copied/handed to pre-allocated Inference Thread buffer; Render drops `BufferView` and `unmap()`s |
+| Normalize → tensor | CPU, Inference Thread, pre-allocated buffer | CPU `u8` slice | `f32` NCHW tensor (256²×3×4 = 786,432 B) assembled **CPU-side, never crossing the `wgpu` bus** (AM-13) |
 
-* Letterbox: keep aspect, constant-color pad, record pad offsets so the render plane can un-pad and
-  sample the mask. No crop, no stretch.
-* Buffer reuse (AGENTS.md hot path): intermediate texture, the 2-slot model-input ring, the CPU-side
-  f32 tensor buffer and the mask upload buffer are sized at model load and reused — **nothing
-  allocates per frame**.
-* Format path: `Rgba8Unorm` → **RGB8 slot** (the only bytes that cross the bus) → CPU-side `f32`
-  NCHW, per AM-13 (the f32-vs-slot contradiction this doc's §4 once carried is closed there). No YUV
-  in a texture (§8.2.1): Stage 1 already delivered `Rgba8Unorm`, so this plane takes no YUV path. The
-  CPU-side normalize is charged to the §7 preprocess share. CPU-fallback preprocess runs the same math
-  on the CPU slice, charged to the CPU row in §7.
+* Letterbox: keep aspect, constant-color pad, record pad offsets so Render un-pads when sampling the mask and maps hand/face landmarks back to full-frame UV coordinates.
+* Buffer reuse (AGENTS.md hot path): scratch buffer, 2-slot staging ring, CPU `f32` tensor buffer, and output `u8` mask buffer are pre-sized at model load and reused — **nothing allocates per frame**.
 
 ---
 
-## 5. Inference spec
+## 5. Inference spec (Low-Tier EP Chain & Multi-Model Scheduler, AM-28, AM-31)
 
-`ort` with ONNX Runtime 1.31 (§8.2.5); builder-API names OPEN (§11). EPs register in preference order, CPU implicit last:
+`ort` with ONNX Runtime 1.31 (§8.2.5); builder-API names OPEN (§11). EPs register in preference order, adding **`OpenVINO`** (Intel UHD/Iris Xe/Core Ultra low-tier laptops) and **`XNNPACK`** (fast SIMD CPU fallback) ahead of generic CPU (AM-28):
 
 ```rust
 SessionBuilder::new()?
@@ -113,6 +105,8 @@ SessionBuilder::new()?
         ep::CoreML::default().with_subgraphs()
             .with_compute_units(ComputeUnits::CPUAndNeuralEngine).build(),   // §8.2.4
         ep::DirectML::default().build(),
+        ep::OpenVINO::default().build(),                                     // AM-28: Intel iGPU/NPU
+        ep::XNNPACK::default().build(),                                      // AM-28: fast CPU SIMD
     ])?
     .with_intra_threads(threads)?
     .commit_from_file(model_path)?;
@@ -120,29 +114,28 @@ SessionBuilder::new()?
 
 | Rule | Spec |
 | :--- | :--- |
-| EP chain | TensorRT → CUDA → CoreML → DirectML → CPU, in that registration order (§3 Stage 2, §8.1) |
-| Availability source | `ep::X::is_available()` reports what the **linked ONNX Runtime binary** was built with — not the Cargo feature, not a probe guess (§8.2.5) |
-| Prebuilt set + no provider | Windows ships DirectML, macOS ships CoreML, CUDA+TensorRT ship together, `cuda`+`webgpu` is a compile error, MIGraphX absent → AMD needs a self-built ONNX Runtime + `ORT_LIB_PATH`; if every registration fails `ort` runs CPU silently and this plane publishes "GPU provider: none" for the UI (§8.2.5) |
-| Per-operator fallback | preference order gives automatic per-op fallback to CPU (§8.1): an unsupported operator degrades, it never fails the frame. Count offloaded operators per run and publish the count; if the CPU-offloaded share pushes the row past 8 ms, decouple to 30 Hz (§5) |
-| Tensor memory plan | The f32 tensor buffer (256×256×3×4 = 786,432 B at 256²) is sized once from `TensorSpec` and assembled **CPU-side from the RGB8 slot** — f32 never crosses the bus (AM-13). Per-frame CPU contact for this plane is two of the four contacts §3 Stage 2 lists: the **model-input slot read** (**196,608 B at 256²** = 256²×3, **786,432 B at 512²**, from the **2-slot ping-pong ring** — while inference maps one slot, render writes the other, which is what makes "the render thread never blocks on inference" implementable) and the **mask upload** (`ort` CPU output → mask texture: 65,536 B MODNet `R8Unorm` at 256² → 1,048,576 B RVM `Rgba8Unorm` at 512²); alongside ingest staging and the 3-slot sink ring, whole-frame 1080p copies stay banned (AGENTS.md, design doc §3 Stage 2); outputs bound to pre-allocated buffers where IO binding allows, otherwise ort-allocated outputs are logged as a per-frame allocation and measured (§11) |
-| Thread placement | dedicated inference thread owns the session; wgpu `Queue` is thread-safe (internally mutexed — design §2, AM-24), the render thread owns the `wgpu::Device` (§2 threading table via map C4); the inference thread maps its slot and issues the mask upload as its own `Queue::submit`; the render thread never blocks on inference |
-| Frame-drop | latest-frame-wins, never queue: on overrun drop the **stale** frame, keep the last good mask in VRAM, count mask-seq lag (§9.1 `poll` rule, map §2) |
-| Mid-run EP failure | `infer` returns `PipelineError::ModelRunFailed(EpName)` (AM-18) — an EP that dies mid-run (TDR, CUDA OOM, CoreML blow-up), which `ModelLoadFailed`/`ProviderUnavailable` cannot name: keep the last good mask (row above), relabel "GPU provider: none", rebuild the session on the inference thread; pipeline-side, never a sink state (AM-3) |
-| Capability dedup + diagnostics | one run per frame per capability, the 1D landmark array broadcasts to all subscribers, 2D masks never leave VRAM (§3 Stage 2); per frame publish selected `EpName`, offloaded-op count, mask seq, provider-none flag, source decode mode (AM-2 visibility stands; charging per AM-14: MJPG 1080p60 decode belongs to the §5 MJPG row on the GPU-EP path, to the CPU row on the fallback) |
+| EP chain (AM-28) | TensorRT → CUDA → CoreML → DirectML → OpenVINO → XNNPACK → CPU, in that registration order (§3 Stage 2, §8.1) |
+| Availability source | `ep::X::is_available()` reports what the **linked ONNX Runtime binary** was built with — not the Cargo feature (§8.2.5) |
+| Prebuilt set + no GPU provider | Windows ships DirectML, macOS ships CoreML, CUDA+TensorRT ship together, MIGraphX absent → AMD Linux needs self-built ORT + `ORT_LIB_PATH`; if every GPU EP fails, `ort` falls back to XNNPACK/CPU silently, publishes `"GPU provider: none"`, and **the `wgpu` GPU render plane stays active** (AM-28) |
+| Per-operator fallback | preference order gives automatic per-op fallback (§8.1); count offloaded ops and decouple inference to 15–30 Hz if median/p95 exceeds 8 ms (§5) |
+| Multi-model scheduling (AM-31) | When multiple capabilities are active (e.g., `matting` + `hands` for Energy Orb), each model runs on its own independent cadence (e.g., matting @ 20–30 Hz, hands @ 30 Hz via ROI crop tracking — palm detector runs only when no hand is locked). Per-model latency is reported separately so users can disable heavy interactive plugins on low-tier hardware (AM-33) |
+| Thread placement (AM-29) | Dedicated Inference Thread owns all `ort::Session`s and **never touches `wgpu::Device` or `Queue`**. Render owns the 2-slot model-input ring and uploads returned `u8` mask buffers via `Queue::write_texture` inside its single per-frame `Queue::submit` |
+| Frame-drop | Latest-frame-wins, never queue: on overrun Render skips downscale/readback (AM-29), keeps the last good mask in VRAM, and counts mask-seq lag |
+| Mid-run EP failure | `infer` returns `PipelineError::ModelRunFailed(EpName)` (AM-18): keep last good mask, relabel `"GPU provider: none"`, rebuild session on Inference Thread (coordinating cleanly if `GpuDeviceLost` also fired from a shared GPU TDR) |
+| Capability dedup + gesture hints | One run per active capability; typed `TrackingFrame` (`hands`, `gestures`, `pts_ns`) broadcasts to all subscribed interactive plugins so plugins can detect gesture sequences (`PalmHold → PalmOpen`) and compute accurate throw velocity (`Δpos / Δt`) |
 
 ---
 
-## 6. Postprocess spec (mask texture + sampling contract)
+## 6. Postprocess spec (mask upload via `Queue::write_texture`, AM-29)
 
 | Field | Contract |
 | :--- | :--- |
-| Mask format — MODNet | `R8Unorm`, R = alpha |
-| Mask format — RVM | `Rgba8Unorm`, R=fgv G=mgv B=bgv, A = composite |
+| Mask format — MODNet | `R8Unorm`, R = alpha (`u8`, 65,536 B at 256²) |
+| Mask format — RVM | `Rgba8Unorm`, R=fgv G=mgv B=bgv A=alpha (`u8`, 262,144 B at 256²) |
 | Mask size | model input size (256×256), not frame size — low-res by design |
-| Write path | one compute dispatch, storage write, `TEXTURE_BINDING`, sized at load, reused |
-| Render-plane sampling | sampled only (`SAMPLED` + `TEXTURE_BINDING`), filter `Linear`, address `ClampToEdge`, uv through the §4 letterbox transform |
-| `COPY_DST` on mask | present for tests and diagnostics only, never on the hot path |
-| Edge treatment | `MatteEdge` **parameter** on `PipelineConfig`, FROZEN by AM-3 as `MatteEdge { feather_px: 0..=32, threshold: 0.0..=1.0 }` with the default `feather_px: 2`; **owned by the render plane** — the render plane reads the parameter, no hardcoded filter in either plane (the parameter set question in §11 is resolved by AM-3) |
+| Write path (AM-29) | Inference Thread quantizes output mask to `u8` in a pre-allocated buffer; Render Thread uploads directly via **`Queue::write_texture`** into a `COPY_DST \| TEXTURE_BINDING` mask texture (replaces the invalid `R8Unorm` compute `STORAGE_BINDING` path and removes the extra mask compute dispatch) |
+| Render-plane sampling | sampled only (`TEXTURE_BINDING`), filter `Linear`, address `ClampToEdge`, uv through the §4 letterbox transform; bound read-only to every composable layer in `Vec<Layer>` (AM-30) |
+| Edge treatment | `MatteEdge { feather_px: 0..=32, threshold: 0.0..=1.0 }` (default `feather_px: 2`) is **owned by the render plane**, runs at **256×256 mask resolution** before upsampling (AM-28), and **never triggers an ONNX reload** (AM-31) |
 
 ---
 
@@ -169,22 +162,13 @@ SessionBuilder::new()?
 
 ## 8. Model load / reload policy
 
-* Load at startup on the inference thread, before the first frame is submitted.
-* Reload **only** when an immutable `PipelineConfig` snapshot changes a model-affecting key: model id,
-  input size, provider chain, `MatteEdge`. No key change, no touch (v1 lesson in git history).
-* Reload runs **off the render thread** (same rule as shader compile at plugin load, §3 Stage 3); during
-  reload the render plane keeps compositing the last good mask — the frame never blanks.
+* Load lazily/on-demand on the Inference Thread when a capability first gains ≥1 enabled layer subscriber (and unload/sleep at 0 ms when subscriber count drops to 0, AM-31).
+* Reload **only** when an immutable `PipelineConfig` snapshot changes a model-affecting key: **model id, input size, or provider chain** — **never on `MatteEdge` changes** (AM-31; `MatteEdge` is a render-plane uniform). No key change, no touch.
+* `reset_state()` ownership (AM-31): owned by the Inference Thread; fires automatically on model input-size change (`M256` ↔ `M512`), camera reconnect (`DeviceLost` recovery), or explicit user reset — preventing RVM recurrent tensor shape mismatches.
+* Reload runs **off the render thread**; during reload the render plane keeps compositing the last good mask — the frame never blanks.
 * Warm-up: the first run after load is measured separately and excluded from steady-state numbers (§9).
-* Failure path: corrupt weights, missing ONNX Runtime, all-EP registration failure, session-commit error
-  → the pipeline-side failure **`PipelineError::ModelLoadFailed`** (AM-3), raised with a remediation string
-  (§9.1 rule 4, §9.5), e.g. `set model.user_path to a readable .onnx file`; never raw `io::Error`, never a
-  panic across the seam. **`greencam-ai` owns this error and no new host state is added** — `SinkState`
-  stays the seven §9.5 names, and pipeline failures never use a sink state. The UI reports it on the I/O bar.
-* Mid-run failure path (AM-18): an EP that dies during a run (TDR, CUDA OOM, CoreML blow-up) returns from
-  `VisionModel::infer` as **`PipelineError::ModelRunFailed(EpName)`**: the render plane keeps compositing
-  the last good mask, the plane relabels "GPU provider: none", and the session is rebuilt on the inference
-  thread — same off-render-thread rule as reload above, no sink state, no new vocabulary beyond the one
-  AM-18 variant.
+* Failure path: corrupt weights, missing ONNX Runtime, all-EP registration failure, session-commit error → `PipelineError::ModelLoadFailed` (AM-3) with remediation string; never a sink state.
+* Mid-run failure path (AM-18): `PipelineError::ModelRunFailed(EpName)` keeps the last good mask, relabels `"GPU provider: none"`, and rebuilds the session on the Inference Thread (coordinating cleanly if `GpuDeviceLost` fired simultaneously).
 
 ---
 
@@ -197,7 +181,7 @@ SessionBuilder::new()?
 | Quantized-model accuracy drift | OPEN | measure alpha error vs a float reference; no threshold invented |
 | First-frame warm-up (TensorRT engine build, CoreML compile) | OPEN, §8.2.4/§8.2.5 | measure and report; excluded from steady-state gates |
 | CoreML drops control-flow-heavy recurrent graphs without subgraphs | §8.2.4 | mandatory `with_subgraphs()` + `CPUAndNeuralEngine` for RVM |
-| Apple Silicon inference unmeasured | §8.3 | measured at M2; no claim made here |
+| Apple Silicon inference unmeasured | §8.3 | measured at M6; no claim made here |
 
 ---
 
@@ -207,7 +191,7 @@ SessionBuilder::new()?
   alpha range `0..=1`, mask seq +1 per frame, zero per-frame allocation growth, `EpName::Cpu` on CPU-only.
 * Unit: registry rejects a bundled id with a `user_path` source and the reverse; reload fires only on a
   model-affecting key change; failure path returns a named state + remediation string.
-* Hardware, `#[ignore]`, setup command in the test comment (AGENTS.md, §9.6): on-camera matting (M2) —
+* Hardware, `#[ignore]`, setup command in the test comment (AGENTS.md, §9.6): on-camera matting (M6) —
   `camera attached; user in the video group`; CUDA/TensorRT — `NVIDIA driver + ONNX Runtime with CUDA EP;
   export ORT_LIB_PATH`; CoreML + RVM — `macOS 14+; model.user_path=<path to RVM .onnx>`.
 * Benches under `benches/` when the crate lands: `preprocess_256`, `infer_modnet_cpu`,
@@ -215,7 +199,7 @@ SessionBuilder::new()?
 
 ---
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-24)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-33)
 
 | # | Challenge | Owner | Status |
 | :--- | :--- | :--- | :--- |
@@ -228,7 +212,7 @@ SessionBuilder::new()?
 | 7 | No landmark model chosen; capability registry keys unassigned | design doc §3 Stage 2 | **resolved by AM-3**: keys `matting.modnet.v1` and `matting.rvm.v1`; `landmark.*` reserved and out of scope for v2.0 |
 | 8 | Named host state for model-load failure (`ModelLoadFailed`?) absent from the §9.5 seven | design doc §9.5 + `01-io-portability.md` | **resolved by AM-3**: `PipelineError::ModelLoadFailed` owned by `greencam-ai`; no new host state |
 | 9 | `MatteEdge` parameter set and radius bounds unspec'd | `04-render-plane.md` (joint) | **resolved by AM-3**: one frozen shape, owned by the render plane |
-| 10 | Scene-change trigger that calls `reset_state()` has no owner | lead | **open, owned by lead** |
+| 10 | Scene-change trigger that calls `reset_state()` has no owner | Inference Thread | **resolved by AM-31**: owned by the Inference Thread (fires automatically on input-size change, camera reconnect, or manual reset) |
 | 11 | TensorRT engine-cache persistence across runs unmeasured | `spike/` branch | **open** — AM-3 fixes only the location: the cache lives in the OS app-config dir, never the repo |
 | 12 | §4 said the tensor crossing the ring is `f32` NCHW (786,432 B at 256²) while `04` §7/AM-3 priced the slot as RGB8 (196,608 B) — a 4× contradiction in the only per-frame readback; the single slot also serialized render→inference, and the mask upload was an unlisted CPU contact | map C10 | **resolved by AM-13**: RGB8 slot (the bus number), CPU-side f32 assembly, 2-slot ping-pong ring, mask upload enumerated as the fourth contact |
 | 13 | MJPG 1080p60 — the only 60 Hz mode USB2 webcams offer — had its CPU decode excluded from the GPU-EP budget (AM-2 "CPU row only"), leaving the 16.67 ms gate measured against hardware most users don't own | map C11 | **resolved by AM-14**: §5 carries an MJPG decode + upload row (proposed ≤ 5.0 ms, measured at M1); the system gate is measured with the row in play on MJPG hardware |

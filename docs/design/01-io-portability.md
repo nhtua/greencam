@@ -2,14 +2,14 @@
 type: spec
 summary: Capture and sink adapters per OS, host states with remediation strings, ingest formats, spikes
 status: await-reviewing
-date: 2026-12-11
+date: 2026-12-14
 ---
 
 # Slice A — IO portability (`greencam-io`)
 
 Spec sheet for the OS-facing seam. Normative source: [architecture design document](../greencam_architecture_design_document.md)
-§9 (host boundary), §3 Stage 1 + Stage 5, §5 (budget), §8.2.1, Appendix A; [AGENTS.md](../../AGENTS.md) (boundaries, gates).
-Contract **AM-1 is FROZEN** — this sheet instantiates it and does not re-open it. Every research fact carries its §-citation;
+§9 (host boundary), §3 Stage 1 + Stage 5, §5 (budget), §8.2.1, §10 (AM-1 … AM-33), Appendix A; [AGENTS.md](../../AGENTS.md) (boundaries, gates).
+Contract **AM-1 / AM-29 / AM-33** are FROZEN — this sheet instantiates them and does not re-open them. Every research fact carries its §-citation;
 claims not groundable in those refs are marked `OPEN`.
 
 ## 1. Scope
@@ -18,54 +18,46 @@ claims not groundable in those refs are marked `OPEN`.
 | :--- | :--- |
 | Owner crate | `greencam-io` — the only OS-facing crate in the workspace (§9.1) |
 | Exposes | `Capture`/`Output` implementations, `RawCaptureFormat`, `HostError`, `SinkState`, `PermissionState`, `SinkKind` |
-| Consumes | `FrameFormat`/`FrameLayout` from `greencam-core`; `GpuFrame` + `IngestContext` from `greencam-gpu` (AM-1) |
-| Edges | `ui -> {io, ai, plugin, gpu} -> core` (design §6, AM-5), **plus** `io -> gpu` (AM-1) |
-| Never owns | the `wgpu::Device`: the render plane creates it and hands it over as `IngestContext` (wgpu device + queue + pre-sized staging, built once at startup, reused) — AM-1 |
-| Upstream is blind | `greencam-core` is OS-blind **and** GPU-blind: `FrameFormat`, `FrameLayout`, geometry only (AM-1) |
+| Consumes | `FrameFormat`, `FrameLayout`, `CapturedMeta`, `OutputFrame`, `YuvColorSpace` from `greencam-core`; optional `GpuFrame` from `greencam-gpu` **only** under Cargo feature `hal-interop` for M9/M10 DXGI/IOSurface spikes (AM-29, AM-34) |
+| Edges | `io -> core` on the standard mapped-buffer path; optional `io -> gpu` behind `hal-interop` only (AM-29) |
+| Never owns or submits | the `wgpu::Device` or `wgpu::Queue`: the Render Thread is the **Single GPU Submitter** (AM-29); Capture writes into a Render-owned `MAP_WRITE \| COPY_SRC` staging slice and Output drains an acquired slice from the 4-slot readback mailbox |
+| Upstream is blind | `greencam-core` is OS-blind **and** GPU-blind: data and geometry only (AM-1) |
 | Out of scope | inference (§3 Stage 2–4), plugin ABI, UI panels (§4), bridge sink bodies (§9.4) |
 
 `FrameFormat` stays pipeline-only: `Rgba8Unorm`, `Bgra8Unorm`, `Yuyv`, `Nv12` (`crates/greencam-core/src/lib.rs`).
 OS-native ingest formats are **`RawCaptureFormat`, defined inside `greencam-io`** — they never enter a pipeline signature (AM-1).
 
-## 2. The seam (AM-1)
+## 2. The seam (AM-1, AM-29, AM-33)
 
-Traits are declared in `greencam-core` (no OS type in any signature, §9.1) and implemented per OS in `greencam-io`.
+Traits are declared in `greencam-core` (no OS or `wgpu` type in any signature, §9.1, AM-29) and implemented per OS in `greencam-io`.
 
 ```rust
 pub trait Capture: Send {
-    fn open(&mut self, req: CaptureReq) -> Result<FrameLayout, HostError>;  // enumerate, open, negotiate
-    fn poll(&mut self) -> Result<Option<CapturedFrame>, HostError>;         // never blocks; latest-frame-wins
-    fn permission(&self) -> PermissionState;                                // queryable BEFORE open (UI prompts deliberately)
+    fn open(&mut self, req: CaptureReq) -> Result<FrameLayout, HostError>;      // deterministic (res, fps, fmt) fallback ranking
+    fn poll(&mut self, dst: &mut [u8]) -> Result<Option<CapturedMeta>, HostError>; // never blocks; fills Render-owned staging slot
+    fn permission(&self) -> PermissionState;                                    // queryable BEFORE open (UI prompts deliberately)
 }
 
 pub trait Output: Send {
     fn kind(&self) -> SinkKind;          // Preview | VirtualCamera | Bridge — preview is a sink like any other
     fn state(&self) -> SinkState;        // AM-2/AM-9's one enum, §6 below
     fn start(&mut self, layout: FrameLayout) -> Result<(), HostError>;
-    fn submit(&mut self, frame: FrameHandle) -> Result<(), HostError>;  // render thread: no alloc, no block
+    fn submit(&mut self, frame: OutputFrame<'_>) -> Result<(), HostError>; // Output Thread: no alloc, no block, drops if behind
 }
 
-// AM-12: the core signature names the opaque handle, never GpuFrame (AM-8 blindness);
-// greencam-gpu allocates and resolves the index.
-pub struct FrameHandle { pub handle: u32, pub layout: FrameLayout }
-
-// greencam-gpu (AM-1), consumed by io:
-pub struct GpuFrame { /* wgpu::Texture + FrameLayout (§9.1 rule 1) */ }
-pub struct IngestContext { /* device + queue + pre-sized staging; created by the render plane */ }
-// AM-5: poll hands back raw bytes in a GPU buffer, defined in greencam-io. The RGBA texture exists
-// only after the unpack pass on the render thread.
-pub struct CapturedFrame { pub staging: BufferHandle, pub layout: FrameLayout }
+pub struct CapturedMeta { pub seq: FrameSeq, pub pts_ns: u64, pub layout: FrameLayout, pub color: YuvColorSpace }
+pub struct OutputFrame<'a> { pub seq: FrameSeq, pub pts_ns: u64, pub layout: FrameLayout, pub bytes: &'a [u8] }
 ```
 
 | Seam rule | Spec |
 | :--- | :--- |
-| Latest-frame-wins | `poll` hands back the newest frame only; stale frames are dropped, never queued (§9.1, §9.8 CMIO stall) |
-| `submit` on the render thread | no allocation, no blocking, no `Vec::new()`, no per-frame buffer/texture creation; drops by design if the sink is behind (§9.1) |
-| Output slots are pre-allocated (AM-12) | the frames a sink submits are slots in the `greencam-gpu` **stable pool** (the ping-pong pair + the 3-slot NV12 ring, allocated at startup): `submit` resolves an existing slot index, so the no-allocation rule above is structural, not a promise |
-| Stale `FrameHandle` (AM-12, AM-9) | generation mismatch at resolve = the device was lost or the slot was evicted → `submit` returns `HostError::DeviceLost`, surfacing as `SinkState::GpuDeviceLost` with the rebuild remediation; sinks re-read their indices after republish, and no new `HostError` name is invented |
-| No allocation window | staging ring is pre-sized inside `IngestContext` at startup and reused for the process lifetime (AM-1) |
+| Latest-frame-wins | `poll` fills the latest frame into the Render-owned `MAP_WRITE \| COPY_SRC` staging slice; stale frames are dropped, never queued (§9.1, §9.8 CMIO stall, AM-29) |
+| Capture negotiation (AM-33) | `Capture::open` applies a deterministic fallback ranking when the exact `(res, fps, format)` tuple is absent (prefer matching aspect/resolution raw YUV → MJPG → lower FPS/res), returning the actual negotiated `FrameLayout` + `YuvColorSpace` |
+| `Output::submit` on the Output Thread (AM-29) | runs on the Output Thread over an **acquired** slot from the 4-slot readback mailbox (separating *published-in-mailbox* from *acquired-by-sink*, AM-29); no allocation, no `wgpu` calls, drops stale frames by design |
+| No allocation window | 3-slot `MAP_WRITE \| COPY_SRC` ingest ring and 4-slot `MAP_READ \| COPY_DST` output ring are pre-sized by the Render Thread at startup/preset-change and reused (AM-29) |
+| Clean shutdown (AM-33) | blocking OS capture/output waits (`VIDIOC_DQBUF`, `IMFSourceReader::ReadSample`) use `poll()`/`eventfd` or OS cancellation handles so camera switches and app exit never hang |
 | OS objects | a type naming an OS object (`CMSampleBuffer`, `ID3D12Resource`, a V4L2 buffer index) appears **only** inside a `greencam-io` backend module (§9.1 rule 1) |
-| HAL escape hatch | `Device::as_hal` / `Texture::as_hal` / `create_texture_from_hal`, only in `greencam-io` + `greencam-gpu` interop (**AM-10** names this scope); backend mismatch is `HostError::BackendMismatch`, never a fallback (§9.1 rule 3) — it surfaces in the UI as `SinkState::NeedsSystemInstall` naming the correct build (AM-9) |
+| HAL escape hatch | `Device::as_hal` / `Texture::as_hal` / `create_texture_from_hal`, only behind `hal-interop` in `greencam-io` + `greencam-gpu` interop (AM-10, AM-29); backend mismatch is `HostError::BackendMismatch`, surfacing in UI as `SinkState::NeedsSystemInstall` (AM-9) |
 | Error shape | OS failures arrive as named `SinkState`/`HostError`, never raw `io::Error`; no panic crosses the seam (`catch_unwind` at every entry, §9.1 rule 4, AGENTS.md) |
 | In-app preview | `SinkKind::Preview` — the only sink with no install/signing/registration/permission step, so it is always the degradation target (§9.1 rule 2) |
 
@@ -76,41 +68,35 @@ pub struct CapturedFrame { pub staging: BufferHandle, pub layout: FrameLayout }
 | Backend | V4L2 mmap streaming (`nokhwa` input-native, or `v4l` directly) | AVFoundation / Core Media I/O device graph (`nokhwa` input-native) | Media Foundation capture engine, `IMFSourceReader` (`nokhwa` input-native, MSMF) (§9.2) |
 | `RawCaptureFormat` | `Yuyv`, `Nv12`, `Mjpg` | `Fmt420v`, `Fmt420y`, `Fmt24`, `Mjpg` | `Nv12`, `Yuy2`, `Rgb32`, `Mjpg` (§9.2) |
 | Permission gate | device node access (`video` group); camera portal for sandboxed apps | TCC: `NSCameraUsageDescription`, prompt fires on **open**, not on enumerate | Capability Access Manager: today one global "let desktop apps access the camera" toggle for Win32; **Insider builds 26340.x add per-app prompts for desktop apps** (§9.2 — Insider-only) |
-| Hot-plug | device disappears → node gone | Continuity Camera / sidecar enumerates, then disconnects mid-session | device-change notifications; `IMFSourceReader` fails on unplug (§9.2) |
-| Hot-plug reaction | `DeviceLost` → enumerate on a backoff timer, reopen the same index if present; never a hot loop (§9.5 rules) | same, plus a placeholder frame so the picker never shows black-and-dead (§9.3) | same; re-acquire only after the device-change notification settles (§9.2) |
+| Hot-plug & stable ID (AM-33) | device disappears → node gone; match by stable `v4l2_capability.bus_info` (never integer `/dev/videoN` index) | Continuity Camera / sidecar disconnects; match by `AVCaptureDevice.uniqueID` | device-change notifications; match by `MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK` (§9.2) |
+| Hot-plug reaction | `DeviceLost` → enumerate on a backoff timer, reopen matching stable hardware ID; never a hot loop (§9.5 rules) | same, plus extension-owned placeholder frame so picker never shows black-and-dead (§9.3, AM-24) | same; re-acquire only after device-change notification settles (§9.2) |
 
-**Ingest rule (all three OS, §8.2.1 / §3 Stage 1):** raw bytes land in a `wgpu::Buffer` (`Queue::write_buffer`) and unpack to
-`Rgba8Unorm` in a WGSL compute pass. **No YUV texture upload**: `Nv12` is multi-planar and sample-only (no `COPY_DST`, no compute
-writes, every view needs a `TextureAspect`), and `YUYV` is not a wgpu texture format at all — **an
-estimate of** ~0.1 ms either way (§8.2.1), not a measured number: the measured ingest cost is a gate row in `06-roadmap.md` (M1).
+**Ingest rule (all three OS, §8.2.1 / §3 Stage 1 / AM-24 / AM-29):** Capture writes raw/YUV bytes directly into a Render-owned `MAP_WRITE | COPY_SRC` staging slot (eliminating `Queue::write_buffer`'s internal `StagingBelt` copy); Render unmaps the slot and unpacks to `Rgba8Unorm` in a WGSL compute pass. **No direct YUV compute texture write**: while wgpu 31 grants `NV12` `COPY_DST` (AM-24), `NV12` has no compute storage bindings and requires per-plane `TextureAspect`, and `YUYV` is not a `wgpu` texture format at all — **an estimate of** ~0.1 ms either way (§8.2.1), measured at M1.
 
 `nokhwa`'s default `decoding` feature is gated explicitly: it pulls mozjpeg, which needs `nasm`, and Xcode's bundled nasm is too
 old (Homebrew nasm on macOS) — §3 Stage 1, §8.2.9. **USB bandwidth decides the capture mode** (AM-14): raw NV12/YUYV 1080p60 is
-≈ 248.8 MB/s, above the USB2 high-speed **isochronous** ceiling of 24.6 MB/s (3 × 1024 B × 8000 microframes; the ~35 MB/s bulk figure does not apply to UVC), so **on a USB2 webcam the only 1080p60 mode is MJPG**. MJPEG decode is a **CPU** cost
-and is **priced**: on the GPU-EP path it is charged to the design §5 **MJPG 1080p60** row (AM-14 — superseding "excluded from the
-ingest budget"), on the CPU fallback to the §8 CPU row. Decode via libjpeg-turbo/mozjpeg, never a pure-Rust baseline decoder on
-the hot path; chosen decode mode prints in diagnostics (AM-2).
+≈ 248.8 MB/s, above the USB2 high-speed **isochronous** ceiling of 24.6 MB/s (3 × 1024 B × 8000 microframes), so **on a USB2 webcam the only 1080p60 mode is MJPG**. MJPEG decode is a **CPU** cost
+and is **priced** in design §5's **MJPG 1080p60** row (AM-14). Decode via `libjpeg-turbo` **`tjDecompressToYUV2` directly to planar YUV** (3.1–4.15 MB/frame, half the memory bandwidth of 8.3 MB RGBA and skipping CPU YUV→RGB, AM-29), never a pure-Rust baseline decoder on the hot path; chosen decode mode prints in diagnostics (AM-2).
 
 ## 4. `RawCaptureFormat` → unpack-shader mapping
 
 | `RawCaptureFormat` | OS | bytes/px | Shader pass | Note |
 | :--- | :--- | :--- | :--- | :--- |
-| `Yuyv` | Linux, Windows (`Yuy2`) | 2.0 | `unpack_yuyv` | 2 px per thread; YUY2 is the same byte layout, so it shares the pass. V4L2/MSMF deliver **limited-range (60–255)**; matrix uniform BT.709 for ≥720p sources, BT.601 for legacy SD (AM-17) |
-| `Nv12` | Linux, Windows | 1.5 | `unpack_nv12` | bi-planar: luma plane + half-height interleaved UV (`FrameLayout::byte_len`, core lib.rs). Same limited-range + matrix-uniform rule as `Yuyv` (AM-17) |
-| `Fmt420v` | macOS | 1.5 | `unpack_nv12` + `range = Video` | same plane layout as NV12, video-range (60–255) luma coefficients — the precedent for the uniform rule |
-| `Fmt420y` | macOS | 1.5 | `unpack_nv12` + `range = Full` | full-range (0–255) coefficients; the flag is a uniform, not a second shader |
-| `Fmt24` | macOS | 3.0 | `swizzle_rgb` | 8-bit packed triple; **OPEN** — §9.2 lists `24` without saying 24RGB vs 24BGR, so the swizzle order is unverified |
+| `Yuyv` | Linux, Windows (`Yuy2`) | 2.0 | `unpack_yuyv` | 2 px per thread; YUY2 is the same byte layout, so it shares the pass. V4L2/MSMF deliver **limited-range (Y: `16–235`, Cb/Cr: `16–240`)**; matrix uniform BT.709 for ≥720p sources, BT.601 for legacy SD (AM-17, corrected by AM-33) |
+| `Nv12` | Linux, Windows | 1.5 | `unpack_nv12` | bi-planar: luma plane + half-height interleaved UV (`FrameLayout::byte_len`, core lib.rs). Same limited-range (`16–235` / `16–240`) + matrix-uniform rule as `Yuyv` (AM-17, AM-33) |
+| `Fmt420v` | macOS | 1.5 | `unpack_nv12` + `range = Video` | same plane layout as NV12, video-range (`16–235` / `16–240`) luma/chroma coefficients |
+| `Fmt420y` | macOS | 1.5 | `unpack_nv12` + `range = Full` | full-range (`0–255`) coefficients; the flag is a uniform, not a second shader |
+| `Fmt24` | macOS | 3.0 | `swizzle_rgb` | 8-bit packed triple; both `24RGB` and `24BGR` accepted with byte order recorded per device (AM-2) |
 | `Rgb32` | Windows | 4.0 | `swizzle_rgba` | 8BPP; byte order to `Rgba8Unorm` in the shader |
-| `Mjpg` | all three | variable (~0.15–1.0) | `mjpeg_decode` (CPU, not a shader) | entropy-coded, so no per-px budget applies; decode lands as `Rgba8` then the §3 ingest path — charged to the design §5 **MJPG 1080p60** row, measured at M1 (AM-14) |
+| `Mjpg` | all three | variable (~0.15–1.0) | `tjDecompressToYUV2` (CPU) → `unpack_yuv` | decodes directly into planar YUV420/422 inside the mapped staging slot (3.1–4.15 MB, **full-range `0–255` JFIF default**, AM-29, AM-33) — charged to design §5 **MJPG 1080p60** row, measured at M1 (AM-14) |
 | `Rgba8` (mock/test) | mock backend | 4.0 | none (identity) | `MockCapture` feeds this so §2 traits are testable with no shader on any OS |
 
-Range/matrix rule (AM-17): limited-range (60–255) is the default for every YUV row, full-range only
-where the OS says so (`Fmt420y`); matrix is BT.709 for ≥720p, BT.601 for legacy V4L2 SD. Range and
-matrix ride as **uniforms in one shader** — the `Fmt420v`/`Fmt420y` precedent generalized, not new
-shader variants. Getting this wrong shows up as washed-out preview, clipped highlights, and preview
-pixels that disagree with what OBS reads from the same stream.
-
-Output direction uses the inverse passes: `pack_nv12` / `pack_yuyv` (WGSL compute) cut the readback bandwidth by 50–62% (§3 Stage 5) — **to be measured at M6** (AM-5): a proposed saving with a written number, not an assumed one. The pack passes carry the **same range/matrix uniform** as the unpack side (AM-17), so the sink sees exactly what the preview shows.
+Range/matrix rule (AM-17, AM-33): **limited-range (Y: `16–235`, Cb/Cr: `16–240`)** is the default for
+raw YUV capture rows; **full-range (`0–255`)** applies to `Fmt420y` and MJPEG JFIF; matrix is BT.709
+for ≥720p, BT.601 for legacy V4L2 SD. Range and matrix ride as **uniforms in one shader**, and the
+pack passes carry the **same range/matrix uniform** as the unpack side so preview and virtual-camera
+pixels agree. Output `pack_nv12` / `pack_yuyv` compute passes cut readback bandwidth by an estimated
+50–62% (§3 Stage 5), measured at M3 (AM-5, AM-34).
 
 ## 5. Output side per OS
 
@@ -122,21 +108,21 @@ Output direction uses the inverse passes: `pack_nv12` / `pack_yuyv` (WGSL comput
 | Consumer reach | OBS + everything opening `/dev/videoX`; browsers also via PipeWire's `pw-v4l2` (name `pw-v4l2` in diagnostics when a V4L2 app sees no camera, §8.2.2) | every AVFoundation/CMIO client: Zoom, Teams, OBS, Chrome, Safari, FaceTime | Media Foundation **and** DirectShow consumers (frame server), Windows Camera app, browser ImageCapture (§9.3) |
 | Zero-copy handoff | mapped readback ring (`wgpu::Buffer`) → WGSL-packed YUYV/NV12 → `mmap` pages; DMA-BUF stays a spike (§8.2.3, §9.3) | **IOSurface**: `CVMetalTextureCacheCreateTextureFromImage` turns the wgpu Metal texture into a `CVImageBuffer`; CoreMediaIO carries the IOSurface across the process boundary — three shipping projects report no pixel copy. **C7 checked on BOTH paths** (wgpu HAL `as_hal` + `objc2-core-video`/`apple-cf-rs` IOSurface); **spike 9.7-1 is the gate** (§9.3, §9.7) | **DXGI surface**: `MFCreateDXGISurfaceBuffer(IID_ID3D12Resource, tex, subresource, bottom_up)` → `IMFMediaBuffer` (`IMFDXGIBuffer`/`IMF2DBuffer2`); frame-server acceptance for a software camera source is a **spike, not an assumption** — **spike 9.7-2** (§9.3) |
 | CPU fallback path | same mapped ring; WGSL `pack_yuyv` → DQBUF/QBUF | `CVPixelBufferCreateWithIOSurface` filled by the readback ring | `MFCreate2DMediaBuffer` NV12 filled by the readback ring (§9.3) |
-| Readback ring | 3 slots of mapped `wgpu::Buffer`; read frame N−1 while the GPU renders frame N — no PCIe stall, sink runs 1 frame behind by design (§3 Stage 5) | same ring | same ring |
+| Readback ring | 4-slot `MAP_READ \| COPY_DST` mailbox ring (separating *published* from *acquired*, AM-29); Render copies GPU scratch → ring slot, drives `Device::poll`, Output reads acquired slot — no PCIe stall, never deadlocks on stalled consumer | same ring | same ring |
 
-### Per-sink format and stride (table owned by `01`, AM-6)
+### Per-sink format and stride (table owned by `01`, AM-6, AM-33)
 
 | Sink | Wire format | Stride source | Measured |
 | :--- | :--- | :--- | :--- |
-| `v4l2loopback` (`sink-v4l2loopback`) | `YUYV` primary — **NV12 is kernel-header conditional** (the format is `#ifdef`-gated in `v4l2loopback_formats.h`, AM-24; YUYV is unconditional): negotiate YUYV at spike 9.7-3, keep NV12 behind a build-time check | `FrameLayout::min_row_bytes` for the negotiated `S_FMT` | M6 |
-| CMIO sink stream (`sink-cmio`) | `NV12` carried by IOSurface (`CVMetalTextureCacheCreateTextureFromImage`) | the IOSurface bytes-per-row, reported by the extension and mirrored into `FrameLayout` | M6 |
-| MF virtual camera (`sink-mf`) | `NV12` via `MFCreateDXGISurfaceBuffer` (`bottom_up`) | the surface pitch from `IMF2DBuffer2`, mirrored into `FrameLayout` | M6 (spike 9.7-2) |
-| Preview (`SinkKind::Preview`) | `Rgba8Unorm`, zero-copy into egui — no pack pass, no readback | row padding of the ping-pong target texture | M5 |
-| NDI bridge (`bridge-ndi`, feature flag) | SDK-side encoding of the packed frame | SDK-side, recorded per bridge | M10 |
+| `v4l2loopback` (`sink-v4l2loopback`) | `YUYV` primary — **NV12 is kernel-header conditional** (AM-24): negotiate YUYV at spike 9.7-3, keep NV12 behind a build-time check | driver-negotiated `fmt.fmt.pix.bytesperline` from `VIDIOC_S_FMT` (never assume `min_row_bytes`, AM-33) | M3 |
+| CMIO sink stream (`sink-cmio`) | `NV12` carried by IOSurface (`CVMetalTextureCacheCreateTextureFromImage`) + monotonic `CMSampleTimingInfo` from `pts_ns` (AM-33) | the IOSurface bytes-per-row, reported by the extension and mirrored into `FrameLayout` | M10 |
+| MF virtual camera (`sink-mf`) | `NV12` via `MFCreateDXGISurfaceBuffer` (`bottom_up`) + `IMFSample::SetSampleTime` from `pts_ns` (AM-33) | the surface pitch from `IMF2DBuffer2`, mirrored into `FrameLayout` | M9 (spike 9.7-2) |
+| Preview (`SinkKind::Preview`) | `Rgba8Unorm`, zero-copy into `egui-wgpu` — no pack pass, no readback | row padding of the ping-pong target texture | M2 / M5 |
+| NDI bridge (`bridge-ndi`, feature flag) | SDK-side encoding of the packed frame | SDK-side, recorded per bridge | M11 |
 
-Gate note: every stride in this table is a number **measured at M6** on real hardware (AM-6); the
-measured values are recorded in the M6 gate row of `06-roadmap.md`, not here (AM-11). Until that gate the
-table is **OPEN**. The M6 gate line also records the consumer-side queue depth (v4l2loopback `max_buffers`: **default 2**, cap 32, a module parameter — it is the consumer half of the latency floor) and the end-to-end capture→sink latency of design doc §5's latency block (AM-15).
+Gate note: every stride in this table is a number **measured at M3 (Linux) / M9–M10 (Windows/macOS)** on real hardware (AM-6, AM-34); the
+measured values are recorded in the corresponding gate row of `06-roadmap.md`, not here (AM-11). Until that gate the
+table is **OPEN**. The M3 gate line also records the consumer-side queue depth (v4l2loopback `max_buffers`: **default 2**, cap 32, a module parameter — it is the consumer half of the latency floor) and the end-to-end capture→sink latency of design doc §5's latency block (AM-15).
 
 Fallback ladder on every OS: **virtual camera → preview → "no output" with a remediation string** (§9.3).
 Preview is never a special case in code (`SinkKind::Preview`, §2).
@@ -192,7 +178,7 @@ crates/greencam-io/src/
 | cfg scope | `#[cfg(target_os)]` appears in `greencam-io` and **nowhere else** in the workspace (§9.6) |
 | Gate | `grep -rn 'cfg(target_os' crates/ --include='*.rs' \| grep -v 'crates/greencam-io/'` must be empty, as part of the AGENTS.md gates |
 | Link hygiene | per-OS deps are target-gated features of `greencam-io`: a Linux build never links `windows`, a Windows build never links `objc2-*` (§9.6, AGENTS.md) |
-| Targets | `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`; MSRV 1.88 (§9.6) |
+| Targets | `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`; unified workspace MSRV 1.92 (AM-32) |
 | `unsafe` | confined to `greencam-io` platform modules, `greencam-gpu` HAL interop, plugin FFI (AM-10); every block carries a `// SAFETY:` line; COM objects `#[repr(C)]` with compile-time size assertions and `catch_unwind` at every `extern "C"`/COM entry (§9.6) |
 
 ## 8. Budget for this slice (§5, AGENTS.md)
@@ -236,22 +222,22 @@ Each spike ends as a written conclusion appended to §9 of the design doc; the z
 CI here is exactly one workflow — `docs-status`, the document-status writer — and it runs no code
 gate: an unrun per-OS gate is a **reported gap**, never a pass (§9.6, AGENTS.md).
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-24)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-34)
 
 | # | Challenge | Ground | Status |
 | :--- | :--- | :--- | :--- |
-| 1 | CMIO multi-client buffer-queue stalls when a third client attaches at a different cadence — the design must drop, not queue | §9.8, §3 latest-frame-wins | open, owned by M9 |
-| 2 | Frame-server acceptance of a `MFCreateDXGISurfaceBuffer` (GPU) buffer for a software camera source is unproven | §9.3, spike 9.7-2 | open, owned by M8 |
-| 3 | wgpu has no stable external-memory **export** API (import-only via `as_hal`/`create_texture_from_hal`; wgpu-native #621) — every OS handoff is hand-built interop | §9.8 | open, owned by M10 |
-| 4 | DMA-BUF export has no sound wgpu path; stays a spike behind a feature flag | §8.2.3, §3 Stage 5 | open, owned by M10 |
+| 1 | CMIO multi-client buffer-queue stalls when a third client attaches at a different cadence — the design must drop, not queue | §9.8, §3 latest-frame-wins | open, owned by M10 |
+| 2 | Frame-server acceptance of a `MFCreateDXGISurfaceBuffer` (GPU) buffer for a software camera source is unproven | §9.3, spike 9.7-2 | open, owned by M9 |
+| 3 | wgpu has no stable external-memory **export** API (import-only via `as_hal`/`create_texture_from_hal`; wgpu-native #621) — every OS handoff is hand-built interop | §9.8 | open, owned by M11 |
+| 4 | DMA-BUF export has no sound wgpu path; stays a spike behind a feature flag | §8.2.3, §3 Stage 5 | open, owned by M11 |
 | 5 | Apple `24` pixel format: 24RGB vs 24BGR is not stated in §9.2, so the swizzle row in §4 is unverified | §9.2 | **resolved by AM-2**: both `kCVPixelFormatType_24RGB` and `24BGR` are accepted ingest formats, byte order recorded per device |
 | 6 | MJPEG decode is CPU work (mozjpeg + nasm on macOS) with no §8 budget line; needs a stated ingest exception | §8.2.9, §3 Stage 1 | **resolved by AM-2 (visibility) + AM-14 (charging)**: MJPG 1080p60 decode + upload is a design §5 **GPU-EP row** (proposed ≤ 5.0 ms, measured at M1) — AM-2's "CPU row only" clause superseded; decode mode prints in diagnostics |
 | 13 | `Yuyv`/`Nv12` carried no YUV range/matrix rule (only the macOS 420v/420y rows did): washed-out preview, clipped highlights, preview≠sink pixels | §4, design doc §3 Stage 1 | **resolved by AM-17**: limited-range default, BT.709 ≥720p / BT.601 legacy SD, range+matrix as uniforms in one shader, identical matrix in `pack_nv12`/`pack_yuyv` |
 | 14 | v4l2loopback NV12 support is kernel-header-conditional (`#ifdef`), not guaranteed | §5, §9.3 | **resolved by AM-24**: YUYV primary (unconditional), NV12 behind a build-time check; spike 9.7-3 negotiates YUYV |
 | 15 | End-to-end latency (glass-to-glass) was unbudgeted; §5 rows are busy-time only, and pipeline depth (ring, sink queue) inflates user-visible latency to several frame periods | design doc §5, §9.3 | **resolved by AM-15**: §5 latency block (median ≤ 3, p95 ≤ 4 frame periods at the design's own depth, frame-stamp echo; the 2-period figure is an M6 stretch measurement at ring depth 2 with `max_buffers = 2`), recorded at the M6 gate line, re-run M8/M9 |
 | 7 | Win32 per-app camera prompts land only in Windows 11 Insider builds (26340.x): first-run UX is a moving target | §9.2, §9.8 | open, owned by M5 |
-| 8 | HKLM COM registration needs an admin installer step while `Access_CurrentUser` is our default — installer/shipping split is unresolved | §9.3, §9.8 | open, owned by M8 |
+| 8 | HKLM COM registration needs an admin installer step while `Access_CurrentUser` is our default — installer/shipping split is unresolved | §9.3, §9.8 | open, owned by M9 |
 | 9 | PipeWire secondary sink (`pw-v4l2` shim, `MEDIA_CLASS=Video/Source`) ownership is not assigned to a slice | §3 Stage 5, §8.2.2 | **resolved by AM-2**: a second Linux `Output` backend inside `greencam-io` `backend-linux` (`SinkKind::VirtualCamera`, named `pipewire`), not a new plane |
 | 10 | §9.1's four-state sink sketch vs the §9.5 seven named host states — needs a doc-owner ruling (§6) | §9.1, §9.5 | **resolved by AM-2/AM-9**: `SinkState` is exactly the seven §9.5 names + `denied_by` (`policy` \| `tcc` \| `consent` \| `portal`); policy denial is a detail, not an extra state; `HostError` is the seam-facing seven with `BackendMismatch` and no `Ready` |
-| 11 | DirectShow source filter as the Windows fallback is named but unspecified | §3 Stage 5 | open, owned by M8 — AM-2 keeps DirectShow unspecified until spike 9.7-2 reports numbers |
-| 12 | Preview-only dev builds on macOS leave the CMIO path untested in the common dev loop | §8.2.8, §9.3 | open, owned by M9 |
+| 11 | DirectShow source filter as the Windows fallback is named but unspecified | §3 Stage 5 | open, owned by M9 — AM-2 keeps DirectShow unspecified until spike 9.7-2 reports numbers |
+| 12 | Preview-only dev builds on macOS leave the CMIO path untested in the common dev loop | §8.2.8, §9.3 | open, owned by M10 |

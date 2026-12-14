@@ -1,70 +1,70 @@
 ---
 type: ui-ux
-summary: Control surfaces, diagnostics, host-state UX, per-OS onboarding for the virtual camera
+summary: Control surfaces, per-layer cost UX, diagnostics, host-state UX, per-OS onboarding for the virtual camera
 status: await-reviewing
-date: 2026-12-11
+date: 2026-12-14
 ---
 
 # 05 — UI and virtual camera (`greencam-ui`)
 
-Slice E. Owner: [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md) §4 (UI), §8.1 (egui/wgpu), §9.3 (outputs), §9.5 (host states). Contracts consumed: [`01-io-portability.md`](01-io-portability.md) §5–§6, [`03-control-plane.md`](03-control-plane.md) §2–§6, [`00-component-map.md`](00-component-map.md). Gates: [`../../AGENTS.md`](../../AGENTS.md).
+Slice E. Owner: [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md) §1, §4 (UI), §8.1 (egui/wgpu), §9.3 (outputs), §9.5 (host states), §10 (AM-1…AM-33). Contracts consumed: [`01-io-portability.md`](01-io-portability.md) §5–§6, [`03-control-plane.md`](03-control-plane.md) §2–§6, [`00-component-map.md`](00-component-map.md). Gates: [`../../AGENTS.md`](../../AGENTS.md).
 
 ## 1. Scope, owner crate, boundaries
 
 | Item | Spec |
 | :--- | :--- |
 | Owner crate | `greencam-ui` — the desktop app binary that wires all crates (design §6) |
-| Depends on | {`io`, `ai`, `plugin`, `gpu`} → `core`, one-way and acyclic (design §6, AM-5) |
-| May | draw via the render plane's shared `wgpu::Device`; show the composited texture; publish immutable `PipelineConfig` snapshots; read diagnostics counters; drive sink/capture/plugin actions |
-| May not | own a `wgpu::Device`/`Queue` (AM-1, §8.1); link an OS capture/sink framework or carry `#[cfg(target_os)]` (§9.6, AM-1); execute plugin code (host owns wasmtime, 03 §7); load models (slice B); touch raw frame memory (AGENTS.md ABI rule) |
-| Budget note | UI cost = **UI-thread delta**, measured and reported separately. It is **not** part of the system gate (the §5 row, gated in `06-roadmap.md`, AM-11). Never quoted against 16.67 ms on CPU (§5) |
+| Depends on | {`io`, `ai`, `plugin`, `gpu`, `core`}, one-way and acyclic (design §6, AM-29) |
+| May | drive `winit` + `egui-winit` + `egui-wgpu` over the engine-owned `wgpu::Device`/`Surface` (AM-29); show the composited texture; toggle/reorder every composable layer and inspect per-layer cost badges; publish immutable `PipelineConfig` snapshots; drive sink/capture/plugin actions |
+| May not | use `eframe` (AM-29: engine owns `Device`/`Surface` recovery); link an OS capture/sink framework or carry `#[cfg(target_os)]` (§9.6); load models directly (slice B); touch raw frame memory (AGENTS.md ABI rule) |
+| Budget note | UI cost = **UI delta**, measured and reported separately. It is **not** part of the system gate (the §5 row, gated in `06-roadmap.md`, AM-11). Never quoted against 16.67 ms on CPU (§5) |
 
-## 2. Rendering integration
+## 2. Rendering integration (AM-29, AM-33)
 
 | Rule | Spec |
 | :--- | :--- |
-| Shared device | The render plane owns `wgpu::Device` + `Queue`. The UI never calls `Device::new`; it receives the device + a texture-handle contract from `greencam-gpu` (AM-1) |
-| Preview path | Composited texture → `egui` `TextureId::User` → `PaintCallback`; `egui_wgpu::Renderer::render` draws into the **caller-owned** render pass; `update_buffers()` is called first, pass is `forget_lifetime`'d. No copy, no IPC (design §8.1, §4 "no IPC serialization") |
-| Zero copies | The preview widget never reads back pixels, never converts pixel formats, never scales on CPU; scaling is the compositor's shader work |
-| Handle churn | `TextureId::User` ids are registered once per handle; on `GpuDeviceLost` the UI drops its user ids and re-registers when `gpu` publishes new handles — the window stays up (§9.5, §8.2.6) |
-| Frame-rate policy | **Preview targets the pipeline cadence — capture arrival (AM-19) — capped at 60 fps, and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds** (AM-6, AM-19). Preview uses latest-frame-wins (drop, never queue). Preview cadence never throttles the pipeline. Shedding is reported in diagnostics; the gate is §5's `total active p95` system-gate row, whose number is recorded in `06-roadmap.md` (AM-11) |
-| Thread rule | UI thread is **control-only**. No per-frame UI allocation; no UI work inside the render loop; **no blocking call from the render thread to the UI thread**, in either direction, ever |
+| Engine-owned device (AM-29) | Built directly on **`winit` + `egui-winit` + `egui-wgpu`** (not `eframe`), so `greencam-gpu` creates and owns `wgpu::Instance`, `Device`, `Queue`, and `Surface` as the **Single GPU Submitter** and cleanly rebuilds both `Surface` and `egui_wgpu::Renderer` on `GpuDeviceLost` |
+| Preview path | Composited texture → `egui` `TextureId::User` → `PaintCallback`; `egui_wgpu::Renderer::render` draws into the caller-owned render pass (`update_buffers()` first, `forget_lifetime`, design §8.1). No copy, no IPC |
+| Zero copies | The preview widget never reads back pixels, never converts pixel formats, never scales on CPU; self-view horizontal mirror is a UV flip in preview only (virtual camera mirror is an independent toggle, AM-33) |
+| Handle churn & TDR recovery | On `GpuDeviceLost`, the engine drops `egui_wgpu::Renderer`, rebuilds `Device`/`Surface`/`Renderer`, quarantines active third-party plugin shaders (AM-29), and re-registers `TextureId::User` — the window stays live |
+| Frame-rate policy (AM-19, AM-33) | **Preview targets capture arrival, capped at 60 fps, and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds** (AM-6, AM-19). Reconciles earlier 30 Hz/monitor-refresh contradictions across docs; shedding is reported in diagnostics |
+| Main-loop rule | No blocking I/O or file writes on the frame tick; settings saves run off-cadence |
 
-## 3. Control surface
+## 3. Control surface — Composable Layer Stack & Plugin Manager (AM-28, AM-30, AM-32, AM-33, AM-35)
 
-Every control writes the same way: mutate a UI-thread draft, then **commit → publish one immutable `PipelineConfig` snapshot**. The render thread reads snapshots (latest wins); it is never polled by, or awaited by, the UI.
+Every control updates the **live working draft** and immediately publishes an immutable `PipelineConfig` snapshot to Render so the user sees changes in real time (with zero shader recompilation on reorder). Disk persistence is **explicit** (**Save / Save-as-Preset / Revert**, §7) so users can freely experiment without overwriting saved setups.
 
 | Control | Source of truth | Write path |
 | :--- | :--- | :--- |
-| Model picker (MODNet default, RVM user-loaded) | inference plane (slice B); GPL weights stay out-of-tree (AGENTS.md) | snapshot field `model_id`; RVM path picked via OS file picker, never bundled |
-| Preset picker — frame size | `P360 P720 P1080` (AM-22: `P1440`/`P2160` are post-1.0); owns capture request + output format | snapshot `preset.size`; capture restarts on the io thread, UI keeps painting |
-| Preset picker — model input | `M256 M512`; on the CPU path the preset is **clamped to `M256` by configuration** (design §8.2.10, AM-6) and the clamp is shown in diagnostics | snapshot `preset.model_input`; ratio lives in config, not code (§8.2.10). `PlanRejected` is a plan-build counter, **not** a preset mechanism (AM-6) |
-| Sink picker | `SinkKind::Preview` / v4l2loopback / CMIO extension / MF virtual camera / NDI bridge (feature flag, `SinkKind::Bridge`, §9.4) | snapshot `sink`; Start/Stop is an io-thread action; **Preview is always selectable and is the degrade target on every OS** (01 §5) |
-| Capture picker | device + resolution + FPS, from `Capture` enumeration (slice A) | snapshot `capture`; device-change → `DeviceLost` at the seam (§9.5) |
-| Plugin list + enable/disable | control plane (`PluginState`: `Enabled`, `Disabled`, `Trapped`, `Rejected(reason)`, AM-4) | snapshot `plugins: {id: bool}`; `Trapped`/`Rejected` render as state text + counters, never as a modal |
-| Parameter widgets from manifest schema | `manifest.toml` `params[]` (03 §2–§4): `slider`→slider, `toggle`→checkbox, `choice`→dropdown, `color`→colour picker, `vec2`→2D pad | snapshot `param_values[id][index]`; host writes the pre-sized `ParamBlock` slot (03 §4); out-of-range write is dropped by the host, widget snaps back to last valid |
-| `MatteEdge` ranges | render plane (`04` owns semantics): `feather_px 0..=32`, `threshold 0.0..=1.0` (03 §4) | same path, as two widgets; ranges read from the descriptor, not hardcoded in the UI |
-| Reset to defaults | per-plugin defaults come from the manifest `default` field; global defaults from the settings file (§7) | snapshot rebuilt from defaults, published as one snapshot; counters are not reset |
-| Untrusted-shader gate | manifest `trusted` (derived, 03 §6) | list shows `untrusted WGSL` badge; enabling it is allowed only through the loop-lint path; a refusal surfaces inline as `PipelineError::ShaderRejected` with the plugin at `PluginState::Rejected(shader_lint)` — the trust rule is AM-4, and `denied_by` carries only `policy` \| `tcc` \| `consent` \| `portal` (AM-2, AM-9) |
-| Layer stack (reorder, visibility, opacity, blend) | design §4; the `DrawCommand`/`CommandBatch` records are **FROZEN by AM-4** in map §2 (03 §5) | snapshot `layers[]`; reorder is validated by the host adapter before submit (03 §5) — **OPEN-UI-3, resolved by AM-4** |
+| **Composable Layer Stack (add, remove, reorder, enable/disable, scope, cost badge)** | `PipelineConfig.layers: Vec<LayerInstance>` keyed by unique **`instance_id: u64`** referencing `plugin_id` (AM-30, AM-35 — allows multiple independent instances of the same plugin at different pipeline positions). **Every layer** — `PersonCutout` (matting), background blur/replace, built-in filters, PNG/GIF overlays, and optional interactive Tier-2 plugins (e.g. Energy Orb) — supports drag-and-drop reorder, Add/Remove, Enable/Disable toggle, opacity/blend, `scope` (`All` / `BackgroundOnly` / `ForegroundOnly`), and a live **per-layer / per-capability cost badge (ms)** (AM-33). Disabling or removing a layer immediately drops its GPU pass and decrements its AI `requires[]` refcount (**0 ms cost**) | live working snapshot `layers[]` published immediately; dirty (`*`) badge lights up until **Save**, **Save as Preset**, or **Revert** (AM-35) |
+| **Preset bar (Save / Save as / Revert)** | named user presets stored in config dir (§7) | **Save** writes active preset atomically; **Save as** creates a named preset; **Revert** restores last saved `Vec<LayerInstance>` immediately |
+| **Plugin Manager (`M5b`, AM-35)** | `greencam-plugin` background installer + `installed.toml` (`03` §12) | paste pinned GitHub/GitLab release URL → background download + `sha256` + pre-install permission preview (`requires[]`, `wasm`, *"Unverified community plugin"*) → Confirm Install (atomic `.staging/` validation) or **Uninstall** (safe hot-uninstall removing active `LayerInstance`s first) |
+| Model picker (MODNet default, RVM user-loaded) | inference plane (slice B); GPL weights stay out-of-tree (AGENTS.md); sleeps at 0 ms when no enabled layer requires `matting` (AM-31) | snapshot field `model_id`; RVM path picked via OS file picker, never bundled |
+| Preset picker — frame size + aspect fit | `P360 P720 P1080` (AM-22) + aspect-ratio policy (`Fit` / `Fill`, AM-33) + preview/output mirror toggles | snapshot `preset.size` + `aspect_mode`; capture restarts on io thread, UI keeps painting |
+| Preset picker — model input | `M256 M512`; clamped to `M256` on CPU-EP fallback by configuration (AM-6) | snapshot `preset.model_input`; clamp badge shown in diagnostics |
+| Sink picker | `SinkKind::Preview` / v4l2loopback / CMIO extension / MF virtual camera / NDI bridge (`SinkKind::Bridge`, §9.4) | snapshot `sink`; Start/Stop is an io-thread action; **Preview is always selectable and the degrade target** |
+| Capture picker | device (matched by stable hardware ID, AM-33) + resolution + FPS from `Capture` enumeration | snapshot `capture`; unplug → `DeviceLost` at seam (§9.5) |
+| Installed plugin list + tier badge | control plane (`PluginState`: `Enabled`, `Disabled`, `Trapped`, `Rejected(reason)`, AM-4) + Tier badge (`WGSL` Tier 1 vs `Interactive / wasmi` Tier 2 + `requires[]` capabilities, AM-32) | add instance to `layers[]` or uninstall via Plugin Manager; `Trapped`/`Rejected` render as inline state text + counters, never a modal |
+| Parameter widgets from manifest schema | `manifest.toml` `params[]` (03 §2–§4): `slider`, `toggle`, `choice`, `color`, `vec2` | scoped per **`instance_id`** (`layers[instance_id].params[index]`, AM-35); out-of-range write dropped, widget snaps back |
+| `MatteEdge` ranges | render plane (`04` §8): `feather_px 0..=32`, `threshold 0.0..=1.0` (runs at 256² mask resolution; **never** reloads ONNX model, AM-28/AM-31) | same path, two widgets; ranges read from descriptor |
+| Reset to defaults | manifest `default` fields + global defaults (§7) | working draft rebuilt from defaults (marks `*` dirty until saved); counters preserved |
+| Untrusted-shader gate & TDR quarantine | manifest `trusted` + load-time `naga` loop lint (AM-21) + post-TDR quarantine (AM-29) | `untrusted WGSL` badge; quarantined plugins show `Trapped (TDR)` and require explicit re-enable |
 
-## 4. Diagnostics panel
+## 4. Diagnostics panel (AM-28, AM-33)
 
 | Readout | Spec | Sampling method |
 | :--- | :--- | :--- |
-| Per-stage time | capture → preprocess → inference → wasm → composite → output, **median and p95** each (AGENTS.md) | render thread writes fixed-size `u32` durations (ns) into a pre-sized SPSC ring; UI thread folds the last 300-frame window into pre-bucketed histograms at the 30 Hz preview tick; median/p95 by bucket scan; strings formatted on the UI thread at ≤4 Hz |
-| System gate line | the `total active p95` gate — one bar, green/amber/red + the number, read from the §5 system-gate row (the gate row lives in `06-roadmap.md`, AM-11) | computed from the summed stage window; green = at or under the gate, red = over it, amber = the approach band whose margin is measured and recorded at M5 in `06-roadmap.md` (no invented percentage) |
-| Capture mode + decode mode | chosen capture path and decode path, **MJPEG decode visible** (AM-2) | published by io in the status snapshot; UI prints it, never infers it |
-| Provider chain in use | registered EP preference chain + the EP that won, per model | inference plane publishes the chain at load; `"GPU provider: none"` is a first-class state → CPU target 50 ms/frame, preview 20 Hz, gate line relabelled "CPU target" (§5) |
-| Plugin epoch-kill counters | per plugin: epoch-deadline kills, fuel exhausts, dropped commands (03 §5–§6) | control plane counters are `u64`s read at the preview tick; kill counter > 0 marks the row `Trapped` |
-| `PlanRejected` counter | plan-build rejections with the reason — fan-out, merge, cycle, layer ceiling (AM-5/AM-6, `04` §4) | render thread `u64` + last reason in a pre-sized slot; read at the preview tick. It is a counter, **not** a preset mechanism |
-| `PipelineCacheMiss` | plan-cache misses per second + cache occupancy against `max_pipelines` (eviction policy OPEN, churn measured M3/M5) | render thread counters in the pre-sized diagnostics ring |
-| Texture-handle invalidations | handle generations invalidated per plugin and the UI re-registrations they caused — the device-lost republish path (AM-6) | gpu counters; the §2 "Handle churn" row is the UI-side mirror |
-| `AssetBudgetExceeded` | load-time asset-budget rejections with the plugin id (proposals in `04` §5, AM-6) | control-plane counter + last rejected plugin id; the row shows `Rejected(asset_budget)` |
-| CPU preset clamp | preset clamped to `M256` on the CPU path, and the clamp reason (design §8.2.10, AM-6) | configuration publishes the clamp; the preset picker shows the clamp badge next to the picker |
-| Texture budget usage | live texture handles / issued ceiling, plus decoded-asset bytes against the `03` §6 ceiling — 64 assets / 32 MiB decoded total trusted, 16 assets untrusted; the `04` §5 numbers are per-plugin VRAM texture bytes, a different ceiling) | gpu texture manager counts; ceiling value **OPEN-UI-4** (render plane) |
-| Pipeline-cache hits/evictions | WGSL pipeline cache + Wasm module cache (64 modules LRU, 03 §6) hit/evict counters | counters only; no per-frame logging |
-| Sampling rule | **no per-frame string formatting, no allocation, no file write in the render loop** (AGENTS.md) | the ring and histograms are allocated once at startup and reused |
+| Per-stage time | capture → unpack → inference (per active capability) → control (`wasmi`) → composite → pack → output, **median and p95** each (AGENTS.md) | Render writes fixed-size `u32` durations (ns) into pre-sized ring; UI folds last 300-frame window into pre-bucketed histograms and formats strings at ≤4 Hz |
+| **Per-layer & per-capability cost badges (AM-33)** | live ms cost shown beside each enabled layer (GPU pass via `TIMESTAMP_QUERY` when supported + active AI capability ms, e.g., `hands: 3.1 ms`, `orb.wgsl: 0.4 ms` or `idle: 0.0 ms`) | enables low-tier hardware users to immediately spot and disable heavy optional plugins |
+| System gate line | `total active p95` gate per capture class (AM-25; numbers in `06-roadmap.md`, AM-11) — green/amber/red + number | computed from summed stage window |
+| Capture mode + decode mode | chosen capture path, color range/matrix (AM-33), and decode path (**MJPEG planar YUV decode visible**, AM-2/AM-29) | published by io in status snapshot |
+| Provider chain & active AI capabilities | registered EP preference chain (`TensorRT → CUDA → CoreML → DirectML → OpenVINO → XNNPACK → CPU`, AM-28), winning EP, and active capabilities (`matting`, `hands`, or `none (0 ms)`) | `"GPU provider: none"` keeps `wgpu` GPU compositing active while decoupling ONNX inference to ~20 Hz (AM-28); gate line notes CPU-EP inference mode |
+| Plugin fuel-trap & pass-skip counters | per plugin: `wasmi` fuel exhausts, uniform over-runs, `active == 0` skip rate (03 §6–§7) | `u64` counters read at preview tick |
+| `PipelineCacheMiss` | plan-cache misses/s + occupancy against `max_pipelines` | counters in diagnostics ring |
+| `AssetBudgetExceeded` | load-time asset-budget rejections with plugin id (AM-6) | counter + `Rejected(asset_budget)` |
+| CPU preset clamp | preset clamped to `M256` on CPU-EP fallback (AM-6) | clamp badge next to preset picker |
+| Texture budget usage | live VRAM texture bytes / `04` §5 ceiling + decoded asset count | gpu texture manager counters |
+| Sampling rule | **no per-frame string formatting or file write in the video render loop** (AGENTS.md) | histogram rings allocated once at startup; UI labels formatted at ≤4 Hz |
 
 ## 5. Host-state UX
 
@@ -106,16 +106,16 @@ is a different vocabulary (AM-9). The UI's I/O bar is the only place these are s
 
 **Windows** — 1 preview starts. 2 installer registers the media source machine-wide (HKLM); app itself runs as `CurrentUser` (01 §5). 3 state "media source registered" / "not registered" shown in the picker; unregistered → `NeedsSystemInstall`. 4 first `Start` raises the OS consent prompt; denied → `PermissionDenied { denied_by: "consent" }`. 5 `Ready`; friendly name shows with the pipeline-appended "Windows Virtual Camera" suffix (§9.3). 6 any failure path → preview fallback, pipeline keeps running.
 
-## 7. Settings and persistence
+## 7. Settings, presets and persistence (AM-35)
 
 | Item | Spec |
 | :--- | :--- |
-| Persisted | `model_id`; user weight directory (RVM, out-of-tree per AGENTS.md); `preset.size`, `preset.model_input`; `sink` choice + sink-specific device; capture device + format; `plugins` enable set; per-plugin `param_values`; `MatteEdge` values; diagnostics panel visibility |
-| Location | OS config dir (`$XDG_CONFIG_HOME/greencam/`, `~/Library/Preferences/`, `%APPDATA%\greencam\`), one TOML file. TensorRT/EP caches and user weights live in the OS cache/data dirs — **outside the repo** (AM-3) |
-| Not persisted | per-stage timings, histograms, provider-chain results, `SinkState` values, plugin kill counters, cache counters, retry-timer state — all transient (session-only) |
-| Write rule | save on commit and on quit; write via a temp file + rename on the UI thread, off the frame cadence; a corrupt settings file falls back to defaults and says so in the UI |
-| Plugin params | persisted by plugin `id` + param name; a plugin whose manifest schema no longer matches its saved params is loaded at manifest defaults and the row is marked "defaults reset" (03 §2) |
-| Privacy | settings store paths only, never frame data; no captured frame is written by the UI (AGENTS.md: weights/frames are artifacts, not repo content) |
+| Persisted | active preset name + named presets (each storing ordered **`layers: Vec<LayerInstance>`** with `instance_id`, `plugin_id`, `enabled`, `scope`, `opacity`, `blend`, and per-instance `param_values`); `model_id`; user weight directory (RVM, out-of-tree); `preset.size`, `preset.model_input`, `aspect_mode`, mirror toggles; `sink` choice; capture device stable ID + format; `MatteEdge` values; diagnostics panel visibility |
+| Location | Settings & presets: OS config dir (`$XDG_CONFIG_HOME/greencam/`, `~/Library/Preferences/`, `%APPDATA%\greencam\`). Installed plugins & `installed.toml` lockfile (`03` §12): OS user data dir (`$XDG_DATA_HOME/greencam/plugins/`, `~/Library/Application Support/greencam/plugins/`, `%LOCALAPPDATA%\greencam\plugins\`). TensorRT/EP caches and user weights live in OS cache/data dirs — **outside the repo** (AM-3) |
+| Not persisted | unsaved working-draft edits (until explicitly saved), per-stage timings, histograms, provider-chain results, `SinkState` values, plugin kill counters, cache counters, retry-timer state — all transient (session-only) |
+| Write rule (AM-35) | **Explicit Save / Save-as-Preset / Revert** — live edits update the working snapshot for instant preview without overwriting disk; explicit Save writes via temp file + atomic rename off the frame cadence; quitting with unsaved (`*`) changes prompts **Save / Discard / Cancel**. A corrupt settings file falls back to defaults and says so in the UI |
+| Plugin params | persisted per `LayerInstance` (`plugin_id` + param name); a plugin whose manifest schema no longer matches saved params loads at manifest defaults and marks the row "defaults reset"; an uninstalled plugin's saved layer renders as a disabled missing-plugin placeholder until reinstalled or removed |
+| Privacy | settings store paths and plugin metadata only, never frame data; no captured frame is written by the UI |
 
 ## 8. Accessibility and input
 
@@ -136,8 +136,8 @@ is a different vocabulary (AM-9). The UI's I/O bar is the only place these are s
 | UI-thread delta | **measured at M5** — this doc invents no threshold; the only system gate is the §5 `total active p95` row, whose gate number is recorded in `06-roadmap.md` (AM-11) | render-thread median/p95 with the UI loop running at the preview cadence (targets 60 fps, sheds to 30 only while the gate is exceeded), minus the same measurement with the UI loop suspended; plus UI-thread busy time per second from a monotonic clock inside the egui update, sampled without allocation; `cargo bench` (`benches/`, criterion) + per-stage histograms; median **and** p95 (AGENTS.md) |
 | Gate relationship | UI delta is reported on its own line; it is **not** part of the system-gate total (the row in `06-roadmap.md`, AM-11) and never added to it; CPU-path frame gates are rows in `06-roadmap.md`, and the CPU-fallback **control share** is ≤ 2 ms (AM-4) | as reported in the PR: before/after numbers, both medians and p95s (AGENTS.md) |
 | Preview drop policy | preview **targets 60 fps and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds** (AM-6); latest-frame-wins, drops counted in the diagnostics ring, never queued; preview cadence has no back-pressure on the pipeline (§2) | drop counter **and** shed counter in the diagnostics panel |
-| No-allocation rule | UI thread: no `Vec::new()`, no per-frame texture/buffer/bind-group/pipeline creation, no `format!`, no clone of frame data, no string building per frame — widgets own pre-sized state; text and labels are formatted at ≤4 Hz (AGENTS.md) | clippy + a UI-thread allocation counter asserted in tests (§10) |
-| Idle | with the window unfocused, preview cadence drops to 1 Hz; the pipeline is unaffected | cadence is a UI-thread constant |
+| Allocation discipline (AM-33) | **Zero per-frame GPU resource creation and zero frame-buffer copies on the video render path** (AGENTS.md). Because `egui` is an immediate-mode GUI that internally allocates tessellation/layout buffers each frame, UI text/label formatting is throttled to ≤4 Hz and zero-allocation global assertions apply strictly to the video render hot path (`04` §9), not to `egui`'s UI pass | clippy + render-loop `countme` check (`04` §9) |
+| Idle | with the window unfocused, preview cadence drops to 1 Hz; the virtual-camera pipeline is unaffected | cadence constant |
 
 ## 10. Test plan
 
@@ -145,28 +145,29 @@ is a different vocabulary (AM-9). The UI's I/O bar is the only place these are s
 | :--- | :--- |
 | State → remediation string | table-driven: every (`SinkState`, `denied_by`, OS) pair maps to exactly the §5 string, byte-for-byte, from the key table; a missing key fails the test — the strings are data, not literals (01 §6) |
 | `PipelineConfig` immutability | a published snapshot is `Arc`-shared and never mutated; a snapshot read on the render thread is identical to the one published; mutating a draft after commit does not change the published snapshot; two commits publish two distinct snapshots (AM) |
+| Composable layer stack, multi-instance & Save/Revert | adding two instances of the same plugin gives distinct `instance_id`s and independent params; dragging layers above/below `PersonCutout` updates live preview immediately and sets dirty (`*`) without touching disk; **Revert** restores saved order; **Save** persists atomically; per-layer cost badges render from mock data (AM-30, AM-33, AM-35) |
+| Plugin Manager install & hot-uninstall (`M5b`) | mock HTTPS server fixture (GitHub/GitLab release asset + 302 CDN redirect): verifies allowlist, 32 MiB/64 MiB cap, zip-slip/symlink rejection, atomic `.staging/` lint validation, `installed.toml` `sha256` + `trusted = false`, and safe hot-uninstall (active `LayerInstance`s stripped before directory deletion, AM-35) |
 | UI state machine | driven by `MockCapture` (slice A, headless backend): start → preview → sink start → each of the 7 states → degrade ladder lands on `SinkKind::Preview` → recovery returns to `Ready`; retry cadence asserted as ≥2 s gaps (no hot loop) |
 | Snapshot publication | every control commit publishes exactly one snapshot; a drag on a slider coalesces to ≤1 publish per frame boundary |
 | String table integrity | keys in §5, §8 and §6 exist and are the only string source; a lint test rejects inline literals in the panel modules |
-| Allocation budget | UI-thread allocation counter is flat over 1 000 preview ticks at 30 Hz (uses the same counter as the no-allocation rule, §9) |
 | Accessibility | focus order covers all §3 controls; state labels non-colour-only; scale factor 1/1.5/2 layout snapshots |
-| Hardware/GPU (`#[ignore]`, real hardware only) | `#[ignore] v4l2loopback sink` — setup in comment: `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`; `#[ignore] PipeWire sink` (name in diagnostics, 01 §5); `#[ignore] macOS CMIO extension` — Allow at the Privacy & Security prompt, enable under General › Login Items & Extensions › Camera Extensions; `#[ignore] Windows MF virtual camera` — register the media source, build ≥ 22000; `#[ignore] GPU device-lost recovery` — run with device-lost injection, window must stay live (unit tests use mock frames, AGENTS.md) |
+| Hardware/GPU (`#[ignore]`, real hardware only) | `#[ignore] v4l2loopback sink` (`sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`); `#[ignore] PipeWire sink`; `#[ignore] macOS CMIO extension`; `#[ignore] Windows MF virtual camera`; `#[ignore] GPU device-lost recovery` — rebuilds `Device`/`Surface`/`egui_wgpu::Renderer`, quarantines third-party shaders, window stays live (AM-29) |
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-12)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-33)
 
 | ID | Challenge | Status |
 | :--- | :--- | :--- |
-| OPEN-UI-1 | UI-thread delta target number | **resolved**: no threshold is invented in this doc — the UI-thread delta is **measured at M5**, and the only gate in the stack is the §5 `total active p95` system-gate row, whose number is recorded in `06-roadmap.md` (§9, AM-11) |
-| OPEN-UI-2 | `PipelineConfig` field-level schema (types, coalescing window, snapshot cadence) | **open, owned by M5** — map §2 freezes the rule (immutable snapshots), not the shape |
-| OPEN-UI-3 | Layer stack contract: `RenderPlan`/`DrawCommand` variant set | **resolved by AM-4**: the `#[repr(C)]` records are FROZEN in `greencam-core`, `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }` (map §2) |
-| OPEN-UI-4 | Texture budget ceiling numbers for the usage bar | **open, owned by M3** — render plane owns them; AM-5 keeps them proposed load-time ceilings verified at the M3 gate |
-| OPEN-UI-5 | egui fractional-scaling behaviour on Wayland (fractional scale + X11/XWayland) | **open, owned by M5** (measure) |
-| OPEN-UI-6 | the §9.1 four-state sink sketch: policy denial surfaces as `PermissionDenied` | **resolved by AM-2/AM-9**: `SinkState` is exactly the seven §9.5 names and `denied_by` is frozen to `policy` \| `tcc` \| `consent` \| `portal` — `policy` is a frozen value, not provisional |
-| OPEN-UI-7 | MJPEG decode visibility: the exact decode-mode label set | **resolved by AM-2**: the chosen decode mode is printed in diagnostics and CPU decode is charged to the CPU-fallback row; the label set belongs to `01` |
-| OPEN-UI-8 | NDI/Syphon (`SinkKind::Bridge`) picker UX behind the feature flag | **open** — AM-7 keeps NDI proprietary and bridge-only behind a feature flag |
-| OPEN-UI-9 | Preset naming authority (`P360…P1080`, `M256/M512` — AM-22 cuts `P1440`/`P2160`) | **open, owned by `02`** (slice B owns the table); AM-6 fixes only the CPU-path clamp to `M256` (§8.2.10) |
-| OPEN-UI-10 | Diagnostics histogram depth/window (300 frames assumed here) | **open, owned by M5** |
+| OPEN-UI-1 | UI delta target number | **resolved**: measured at M5 on its own line, outside the system gate (AM-11) |
+| OPEN-UI-2 | `PipelineConfig` field-level schema (types, coalescing window) | **open, owned by M5** — map §2 freezes immutability and `layers: Vec<LayerConfig>` |
+| OPEN-UI-3 | Layer stack contract (`DrawCommand` vs free-order `Vec<Layer>`) | **resolved by AM-20 + AM-30**: free-order `Vec<Layer>` with movable `PersonCutout` and mask scope; `DrawCommand`/`CommandBatch` retired from v2.0 |
+| OPEN-UI-4 | Texture budget ceiling numbers for the usage bar | **open, owned by M2** — verified at M2 gate |
+| OPEN-UI-5 | egui fractional-scaling behaviour on Wayland | **open, owned by M5** (measure) |
+| OPEN-UI-6 | §9.1 four-state sink sketch vs §9.5 seven states | **resolved by AM-2/AM-9**: 7 `SinkState` names + `denied_by` |
+| OPEN-UI-7 | MJPEG decode visibility & charging | **resolved by AM-2 + AM-14 + AM-29**: planar YUV decode mode printed in diagnostics, charged to §5 MJPG row |
+| OPEN-UI-8 | NDI/Syphon (`SinkKind::Bridge`) picker UX behind feature flag | **open** — bridge-only behind feature flag |
+| OPEN-UI-9 | Preset naming authority (`P360…P1080`, `M256/M512`) | **open, owned by `02`**; CPU-EP clamp to `M256` frozen by AM-6 |
+| OPEN-UI-10 | Diagnostics histogram window & per-layer GPU timestamp fallback when adapter lacks `TIMESTAMP_QUERY` | **open, owned by M5** |
 
-## 12. v2.0 out of scope
+## 12. Scope boundaries
 
-Text rendering in the compositor (no text layers in v2.0). Plugin signing and the trust root (local trust only; the `trusted` flag gates untrusted WGSL, 03 §6). DirectShow consumer fallback — unspecified until spike 9.7-2 reports frame-server acceptance (§9.3). Landmark/face-model pipelines (matting only). NDI by default (`SinkKind::Bridge` stays a feature flag, §9.4). Syphon (macOS `Bridge` only). Web/webview UI. Layer stack beyond the §3 rows. GPU-provider CPU target above 50 ms/frame. **Post-1.0 (AM-20/AM-22): `P1440`/`P2160`, the command channel (`DrawCommand`, `ParamBlock`, `ParamWrite`, `CommandBatch`) and landmark-anchored overlays — v2.0 sticker geometry arrives through `PipelineConfig` (AM-20), so the sticker tool's UI is a manifest/params editor, not a command emitter.**
+Text rendering in the compositor (out of scope for v2.0). Plugin signing and trust root (post-1.0; local trust flag + loop lint + post-TDR quarantine in v2.0). DirectShow consumer fallback (unspecified until spike 9.7-2). NDI/Syphon (`SinkKind::Bridge` feature flags). `P1440`/`P2160` presets and `DrawCommand`/`CommandBatch` (post-1.0). **Phased framework-first v2 rollout (AM-31, AM-32, AM-34):** M0–M3 build and visually verify the Linux pipeline framework; M4 lands Tier-1 declarative `.gcplug` (1–2 proof plugins); M5 lands the desktop UI; M6 lands demand-driven AI matting; and M7 (v2.1) activates opt-in `wasmi` Tier-2 plugins + `hands` ROI tracking (1–2 interactive proof plugins such as Energy Orb).

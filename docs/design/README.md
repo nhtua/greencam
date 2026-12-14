@@ -2,7 +2,7 @@
 type: process
 summary: Index of the v2 design stack — reading order, decisions left to the human, review record, reported gaps
 status: await-reviewing
-date: 2026-12-11
+date: 2026-12-14
 ---
 
 # GreenCam v2 — design documents
@@ -23,40 +23,39 @@ stack and records its review state.
 
 | File | Wave | Covers | Status |
 | :--- | :--- | :--- | :--- |
-| [`00-component-map.md`](00-component-map.md) | 1 | Component map, frozen shared contracts, dependency direction, slice assignments, open challenges | Written — for review |
+| [`00-component-map.md`](00-component-map.md) | 1 | Component map, frozen shared contracts, dependency direction, slice assignments, open challenges C1–C26 | Written — for review |
 | [`01-io-portability.md`](01-io-portability.md) | 2 | Capture + sink backends per OS, host states + remediation strings, `RawCaptureFormat`, per-sink format/stride table, spikes | Written — for review |
-| [`02-inference-plane.md`](02-inference-plane.md) | 2 | `VisionModel` impls, model registry, EP chain, preprocess/postprocess, CPU-fallback row | Written — for review |
-| [`03-control-plane.md`](03-control-plane.md) | 2 | Wasm host, `PluginManifest`, `ParamBlock`/`DrawCommand`, trust model, shader lint gate | Written — for review |
-| [`04-render-plane.md`](04-render-plane.md) | 2 | Device ownership, layer DAG, ping-pong pair, asset→VRAM, `MatteEdge`, device-lost recovery | Written — for review |
-| [`05-ui-and-virtual-camera.md`](05-ui-and-virtual-camera.md) | 2 | Control surface, diagnostics, host-state UX, per-OS onboarding, accessibility | Written — for review |
-| [`06-roadmap.md`](06-roadmap.md) | 4 | Milestones M0–M10 + M-C1, exit tests, measured gates, methods, spikes, amendment ledger | Written — for review |
+| [`02-inference-plane.md`](02-inference-plane.md) | 2 | Demand-driven multi-capability `VisionModel`, model registry (`matting`/`hands`), low-tier EP chain (`OpenVINO`/`XNNPACK`), ROI scheduling, CPU-EP fallback | Written — for review |
+| [`03-control-plane.md`](03-control-plane.md) | 2 | Two-tier `.gcplug` host (declarative Tier 1 + opt-in `wasmi` Tier 2), `PluginManifest`, `FrameContext`/`UpdateResult`, Energy Orb pattern, shader lint, Plugin Manager (`M5b`) | Written — for review |
+| [`04-render-plane.md`](04-render-plane.md) | 2 | Single-submitter device ownership, free-order composable `Vec<Layer>`, low-tier GPU optimizations, staging/readback rings, 256² `MatteEdge`, TDR quarantine | Written — for review |
+| [`05-ui-and-virtual-camera.md`](05-ui-and-virtual-camera.md) | 2 | `winit` + `egui-wgpu` integration, live Layer Stack editor (`LayerInstance` + Save/Revert) + Plugin Manager (`M5b`) + per-layer cost badges, diagnostics, host-state UX | Written — for review |
+| [`06-roadmap.md`](06-roadmap.md) | 4 | Framework-first milestones M0–M11 (incl. M5b Plugin Manager) + M-C1, exit tests, measured gates, methods, spikes, amendment ledger | Written — for review |
 
 `06-roadmap.md` is the **single** milestone/gate table; the component map points at it. The rulings
-these docs implement are recorded in the design doc's §10 (AM-1 … AM-12): contract ownership, the
-seven `SinkState` names, `denied_by`, `PluginState`, `PipelineError`, `MatteEdge`, the per-frame
-`CommandBatch` shape, gate rules, and the v2.0 scope decisions.
+these docs implement are recorded in the design doc's §10 (**AM-1 … AM-35**): contract ownership, the
+two top product priorities, composable free-order `Vec<LayerInstance>`, demand-driven multi-capability
+AI, two-tier `.gcplug` (`wasmi` opt-in + `active == 0` pass-skipping), Single GPU Submitter,
+framework-first milestone order, live experimentation + Plugin Manager (`M5b`), gate rules, and
+v2.0/v2.1 scope decisions.
 
 ## Review path
 
 Suggested reading order: this file → `00-component-map.md` §2 (the frozen contract rows) and §6
-(conflicts C1–C9) → the design doc **§10** (AM-1 … AM-12, the rulings everything reconciles to) →
+(conflicts C1–C26) → the design doc **§10** (AM-1 … AM-35, the rulings everything reconciles to) →
 each slice doc `01`…`05` → `06-roadmap.md` last, because its milestones and gate numbers are the only
 place numbers live (AM-11).
 
 **Needs your decision** — the items the stack deliberately leaves to the human:
 
-* `PermissionState` variants: `00:66` and `00:134` carry four proposed names as an **OPEN** set;
+* `PermissionState` variants: `00:66` and `00:121` carry four proposed names as an **OPEN** set;
   §9.1 fixes only the rule ("queryable before `open`"), not the names.
-* `Fmt24` byte order: `01:102` — §9.2 lists `24` without saying 24RGB vs 24BGR, so the swizzle is
-  unverified and marked OPEN.
-* The per-sink format/stride table (`01:129`): owned by `01`, values measured at M6, not ruled now.
-* Scene-change trigger ownership (`02:231`): currently "lead", i.e. unassigned in code terms.
-* Windows install split (`01:121`): the COM media source needs a machine-wide (admin) registration
+* `Fmt24` byte order: `01:89` — both `24RGB` and `24BGR` accepted per device (AM-2).
+* The per-sink format/stride table (`01:115`): owned by `01`, values measured at M3 (Linux) / M9–M10 (Windows/macOS), not ruled now.
+* Windows install split (`01:107`): the COM media source needs a machine-wide (admin) registration
   while `MFVirtualCameraAccess_CurrentUser` is our runtime default — installer shape is unresolved.
-* Feature-flag names (`00:194`) and the DirectShow fallback shape (`01:256`): proposals, not settled.
-* Milestone shape and every gate number: `06-roadmap.md` M0–M10 + the consumer-app milestone.
-* v2.0 scope decisions: chain-only compositing, bridges behind feature flags, no GPL/AGPL dependency
-  in the Apache-2.0 core, RVM weights out-of-tree (`03`, `04`, AGENTS.md boundaries).
+* Feature-flag names (`00:177`) and the DirectShow fallback shape (`01:242`): proposals, not settled.
+* Milestone shape and every gate number: `06-roadmap.md` M0–M11 + M-C1 (framework-first order, AM-34).
+* Phased v2 scope decisions: v2.0.0 builds the framework + Linux output QA (M0–M3), declarative `.gcplug` (M4, 1–2 proof plugins), UI (M5), and demand-driven AI (M6); v2.1 (M7) ships opt-in `wasmi` Tier-2 plugins + `hands` ROI tracking (1–2 proof plugins such as Energy Orb), bridges behind feature flags, no GPL/AGPL dependency in the Apache-2.0 core, RVM weights out-of-tree (`03`, `04`, AGENTS.md boundaries).
 
 **Reported gaps, not hidden ones:** `cargo bench` has no criterion targets and no baseline (AGENTS.md:
 no baseline, no merge) — the first baseline is recorded at M1; capture and virtual-camera tests stay
@@ -83,6 +82,32 @@ keeps the lint in v2.0). The audit also found the omissions the review had: sink
 verified facts stated loosely (nokhwa's license boundary, the USB2 isochronous ceiling, wgpu 31 NV12
 granting `COPY_DST` — **AM-24** records all three). Rulings are AM-13 … AM-27 in design doc §10, opened
 as challenges C10 … C18 in `00` §6; ledger rows L10–L14 record the roadmap fixes they require.
+
+**Eleventh wave — Principal Systems Architect review & product-direction alignment (2026-12-14).**
+Codified the project's **two top priorities** — (1) top render performance on low-tier consumer
+hardware, (2) composable multi-layer plugin effects (including optional interactive AI plugins such
+as the Energy Orb gesture → throw-physics pattern) — and resolved critical real-time pipeline
+defects before code lands: **AM-28** (low-tier GPU optimizations: GPU render stays active on CPU-EP
+fallback, 256² mask-res `MatteEdge` feather blur, overlay batching, `scale = 0.25 | 0.5`, zero-pass
+passthrough, `OpenVINO` + `XNNPACK` EPs); **AM-29** (Single GPU Submitter, 3-slot `MAP_WRITE` ingest
+ring + MJPG→planar YUV `tjDecompressToYUV2`, valid GPU scratch → `MAP_READ | COPY_DST` readback
+rings, 4-slot sink mailbox separating published vs acquired, `Queue::write_texture` mask upload,
+`winit` + `egui-winit` + `egui-wgpu` replacing `eframe`, TDR third-party shader quarantine, disk
+asset re-decode); **AM-30** (free-order composable `Vec<Layer>` stack replacing chain-only DAG &
+`PlanRejected`); **AM-31** (demand-driven multi-capability `ModelOutput` + timestamped
+`TrackingFrame`/`GestureFlags`, 0 ms when unused, `MatteEdge` removed from ONNX reload keys,
+Inference Thread owns `reset_state()`); **AM-32** (two-tier `.gcplug` with Tier-1 declarative in M4 and opt-in `wasmi` Tier-2 + `active == 0`
+GPU pass skip in M7/v2.1, unified MSRV 1.92); **AM-33** (corrects YUV limited-range typo `60–255` →
+`16–235`/`16–240`, adds `pts_ns`, capture negotiation, driver `bytesperline`, 256 B alignment,
+stable-ID hot-plug, cancellable shutdown, per-layer/capability cost badges in UI, and
+render-loop-only zero-allocation testing); and **AM-34** (framework-first milestone re-sequencing M0–M11: Linux virtual-camera output & visual
+QA moved to M3 before plugins/UI/AI, `greencam-ai` moved to M6 right before M7 Tier-2 interactive
+plugins, and M4/M7 scoped to 1–2 minimal proof plugins each); and **AM-35** (live drag-drop
+experimentation with multi-instance `LayerInstance` + explicit Save/Save-as-Preset/Revert, and
+**M5b Plugin Manager** installing/removing pinned GitHub/GitLab `.gcplug` releases over HTTPS via
+`ureq`+`rustls`+`zip`, `installed.toml` + `PluginSource`, `trusted = false`, atomic `.staging/`
+validation, and safe hot-uninstall). Recorded as challenges C19 … C26 in `00` §6 and ledger rows
+L15–L22 in `06-roadmap.md`.
 
 ## Doc conventions
 

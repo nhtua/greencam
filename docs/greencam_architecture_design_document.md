@@ -1,20 +1,28 @@
 ---
 type: architecture
-summary: Pipeline stages, crate boundaries, host contracts, and the AM-1…AM-27 rulings that own them
+summary: Pipeline stages, crate boundaries, host contracts, and the AM-1…AM-35 rulings that own them
 status: await-reviewing
-date: 2026-12-11
+date: 2026-12-14
 ---
 
 # Architecture Design Document: `greencam` Real-Time Video Processing Engine
 
-## 1. System Overview & Performance Targets
+## 1. System Overview, Priorities & Performance Targets
 
-`greencam` is a cross-platform (Linux-first) Rust desktop application that captures live webcam video, executes a multi-layer GPU-accelerated effects and AI vision pipeline, previews the result in real time, and outputs to a system virtual camera (usable by OBS, Zoom, Discord, etc.).
+`greencam` is a cross-platform (Linux-first) Rust desktop application that captures live webcam video, executes a composable, multi-layer GPU-accelerated effects and AI vision pipeline, previews the result in real time, and outputs to a system virtual camera (usable by OBS, Zoom, Discord, etc.).
 
-To sustain **1080p @ 60 FPS**, the entire end-to-end pipeline must operate within a strict **16.67 ms per-frame budget**. To achieve this without CPU bottlenecks or unsafe native plugins, `greencam` enforces two foundational rules:
+### Top Two Product Priorities (AM-28)
 
-1. **GPU-Resident Data Plane:** Video frames are uploaded to VRAM once at ingest and remain in VRAM through color conversion, AI segmentation, multi-layer compositing, and preview rendering.
-2. **3-Plane Extensibility:** Plugins are isolated into a **Control Plane (Wasm)** for logic/state, a **Render Plane (WGSL via `wgpu`)** for zero-copy pixel math, and a host-owned **Inference Plane (`ort`)** for AI vision models.
+Every architectural decision in v2 is governed by two explicit priorities, in order:
+
+1. **Top Render Performance on Low-Tier Consumer Hardware:** Smooth real-time video rendering on integrated GPUs (Intel UHD/Iris Xe, AMD Vega/RDNA iGPU, base Apple Silicon), shared-memory laptops, USB2 MJPG webcams, and machines without discrete NVIDIA GPUs.
+2. **Composable Multi-Layer Plugin Effects (Including Optional Interactive AI Effects):** Every stage in the processing stack—background matting, filters, overlays, and stateful gesture/AI-driven effects (e.g., *"palm hold → palm open → spawn & throw a glowing energy orb"*)—is a composable layer that can be freely enabled, disabled, or reordered. **Pay-for-what-you-use:** optional interactive plugins are the user's choice; disabled layers and unused AI capabilities cost **0 ms** (zero GPU passes, zero AI inference, zero Wasm execution), and idle armed plugins skip GPU rendering completely so users on low-tier hardware can simply disable heavy effects.
+
+To sustain **1080p @ 60 FPS** (raw YUV / USB3-class) or **1080p @ 30 FPS** (USB2 MJPG mainstream) within strict frame budgets on consumer hardware, `greencam` enforces three foundational rules:
+
+1. **GPU-Resident, Single-Submitter Data Plane (AM-29):** Video frames upload to VRAM once at ingest via a single GPU submitter (the Render Thread) and stay in VRAM through color conversion, multi-layer compositing, and preview rendering.
+2. **Composable, Pay-for-What-You-Use Pipeline (AM-28, AM-30, AM-31):** An ordered `Vec<Layer>` stack where every layer—including `PersonCutout` (matting), filters, batched overlays, and interactive plugins—can be toggled and reordered freely, and AI models run **only** when at least one enabled layer requires their capability.
+3. **Two-Tier Extensibility (AM-32):** Simple effects are zero-overhead declarative `.gcplug` bundles (`manifest.toml` + WGSL + PNG/GIF assets). Interactive effects optionally include a `plugin.wasm` brain executed by **`wasmi`** (lightweight pure-Rust Wasm interpreter) consuming typed AI `TrackingFrame`s (landmarks, gestures, capture timestamps) from the host-owned **Inference Plane (`ort`)** and emitting `UpdateResult { active, uniforms }` to the **Render Plane (`wgpu` / WGSL)**.
 
 ---
 
@@ -25,120 +33,109 @@ To sustain **1080p @ 60 FPS**, the entire end-to-end pipeline must operate withi
 |  Physical Webcam  |      |                 greencam Core Engine                  |
 | (V4L2/AVF/MSMF)   |      |                                                       |
 +---------+---------+      |  +------------------+       +----------------------+  |
-          | Raw Frame      |  | Inference Plane  |       |    Control Plane     |  |
-          v                |  |  (ort / GPU EP)  |       |  (Wasmtime / Extism) |  |
-+-------------------+      |  | - MODNet / RVM   | ----> | - Plugin State/Logic |  |
-|  Ingest & Upload  | ===> |  | - Face/Hand/Pose | 1D    | - GIF/Sticker Timing |  |
-| (NV12/YUYV -> GPU)|      |  +--------+---------+ Data  +----------+-----------+  |
-+-------------------+      |           | 2D Masks                   | Uniforms     |
-                           |           | (VRAM)                     | (Bytes)      |
+          | Raw / YUV      |  | Inference Plane  |       |  Interactive Control |  |
+          v                |  |  (ort / Demand-  |       |  (Opt-in wasmi, Tier |  |
++-------------------+      |  |   Driven AI)     | ----> |   2 .gcplug only)    |  |
+| Mapped Staging    | ===> |  | - Matting (opt)  | Typed | - Gesture State Mach |  |
+| Ring (Capture Th) |      |  | - Hands/Gestures | Track | - Physics / Timing   |  |
++-------------------+      |  +--------+---------+ Frame +----------+-----------+  |
+                           |           | u8 Mask                    | active +     |
+                           |           | (write_texture)            | Uniforms     |
                            |           v                            v              |
                            |  +-------------------------------------------------+  |
-                           |  |           Render Plane (wgpu / WGSL)            |  |
-                           |  |  Ping-Pong Compositor & Multi-Layer Render DAG  |  |
+                           |  |    Render Plane (wgpu / WGSL, Single Submitter) |  |
+                           |  |   Composable Vec<Layer> + Ping-Pong Compositor  |  |
                            |  +--------+--------------------------------+-------+  |
                            +-----------|--------------------------------|----------+
-                                       | Zero-Copy Texture              | Async Readback / DMA-BUF
+                                       | Zero-Copy Texture              | Mapped Readback Ring
                                        v                                v
                            +-----------------------+        +-----------------------+
-                           |  Desktop UI & Preview |        |    Virtual Camera     |
-                           |  (egui / iced + wgpu) |        | (v4l2loop / PipeWire) |
+                           | Desktop UI & Preview  |        |    Virtual Camera     |
+                           | (winit + egui-wgpu)   |        | (v4l2loop / PipeWire) |
                            +-----------------------+        +-----------------------+
 ```
 
 ### Threading & Concurrency Model
 
-To prevent UI interactions, slow AI models, or blocking camera I/O from causing frame drops, the engine is split into six decoupled threads communicating via bounded, lock-free channels (`crossbeam-channel` / triple-buffered `arc-swap`):
+To prevent blocking camera I/O, slow AI models, or virtual-camera sink stalls from dropping frames while eliminating cross-thread `wgpu::Queue` lock contention (AM-29), the engine uses **four core threads** (plus a background asset-decode worker) communicating via bounded channels and lock-free triple-buffer mailboxes (`crossbeam-channel` / atomic slot swaps):
 
 | Thread | Responsibility | Cadence |
 | :--- | :--- | :--- |
-| **Capture Thread** | Reads raw frames from hardware camera (`nokhwa` / `v4l` / `pipewire-rs`), drops stale frames if the pipeline is behind (latest-frame-wins). | Camera native FPS (30/60 Hz) |
-| **Inference Thread** | Runs ONNX models (`ort`) on downscaled GPU frames. Maintains recurrent state (e.g., RVM hidden tensors). Can run decoupled at 30 Hz while Render runs at 60 Hz. | 30–60 Hz (Async) |
-| **Control Thread** | Runs Wasm `update()` under fuel/epoch limits, validates plugin command/uniform output, hosts the epoch ticker (AM-16). The render thread consumes validated output and never validates (03 §5). | Same cadence as capture arrival; §5 control row (0.5 ms) is this thread's budget |
-| **Render Thread** | Owns the `wgpu::Device` & `wgpu::Queue`. Uploads uniforms, dispatches the WGSL render graph, and schedules virtual camera readback. | Pipeline cadence = capture arrival (AM-19); §5 compositing row is its budget |
-| **Output Thread** | Drains completed frames from the GPU staging ring buffer (or DMA-BUF handles) and writes YUYV/NV12/RGB frames to the virtual camera sink. | Sink-paced (DQBUF / client consumption); §5 output row is its budget |
-| **UI Thread** | Runs the desktop control surface (`egui`/`iced`), handles user sliders, layer reordering, and asset loading. Sends immutable `PipelineConfig` snapshots to the Render Thread. | Monitor refresh rate |
+| **Capture Thread** | Reads raw frames from hardware camera (`nokhwa` / `v4l` / `pipewire-rs`) and decodes MJPG directly to planar YUV (`tjDecompressToYUV2`) into a writable staging slot; drops stale frames (latest-frame-wins). Never calls `wgpu::Queue::submit`. | Camera native FPS (30/60 Hz, VFR-safe) |
+| **Inference Thread** | Demand-driven ONNX scheduler (`ort`): runs **only** the models required by currently enabled layers (e.g., matting, hand landmarks, gesture hints), each on its own cadence (15–30 Hz decoupled, ROI-tracked for hands). Sleeps at 0 ms when 0 layers require AI. Never calls `wgpu::Queue::submit`. | Demand-driven (0 Hz when unused; 15–30 Hz async) |
+| **Render + UI Thread (Main)** | **Single GPU Submitter (AM-29):** owns `wgpu::Device`, `wgpu::Queue`, `wgpu::Surface`, and `winit` + `egui-wgpu`. Unmaps ingest staging, uploads latest AI mask (`Queue::write_texture`), runs opt-in `wasmi` `update()` for active Tier-2 plugins (under deterministic fuel cap, skipping GPU passes when `active == 0`), executes the composable `Vec<Layer>` stack + pack + readback copy in **one `CommandEncoder` and one `Queue::submit`**, calls `Device::poll(Maintain::Poll)`, and renders the preview/UI pass. | Pipeline cadence = capture arrival (AM-19); preview caps at 60 Hz and sheds to 30 Hz under gate pressure |
+| **Output Thread** | Drains newly mapped slots from the readback mailbox and writes YUYV/NV12 frames to the virtual camera sink (`v4l2loopback` mmap / CMIO / MF). Never touches `wgpu::Device` or `Queue`. | Sink-paced (DQBUF / client consumption); §5 output row is its budget |
+| **Asset Worker (Background)** | Decodes PNG/GIF/LUT files off the hot path and re-decodes from disk on `GpuDeviceLost` (no permanent 256 MiB CPU shadow store, AM-29). | Event-driven (plugin load / device-lost) |
 
 Pacing rule (AM-19): the pipeline is paced by **capture arrival** — the camera's negotiated FPS is
-the pipeline's cadence; 30 Hz cameras are first-class, not an edge case. No thread owns a 60 Hz
-clock; preview cadence is the UI thread's own (05 §2), and sinks pace themselves via their buffer
-queues. The earlier "Locked 60 Hz" cadences described the 1080p60 test case, not a contract.
+the pipeline's cadence; 30 Hz cameras and low-light VFR drops are first-class, not edge cases. No
+thread owns a fixed 60 Hz clock; preview cadence targets capture arrival capped at 60 Hz (shedding
+to 30 Hz under gate pressure, `05` §2), and sinks pace themselves via their buffer queues.
 
-"Lock-free" bounds the channels, not `wgpu`: `wgpu::Queue` is internally mutexed, and four threads
-submit to it per frame — io (ingest), ai (mask upload), render (all compositor passes + pack), UI
-(preview) (AM-24). Four submits/frame is an accepted cost, recorded here so the claim is precise;
-the render-loop allocation bans apply on top of it.
+**Single GPU Submitter rule (AM-29):** Supersedes AM-24's 4-submitter model and AM-16's 6th Control
+Thread. Only the Render Thread calls `wgpu::Device` / `wgpu::Queue` methods — one `Queue::submit`
+and one `Device::poll(Maintain::Poll)` per frame — eliminating cross-thread `wgpu_core` mutex
+contention, non-deterministic submission ordering, and AM-16's broken same-thread epoch ticker.
+Opt-in `wasmi` plugin execution is bounded by deterministic fuel metering (microseconds per plugin),
+with an optional separate watchdog thread only if wall-clock interruption is ever enabled alongside fuel.
 
 ---
 
 ## 3. Pipeline Stages & Technical Design
 
 ### Stage 1: Capture & GPU Ingest
-* **Capture:** Use `nokhwa` (cross-platform) or native `v4l` / `pipewire-rs` on Linux for lowest latency. Request raw `NV12` or `YUYV` at 1080p60 (avoiding `MJPEG` CPU decoding overhead when USB bandwidth permits). USB bandwidth decides what "permits" means (AM-14): raw 1080p60 is 4.15 MB/frame ≈ 249 MB/s, beyond USB2 (~35 MB/s usable), so **on a USB2 webcam the only 1080p60 mode is MJPG** — its CPU decode is a priced §5 row, not an excluded cost, and the decode library is libjpeg-turbo/mozjpeg, never a pure-Rust baseline decoder on the hot path. Gate `nokhwa`'s default `decoding` feature explicitly: it pulls in mozjpeg, which needs `nasm` on x86, and Xcode's bundled `nasm` is too old (Homebrew nasm on macOS) — see §8.2.9.
-* **Color Conversion:** Land the raw YUV bytes in a `wgpu::Buffer` (`Queue::write_buffer`), then
-  unpack `NV12`/`YUYV` $\rightarrow$ `Rgba8Unorm` in a **WGSL Compute Shader**. Uploading raw YUV
-  into a staging *texture* is not available in stock `wgpu`: `NV12` is multi-planar and
-  sample-only (no `COPY_DST`, no compute writes, every view needs a `TextureAspect`), and `YUYV`
-  is not a `wgpu` texture format at all — see §8.2.1 ($\sim 0.1\text{ ms}$ either way).
-  Range/matrix rule (AM-17): V4L2 and MSMF deliver **limited-range** (60–255) YUV, 1080p HD
-  sources are BT.709, legacy V4L2 SD is BT.601; range and matrix ride as uniforms in the unpack
-  *and* pack shaders (`01` §4, `04` §7) so preview and the sink's read of the same stream match.
+* **Capture:** Use `nokhwa` (cross-platform) or native `v4l` / `pipewire-rs` on Linux for lowest latency. Negotiate raw `NV12` or `YUYV` via deterministic `(resolution, fps, format)` fallback ranking (AM-33). USB bandwidth decides when raw 1080p60 is available (AM-14): raw 1080p60 is 4.15 MB/frame ≈ 249 MB/s, beyond USB2 isochronous bandwidth (24.6 MB/s), so **on a USB2 webcam the only 1080p60 mode is MJPG** — decoded via `libjpeg-turbo` **`tjDecompressToYUV2`** directly to planar YUV (3.1–4.15 MB/frame, half the bandwidth of 8.3 MB RGBA and skipping CPU YUV→RGB, AM-29), never a pure-Rust baseline decoder on the hot path. Every captured frame carries monotonic capture `pts_ns`, `FrameSeq`, and color-matrix/range flags (AM-33). Gate `nokhwa`'s default `decoding` feature explicitly: it pulls in mozjpeg, which needs `nasm` on x86, and Xcode's bundled `nasm` is too old (Homebrew nasm on macOS) — see §8.2.9.
+* **Color Conversion & Mapped Staging Ring (AM-29):** The Render Thread pre-allocates a **3-slot `MAP_WRITE | COPY_SRC` ingest staging ring** and hands a writable slot to the Capture Thread (zero `StagingBelt` double-copy and zero cross-thread `wgpu::Queue` lock contention). Render unmaps the received slot, copies/binds it to its single GPU ingest buffer, and runs a **WGSL Compute Shader** (`unpack_nv12` / `unpack_yuyv`) into `camera_base` (`Rgba8Unorm`). Uploading raw YUV directly into a writable texture is unsupported in portable `wgpu` (`NV12` has no compute storage bindings and requires per-plane `TextureAspect`; `YUYV` is not a `wgpu` texture format — see §8.2.1, AM-24).
+  **Range/matrix rule (AM-17, corrected by AM-33):** V4L2 and MSMF YUV deliver **limited-range (Y: `16–235`, Cb/Cr: `16–240`)** by default; **MJPEG JFIF delivers full-range (`0–255`)**; ≥720p HD sources default to BT.709 and legacy V4L2 SD to BT.601. Range and matrix ride as uniforms in the unpack *and* pack shaders (`01` §4, `04` §7) so preview and virtual-camera output match.
 
-### Stage 2: Inference Plane (Model-Agnostic AI)
-Owned entirely by the `greencam` host so plugins never run heavy ML on the CPU.
-* **Runtime:** `ort` (ONNX Runtime) configured with GPU Execution Providers: **ROCm / MIGraphX** (AMD), **CUDA / TensorRT** (Nvidia), **CoreML** (macOS), and **DirectML** (Windows). Register them in preference order so an unsupported operator falls back per-op instead of failing the session. Two constraints the crate docs make explicit: EP availability comes from the linked ONNX Runtime binary, not from the Cargo feature (MIGraphX is not in the prebuilt set — AMD support means self-building ONNX Runtime and pointing `ORT_LIB_PATH` at it), and CoreML needs `with_subgraphs()` + `with_compute_units(CPUAndNeuralEngine)` for RVM-style recurrent graphs. If every EP fails to register, `ort` drops to CPU silently: surface "GPU provider: none" in the UI (§8.2.5).
-* **Model-Adapter Trait:** Abstracts stateless and stateful models behind a single interface:
+### Stage 2: Demand-Driven Inference Plane (Model-Agnostic, Multi-Capability AI)
+Owned entirely by the `greencam` host so plugins never run heavy ML on the CPU — and **strictly demand-driven (AM-31)**: if 0 enabled layers declare a capability (including `matting`), that model sleeps at **0 ms** (no downscale readback, no ONNX run, no mask upload).
+* **Runtime & Low-Tier EP Chain (AM-28):** `ort` (ONNX Runtime) configured with GPU and accelerated CPU Execution Providers in preference order: **TensorRT → CUDA → CoreML → DirectML → OpenVINO → XNNPACK → CPU** (plus self-built **MIGraphX/ROCm** when linked via `ORT_LIB_PATH`). Adding `OpenVINO` (Intel UHD/Iris Xe/Core Ultra iGPUs/NPUs) and `XNNPACK` (fast SIMD CPU) targets the dominant low-tier consumer hardware class. CoreML uses `with_subgraphs()` + `with_compute_units(CPUAndNeuralEngine)` for recurrent graphs. If every GPU EP fails to register, `ort` falls back to XNNPACK/CPU silently: surface `"GPU provider: none"` in the UI (§8.2.5) while **keeping the `wgpu` GPU render plane active** (AM-28).
+* **Multi-Capability `VisionModel` Trait (AM-31, supersedes AM-8 single-mask signature):** Abstracts matting, hand/face landmarks, and future gesture models behind one typed `ModelOutput` contract:
   ```rust
   pub trait VisionModel: Send {
       fn id(&self) -> &str;
-      fn input_spec(&self) -> TensorSpec; // e.g., 256x256 RGB
-      // AM-8: a core signature names only core data plus opaque handles. `input.slot` is the
-      // model-input readback ring slot (the readback below), resolved by greencam-gpu; the mask
-      // is written into the handle the render plane allocated.
-      fn infer(&self, input: &ModelInput, mask: &mut MaskHandle) -> Result<(), PipelineError>;
-      fn reset_state(&mut self); // Clears recurrent tensors on scene change
+      fn capability(&self) -> CapabilityId;                  // Matting | Hands | Face | ...
+      fn input_spec(&self) -> TensorSpec;                    // e.g., 256x256 RGB8 or ROI crop
+      fn infer(&mut self, input: &[u8], layout: FrameLayout, pts_ns: u64)
+          -> Result<ModelOutput, PipelineError>;
+      fn reset_state(&mut self);                             // Clears recurrent tensors on resize/reconnect
   }
-  pub struct ModelInput { pub slot: u32, pub layout: FrameLayout }
-  pub struct MaskHandle { pub handle: u32, pub layout: FrameLayout } // value allocated by greencam-gpu
+  pub enum ModelOutput {
+      Mask { data: Vec<u8>, layout: FrameLayout, pts_ns: u64 },          // pre-allocated buffer reused
+      Hands { hands: [Option<HandLandmarks>; 2], gestures: GestureFlags, pts_ns: u64 },
+  }
   ```
-* **Matting Strategy:** Ship **MODNet (Apache-2.0)** as the built-in stateless default, and support **RVM (GPL-3.0)** as an optional user-loaded model plugin to preserve permissive licensing while offering flicker-free recurrent matting.
-* **Shared Capability Deduplication:** If multiple plugins declare `requires: ["face_landmarks"]`, the Inference Plane runs the model **once per frame** and broadcasts the small 1D keypoint array to all subscribed Wasm plugins, while keeping 2D spatial masks (like background alpha mattes) in VRAM.
-* **Model-input readback (the honest CPU-contact rule, AM-13):** per-frame CPU contact is exactly
-  four things — ingest staging of raw capture bytes; the 3-slot mapped readback ring to CPU sinks;
-  the **model-input ring of 2 ping-pong RGB8 slots** feeding the inference plane (slot bytes
-  $w \cdot h \cdot 3$: 196,608 B at 256², 786,432 B at 512²); and the **mask upload** from the CPU
-  side of `ort`'s output into the mask texture (65,536 B for MODNet `R8Unorm` at 256², 262,144 B
-  for RVM `Rgba8Unorm` at 256²; `02` §6's write-path input, enumerated here so the count is
-  honest). The f32 tensor `ort` consumes (256²×3×4 = 786,432 B) is assembled **CPU-side from the
-  RGB8 slot** by the inference thread — f32 never crosses the bus, so the slot byte count is the
-  bus number (this closes the f32-vs-RGB8 contradiction in `02` §4). The second slot is what makes
-  "`the render thread never blocks on inference`" (`02` §5) true: while inference maps one slot,
-  render writes the other. Whole-frame 1080p CPU copies stay banned; the readback and mask-upload
-  costs are measured lines in the M2 gate, not assumptions.
+* **Matting Strategy (Opt-in Capability `matting`):** Ship **MODNet (Apache-2.0)** as the built-in stateless default, and support **RVM (GPL-3.0)** as an optional user-loaded model plugin to preserve permissive licensing while offering flicker-free recurrent matting. Neither runs when no active layer requests `matting`.
+* **Interactive Tracking & Shared Capability Deduplication (AM-31):** If multiple plugins declare `requires: ["hands"]` (e.g., an interactive "Energy Orb" gesture effect), the Inference Plane schedules the capability **once** (supporting independent cadences and ROI tracking: palm detector until hand lock, then lightweight cropped hand landmarks) and broadcasts a typed, timestamped `TrackingFrame` (`hands`, `gestures`, `pts_ns`) so plugins can recognize gesture sequences (`PalmHold → PalmOpen`) and compute throw velocity (`Δpos / Δt`) accurately even when inference is decoupled at 15–30 Hz.
+* **Model-input readback & mask upload (AM-13, corrected by AM-29):** Only active when at least one AI capability is enabled. Render downscales `camera_base` into a GPU `STORAGE | COPY_SRC` scratch buffer, then issues `copy_buffer_to_buffer` into a free slot of the **2-slot `MAP_READ | COPY_DST` model-input ring** (RGB8: 196,608 B at 256², 786,432 B at 512²). If no slot is free (inference slower than render), Render **skips** the downscale + readback for that frame (AM-29). The Inference Thread assembles the `f32` NCHW tensor CPU-side, runs `ort`, quantizes the output mask to `u8` (65,536 B MODNet `R8Unorm` 256²; 262,144 B RVM `Rgba8Unorm` 256²), and returns it via a pre-allocated buffer mailbox. The Render Thread uploads the mask directly via **`Queue::write_texture`** (`COPY_DST | TEXTURE_BINDING`) — no invalid `R8Unorm` compute storage write and no extra GPU submit.
 
-### Stage 3: Control Plane (Wasm Plugin Sandbox)
-* **Runtime:** `wasmtime` (or `extism` built on `wasmtime`) with fuel/epoch interruption enabled so a misbehaving plugin cannot stall the 16.67 ms render loop.
+### Stage 3: Two-Tier Control Plane (Declarative + Opt-In Interactive `wasmi` Plugins, AM-32)
+* **Tier 1 — Declarative `.gcplug` (v2.0.0, zero Wasm cost):** Most visual filters, LUTs, color grades, background blurs, and static/animated PNG/GIF overlays ship only `manifest.toml` + `shaders/*.wgsl` + `assets/`. Uniforms flow directly from `PipelineConfig` + `dt` into the WGSL uniform buffer — **0 bytes of Wasm RAM, 0 CPU cycles**.
+* **Tier 2 — Interactive `.gcplug` (v2.0 ABI frozen now; runtime lands in v2.1 / M7):** Plugins needing stateful CPU logic across frames (e.g., gesture state machines, velocity tracking, ballistic projectile physics for an Energy Orb effect) optionally include `plugin.wasm`, executed by **`wasmi`** (pure-Rust WebAssembly interpreter, MIT/Apache-2.0, tiny footprint, built-in deterministic fuel metering, zero JIT memory or macOS JIT-entitlement friction). Instantiated **only** for enabled plugins declaring `wasm = "plugin.wasm"`.
+* **Interactive ABI (`FrameContext` → `UpdateResult`):**
+  * `init()` once at load; `update(ctx: FrameContext, ui_params, tracking: TrackingFrame) -> UpdateResult { active: u32, uniform_len: u32 }`.
+  * **Zero-cost idle pass-skipping (AM-32):** When an enabled interactive plugin is idle (e.g., waiting for `PalmHold → PalmOpen`), it returns `active = 0` and the Render Thread **skips its GPU pass completely (0 GPU bandwidth)**. When active, it outputs validated uniform bytes (≤ 65,536 B, AM-27) consumed by its WGSL pass.
 * **Plugin Package Format (`.gcplug` / folder):**
-  * `manifest.toml`: Declares plugin metadata, UI parameters (sliders, color pickers, toggles), required AI capabilities, and WGSL render passes.
-  * `plugin.wasm`: Implements `init()`, `update(dt, ui_params, ai_landmarks) -> UniformBytes`.
-  * `shaders/*.wgsl`: Validated and compiled by `wgpu`/`naga` at plugin load time (never on the hot render thread).
+  * `manifest.toml`: Declares plugin metadata, UI parameters (`sliders`, `toggles`, `choices`, `color`, `vec2`), `requires[]` AI capabilities, optional `wasm`, optional pass `scale` (`0.25 | 0.5 | 1.0`), `scope` (`All | BackgroundOnly | ForegroundOnly`), and `shaders/*.wgsl`.
+  * `plugin.wasm` *(optional)*: Stateful interactive logic run in `wasmi`.
+  * `shaders/*.wgsl`: Validated (`naga` + loop lint, AM-21) and compiled at plugin load time (never on the hot render loop).
   * `assets/`: Bundled PNGs, LUTs, or animated GIFs.
 
-### Stage 4: Render Plane (Multi-Layer Compositor)
-The Render Plane executes a **Directed Acyclic Graph (DAG)** using two **Ping-Pong `Rgba8Unorm` textures** (`TexA` and `TexB`) to avoid allocating per-layer render targets.
+### Stage 4: Render Plane (Composable Multi-Layer Compositor, AM-28 & AM-30)
+The Render Plane executes a **free-order, composable `Vec<Layer>` stack** (replacing the earlier chain-only DAG and `PlanRejected` validator, AM-30) over two **Ping-Pong `Rgba8Unorm` textures** (`TexA` and `TexB`), with `camera_base` and (when active) `mask` bound as **read-only source textures** on every pass.
 
-* **Layer Stack Execution Order:**
-  1. **Base Layer:** Raw camera frame (color-converted).
-  2. **Segmentation / Background Layer:** Applies the VRAM alpha matte from MODNet/RVM to replace, blur, or dim the background.
-  3. **Filter Layers (Chained):** Color grading, LUTs, chromatic aberration, stylization shaders (each reads `TexA`, writes `TexB`, then swaps).
-  4. **Addon & Overlay Layers (PNG / Animated GIF / Stickers):** Alpha-blended quads positioned via Wasm uniforms (e.g., anchored to face/hand landmarks).
+* **Composable Layer Primitives (Every Layer Independently Toggleable & Reorderable):**
+  1. **Zero-Pass Fast Path:** When 0 layers are enabled (raw camera passthrough), `unpack` feeds preview and virtual-camera `pack` directly with **0 composite passes** (AM-28).
+  2. **Background / Filter Layers (Built-in or `.gcplug`):** Each pass reads the active ping-pong input plus read-only `camera_base` and `mask`, and can scope to `All`, `BackgroundOnly`, or `ForegroundOnly`. Built-in pixel-local ops (exposure/contrast/saturation/LUT) fuse into a single pass to save memory bandwidth on low-tier iGPUs; blur/glow/background-blur passes declare downscaled intermediates (`scale = 0.25 | 0.5`).
+  3. **`PersonCutout` Layer (Movable):** Composites `camera_base` over the current buffer using `mask` + `MatteEdge` (with **mask-resolution 256² feather blur**, ~32× cheaper than 1080p blur, AM-28). Because `PersonCutout` is just a movable layer in `Vec<Layer>`, users can place stickers, backgrounds, or interactive Energy Orbs **behind or in front of themselves** with no DAG complexity.
+  4. **Overlay & Interactive Effect Layers (PNG / Animated GIF / Additive Shaders):** Consecutive `SrcOver`/`Additive` overlay quads **batch into one render pass** (zero ping-pong swaps per sticker, AM-28). Any interactive layer returning `active == 0` is skipped at 0 GPU cost.
 * **PNG & Animated GIF Engine:**
-  * Decoded asynchronously on a background worker thread using the `image` and `gif` crates.
-  * **PNGs** are uploaded once to a `wgpu::Texture`.
-  * **Animated GIFs** are decoded into a **`wgpu::Texture` 2D Array** (or packed into a texture atlas) in VRAM with a frame-delay table. On each render tick, the host selects the active array slice based on monotonic elapsed time—zero CPU decoding during streaming.
+  * Decoded asynchronously on the background asset worker using the `image` and `gif` crates; never permanently duplicated in CPU RAM (re-decoded from disk on rare `GpuDeviceLost`, AM-29).
+  * **PNGs** upload once to a `wgpu::Texture`; **Animated GIFs** upload to a `wgpu::Texture` 2D Array with a frame-delay table and monotonic slice selection.
 
 ### Stage 5: Preview Window & Virtual Camera Output
-* **Preview Window (Zero-Copy):** The desktop UI shares the exact same `wgpu::Device` as the Render Plane. The final composited texture is bound directly as an image widget in the UI viewport with zero memory copies (`egui` does this through `TextureId::User` + a `PaintCallback`; `egui_wgpu::Renderer::render` draws into a caller-owned pass — call `update_buffers()` first and pass the pass through `forget_lifetime`, §8.1).
+* **Preview Window (Zero-Copy, Engine-Owned Device, AM-29):** The desktop UI integrates **`winit` + `egui-winit` + `egui-wgpu`** directly (not `eframe`), so the engine owns `wgpu::Instance`, `Device`, `Queue`, and `Surface` and can cleanly rebuild both the surface and `egui_wgpu::Renderer` on `GpuDeviceLost`. The final composited texture binds directly via `TextureId::User` + `PaintCallback` with zero memory copies (`update_buffers()` + `forget_lifetime`, §8.1).
 * **Virtual Camera Output:**
   * **Linux:** Primary target is **`v4l2loopback`** (`/dev/videoX`, written via V4L2 **mmap streaming**, not `write()`) — it is what OBS and every plain V4L2 consumer opens, and OBS's PipeWire virtual-camera support (PR #5377) was still a draft in late 2026. **PipeWire** (`MEDIA_CLASS=Video/Source`, `MEDIA_ROLE=Camera`) is the secondary sink for browser camera paths; V4L2-only apps see it only through PipeWire's `pw-v4l2` shim, so name `pw-v4l2` in the diagnostic when a V4L2 app reports no camera (§8.2.2). The device is a system prerequisite: `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1` (`exclusive_caps=1` is what makes Chrome/OBS treat it as a camera); the app never loads kernel modules — it fails with that command in the error message.
   * **macOS:** CMIO **camera extension** (Swift/ObjC system-extension code that Rust cannot own;
@@ -152,29 +149,22 @@ The Render Plane executes a **Directed Acyclic Graph (DAG)** using two **Ping-Po
     **COM-registered custom media source** (machine-wide registration, admin), so shipping is app +
     registered source DLL. §9.3 is the contract; the DirectShow source filter (OBS's own route) is
     the fallback.
-  * **Async Readback (Avoiding Pipeline Stalls):** For sinks that require CPU memory (like `v4l2loopback`), run a WGSL compute shader to pack `Rgba8` $\rightarrow$ `NV12`/`YUYV` on the GPU (cutting bandwidth by 50–62%, to be measured at M6), then copy into a **3-slot ring buffer of mapped `wgpu::Buffer`s**. Reading frame $N-1$ while the GPU renders frame $N$ eliminates PCIe synchronization stalls. This ring is one of the four per-frame CPU contacts (the Stage 2 model-input ring and the mask upload it pairs with, and ingest staging, are the others — AM-13); whole-frame 1080p CPU copies stay banned.
-  * **Slot ownership (AM-26):** a slot belongs to the **render thread until published**, then to
-    the **sink thread until released**; a publish is `(slot, frame_seq, complete)`. A stalled
-    consumer keeps the slot it holds and render's wrap-around **skips held slots**, writing the next
-    free one — so a consumer that never calls `DQBUF` never sees a torn frame and never blocks
-    render (latest-frame-wins on the write side, not on the read side). The render thread never
-    touches a published slot; the sink thread is the only reader of slot memory. Thread split of
-    the frozen `Output` trait: `submit` runs on the render thread (it names the published slot),
-    drain runs on the output thread, which reads only published slots — no `Output` method that
-    locks a mutex per frame, which `04` §9 bans.
+  * **Async Readback (Avoiding Pipeline Stalls, AM-29):** For sinks that require CPU memory (like `v4l2loopback`), run a WGSL compute shader to pack `Rgba8` $\rightarrow$ `NV12`/`YUYV` on the GPU into a single GPU-only `STORAGE | COPY_SRC` scratch buffer (cutting bandwidth by 50–62%, to be measured at M6), then issue `copy_buffer_to_buffer` into a free slot of a **mapped `MAP_READ | COPY_DST` staging ring** (`MAP_READ` cannot be combined with `STORAGE` in `wgpu`). Reading frame $N-1$ while the GPU renders frame $N$ eliminates PCIe synchronization stalls. Render drives `map_async` + `Device::poll(Maintain::Poll)` once per frame; slots follow explicit `Unmapped → CopyPending → MapPending → Mapped` transitions with a scoped `BufferView` dropped before `unmap()`.
+  * **Slot ownership & mailbox reclaim (AM-26, extended by AM-29):** Separate **"published in mailbox"** (newest unconsumed frame) from **"acquired by sink"** (actively being copied/written by the Output Thread). With a **4-slot ring** (1 GPU-writing/in-flight, 1 latest-published mailbox, 1 acquired by sink, 1 free) — or 3 slots where Render skips the readback copy if no slot is free — a stalled consumer holding 1 slot never deadlocks Render, and Render may always reclaim and `unmap()` an unacquired mailbox slot when a newer frame finishes mapping. Only the Render Thread touches `wgpu::Buffer` map/unmap; the Output Thread reads only its acquired slice.
   * **DMA-BUF is a spike, not v1:** stock `wgpu` imports external DMA-BUFs (Vulkan, single-plane) but has no sound export path for a texture it allocated — see §8.2.3. Ship the async-readback path as default and put DMA-BUF behind a feature flag with its own milestone.
 
 ---
 
 ## 4. Desktop UI & Control Surface
 
-**Recommended Toolkit:** `egui` (via `eframe` with `wgpu` backend) or `iced` (native `wgpu` backend). Both allow embedding the live `wgpu::Texture` preview directly without IPC serialization overhead (unlike webview-based frameworks like Tauri, which struggle with 60 FPS zero-copy video previews).
+**Recommended Toolkit:** **`winit` + `egui-winit` + `egui-wgpu`** directly (not `eframe`, AM-29), so the engine owns `wgpu::Instance`, `Device`, `Queue`, and `Surface` and can rebuild both the surface and `egui_wgpu::Renderer` cleanly on `GpuDeviceLost`. Embeds the live `wgpu::Texture` preview directly without IPC serialization overhead.
 
 **Core UI Panels:**
-* **Live Viewport:** Real-time 60 FPS preview with optional overlay toggles (FPS/frame-time graph, AI landmark debug view, safe-area guides).
-* **Layer Stack Panel:** Drag-and-drop reordering, visibility toggles, opacity sliders, and blend modes for filters, PNGs, and GIFs.
-* **Dynamic Inspector:** Auto-generates sliders, dropdowns, and color pickers directly from each active plugin's `manifest.toml`.
-* **I/O Bar:** Source camera selector (resolution/FPS), AI model selector (MODNet/RVM + GPU provider status), and Virtual Camera Start/Stop toggle.
+* **Live Viewport:** Real-time preview (targeting capture arrival, capped at 60 FPS and shedding to 30 FPS under gate pressure) with optional overlay toggles (FPS/frame-time graph, AI landmark debug view, safe-area guides, self-view mirror toggle).
+* **Composable Layer Stack Panel:** Drag-and-drop reordering, add/remove independent layer instances (`instance_id: u64`, allowing multiple instances of the same plugin at different stack positions), independent **Enable/Disable toggles** for every layer (including `PersonCutout` / matting, filters, overlays, and optional interactive plugins), opacity sliders, blend modes, mask scope (`All`/`BackgroundOnly`/`ForegroundOnly`), **live experimentation with explicit Save / Save-as-Preset / Revert** (`*` dirty indicator, never silently overwriting saved presets), and **per-layer / per-capability cost badges** (ms) so low-tier hardware users can immediately see and disable heavy layers (AM-28, AM-33, AM-35).
+* **Plugin Manager (M5b, AM-35):** Install and remove `.gcplug` bundles from pinned GitHub/GitLab release tags/assets over HTTPS on a background worker (with pre-install `requires[]`/`wasm`/`sha256` confirmation, atomic `.staging/` validation, and safe hot-uninstall).
+* **Dynamic Inspector:** Auto-generates sliders, dropdowns, toggles, and color pickers directly from each active plugin's `manifest.toml` (scoped per `instance_id`).
+* **I/O Bar:** Source camera selector (resolution/FPS), AI model selector (MODNet/RVM + active capabilities + GPU provider status), and Virtual Camera Start/Stop toggle.
 
 ---
 
@@ -210,20 +200,22 @@ queue) inflates glass-to-glass to several frame periods, and no §5 row priced t
 
 This budget assumes a **GPU execution provider**. Published whole-pipeline CPU numbers (Intel i7-13620H, 640×480) are MODNet@256px ≈20 FPS, RVM@ratio 0.4 ≈25–29 FPS, BodyPix ≈10 FPS: a CPU-only fallback at 1080p60 is not reachable, so the CPU path gets its own stated target (256px input, ≥20 FPS) and the downscale ratio lives in configuration, not in code (§8.2.10).
 
-**CPU-fallback budget** — the same stages on the 256 px path with no GPU execution provider. The
-2/35/2/5/2 ms split is an **allocation** from the 50 ms/frame target (20 FPS), not a measured
-per-stage profile: §8.2.10's published v1 numbers (MODNet@256 px ≈20 FPS, RVM@ratio 0.4 ≈25–29 FPS,
-BodyPix ≈10 FPS) are whole-pipeline totals, not per-stage shares. The split is validated at the M-C1
-gate, and every share that fails there is re-baselined with a measured number.
+**CPU-EP Inference Fallback Budget (GPU Render Plane Stays Active, AM-28)** — when no GPU ONNX
+Execution Provider is available (`"GPU provider: none"`, e.g. Linux AMD/Intel without custom ORT),
+**`wgpu` GPU unpack, compositing, and packing stay active** — there is no separate CPU software
+compositor. Only ONNX inference runs on CPU (`XNNPACK`/CPU EP at 256 px, decoupled at 15–20 Hz),
+while the GPU renders video at full camera cadence (30–60 Hz) using the latest mask. When 0 layers
+require AI (`requires = []`), inference drops to **0 ms** (pay-for-what-you-use, AM-31). The table
+below is the allocation for the 256 px CPU-EP inference path (validated at M-C1):
 
 | Stage | Ceiling | Notes |
 | :--- | :--- | :--- |
-| Capture + Ingest | ≤ 2 ms | CPU-side staging of raw bytes; no GPU unpack pass (§8.2.1) |
-| Preprocess + Inference + Postprocess | ≤ 35 ms | MODNet@256 px on the CPU EP (§8.2.10) |
-| Control (all active plugins) | ≤ 2 ms | `update()` + uniform serialization |
-| Composite | ≤ 5 ms | CPU compositing path |
-| Output | ≤ 2 ms | Packing + readback into the sink |
-| **Total** | **50 ms/frame** | **256 px input, ≥ 20 FPS** |
+| Capture + Ingest | ≤ 2 ms | Mapped staging ring + GPU WGSL unpack (§8.2.1, AM-29) |
+| Preprocess + Inference + Postprocess | ≤ 35 ms | MODNet@256 px on XNNPACK/CPU EP (decoupled ~20 Hz; 0 ms when matting disabled) (§8.2.10, AM-31) |
+| Control (opt-in `wasmi` Tier-2 plugins only) | ≤ 2 ms | 0 ms for declarative Tier-1 plugins (AM-32) |
+| Composite (`wgpu` GPU, low-tier optimized) | ≤ 3 ms | GPU ping-pong + mask-res feather blur + overlay batching (no CPU software compositor, AM-28) |
+| Output | ≤ 2 ms | GPU pack + mapped readback ring |
+| **Inference Cadence Total** | **≤ 50 ms (≥ 20 Hz mask)** | **256 px input; GPU video render continues smoothly at 30–60 Hz** |
 
 ---
 
@@ -231,37 +223,34 @@ gate, and every share that fails there is re-baselined with a measured number.
 
 ```text
 greencam/
-├── Cargo.toml                  # Workspace root
+├── Cargo.toml                  # Workspace root (unified MSRV 1.92, AM-32)
 ├── boneyard/                   # Frozen v1 JS app (fixes only; published by netlify.toml)
 ├── crates/
-│   ├── greencam-core/          # Pipeline graph, layer types, lock-free state channels
-│   ├── greencam-io/            # Camera capture (nokhwa/v4l) & Virtual Cam sinks (PipeWire/v4l2loopback)
-│   ├── greencam-ai/            # ort wrapper, VisionModel trait, MODNet/RVM adapters
-│   ├── greencam-plugin/        # Wasmtime/Extism host, manifest parser, uniform ABI
-│   ├── greencam-gpu/           # wgpu device, ping-pong compositor, WGSL shaders, PNG/GIF texture manager
-│   └── greencam-ui/            # Desktop app binary (egui/iced) wiring all crates together
-└── plugins/                    # Example first-party plugins (blur, color-grade, gif-sticker)
+│   ├── greencam-core/          # Frame/TrackingFrame/ModelOutput/Layer types, lock-free mailboxes
+│   ├── greencam-io/            # Camera capture (nokhwa/v4l) & Virtual Cam sinks (v4l2loopback/PipeWire/CMIO/MF)
+│   ├── greencam-ai/            # ort demand-driven multi-capability scheduler (MODNet/RVM/Hands)
+│   ├── greencam-plugin/        # Two-tier .gcplug manifest parser + opt-in wasmi runtime (Tier 2)
+│   ├── greencam-gpu/           # Single-submitter wgpu device, Vec<Layer> compositor, WGSL shaders, asset manager
+│   └── greencam-ui/            # Desktop app binary (winit + egui-winit + egui-wgpu) wiring all crates
+└── plugins/                    # Example first-party plugins (blur, color-grade, gif-sticker, energy-orb)
 ```
 
-Dependency direction is one-way and acyclic. Accepted edges (AM-4/AM-5): `greencam-ui` →
-{`io`, `ai`, `plugin`, `gpu`}; `greencam-io` → {`core`, `gpu`}; `greencam-ai` → {`core`, `gpu`};
-`greencam-plugin` → `core`; `greencam-gpu` → `core`. The `io → gpu` and `ai → gpu` edges carry the
-`CapturedFrame`→texture handoff (§9.1) and the model-input readback ring (§3 Stage 2);
-`greencam-plugin` never depends on `io`, `ai`, or `gpu`, and `gpu` never depends on `io`, `ai`,
-`plugin`, or `ui`. `greencam-core` links nothing — not `wgpu`, `ort`, `wasmtime`, a camera
-framework, or a display server — it holds the pipeline graph, layer types, and the
-`Capture`/`Output`/`VisionModel` traits. Platform frameworks are linked only in `greencam-io`,
-split by `#[cfg(target_os)]`, and per-OS dependencies are Cargo features, so a Linux build never
-links the `windows` crate and a Windows build never links `objc2-*` (§9.6). The macOS camera
-extension is a Swift/ObjC target outside the workspace, fed by `greencam-io` to the extension as
-IOSurface-backed `CMSampleBuffer`s (§9.3); whether the handoff is IOSurface or shared memory is the
-**open** spike §9.7-1 (§8.4), so no mechanism is claimed as settled here.
+Dependency direction is one-way and acyclic. Under AM-29 (Single GPU Submitter), **`greencam-ai`
+depends only on `greencam-core`** (no `wgpu` dependency — it consumes RGB8 slices and returns typed
+`ModelOutput` byte buffers/landmarks), and **`greencam-io` depends only on `greencam-core`** on the
+standard mapped-buffer path (an optional `hal-interop` feature adds the `io → gpu` edge strictly for
+M8/M9 DXGI/IOSurface zero-copy spikes). Accepted edges: `greencam-ui` → {`io`, `ai`, `plugin`,
+`gpu`, `core`}; `greencam-gpu` → `core`; `greencam-plugin` → `core`; `greencam-ai` → `core`;
+`greencam-io` → `core` (plus optional `gpu` under `hal-interop` for M9/M10 DXGI/IOSurface spikes). `greencam-core` links nothing —
+not `wgpu`, `ort`, `wasmi`, a camera framework, or a display server. Platform frameworks are linked
+only in `greencam-io`, split by `#[cfg(target_os)]`, and per-OS dependencies are Cargo features
+(§9.6). The macOS camera extension is a Swift/ObjC target outside the workspace (§9.3; spike §9.7-1).
 
 ---
 
 ## 7. Key Risks & Mitigations
 
-* **GPU Driver Hangs (TDR) from Plugin Shaders:** `wgpu` validates and instruments accesses, so out-of-bounds VRAM reads are caught — but that is not loop protection, and a `loop`/`while` in a third-party WGSL shader can freeze the GPU. *Mitigation:* lint **every** shader at load and reject unbounded loops — `03` §6 validates all plugins and applies the stricter static-trip-count rule to unsigned packages, and v2.0 **has** unsigned (therefore untrusted) packages because AM-4 enforces no signatures: the adversary is present in v2.0, so the lint ships in v2.0 (AM-21). Keep the trust flag for the wider resource ceilings, and register `Device::set_device_lost_callback` (the current wgpu surface, taking `DeviceLostReason` + message; the pre-22 name was `on_device_lost`) to recreate the render pipeline (recovery drops frames by design — §8.2.6, §8.3).
+* **GPU Driver Hangs (TDR) from Plugin Shaders:** `wgpu` validates and instruments accesses, so out-of-bounds VRAM reads are caught — but that is not loop protection, and a `loop`/`while` or nested bounded loop in a third-party WGSL shader can freeze the GPU. *Mitigation:* lint **every** shader at load and reject unbounded loops (`03` §6, AM-21), keep the trust flag for wider resource ceilings, register `Device::set_device_lost_callback` to rebuild the render pipeline and `egui_wgpu::Renderer` (recovery drops frames by design — §8.2.6, §8.3), and **quarantine all active third-party plugin shaders on `GpuDeviceLost`** (transitioning them to `Disabled`/`Trapped` and requiring explicit user re-enable so a hostile shader never causes an infinite TDR reboot loop, AM-29).
 * **Licensing Contamination (GPL vs. Apache-2.0):** Bundling RVM weights directly in the binary forces GPL-3.0. *Mitigation:* Keep `greencam` Apache-2.0, ship MODNet by default, and load RVM dynamically from a user-selected directory at runtime.
 * **Virtual Camera Pixel Format Mismatches:** Some Linux apps reject `RGBA` on `v4l2loopback` and only accept `YUYV` or `NV12`. *Mitigation:* Perform the `RGBA` $\rightarrow$ `YUYV`/`NV12` conversion in a final WGSL compute pass before readback so the CPU never touches pixel-format conversion.
 * **Licensing Contamination in the Output Layer:** The `virtualcam` crate is AGPL-3.0 and has no macOS backend; Rust OBS plugin bindings (`obs-wrapper`, GPL-2.0) have been dormant since 2022. *Mitigation:* write the v4l2loopback and CMIO backends in-house under the `Output` trait; if an OBS plugin is ever needed, hand-write the FFI (`crate-type = ["cdylib"]`, `#[repr(C)]` with compile-time size assertions, `catch_unwind` at every `extern "C"` boundary) — §8.2.7.
@@ -419,43 +408,54 @@ dependency graph.
 // The traits are declared in greencam-core (no OS types in their signatures) and implemented
 // per OS in greencam-io. Signatures sketch the contract; field/param detail lands with the code.
 pub trait Capture: Send {
-    /// Enumerate, open, then pull frames. `poll` is latest-frame-wins: it never blocks, and hands
-    /// back staged raw bytes plus their FrameLayout; the RGBA texture exists only after the unpack
-    /// compute pass runs on the render thread (§3 Stage 1).
+    /// Enumerate, open, then pull frames via deterministic (res, fps, format) fallback ranking
+    /// (AM-33). `poll` is latest-frame-wins: it never blocks, fills a Render-owned writable staging
+    /// slot (AM-29), and hands back frame metadata + capture timestamp (`pts_ns`, AM-33).
     fn open(&mut self, req: CaptureReq) -> Result<FrameLayout, HostError>;
-    fn poll(&mut self) -> Result<Option<CapturedFrame>, HostError>;
+    fn poll(&mut self, dst: &mut [u8]) -> Result<Option<CapturedMeta>, HostError>;
     /// Permission state is queryable before opening, so the UI can prompt deliberately.
     fn permission(&self) -> PermissionState;
 }
 
-/// `poll` hands back staged raw bytes; the render thread unpacks them into the RGBA texture.
-pub struct CapturedFrame { pub staging: BufferHandle, pub layout: FrameLayout }
+/// Metadata returned with each captured frame (AM-29, AM-33); bytes live in the Render-owned
+/// 3-slot `MAP_WRITE | COPY_SRC` staging ring (no `wgpu` calls on the Capture Thread).
+pub struct CapturedMeta {
+    pub seq: FrameSeq,
+    pub pts_ns: u64,
+    pub layout: FrameLayout,
+    pub color: YuvColorSpace, // range (limited 16-235 vs full 0-255) + matrix (BT.709 vs BT.601)
+}
 
-/// Core signatures name core data plus opaque handles only (AM-8, AM-12). The value behind
-/// `FrameHandle` is allocated and resolved by `greencam-gpu`, as with `BufferHandle`.
-pub struct FrameHandle { pub handle: u32, pub layout: FrameLayout }
+/// Core output payload (AM-29, AM-33): either a mapped CPU byte slice from the 4-slot readback
+/// mailbox (standard path) or an optional HAL-interop handle behind feature `hal-interop`.
+pub struct OutputFrame<'a> {
+    pub seq: FrameSeq,
+    pub pts_ns: u64,
+    pub layout: FrameLayout,
+    pub bytes: &'a [u8],
+}
 
 pub trait Output: Send {
     /// Preview | VirtualCamera | Bridge — the in-app preview is a sink like any other.
     fn kind(&self) -> SinkKind;
-    /// Ready | PermissionDenied (denied_by: policy \| tcc \| consent \| portal) | NeedsSystemInstall
-    /// | ProducerNotConnected (§9.5). There is no DisabledByPolicy sink state.
+    /// Ready | PermissionDenied (denied_by: policy | tcc | consent | portal) | NeedsSystemInstall
+    /// | DeviceBusy | DeviceLost | ProducerNotConnected | GpuDeviceLost (§9.5, AM-9).
     fn state(&self) -> SinkState;
     fn start(&mut self, layout: FrameLayout) -> Result<(), HostError>;
-    /// Render-thread handoff: no allocation, no blocking, drops by design if the sink is behind.
-    fn submit(&mut self, frame: FrameHandle) -> Result<(), HostError>;
+    /// Output-thread handoff on an acquired mailbox slot: no allocation, drops if behind (AM-29).
+    fn submit(&mut self, frame: OutputFrame<'_>) -> Result<(), HostError>;
 }
 ```
 
 Five rules make the seam real rather than decorative:
 
 1. A type naming an OS object (`CMSampleBuffer`, `ID3D12Resource`, a V4L2 buffer index) may appear
-   **only** inside a `greencam-io` backend module. `GpuFrame` is the shared handle **defined in
-   `greencam-gpu`**: a `wgpu` texture plus the `FrameLayout` from `greencam-core`. `Capture::poll`
-   hands back `CapturedFrame { staging: BufferHandle, layout: FrameLayout }` — raw bytes uploaded
-   into a GPU buffer, not a texture; the RGBA texture exists only after the unpack pass on the
-   render thread. `Output::submit` names `FrameHandle`, never `GpuFrame` (AM-12): an opaque index
-   whose texture `greencam-gpu` allocates and resolves, the same precedent as `BufferHandle`.
+   **only** inside a `greencam-io` backend module. Under AM-29 (Single GPU Submitter), standard
+   capture and sink backends never touch `wgpu::Device`/`Queue`: Capture writes raw/YUV bytes into a
+   Render-owned `MAP_WRITE | COPY_SRC` staging slot (`CapturedMeta`), Render unpacks into
+   `camera_base` (`Rgba8Unorm`), and Output drains acquired slices from the readback mailbox
+   (`OutputFrame`). Zero-copy HAL interop (`io → gpu` under feature `hal-interop`) is used only by
+   the macOS IOSurface / Windows DXGI spikes (M8/M9).
 2. The in-app preview is a `SinkKind::Preview`, not a special case. It is the only sink with no
    install, signing, registration, or permission step — so it is always the degradation target.
 3. OS-to-GPU interop uses `wgpu::Device::as_hal` / `Texture::as_hal` / `Device::create_texture_from_hal`
@@ -557,19 +557,12 @@ extension approved but switched off.
   workspace is OS-blind. Per-OS dependencies are Cargo features, so a Linux build never links
   `windows`, and a Windows build never links `objc2-*`.
 * Targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`,
-  `x86_64-pc-windows-msvc`. MSRV is per crate (§9.6 is the authority; AM-7 records the plugin-host
-  pin), not one workspace floor: `ort` raises the
-  inference crate above the rest (§8.2.5).
-
-  | Crate set | MSRV | Source |
-  | :--- | :--- | :--- |
-  | `core`, `io`, `gpu`, `plugin` | 1.88 | no linked crate raises it (AM-5) |
-  | `greencam-ui` | 1.92 | `egui`/`eframe` 0.35 MSRV 1.92 (advisor research pass, Dec 2026); **pin `egui = 0.35`** — 0.36+ declare MSRV 1.95, so an egui upgrade raises the UI and app floors to 1.95 and needs a new MSRV row |
-  | `greencam-ai` | 1.92 | `ort` **2.0.0-rc.15** MSRV 1.92 — version-specific (rc.11–13 declare 1.88, rc.14–15 declare 1.92); the pin is **forced**, not chosen: `ort` has no stable 2.x release and 1.16.3 is yanked (§8.2.5, roadmap M0 ladder) |
-  | shipped app (whole workspace) | 1.92 | the `greencam-ai` and `greencam-ui` floors propagate |
-
-  Rule: a crate **inherits the MSRV of what it links**, so its floor is set by its own dependency
-  graph, never by a workspace convention (advisor research pass, Dec 2026).
+  `x86_64-pc-windows-msvc`. **Unified workspace MSRV: Rust 1.92 (AM-32, supersedes per-crate
+  1.88/1.92 split):** `greencam` ships as a single desktop application binary whose `ort 2.0.0-rc.15`
+  and `egui 0.35` dependencies already require 1.92, and swapping `wasmtime 36.0.24` for `wasmi`
+  removes the contrived 1.88 plugin pin. Keep `rust-version = "1.92"` once in the workspace root
+  `Cargo.toml` (pin `egui = 0.35` so 0.36+'s 1.95 bump is opt-in, and re-verify `ort = 2.0.0-rc.15`
+  at M0).
 * Toolchain by OS: Linux — libc/ioctl only, no frameworks; macOS — full Xcode for the extension
   target, Homebrew `nasm` for nokhwa's `decoding` feature (§8.2.9), codesign/notarize in the release
   script; Windows — MSVC, the `windows` crate (MIT/Apache-2.0), `libclang` if bindgen is used.
@@ -620,15 +613,19 @@ independent projects feeding `CMIOStreamCopyBufferQueue` + `CMSimpleQueueEnqueue
 
 ---
 
-## 10. Contract rulings (AM-1 … AM-27)
+## 10. Contract rulings (AM-1 … AM-35)
 
 The design docs in `docs/design/` implement these rulings. A ruling is the record of *what was
 frozen and where it is consumed*; re-opening one needs a new challenge entry in
 `docs/design/00-component-map.md`, not an edit to this table. Numbers below are §5 rows or
 measurements, never new thresholds; AM-15, AM-25 and AM-27 therefore write their number
 into §5 (a gate row, a target row, a ceiling) and §10 only quotes it. AM-1 … AM-12 closed the wave-2 contract reviews; AM-13 … AM-27
-are the lead's rulings on the 2026-12-11 architecture review (PR #22) and on the adversarial audit of
-that review, opened as challenge rows **C10 … C18** in `00` §6 before being ruled here.
+are the lead's rulings on the 2026-12-11 architecture review (PR #22) and its audit (C10 … C18);
+**AM-28 … AM-35** are the 2026-12-14 Principal Architecture review and product-direction rulings
+(C19 … C26): two top priorities (low-tier hardware render optimization + composable multi-layer
+plugins), interactive AI plugin readiness (Energy Orb class), free-order composable `Vec<Layer>`,
+demand-driven multi-capability inference, single GPU submitter, real-time video correctness fixes,
+framework-first roadmap re-sequencing, and live layer experimentation + Plugin Manager (`M5b`).
 
 | Ruling | What it froze | Consumed by |
 | :--- | :--- | :--- |
@@ -648,7 +645,7 @@ that review, opened as challenge rows **C10 … C18** in `00` §6 before being r
 | AM-14 | MJPG 1080p60 is the mainstream capture mode and is priced in the §5 **GPU-EP** budget: a decode + full-frame-upload row (proposed ≤ 5.0 ms, measured at M1, its own stage in the per-stage histogram), decode via libjpeg-turbo/mozjpeg, chosen decode mode printed in diagnostics (the AM-2 visibility rule stands). The AM-2 clause "charged to the CPU-fallback row **only**" is superseded. Raw 1080p60 needs USB3-class bandwidth: YUYV/NV12 1080p60 ≈ 248.8 MB/s against the USB2 high-speed isochronous ceiling of 24.6 MB/s (3 × 1024 B × 8000 microframes). What the row costs the total is AM-25's ruling, not a footnote. (Challenge C11.) | `01` §3, §8, `02` §5, `06` §1–§2 (M1, M-C1), design doc §3 Stage 1, §5 |
 | AM-15 | §5 gains an **end-to-end latency** block: glass-to-glass capture→v4l2loopback, measured by frame-stamp echo, **median ≤ 3 frame periods, p95 ≤ 4** at the design's own depth — 50.0 ms median at 60 fps, 100.0 ms at a 30 Hz camera. The floor is arithmetic, not a wish: output 1 frame behind + ring in-flight 1 + the consumer's own queue ⇒ ≥ 3 periods. The 2-period figure is kept as an **M6 stretch measurement**, reachable only at ring depth 2 with the consumer queue at the v4l2loopback default (`max_buffers = 2`, cap 32, a module parameter); it is not a v2.0 gate. Ring depth stays 3 — pipelining, not a queue: the sink takes the newest complete slot; queue depth is recorded at M6. The busy-time rows and this latency row are different metrics; passing one says nothing about the other. (Challenge C12.) | `01` §5, `06` §1–§2 (M6, M8, M9), design doc §5 |
 | AM-16 | The thread census is **six**: §2 gains the **Control Thread**, which runs Wasm `update()` under fuel/epoch, validates command/uniform output, and hosts the epoch ticker; the §5 0.5 ms control row is its budget. The render thread consumes validated output and never validates, which is what `03` §5's "control thread" always named — it is now a §2 row, and `03` §7's ticker has a home. No thread census outside §2. (Challenge C13.) | `03` §1, §5, §7, `05` §2, design doc §2 |
-| AM-17 | The YUV range/matrix rule covers every ingest format, not just the macOS rows: **limited-range (60–255) default**; BT.709 matrix for ≥720p sources, BT.601 for legacy V4L2 SD; range and matrix are **uniforms in one shader**, not variant shaders (`01` §4's 420v/420y precedent generalized); the identical matrix applies to `pack_nv12`/`pack_yuyv` so preview and sink pixels agree. (Challenge C14.) | `01` §4, `04` §7, design doc §3 Stage 1 |
+| AM-17 | The YUV range/matrix rule covers every ingest format, not just the macOS rows: **limited-range (Y: 16–235, Cb/Cr: 16–240; corrected from the erroneous 60–255 typo by AM-33) default** for V4L2/MSMF YUV, **full-range (0–255)** for MJPEG JFIF; BT.709 matrix for ≥720p sources, BT.601 for legacy V4L2 SD; range and matrix are **uniforms in one shader**, not variant shaders (`01` §4's 420v/420y precedent generalized); the identical matrix applies to `pack_nv12`/`pack_yuyv` so preview and sink pixels agree. (Challenge C14, C24.) | `01` §4, `04` §7, design doc §3 Stage 1 |
 | AM-18 | The closed `PipelineError` set (AM-3, AM-6) gains exactly one variant: `ModelRunFailed(EpName)` — an execution provider failing **during** a run (TDR, CUDA OOM, CoreML blow-up), which `ModelLoadFailed` and `ProviderUnavailable` cannot name. Policy: keep the last good mask (`02` §5 already composites it), relabel "GPU provider: none", rebuild the session on the inference thread; pipeline-side, never a sink state. (Challenge C15.) | `02` §2, §5, §8, `03` §3, `00` §2 |
 | AM-19 | Pacing is **capture-arrival-driven**: the camera's negotiated FPS is the pipeline cadence, 30 Hz cameras are first-class, and no thread owns a 60 Hz clock — "Locked 60 Hz" leaves §2's cadence column. Preview cadence is the UI thread's own (`05` §2 shedding rule); sinks pace via their own buffer queues. (Challenge C16.) | design doc §2, `04` §2, `05` §2, `06` §1 |
 | AM-20 | The v2.0 plugin ABI is **uniforms-only**: `update(dt, ui_params, ai_landmarks) -> UniformBytes` (§3 Stage 3's own contract). `DrawCommand`, `ParamBlock`, `ParamWrite`, `CommandBatch` (AM-4) move to a **post-1.0 appendix, unfrozen** — their per-frame consumer (landmark-anchored overlays, `02` §11 #7 out of v2.0 scope) is out of v2.0 scope, so v2.0 ships four frozen records no plugin emits. v2.0 sticker/overlay geometry is manifest params through `PipelineConfig`; the command-validation spec and the 128-command device-total arithmetic go with the appendix. (Challenge C17.) | `00` §2, §4, `03` §1–§6, §9, §11, `04` §1, §4, §6, `05` §3, §11, `06` §1–§2, §6 |
@@ -659,6 +656,14 @@ that review, opened as challenge rows **C10 … C18** in `00` §6 before being r
 | AM-25 | **Capture class decides the gate.** The §5 rows sum to 7.5–11.5 ms on raw NV12/YUYV and to 12.5–16.5 ms on MJPG 1080p60, so MJPG 1080p60 is ruled a **30 Hz output path**: gate p95 ≤ 22 ms of a 33.3 ms period, keeping the ≥11 ms headroom rule. The 11.5 ms system gate is the raw-YUV gate. Quoting 60 fps / 16.67 ms without naming the capture class is a doc defect, not a style issue. (Challenge C18.) | design doc §5, `01` §3, §8, `02` §5, `06` §1–§2 (M1, M6, M-C1) |
 | AM-26 | **Sink-ring slot ownership:** a slot belongs to the render thread until published as `(slot, frame_seq, complete)`, then to the sink thread until released. Render's wrap-around **skips held slots**, so a consumer that stalls never sees a torn frame and never blocks render; the render thread never touches a published slot. `Output::submit` runs on the render thread, drain on the output thread, and no `Output` method locks a mutex per frame (`04` §9). The same rule the model-input ring got in AM-13, applied to the sink ring. (Challenge C18.) | design doc §3 Stage 5, §9.1, `01` §2, §5, `04` §7, `00` §2–§3 |
 | AM-27 | AM-20 removed the caps that bounded plugin output, so the ceiling is restored where the v2.0 ABI lives: `GpuLimits.max_uniform_bytes` = **65,536 B per plugin per frame** (the `03` §4 64 KiB argument cap; device total 8 × 64 KiB), and `UniformBytes.byte_len` is validated against it — an over-run drops the write and counts `PluginTrapped`++, the same shape as the post-1.0 command validation. `03` §7's "Space bounded" evidence has no v2.0 referent until this number exists. (Challenge C17.) | `00` §2, `03` §4–§5, §7, §9, `04` §6, `06` §2 (M3) |
+| AM-28 | **Top two priorities & low-tier GPU optimization:** Priority 1 = top render performance on low-tier consumer hardware (iGPUs, shared DDR4/LPDDR4, USB2 webcams, CPU-EP fallback); Priority 2 = composable multi-layer plugin effects (including optional interactive AI plugins; pay-for-what-you-use so users on weak hardware can disable heavy plugins for 0 cost). Supersedes the §5 "CPU compositing path": `wgpu` GPU unpack/composite/pack stays active even when `ort` uses CPU EP (only inference decouples to ~20 Hz). Low-tier GPU rules: (1) `MatteEdge` feather blur runs at **256×256 mask resolution** before upsampling (~32× cheaper than 1080p); (2) consecutive `SrcOver`/`Additive` overlay quads **batch into one render pass** (zero ping-pong swaps per overlay); (3) blur/glow plugin passes may declare `scale = 0.25 \| 0.5 \| 1.0` in `manifest.toml`; (4) zero enabled layers = **zero-pass passthrough**; (5) add **`OpenVINO`** and **`XNNPACK`** to the `ort` EP chain. (Challenge C19.) | design doc §1, §3, §5, `02` §5, `04` §4, §8, `06` §1–§3 |
+| AM-29 | **Single GPU Submitter & valid `wgpu` buffer/ring mechanics (supersedes AM-24 4-submitter model and AM-16 Control Thread):** Only the Render Thread owns and calls `wgpu::Device`/`Queue` (1 `CommandEncoder`, 1 `Queue::submit`, 1 `Device::poll(Maintain::Poll)` per frame), eliminating 4-thread `Queue` contention and removing `wgpu` from `greencam-ai` and standard `greencam-io` (optional `hal-interop` feature only for M8/M9 DXGI/IOSurface spikes). Ingest uses a Render-owned **3-slot `MAP_WRITE \| COPY_SRC` staging ring**; MJPG decodes directly to planar YUV (`tjDecompressToYUV2`) instead of 8.3 MB RGBA. Readback rings (`model-input` and `sink`) separate GPU `STORAGE \| COPY_SRC` scratch buffers from `MAP_READ \| COPY_DST` staging slots (`BufferView` scoped per map, never reused); sink ring separates *published-in-mailbox* from *acquired-by-sink* (4 slots, or 3 slots with drop-on-full) so a stalled consumer never deadlocks Render; Render skips model-input downscale when no model-input slot is free; mask upload uses `Queue::write_texture` (`COPY_DST \| TEXTURE_BINDING`) instead of invalid `R8Unorm` compute storage write. UI integrates **`winit` + `egui-winit` + `egui-wgpu`** (not `eframe`) so the engine owns `Device`/`Surface` recovery, **quarantines active third-party shaders on `GpuDeviceLost`** (preventing infinite TDR loops), and re-decodes assets from disk on device-lost instead of keeping a permanent 256 MiB CPU shadow copy. (Challenge C20.) | design doc §2, §3, §4, §6, §7, `00` §2–§3, `01` §2–§5, `02` §4–§6, `04` §2, §5, §7, §9, `05` §2 |
+| AM-30 | **Composable free-order layer stack (`Vec<Layer>`) replaces the chain-only DAG (supersedes AM-5/AM-6 DAG & `PlanRejected`):** Every layer (built-in or `.gcplug`) is independently toggleable and freely reorderable. `camera_base` and (when active) `mask` are bound as read-only source textures on every pass; `PersonCutout` is a regular movable layer in `Vec<Layer>`, and filter passes support `scope: All \| BackgroundOnly \| ForegroundOnly`. Stickers, filters, and interactive effects (e.g., Energy Orb) can be placed behind or in front of the user using 2 ping-pong textures + `camera_base` + `mask`, with invalid graph topologies unrepresentable (`PlanRejected` deleted). (Challenge C21.) | design doc §3 Stage 4, §4, `00` §2, `04` §4, `05` §3–§4 |
+| AM-31 | **Demand-driven multi-capability Inference Plane (supersedes AM-8 single-mask `VisionModel::infer`):** Every AI capability (including `matting`, `hands`, future `face`/`pose`) is demand-driven from the union of `requires` across currently enabled layers; 0 subscribers = **0 ms** (model sleeps, no readback). `VisionModel::infer` takes `(&mut self, input: &[u8], layout: FrameLayout, pts_ns: u64)` and returns typed `ModelOutput` (`Mask`, `Hands { hands, gestures, pts_ns }`, etc.), broadcasting timestamped `TrackingFrame`s with optional host-classified `GestureFlags` (`PalmHold`, `PalmOpen`, `Pinch`, `Fist`) so interactive plugins compute accurate velocity (`Δpos / Δt`) under variable/decoupled cadences. Multi-model scheduling supports independent cadences + hand ROI tracking. `MatteEdge` is removed from `02` §8's ONNX reload keys; `reset_state()` is owned by the Inference Thread and fires automatically on input-size change or camera reconnect. (Challenge C22.) | design doc §3 Stage 2, `00` §2, `02` §1–§8, `06` §2 |
+| AM-32 | **Two-tier interactive plugin architecture (`wasmi` opt-in + pass-skipping `active` flag, supersedes AM-7 `wasmtime 36.0.24` pin and AM-16 Control Thread):** Tier 1 = declarative `.gcplug` (`manifest.toml` + `.wgsl` + assets, v2.0.0 / M4, **0 Wasm cost**); Tier 2 = optional `plugin.wasm` run via **`wasmi`** (pure-Rust interpreter, MIT/Apache-2.0, deterministic fuel metering, tiny RAM footprint, zero JIT pages; contracts frozen in v2.0, runtime lands in v2.1 / M7). Interactive ABI: `update(FrameContext, ui_params, TrackingFrame) -> UpdateResult { active: u32, uniform_len: u32 }`; `active == 0` skips the plugin's GPU pass completely (0 bandwidth while idle). All leftover `CommandBatch`/`DrawCommand` v2.0 references are removed cleanly; workspace adopts one unified MSRV (**Rust 1.92**). (Challenge C23.) | design doc §1–§3, §6, §9.6, `00` §2–§3, `03` §1–§10, `04` §1, §4, `05` §3, `06` §1–§2 |
+| AM-33 | **Real-time video correctness, hot-plug/shutdown & per-plugin cost UX (amends AM-17, `01`, `04`, `05`):** Limited-range YUV is **Y: `16–235`, Cb/Cr: `16–240`** (never `60–255`), MJPEG JFIF defaults to full-range `0–255`; frames carry monotonic `pts_ns`, `FrameSeq`, and color-matrix/range flags; explicit aspect-ratio fit/fill policy (no silent stretch) and linear/premultiplied-alpha compositing contract; deterministic capture `(resolution, fps, format)` fallback ranking; `v4l2loopback` adopts driver-negotiated `bytesperline`; explicit `wgpu` 256-byte row alignment; hot-plug matches stable hardware IDs (`bus_info`/`uniqueID`/`SYMBOLIC_LINK`), not integer index; blocking capture calls support poll/eventfd cancellation for clean shutdown. UI Layer Stack shows **per-layer / per-capability cost badges** (ms) so low-tier users can toggle off heavy plugins; impossible `egui` global zero-alloc UI-thread test is removed (zero-alloc applies strictly to the video render hot path), and UI preview cadence reconciles to capture-arrival capped at 60 fps (shedding to 30 fps under gate pressure). (Challenge C24.) | design doc §3 Stage 1, §4, `01` §3–§6, `04` §3, §7–§9, `05` §2–§4, §9–§10, `06` §2 |
+| AM-34 | **Framework-first roadmap sequencing & minimal proof-plugin scope:** Build and visually verify the Linux real-time video processing framework before plugins, UI, or AI (**M0 core contracts → M1 Linux capture → M2 render framework → M3 Linux virtual-camera output & visual QA**). Defer `greencam-ai` to **M6**, directly ahead of Tier-2 interactive `wasmi` plugins + `hands` ROI tracking (**M7**, v2.1), so AI never blocks M2–M5. Both plugin milestones (**M4** Tier-1 declarative and **M7** Tier-2 interactive) implement only **1–2 minimal reference proof plugins** to validate external plugin discovery, portability, composability, and budget without expanding core milestone scope into a broad effect catalog. Cross-OS preview lands at **M8**, Windows output at **M9**, macOS output at **M10**, deferred spikes at **M11**, and CPU-EP fallback (`M-C1`) alongside/after **M6**. (Challenge C25.) | `06` §1–§7, `00` §2–§6, `01` §5, `02` §3/§11, `03` §1/§5/§8/§10, `04` §1/§12, `05` §11–§12 |
+| AM-35 | **Live layer experimentation (`LayerInstance` + explicit Save/Revert) & Plugin Manager (`M5b`):** Each placed layer in `PipelineConfig.layers: Vec<LayerInstance>` carries a unique `instance_id: u64` referencing `plugin_id` (allowing multiple independent instances of the same plugin at different positions in the pipeline). Drag-drop reordering, adding/removing layers, and slider tweaks update the live preview immediately with zero shader recompile, while disk persistence uses explicit **Save / Save-as-Preset / Revert** (`*` dirty state, superseding `05` §7 auto-save on commit/quit). **Plugin Manager (`M5b`, right after M5 and before M6 AI):** installs/removes `.gcplug` bundles from pinned GitHub/GitLab release tags/assets over HTTPS on a background worker (`ureq` + `rustls` + `zip`, MIT/Apache-2.0 — no OpenSSL, no `tokio`, no `git` CLI; plugin execution sandbox stays 100% network-blind). Allowlist covers `github.com`, `gitlab.com`, and official release-asset CDN redirect hosts (`objects.githubusercontent.com`, `release-assets.githubusercontent.com`); enforces 32 MiB compressed / 64 MiB uncompressed caps, zip-slip/symlink rejection, pre-install manifest permission preview (`requires[]`, `wasm`, `sha256`), atomic `.staging/<tmp>` validate-before-move, extensible `PluginSource` + `installed.toml` lockfile (`id`, `version`, `source`, `resolved_ref`, `sha256`, `signature`), `trusted` derived strictly from signature verification (GitHub/GitLab installs stay `trusted = false`), and safe hot-uninstall (strip active `LayerInstance`s → wait 1 frame for GPU/AI/`wasmi` release → delete directory). (Challenge C26.) | design doc §4, `00` §2–§3, §6, `03` §3, §6, §12, `05` §3, §7, §10, `06` §2, §6–§7 |
 
 ---
 

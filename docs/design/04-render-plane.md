@@ -1,61 +1,54 @@
 ---
 type: spec
-summary: Device ownership, layer DAG, ping-pong targets, asset→VRAM, device-lost recovery
+summary: Single-submitter device ownership, composable Vec<Layer> stack, low-tier GPU optimizations, readback rings, device-lost recovery
 status: await-reviewing
-date: 2026-12-11
+date: 2026-12-14
 ---
 
 # 04 — Render plane (`greencam-gpu`)
 
 **Status: design phase — specs and tables, nothing implemented.** Owner: Wave 2, slice D. Siblings:
 [`00-component-map.md`](00-component-map.md) ("map", FROZEN contract list), [`03-control-plane.md`](03-control-plane.md)
-("CP", the `DrawCommand` vocabulary this plane consumes).
+("CP", two-tier `.gcplug` uniform/skip ABI).
 
 Citations: `§n` → [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md); `AGENTS.md: …` → [`../../AGENTS.md`](../../AGENTS.md).
-**FROZEN** rows (map §2, AM-1 … AM-24) are followed exactly, not re-opened; **OPEN** rows are proposals; unanchored claims are marked `OPEN`.
+**FROZEN** rows (map §2, AM-1 … AM-33) are followed exactly, not re-opened; **OPEN** rows are proposals; unanchored claims are marked `OPEN`.
 
-## 1. Purpose, boundary types, budget share
+## 1. Purpose, boundary types, budget share (AM-28, AM-29, AM-30)
 
-Executes the layer DAG (§3 Stage 4) over a two-texture ping-pong pair with zero per-frame allocation, owns every asset→VRAM path, and
-produces the frame that preview and the virtual-camera sinks consume. Owner crate `greencam-gpu`; edges gpu → core, io → gpu (AM-1), ai → core + gpu (AM-3); links `wgpu`, no platform framework, no `#[cfg(target_os)]` (AGENTS.md, map §3).
+Single GPU Submitter owning `wgpu::Device` and `wgpu::Queue`, executing the **composable free-order `Vec<Layer>` stack** over two ping-pong textures with low-tier GPU bandwidth optimizations (mask-res feather blur, overlay batching, quarter/half-res intermediates, zero-pass passthrough, idle pass-skipping), and managing assets, staging rings, and device-lost recovery. Owner crate `greencam-gpu`; edges `gpu → core` (optional `io → gpu` behind `hal-interop` only for M9/M10 DXGI/IOSurface); links `wgpu`, no platform framework, no `#[cfg(target_os)]` (AGENTS.md, map §3).
 
 | Edge | Type | Direction / owner | Source |
 | :--- | :--- | :--- | :--- |
-| defines | `GpuFrame` (the gpu-side texture + `FrameLayout` + `FrameSeq`) | gpu defines; other planes pass the `FrameHandle` index (AM-12) | AM-1, AM-12 |
-| defines | `IngestContext` (device + queue + pre-sized staging, built once at startup, reused) | gpu → io | AM-1 |
-| defines | `MaskHandle` (core record `{ handle: u32, layout: FrameLayout }`, its value allocated by this plane's texture manager) | core defines, gpu allocates, ai fills | AM-8 |
-| defines | `MatteEdge { feather_px: 0..=32, threshold: 0.0..=1.0 }` | this slice owns semantics + cost (AM-3: the render plane owns it) | §8 here |
-| defines | `RenderPlan`, `GpuLimits`, `TextureHandle` (opaque `u32`) | gpu | map §2 (the `#[repr(C)]` records are FROZEN by AM-4; `GpuLimits` ceilings are proposed, pending M3 — AM-5), CP §5 |
-| consumes | v2.0: **uniform bytes from the Control Thread** (`update() -> UniformBytes`, AM-20) — the render thread consumes validated output and writes the uniforms; post-1.0 appendix (AM-20): `DrawCommand`, `ParamBlock`, `ParamWrite`, `CommandBatch` as plain `#[repr(C)]` data, validated batches — the render thread never validates in any version | core → gpu; handle resolved by §5 | AM-4 (records, now post-1.0), AM-16, AM-20; CP §5 |
-| exposes | HAL interop module: `as_hal`, `create_texture_from_hal` | gpu → io | §9.1 rule 3, map C6 (AGENTS.md names this module) |
+| defines | `GpuFrame`, `LayerCompositor`, `MatteEdge`, `GpuLimits` | internal to `greencam-gpu` (no cross-crate opaque `u32` handle tables on the standard path, AM-29) | AM-28, AM-29, AM-30 |
+| consumes | `CapturedMeta` + Render-owned 3-slot `MAP_WRITE \| COPY_SRC` ingest ring | capture → render | AM-29, AM-33 |
+| consumes | `ModelOutput::Mask` (`u8` buffer uploaded via `Queue::write_texture`) | inference → render | AM-29, AM-31 |
+| consumes | `PipelineConfig.layers: Vec<LayerConfig>` + validated Tier-1/Tier-2 uniform bytes + `UpdateResult.active` | ui/control → render | AM-27, AM-30, AM-32 |
+| produces | 4-slot `MAP_READ \| COPY_DST` output mailbox (`OutputFrame<'_>`) + `TextureId::User` preview texture for `egui-wgpu` | render → output / ui | AM-29, AM-33 |
+| exposes (optional) | HAL interop module (`as_hal`, `create_texture_from_hal`) behind feature `hal-interop` | gpu → io (M9/M10 only) | §9.1 rule 3, AM-10, AM-29 |
 
-Budget share (§5 rows, FROZEN per map §2): unpack ~0.1 ms, compositing 1.5–2.5 ms, pack + async readback 1.0 ms.
-The system gate is a gate row in `06-roadmap.md` (AM-11), not restated here. Detail in §10.
+Budget share (§5 rows, FROZEN per map §2): unpack ~0.1 ms, compositing 1.5–2.5 ms (stays on GPU even under CPU-EP inference fallback, AM-28), pack + async readback 1.0 ms. System gate numbers live in `06-roadmap.md` (AM-11).
 
-## 2. Device ownership
+## 2. Single-Submitter Device Ownership & TDR-Safe Recovery (AM-29)
 
 | Item | Spec | Source |
 | :--- | :--- | :--- |
-| Creation | `Instance` → `request_adapter` → `request_device` on the render thread, once, at startup; the render thread owns the `Device` | map C4 (§2 threading table) |
-| Cardinality | exactly one `Device` + one `Queue` per process; `greencam-ui` shares it for zero-copy preview (`TextureId::User` + `PaintCallback`, `update_buffers()`, pass `forget_lifetime`) | §3 Stage 5, §8.1 |
-| Exposure to io | `IngestContext { device, queue, staging }` handed to io backends at `Capture::open`; io writes raw capture bytes into pre-sized staging buffers, gpu runs the unpack compute | AM-1, AM-10 (HAL interop); map C4 **RESOLVED by AM-5** (CH-3) |
-| Submission policy | one `Queue::submit` per producer per frame: io submits the ingest command buffer, the render thread submits exactly one buffer holding all compositor passes + the pack compute; no submit per layer, count fixed per frame | §3 Stage 4, AGENTS.md hot-path rule |
-| `unsafe` | only in this plane's HAL interop module (`as_hal` / `create_texture_from_hal`), every block carrying `// SAFETY:` | §9.1 rule 3, AM-10, map C6 (CH-4) |
+| Creation | `Instance` → `request_adapter` → `request_device` on the Render Thread, once, at startup; the Render Thread owns `Device`, `Queue`, and `Surface` (via `winit` + `egui-winit` + `egui-wgpu`, never `eframe`) | AM-29 |
+| Single GPU Submitter | **Only the Render Thread calls `wgpu::Device`/`Queue` methods:** 1 `CommandEncoder`, 1 `Queue::submit`, and 1 `Device::poll(Maintain::Poll)` per frame (unpack + optional downscale + `Queue::write_texture` mask upload + active `Vec<Layer>` passes + pack + readback copy + preview pass). Eliminates 4-thread `Queue` lock contention and queue-ordering races | AM-29 |
+| `unsafe` | only in optional HAL interop (`hal-interop`), every block carrying `// SAFETY:` | §9.1 rule 3, AM-10 |
 
-Device-lost (`Device::set_device_lost_callback` registered at startup — the current wgpu surface, taking `DeviceLostReason` + message; the pre-22 name was `Device::on_device_lost`, verified against the pinned wgpu at the M3 spike, §7 + §8.2.6): the closure only sets an atomic flag and posts a state
-event on a core channel; the **render thread** rebuilds. (1) mark lost, stop submitting, drop in-flight frames (latest-frame-wins, never
-queue); (2) drop targets, pipeline cache, shader modules, staging; (3) re-request adapter + device on the same backend, rebuild pair,
-pipelines, staging, rings; (4) **re-issue `IngestContext` (device + queue + pre-sized staging) to `greencam-io`** — io never owns the
-`Device`, so ingest is re-armed before capture resumes (AM-1, AM-6); (5) re-upload from the CPU-side decoded store and **republish the
-texture handles**: generation bumps, so the `greencam-gpu` texture manager re-publishes them and every consumer
-  (`greencam-io` sinks, `greencam-ai`) re-reads its opaque `u32` index — resolution is the manager's, not the
-  consumer's (AM-6, AM-12);
-(6) report `HostError::GpuDeviceLost` (map §2) + counter for the UI host state; (7) resume next frame — rebuild drops are by design (§8.2.6), no panic, no queue growth.
+Device-lost (`Device::set_device_lost_callback` registered at startup, §7 + §8.2.6): the closure only sets an atomic flag and posts an event; the **Render Thread** rebuilds:
+1. Mark lost, stop submitting, drop in-flight frames (latest-frame-wins, never queue).
+2. **Quarantine all active third-party plugin shaders (AM-29):** transition them to `Disabled`/`Trapped` so a hostile shader never causes an infinite GPU TDR reboot loop (user must explicitly re-enable).
+3. Drop targets, pipeline cache, shader modules, staging/readback rings, and `egui_wgpu::Renderer`.
+4. Re-request adapter + device + reconfigure `wgpu::Surface` and rebuild `egui_wgpu::Renderer`, targets, built-in pipelines, and rings.
+5. Trigger background asset worker to **re-decode compressed `.png`/`.gif` files from disk** and re-upload (eliminates the permanent 256 MiB CPU shadow store, AM-29).
+6. Report `HostError::GpuDeviceLost` + counter for UI (`SinkState::GpuDeviceLost`); coordinate cleanly if `ModelRunFailed` fired from the same TDR.
+7. Resume next frame with built-in layers active — rebuild drops are by design (§8.2.6), zero panics.
 
-## 3. Ping-pong targets
+## 3. Ping-pong targets, aspect ratio & color-space contract (AM-22, AM-33)
 
-`TexA`/`TexB`: `Rgba8Unorm`, usage `RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC`, float sample type; allocated as a pair at startup,
-preset change, and plan rebuild — never in the frame loop (AGENTS.md: "Nothing allocates in the render loop"). Presets, with the NV12 ring slot (`w*h*3/2`) each implies:
+`TexA`/`TexB`: `Rgba8Unorm`, usage `RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC`, allocated as a pair at startup and preset change — never in the frame loop. Optional quarter/half-res scratch pairs (`scale = 0.25 | 0.5`) are pre-allocated at startup for low-tier blur/glow passes (AM-28).
 
 | Preset | RGBA target pair (2×) | NV12 ring slot | Allocation point |
 | :--- | :--- | :--- | :--- |
@@ -64,170 +57,123 @@ preset change, and plan rebuild — never in the frame loop (AGENTS.md: "Nothing
 | `P1080` | 1920×1080 | 3,110,400 B | startup |
 | `M256` / `M512` (model input, RGB8) | 256×256 / 512×512 | 196,608 B / 786,432 B | model load |
 
-Preset scope (AM-22): v2.0 ships `P360 P720 P1080`. `P1440` (5,529,600 B/slot) and `P2160`
-(12,441,600 B/slot) are **post-1.0** — a webcam app whose sink is OBS at ≤1080p does not carry 4K
-ring slots, their preset-change allocations, or gate rows for them in v2.0.
+Preset scope (AM-22): v2.0 ships `P360 P720 P1080` (`P1440`/`P2160` are post-1.0).
 
-* Resize: preset changes arrive only as immutable `PipelineConfig` snapshots from the UI (map §2, FROZEN as a rule); apply = drop old
-  pair, allocate new — two allocations per snapshot event, off the hot path, ≤ 2 preset pairs live.
-* Clear/reuse: `camera_base` covers 100% of the target with `Replace` and `load: DontCare`, so neither target is cleared per frame;
-  filter/overlay passes write `SrcOver` onto the live target; scratch textures clear once, at allocation; no per-frame creation (§9).
+* **Aspect-ratio policy (AM-33):** When capture aspect differs from the output preset (e.g., 16:10 MacBook 1920×1200 or 4:3 webcam feeding 16:9 `P1080`), `camera_base` applies an explicit configurable `Fit` (letterbox) or `Fill` (center-crop) transform — never silent stretching.
+* **Color space & alpha (AM-33):** Blending, `MatteEdge` feathering, and blur operate in **linear space** (sRGB decode on sample / encode on output, or `Rgba8UnormSrgb` targets) with **premultiplied alpha** on PNG/GIF overlays so feathered edges and semi-transparent stickers never exhibit dark fringing.
+* Resize: preset changes arrive as immutable `PipelineConfig` snapshots; apply = drop old pair + rings, allocate new off the hot path.
 
-## 4. Layer DAG
+## 4. Composable free-order layer stack (`Vec<Layer>`, AM-28, AM-30)
 
-One node = one pass; execution is topological and ascending in `layer_id` (`0..=31`, assigned by the `RenderPlan` from `PipelineConfig.layers[]` in v2.0 — AM-20), base layer first (§3 Stage 4 order). The v1 node set is text-free (no glyph node, CH-5).
+Replaces the chain-only DAG and deletes `PlanRejected` (AM-30). Every layer — built-in or `.gcplug` — is independently **enabled/disabled** and **freely reorderable** in `PipelineConfig.layers: Vec<LayerConfig>`. Invalid graph topologies are unrepresentable.
 
-| Node kind | Reads | Writes | Uniform source |
+* **Zero-pass fast path (AM-28):** When 0 layers are enabled (raw camera passthrough), `camera_base` feeds preview and virtual-camera `pack` directly with **0 composite passes**.
+* **Read-only shared bindings:** `camera_base` (unpacked frame) and, whenever any enabled layer requires `matting`, the latest `mask` texture are bound read-only to every pass.
+
+| Layer kind | Reads | Writes | Low-tier optimization / composability rule |
 | :--- | :--- | :--- | :--- |
-| `background` | unpacked frame (dim/blur of it) | TexB | radius, level |
-| `camera_base` | unpacked `GpuFrame` | TexA | none |
-| `matte_composite` | **read-only source textures**: `MaskHandle`, `camera_base`, `background` — each written by an earlier pass and read-only after the swap | the ping-pong target | `MatteEdge` (§8) |
-| `filter_pass` | read-only source texture (the chain output so far) | the ping-pong target | uniforms written by the **render thread** from the **Control Thread's validated `UniformBytes`** (AM-16, AM-20) (LUT index, grade params) — plugins never write gpu uniforms (AM-4) |
-| `overlay` (PNG / animated GIF / sticker quad) | TexA + `TextureHandle` slice | TexB | rect, scale, opacity — manifest params through `PipelineConfig` (AM-20); landmark anchors are post-1.0 (out of v2.0 scope, `02` §11 #7) |
+| `Background` (blur / image / color) | `camera_base` or asset | active target (or 1/4-res scratch) | background blur runs at **`scale = 0.25`** (16× less bandwidth than 1080p, AM-28) |
+| `Filter` (built-in or Tier-1 `.gcplug`) | current ping-pong source + read-only `camera_base` & `mask` | ping-pong target | supports `scope: All \| BackgroundOnly \| ForegroundOnly` (AM-30) and optional `scale: 0.25 \| 0.5 \| 1.0` (AM-28); built-in pixel-local color ops (exposure/contrast/saturation/LUT) fuse into one pass |
+| `PersonCutout` (movable) | current ping-pong source + `camera_base` + feathered `mask` | ping-pong target | regular movable layer in `Vec<Layer>` — drag overlays or interactive effects **behind or in front of the user** (AM-30); skipped completely (0 ms AI + GPU) when disabled |
+| `Overlay` (PNG / animated GIF) | asset `TextureHandle` slice | **same active target** (in-place blend) | consecutive `SrcOver`/`Additive` overlays **batch into one render pass** — zero ping-pong swaps per sticker (AM-28) |
+| `Interactive` (Tier-2 `.gcplug`, e.g. Energy Orb) | current target + read-only `camera_base` & `mask` + validated uniforms | active target (or ping-pong) | if `UpdateResult.active == 0`, **Render skips the pass completely (0 GPU bandwidth)** (AM-32) |
 
-Ping-pong rule: node *k* reads TexA, writes TexB, targets swap after the pass — no per-layer render target (§3 Stage 4). Invariant (AM-6):
-**no pass reads and writes the same target** — every pass reads read-only **source** textures (camera base, background, sticker) and writes
-the ping-pong target, which is precisely what "chain-only" means. A 2-texture pair
-supports a chain only: fan-out (one target read by two nodes), merge (a node reading two non-adjacent targets), and cycles are rejected at plan build with `PlanRejected` + counter; `camera_base` is the implicit chain head (CH-5).
+Per-layer GPU timestamp queries (when supported by adapter `Features::TIMESTAMP_QUERY`) record per-layer pass duration into the diagnostics ring so the UI Layer Stack displays each plugin's live cost badge (AM-33).
 
-| Pass step | Where | Rule |
-| :--- | :--- | :--- |
-| validate | **Control Thread** (AM-16) | v2.0: the host adapter validates the plugin's uniform output — bad header, unknown param index, out-of-range value (CP §4): the write is dropped, the previous block is reused, `PluginTrapped`++; valid output in the same frame still lands, frame keeps rendering. Post-1.0 appendix (AM-20): the CP §5 **command** validation (unknown/zero handle, out-of-range `rect`/`param_index`/`blend_op`, unowned `layer_id`, oversize batch) runs on the same thread. The render thread never validates |
-| hand off | validated uniform bytes → pre-sized uniform buffer ring (`GpuLimits`); post-1.0: `CommandBatch` → pre-sized fixed-capacity command ring | bounded depth, no allocation |
-| resolve, record | render thread: `(layer_id, pipeline key)` → pre-created pipeline + bind-group set; append pass, swap TexA/TexB | lookup only, a miss drops the pass update + `PipelineCacheMiss`++ (no creation mid-frame); one `Queue::submit` per frame (§2) |
-| finish | append pack compute + ring copy at chain end (§7) | pack runs once, after the chain |
+## 5. Texture manager (AM-29)
 
-## 5. Texture manager
-
-PNG and GIF decode runs on a background worker thread with the `image` + `gif` crates; the host decodes, plugins never do (§3 Stage 4, CP §7).
-New-dep rule (AGENTS.md boundaries): license, MSRV, and build-time cost named in the PR; no GPL/AGPL dependency enters the Apache-2.0 core. The licensing `OPEN` these crates carried is closed: the facts above come from the advisor research pass, Dec 2026 (not by a spike): `image` MIT OR Apache-2.0; `gif` MIT OR Apache-2.0 (MSRV 1.62, `Decoder::read_next_frame` streams RGBA frames); `countme` MIT OR Apache-2.0 (bench/dev only).
+PNG and GIF decode runs on the background asset worker (`image` + `gif` crates, both MIT OR Apache-2.0); plugins never decode (§3 Stage 4).
 
 | Asset | VRAM storage | Selection |
 | :--- | :--- | :--- |
-| static PNG, sticker set (≤ 64) | one `Rgba8Unorm` texture, or one 2D **array** texture per plugin, uploaded once (§3 Stage 4; slices need no packed atlas, §8.1: `array_layer_count`, `base_array_layer`) | handle (+ slice index), fixed |
-| animated GIF | array texture (one slice per frame) + pre-sized per-frame delay table | host picks the slice each tick, zero CPU decode while streaming (§3 Stage 4) |
+| static PNG, sticker set (≤ 64) | `Rgba8Unorm` texture or 2D array texture, uploaded once (premultiplied alpha, AM-33) | index (+ slice), fixed |
+| animated GIF | 2D array texture (one slice per frame) + pre-sized per-frame delay table | host picks slice each tick from monotonic elapsed time (clamped ≥ 16 ms, latest-wins) |
 
-| Handle event | Action | Cost site |
-| :--- | :--- | :--- |
-| load | allocate slot, `u32` = slot index + generation, budget check (over budget → the **pipeline-side** `PipelineError::AssetBudgetExceeded`, never a sink state — AM-6, AM-3, AM-9) + counter for the inspector | plugin load, off hot path |
-| frame use | resolve → array index; generation mismatch = invalid → command dropped + counter (CP §5); the same rule on the output seam: `Output::submit` with a stale `FrameHandle` returns `HostError::DeviceLost` → `SinkState::GpuDeviceLost` (AM-9, AM-12) | one index in the frame loop |
-| evict | LRU within the owning plugin's byte budget, generation++ so outstanding handles invalidate | off hot path |
-| reload / unload | release slots, shader modules, uniform slots, texture handles (CP §6 unload row) | at unload |
-| device-lost | **generation++ on every slot** — wgpu invalidates all device resources on loss, so the manager republishes handles and consumers re-read their indices (AM-6, AM-12) — then re-upload from the CPU-side decoded store (§2 step 5) | rebuild |
-
-Budgets (proposals, `OPEN` until M3): `max_texture_bytes_per_plugin` 32 MiB VRAM (slices at full RGBA), `max_texture_bytes_process` 256 MiB,
-`max_array_layers` 64, one GIF slice ≤ the active preset area; over budget at load → load rejected with `AssetBudgetExceeded`. GIF timeline:
-`idx` = first frame whose cumulative delay exceeds monotonic elapsed time, modulo frame count; delays clamped ≥ 16 ms; a skipped tick jumps to the time-correct slice (latest-wins, no catch-up).
+* **No permanent 256 MiB CPU shadow store (AM-29):** Decoded pixel buffers are freed immediately after GPU upload; on rare `GpuDeviceLost`, the background asset worker re-decodes from compressed files on disk.
+* Budgets (proposals, `OPEN` until M2): `max_texture_bytes_per_plugin` 32 MiB VRAM, `max_texture_bytes_process` 256 MiB, `max_array_layers` 64; over budget at load → `PipelineError::AssetBudgetExceeded` (AM-6).
 
 ## 6. Shader pipeline
 
-Shaders are parsed and validated with `naga` and compiled by `create_shader_module` at plugin load, never on the hot render thread (§3 Stage 3). **The loop lint below is a v2.0 gate, on every plugin (AM-21)**: `03` §6 validates every shader at load and applies the stricter static-trip-count rule to unsigned packages, and v2.0 has unsigned (therefore untrusted) packages because AM-4 enforces no signatures — the adversary exists today, so the lint is not deferrable. Rejection is a load-time error naming function and lint id, and the shader never reaches the device. What moves post-1.0 with signing is the trust root and the wider ceilings (`03` §6), not the lint. Bounds checking is not loop protection (§7, §8.2.6); device-lost recovery (§2, §8.2.6) is the backstop, not the answer.
+Shaders are parsed and validated with `naga` and compiled by `create_shader_module` at plugin load, never on the hot render loop (§3 Stage 3). **The loop lint below ships in v2.0 on every plugin (AM-21)**; combined with automatic third-party shader quarantine on `GpuDeviceLost` (AM-29), it bounds both static loops and runtime TDRs.
 
 | Lint id (v2.0 load gate, AM-21) | Rejects | Rule |
 | :--- | :--- | :--- |
-| `LOOP_UNBOUNDED` | `loop` with no `break` guarded by a scalar counter compared to a module constant | counter update must be a literal `+= 1`; declared trip bound ≤ 1024 |
+| `LOOP_UNBOUNDED` | `loop` with no `break` guarded by a scalar counter compared to a module constant | counter update must be literal `+= 1`; declared trip bound ≤ 1024 |
 | `WHILE_NOT_ALLOWED` | any `while` | bounded `loop` shape only |
 | `UNIFORM_BOUND` | loop bounds, trip bounds, or array lengths supplied by a uniform | all loop bounds are shader constants |
 | `ARRAY_OVER_LIMIT` | `array<_, N>` above `GpuLimits.max_array_len` | module-constant `N` |
 
-* Pipeline cache key: `(layer-set hash, MatteEdge band, src format, dst format, blend op, preset)`; built at plan
-  rebuild, plugin load, and preset change; frame-time lookups are read-only (§9).
-* `GpuLimits` (gpu-owned) — proposals, `OPEN` until M3 (AM-5, AM-23: numeric ceilings are OPEN
-  proposals, not frozen numbers): `max_layers` 32, `max_plugin_shaders` 8, `max_pipelines` 192,
-  `max_array_layers` 64. **Post-1.0** with the machinery they price (AM-20, AM-21):
-  `max_draw_commands` 128 (device total: 8 plugins × the 16 per-plugin ceiling AM-4 fixes, `03` §5),
-  `max_array_len` (the array-length ceiling the §6 `ARRAY_OVER_LIMIT` lint enforces),
-  `max_uniform_bytes` **65,536 B per plugin per frame (AM-27 — the ceiling AM-20 removed; frozen now, not OPEN)**,
-  `max_commands_ring` 4.
+* Pipeline cache key: `(layer-set hash, MatteEdge band, src format, dst format, blend op, scale, scope, preset)`; built at config commit, plugin load, and preset change; frame-time lookups are read-only (§9).
+* `GpuLimits` (proposals, `OPEN` until M2 except `max_uniform_bytes`, AM-23/AM-27): `max_layers` 32, `max_plugin_shaders` 8, `max_pipelines` 192, `max_array_layers` 64, `max_uniform_bytes` **65,536 B per plugin per frame (FROZEN, AM-27)**.
 
-## 7. YUV pack + readback
+## 7. Staging, YUV pack & readback rings (AM-29, AM-33)
 
-| Item | Spec | Source |
+| Ring / Path | Valid `wgpu` Buffer Usages & Mechanics | Source |
 | :--- | :--- | :--- |
-| Pack compute | `Rgba8Unorm` → `NV12` (Y plane + interleaved UV) and `YUYV` (packed 4:2:2), one workgroup per 8×8 tile, writing into the ring slot; the CPU never does pixel-format conversion. The pack side carries the **same range/matrix uniform as the unpack** (limited-range default, BT.709 ≥720p — AM-17), so preview and sink pixels match | §3 Stage 1, §3 Stage 5, §7 mitigation, AM-17 |
-| Bandwidth claim | packing on the GPU cuts PCIe bandwidth by **50–62%** versus shipping RGBA; M6 reports the measured byte ratio with median + p95 | §3 Stage 5 (measurement `OPEN`) |
-| Ring | depth **3**, one mapped `wgpu::Buffer` per slot, **allocated by the render thread at startup together with the ping-pong targets and shared to sinks** — a sink never allocates GPU memory, `Output::start(layout)` only receives the shared slots (AM-6); stride = target `FrameLayout.stride_bytes` (NV12 `w*h*3/2` rounded to the sink stride, YUYV `w*2`); sizes fixed per preset, reused every frame | §3 Stage 5, AGENTS.md pre-size rule, AM-6 |
-| Pipelining | GPU writes slot `N mod 3` while the sink thread reads slot `(N-1) mod 3`: `map_async` on the read slot, `BufferView` reused, no allocation, no PCIe sync stall | §3 Stage 5 |
-| Slot ownership (AM-26) | a slot belongs to the **render thread until published** as `(slot, frame_seq, complete)`, then to the **sink thread until released**; render's wrap-around **skips held slots**, so a stalled consumer never sees a torn frame and never blocks render; render never touches a published slot. `Output::submit` on the render thread, drain on the output thread, no per-frame mutex (§9) | §3 Stage 5, design doc AM-26 |
-| Model-input ring | **2-slot ping-pong** mapped ring for `greencam-ai`, RGB8: 256×256×3 = 196,608 B, 512×512×3 = 786,432 B per slot. Inference maps one slot while render writes the other — the render thread never blocks on inference (AM-13) | §3 Stage 2, AM-3, AM-13 |
-| Mask upload | the inverse direction, enumerated as the fourth CPU contact (AM-13): `ort`'s CPU output is written into a pre-allocated storage buffer (`Queue::write_buffer`) and one compute dispatch fills the mask texture (`02` §6) — 65,536 B (MODNet `R8Unorm` at 256²) to 1,048,576 B (RVM `Rgba8Unorm` at 512²) | §3 Stage 2, AM-13 |
-| Ordering + CPU contact | latest-frame-wins: slots are overwritten, never queued, the sink takes the newest complete slot; per frame the CPU touches **exactly the four contacts §3 Stage 2 lists** — ingest staging, the 3-slot sink ring, the model-input ring read, the mask upload (AM-13) — whole-frame 1080p CPU copies stay banned | §3 Stage 5, map §2 `Output::submit`, AM-3, AM-13 |
+| Ingest staging ring | **3-slot `MAP_WRITE \| COPY_SRC`** ring owned by Render. Render maps a free slot, hands writable slice to Capture (raw YUV or `tjDecompressToYUV2` planar YUV), then unmaps and copies/unpacks inside its single `Queue::submit` (eliminates `StagingBelt` double-copy and cross-thread `Queue` contention) | AM-29 |
+| Model-input ring (demand-driven) | Only dispatched when ≥1 AI capability is active **and** a slot is free (otherwise Render **skips** downscale, AM-29/AM-31). Compute downscales to a GPU-only `STORAGE \| COPY_SRC` scratch buffer → `copy_buffer_to_buffer` into a free slot of the **2-slot `MAP_READ \| COPY_DST`** ring (RGB8: 196,608 B at 256², 786,432 B at 512²). Render drives `Device::poll`, scopes `BufferView`, copies to Inference buffer, drops view, and `unmap()`s | AM-13, AM-29 |
+| Mask upload | Render uploads `u8` mask from Inference via **`Queue::write_texture`** into a `COPY_DST \| TEXTURE_BINDING` mask texture (`R8Unorm` 65,536 B for MODNet 256²; `Rgba8Unorm` 262,144 B for RVM 256²). No invalid `R8Unorm` compute storage write | AM-29 |
+| Pack compute + Sink mailbox ring | `pack_nv12` / `pack_yuyv` compute (carrying AM-17/AM-33 `16–235` / `16–240` + BT.709/601 uniforms) writes to a single GPU-only `STORAGE \| COPY_SRC` scratch buffer (respecting driver-negotiated `bytesperline` / OS pitch, and 256-byte row alignment on any texture copy), then `copy_buffer_to_buffer` into a free slot of a **4-slot `MAP_READ \| COPY_DST` mailbox ring** separating *published-in-mailbox* from *acquired-by-sink*. Render drives `map_async` + `Device::poll(Maintain::Poll)`, may reclaim any unacquired mailbox slot, and never deadlocks on a stalled consumer | AM-26, AM-29, AM-33 |
 
-## 8. `MatteEdge` (owned by this slice)
+## 8. `MatteEdge` — mask-resolution feather blur (AM-3, AM-28)
 
-Consumes a `MaskHandle` (core record `{ handle: u32, layout: FrameLayout }` whose value the texture manager allocates, AM-8) and produces the composite alpha:
+Consumes the latest `mask` texture (`256×256`) and produces a feathered matte **at mask resolution (256×256)** before bilinear upsampling in `PersonCutout` (~32× fewer pixels than 1080p blur — critical for low-tier iGPUs, AM-28):
 
 ```wgsl
-a1    = separable_box_blur(mask, r = feather_px)   // r == 0 → identity, no extra pass
+// Pass 1 & 2 at 256x256 mask resolution (r == 0 => skipped completely):
+a1    = separable_box_blur_256(mask, r = scaled_feather_px)
+// Sampled bilinearly at output resolution inside PersonCutout (linear color space):
 alpha = saturate((a1 - threshold) / max(1.0 - threshold, 1e-3))
-out   = mix(background, camera_rgba, alpha)
+out   = mix(current_bg, camera_linear, alpha)
 ```
 
-* `threshold` `0.0..=1.0`: cut point of matte coverage. `feather_px` `0..=32`: edge band width in source pixels; out-of-range
-  values are clamped/rejected before submission (CP §5 validation).
-* Cost as a shader variant: `feather_px` is quantized into bands `{0, 1-4, 5-12, 13-32}`; the blur radius is baked as a shader constant
-  (unrolled separable taps) and the exact radius rides in the uniform, so 4 pipelines cover all 33 values and the cache key (§6) uses
-  the band, not the raw value — dragging the slider rewrites one uniform and creates nothing.
-* Cost inside the 1.5–2.5 ms composite share, 1080p, unmeasured (`OPEN`, M3): band 0 → +0 passes ≈ 0.05 ms; 1–4 → 2 passes × 5 taps
-  ≈ 0.15 ms; 5–12 ≈ 0.35 ms; 13–32 → 2 passes × 33 taps ≈ 0.7 ms.
-* Parameter path (AM-6): UI slider → `ParamWrite` (core, AM-4) → the render thread writes the matte/filter uniform into a **pre-sized
-  dynamic uniform buffer written per frame** (`Queue::write_buffer`, no reallocation, no new bind group) →
-  `struct MatteEdgeU { feather_px: u32, threshold: f32 }` with a compile-time `size_of` assert (AGENTS.md plugin ABI rule). A
-  **plan rebuild happens only on structural change** (layer set, formats, blend ops, preset), never on a slider (AM-6). Kernel shape (box vs. gaussian ramp): `OPEN` (CH-6).
+* `threshold` `0.0..=1.0`, `feather_px` `0..=32` (quantized into bands `{0, 1-4, 5-12, 13-32}` so dragging sliders rewrites one uniform and creates zero pipelines — and **never** reloads the ONNX model, AM-31).
+* Cost inside the 1.5–2.5 ms composite share (unmeasured, `OPEN` until M2): running at 256×256 keeps even the widest feather band under ~0.05–0.10 ms on integrated GPUs.
 
-## 9. Zero-allocation rulebook for the render loop
+## 9. Zero-allocation rulebook for the video render loop (AM-29, AM-33)
 
-| Banned in the frame loop | Replacement |
+| Banned in the render loop | Replacement |
 | :--- | :--- |
-| `Vec::new`, `vec![]`, `Vec::push`, `Vec::with_capacity` | fixed-capacity arrays in `GpuLimits`-sized rings (command ring, delay tables) |
-| `create_texture`, `create_buffer`, `create_bind_group`, `create_bind_group_layout`, `create_sampler`, `create_render_pipeline`, `create_compute_pipeline` | allocate at startup, preset change, plan rebuild, plugin load |
-| `format!`, `String`, `to_string`; `clone()` / `to_vec()` of frame data | static labels and numeric counters; GPU→GPU only, CPU contact limited to §7's allowed sites |
-| pipeline-cache insert mid-frame; new `BufferView` in `map_async` callbacks | read-only lookup (a miss drops the command + counter, §4); reuse the mapped view per ring slot |
-| `Box::new`, `Rc`, per-frame `Mutex::lock` | atomics + core channels |
+| `Vec::new`, `vec![]`, `Vec::push`, `Vec::with_capacity` on frame buffers | pre-sized arrays and rings sized once from `GpuLimits` |
+| `create_texture`, `create_buffer`, `create_bind_group`, `create_bind_group_layout`, `create_sampler`, `create_render_pipeline`, `create_compute_pipeline` | allocate at startup, preset change, config commit, or plugin load |
+| `format!`, `String`, `to_string`; `clone()` / `to_vec()` of full frame data | static labels and numeric counters; GPU→GPU compositing only |
+| pipeline-cache insert mid-frame; cross-thread `Queue::submit` | read-only lookup (miss skips pass + `PipelineCacheMiss`++); single Render Thread submitter |
 
-Pre-size and reuse: every per-frame structure is sized once from `GpuLimits` — targets, staging, the 3-slot ring, the 2-slot model-input ring, uniform slots, bind groups, pipeline cache (the command ring is post-1.0, AM-20) (AGENTS.md: "Pre-size and reuse the ping-pong targets"). Enforcement: (1)
-`benches/render_loop.rs` pushes 300 mock frames with a crate-allocator counter (`countme`) asserting **zero per-frame growth** — the M0 exit
-test (map §5); (2) a unit test scans the frame-loop module source and fails if any `create_*` constructor appears in it; (3) criterion reports median + p95 per stage (§10).
+*(Note: `wgpu` requires `BufferView` to be created via `get_mapped_range()` and dropped before `unmap()` on each map cycle — scoped `BufferView` guards are normal zero-copy borrows, not allocations, AM-29. Zero-allocation enforcement via `countme` applies strictly to the video render hot path on mock frames, never to `egui`'s immediate-mode UI tessellation, AM-33.)*
 
 ## 10. Budget
 
 | This plane's stage | Median gate | Source |
 | :--- | :--- | :--- |
 | YUV→RGBA unpack (compute) | ~0.1 ms | §3 Stage 1, §8.2.1 |
-| Multi-layer compositing (5–10 layers, incl. `MatteEdge` variants in use) | 1.5–2.5 ms | §5 |
+| Multi-layer compositing (5–10 layers, low-tier optimizations active; 0 ms on passthrough) | 1.5–2.5 ms (≤ 3 ms on CPU-EP fallback machines) | §5, AM-28 |
 | RGBA→NV12/YUYV pack + async readback | 1.0 ms | §5 |
-| System gate: total active frame time | the §5 total row target; the p95 system-gate number lives in `docs/design/06-roadmap.md` | §5 total, AM-3, AM-11 |
-| CPU fallback: composite share | the §8.2.10 derived share (256 px input); the CPU-path gate row lives in `docs/design/06-roadmap.md` | §8.2.10, AM-3, AM-11 |
-
-Capture + upload (1.5 ms, §5) is io's row; this plane's half is the ~0.1 ms unpack. p95 method: per-stage frame-time histograms (capture →
-unpack → inference → composite → pack → output) plus criterion medians, median **and** p95 in every hot-path PR — no numbers, no merge (AGENTS.md).
-Synthetic headless (llvmpipe-class) numbers are reported labelled non-gate (docs/design/06-roadmap.md §4 (method)). 16.67 ms is never quoted for the CPU path (§8.2.10).
+| System gate: total active frame time | per capture class; numbers live in `docs/design/06-roadmap.md` | §5 total, AM-11, AM-25 |
 
 ## 11. Test plan
 
 | Test | Kind | Gate |
 | :--- | :--- | :--- |
-| DAG over mock frames (`MockCapture`, synthetic `Rgba8Unorm`): chain, `matte_composite`, overlay, each `MatteEdge` band | `cargo test`, headless | per-stage median + p95, labelled non-gate (docs/design/06-roadmap.md §4 (method)) |
-| Plan-build rejection: fan-out, merge, cycle, `layer_id` out of range, layer ceiling | unit, no device | `PlanRejected` + counter, frame keeps running |
-| Texture manager: slot/generation lifecycle, invalid-handle drop, LRU eviction, reload invalidation, GIF slice selection + delay clamp | unit (CPU store + headless device) | exact handle semantics per §5 |
-| Shader load gate: fixtures `unbounded_loop.wgsl`, `while.wgsl`, `uniform_bound.wgsl`, `bounded_ok.wgsl` | unit at load | v2.0: `naga` parse + validate **and the loop lint** — accepted shaders compile at load, an unbounded loop is rejected naming function + lint id and the plugin is refused (`ShaderRejected`, `03` §6, AM-21) |
-| Device-lost recovery | `#[ignore]`, hardware; comment: force a reset with `sudo cat /sys/kernel/debug/dri/0/amdgpu_gpu_recover` (debugfs name since Linux 4.16; run on a test-only GPU — it kills the display server). `amdgpu.gpu_recovery` is read-only at runtime and set at driver load; its `-1` auto default already enables recovery on current ASICs, so `gpu_recovery=1` matters only on legacy ones. Trigger per CH-8 | rebuild + resume + `GpuDeviceLost` reported, zero panics |
-| Pack + readback ring | `#[ignore]`, hardware; comment: `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1` | NV12 + YUYV frames visible in OBS, packing median ≤ 1.0 ms (§5 row; the M6 gate row lives in `docs/design/06-roadmap.md`) |
-| criterion: `unpack_1080p`, `composite_5layers_1080p`, `composite_10layers_1080p`, `matte_edge_bands_1080p`, `pack_nv12_1080p`, `pack_yuyv_1080p`, `readback_ring_1080p`, `render_loop_alloc` | `cargo bench` | median + p95 vs the recorded baseline (AGENTS.md) |
+| Composable `Vec<Layer>` over mock frames: zero-pass passthrough, `PersonCutout` above/below overlays, `BackgroundOnly`/`ForegroundOnly` filters, batched overlays, `active == 0` skip, mask-res `MatteEdge` bands | `cargo test`, headless | per-stage median + p95, labelled non-gate (`06-roadmap.md` §4) |
+| Texture manager: slot lifecycle, LRU eviction, reload invalidation, GIF slice selection + delay clamp, disk re-decode on device-lost | unit (headless device) | exact semantics per §5 |
+| Shader load gate: `unbounded_loop.wgsl`, `while.wgsl`, `uniform_bound.wgsl`, `bounded_ok.wgsl` | unit at load | `naga` parse + validate + loop lint (AM-21) |
+| Device-lost recovery + third-party shader quarantine | `#[ignore]`, hardware (`amdgpu_gpu_recover` on test GPU) | rebuild device + surface + `egui_wgpu::Renderer`, quarantine third-party shaders, resume built-ins, zero panics (AM-29) |
+| Pack + 4-slot readback mailbox | `#[ignore]`, hardware (`v4l2loopback`) | YUYV frames visible in OBS + Chrome, stalled consumer never deadlocks render, packing median ≤ 1.0 ms |
+| criterion: `unpack_1080p`, `composite_5layers_1080p`, `composite_10layers_1080p`, `matte_edge_256`, `pack_yuyv_1080p`, `readback_ring_1080p`, `render_loop_alloc` | `cargo bench` | median + p95 vs recorded baseline (AGENTS.md) |
 
-## 12. Open challenges — reconciled with design doc §10 (AM-1 … AM-24)
+## 12. Open challenges — reconciled with design doc §10 (AM-1 … AM-33)
 
 | ID | Challenge | Owner |
 | :--- | :--- | :--- |
-| CH-1 | `DrawCommand` placement: one vocabulary for the records | lead + slice C (map C8, CP OPEN-1) — **resolved by AM-4**: the `#[repr(C)]` records are defined in `greencam-core`; gpu only resolves opaque `u32` handles |
-| CH-2 | AM edges `io → gpu` and `ai → gpu` vs map §3 "must never depend on" rows | lead (map §3) — **resolved by AM-1/AM-3/AM-5**: accepted edges, map §3 records them with the prohibition list |
-| CH-3 | who uploads capture bytes (map C4): `IngestContext` in io means io stages raw bytes and gpu unpacks | lead + slice A — **resolved by AM-5**: `CapturedFrame { staging: BufferHandle, layout: FrameLayout }`; the RGBA texture exists only after the unpack pass on the render thread |
-| CH-4 | `unsafe` scope used here per §9.1 rule 3 (gpu interop module) | AGENTS.md — **resolved**: AGENTS.md names the `greencam-gpu` HAL interop module with the `// SAFETY:` rule (map C6) |
-| CH-5 | v1 node-set limits: fan-out/merge need more than 2 targets (rejected via `PlanRejected`), and the set is text-free | design doc §3 Stage 4 — **resolved by AM-5**: v2.0 is chain-only DAG (fan-out/merge → `PlanRejected`) and text rendering is out of scope |
-| CH-6 | texture budgets (32 MiB/plugin, 256 MiB/process, 64 layers) and MatteEdge kernel + band costs | **open, owned by M3**: AM-5 keeps `GpuLimits` and texture budgets as proposed load-time ceilings verified at the M3 gate |
-| CH-7 | DMA-BUF export stays a spike behind the `dmabuf` feature flag; stock wgpu has no sound export path | **open, owned by M10** (spike) |
-| CH-8 | the recovery path is named (`Device::set_device_lost_callback`, wgpu docs.rs, taking `DeviceLostReason` + message); what is unverified is a **test-side trigger** for loss — `Device::lose()` is not in the public surface, so `device_lost_recovery` drives it via the driver reset (`amdgpu_gpu_recover`) on a test GPU | **open, owned by the pre-M3 spike** (AM-5) |
-| CH-9 | per-sink format/stride table (which consumer wants NV12 vs. YUYV; v4l2loopback stride alignment) | **resolved by AM-6**: the table is owned by `01` with a "measured at M6" gate |
-| CH-10 | pipeline-cache growth under slider and preset churn (`max_pipelines` eviction policy) | **open** (genuinely OPEN list in map §2): churn measured at M3 (AM-5) |
-| CH-11 | model-input path: single mapped slot serialized render→inference, and `02` §4's f32 crossing (786,432 B at 256²) contradicted §7's RGB8 slot (196,608 B) 4×; the mask upload was unenumerated | map C10 — **resolved by AM-13**: 2-slot ping-pong ring, RGB8 slot is the bus number, f32 assembled CPU-side, mask upload enumerated as the fourth contact (§7) |
-| CH-12 | 4K presets and the command-channel ceilings priced consumers v2.0 excludes | map C17 — **resolved by AM-20/AM-22/AM-27**: presets cut to P360/P720/P1080, command machinery moved to the post-1.0 appendix **with its ceilings**, and `max_uniform_bytes` 65,536 B restored as the v2.0 output ceiling (§3, §6). The loop lint is **not** part of the cut: AM-21 keeps it in v2.0, because AM-4 leaves unsigned plugins untrusted today |
+| CH-1 | `DrawCommand` / `Vec<Layer>` placement | **resolved by AM-20 + AM-30 + AM-32**: free-order `Vec<Layer>` + uniforms/pass-skip ABI; `DrawCommand`/`CommandBatch` retired from v2.0 |
+| CH-2 | Cross-crate `io → gpu` / `ai → gpu` edges & 4-thread `Queue` contention | **resolved by AM-29**: Single GPU Submitter; `ai → core` only; `io → gpu` optional behind `hal-interop` |
+| CH-3 | Ingest staging ring ownership | **resolved by AM-29**: 3-slot `MAP_WRITE \| COPY_SRC` ring owned by Render |
+| CH-4 | `unsafe` scope | **resolved by AM-10**: confined to `greencam-io` platform modules + optional `greencam-gpu` HAL interop |
+| CH-5 | Chain-only DAG vs free multi-layer composition | **resolved by AM-30**: free-order `Vec<Layer>` with movable `PersonCutout` and mask scoping; `PlanRejected` deleted |
+| CH-6 | Texture budgets & low-tier `MatteEdge` 256² cost | **open, owned by M2**: load-time ceilings + 256² feather cost verified at M2 gate |
+| CH-7 | DMA-BUF export stays a spike behind `dmabuf` | **open, owned by M11** |
+| CH-8 | Test-side `GpuDeviceLost` trigger (`Device::lose()` absent) | **open, owned by pre-M2 spike** (AM-5, AM-34) |
+| CH-9 | Per-sink format/stride & driver-negotiated `bytesperline` | **resolved by AM-6 + AM-33**: owned by `01`, measured at M3 (Linux) / M9–M10 |
+| CH-10 | Pipeline-cache churn under preset/layer changes | **open**, measured at M2 (AM-5, AM-34) |
+| CH-11 | `STORAGE \| MAP_READ` invalid usage, `R8Unorm` storage texture, 3-slot sink deadlock | **resolved by AM-29**: GPU scratch → `MAP_READ \| COPY_DST` staging, `Queue::write_texture` mask upload, 4-slot sink mailbox |
+| CH-12 | Low-tier iGPU ping-pong bandwidth saturation | **resolved by AM-28**: 256² mask feather blur, overlay batching, `scale = 0.25 \| 0.5`, zero-pass passthrough, built-in op fusion |

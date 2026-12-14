@@ -1,8 +1,8 @@
 ---
 type: spec
-summary: Wasm plugin host, manifest, parameter and draw-command ABI, trust and shader-lint gates
+summary: Two-tier .gcplug host (declarative Tier 1 + opt-in wasmi interactive Tier 2), manifest, ABI, trust and shader-lint gates
 status: await-reviewing
-date: 2026-12-11
+date: 2026-12-14
 ---
 
 # 03 — Control plane (`greencam-plugin`)
@@ -10,47 +10,50 @@ date: 2026-12-11
 **Status: design phase — markdown only, nothing implemented.** Wave 2, slice C.
 
 * Citations `§n`, `§8.2.n`, `§8.3` → [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md). `AGENTS.md: …` → [`../../AGENTS.md`](../../AGENTS.md). `map §n` → [`00-component-map.md`](00-component-map.md).
-* **FROZEN** = AM-1 … AM-24 and the frozen rows of map §2–§3, followed verbatim; **OPEN** = not grounded in a section, listed in §11, not decided here.
+* **FROZEN** = AM-1 … AM-33 and the frozen rows of map §2–§3, followed verbatim; **OPEN** = not grounded in a section, listed in §11, not decided here.
 * Links are relative to `docs/design/` and resolve in the integrated v2 tree.
 
-## 1. Purpose, owner crate, boundary types, budget share
+## 1. Purpose, two-tier model, boundary types, budget share (AM-28, AM-32)
 
-Owner crate: `greencam-plugin` (§3 Stage 3, map §1). Control plane = Wasm plugin logic under fuel/epoch limits; parameters in, draw commands out.
+Owner crate: `greencam-plugin` (§3 Stage 3, map §1). Implements GreenCam's **pay-for-what-you-use, two-tier `.gcplug` plugin model**:
 
-| Rule (AM-1 … AM-12, FROZEN) | Statement |
+* **Tier 1 — Declarative `.gcplug` (v2.0.0 / M4, 0 Wasm cost):** `manifest.toml` + `shaders/*.wgsl` + `assets/`. Covers color grading, LUTs, blur, background replacement, and PNG/GIF stickers. No Wasm store is instantiated; uniforms flow straight from `PipelineConfig` + `dt`. M4 proves the framework with **1–2 minimal reference proof plugins** (AM-34).
+* **Tier 2 — Interactive `.gcplug` (v2.0 ABI frozen now; runtime lands in v2.1 / M7):** Optional `plugin.wasm` executed via **`wasmi`** (pure-Rust WebAssembly interpreter, MIT/Apache-2.0, tiny RAM footprint, deterministic built-in fuel metering, zero JIT pages or macOS notarization friction). Supports stateful AI-interactive effects (e.g., *"palm hold → palm open → spawn & throw glowing Energy Orb"*). Instantiated **only** for enabled plugins declaring `wasm = "plugin.wasm"`; disabled or uninstalled plugins cost **0 CPU, 0 RAM, 0 GPU, 0 AI**. M7 proves the interactive framework with **1–2 minimal proof plugins** (AM-34).
+
+| Rule (AM-4, AM-27, AM-32, FROZEN) | Statement |
 | :--- | :--- |
-| Never runs ML | Host owns inference; plugins never run models on CPU (§3 Stage 2, map §2 `VisionModel`) |
-| Never touches frame bytes | AGENTS.md: plugins never touch raw frame memory; landmarks/masks stay in VRAM (§3 Stage 2) |
-| Never owns a `wgpu::Device` | The render thread owns the device (map §2 threading row, §2 threading table) |
-| Edges | `greencam-plugin` → `greencam-core` and nothing else (AM-4/AM-5): the `DrawCommand`, `ParamBlock`, `ParamWrite` and `CommandBatch` records it emits are **defined in `greencam-core`** as plain `#[repr(C)]`, so no `greencam-gpu` edge is needed; `greencam-ui` → `greencam-plugin` for parameter UI data |
-| Budget share | §5 row "Wasm `update()` (All Active Plugins)" = **0.5 ms**; shader passes are charged to the §5 compositing row (1.5–2.5 ms), **not** to the control row |
+| Never runs ML | Host owns demand-driven inference (`greencam-ai`); plugins declare `requires[]` and receive typed `TrackingFrame`s, never run models on CPU (§3 Stage 2, AM-31) |
+| Never touches frame bytes | AGENTS.md: plugins never touch raw frame memory; `camera_base` and `mask` stay in VRAM (§3 Stage 2) |
+| Never owns a `wgpu::Device` | Render Thread is the Single GPU Submitter (AM-29) |
+| Edges | `greencam-plugin` → `greencam-core` only (AM-4/AM-5); `greencam-ui` → `greencam-plugin` for parameter UI schema |
+| Budget share | §5 row "Control (All Active Tier-2 `wasmi` Plugins)" = **≤ 0.5 ms** median (0.0 ms when only Tier-1 plugins are enabled); shader passes charge to the §5 compositing row (0.0 ms when `active == 0`) |
 
 | Boundary | Type | Direction | Grounding |
 | :--- | :--- | :--- | :--- |
-| Consumes | `FrameLayout` (geometry only, never pixels) | core → plugin | map §2 FROZEN |
-| Consumes | capability subscription + landmark buffer (1D outputs) | host → plugin `update()` args | §3 Stage 3, §3 Stage 2 |
-| Consumes | `DrawCommand`, `ParamBlock`, `ParamWrite`, `CommandBatch` (plain `#[repr(C)]` records) | core → plugin (AM-4) | AM-4 |
-| Exposes | `PluginManifest`, `ParamBlock`, parameter schema for the inspector | plugin → ui | §3 Stage 3, §4 Dynamic Inspector |
-| Exposes | `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }` per plugin per frame; the **render thread** consumes it and writes the uniforms | plugin → host adapter → render thread | §3 Stage 3, map §2 (AM-4) |
-| Exposes | `PluginState` list (plugin health for the UI) | plugin → ui | §4 I/O Bar, this doc §7 |
+| Consumes | `FrameContext` (`dt_sec`, `time_sec`, `pts_ns`, `width`, `height`) | core → plugin | AM-32, AM-33 |
+| Consumes | `TrackingFrame` (typed hand/face landmarks, host `GestureFlags`, capture `pts_ns`) | inference → host → plugin `update()` | AM-31, AM-32 |
+| Exposes | `PluginManifest`, parameter schema for the Dynamic Inspector | plugin → ui | §3 Stage 3, §4 |
+| Exposes | `UpdateResult { magic, abi_version, active, uniform_len }` + validated uniform bytes (≤ 65,536 B, AM-27) | plugin → render thread | AM-20, AM-27, AM-32 |
+| Exposes | `PluginState` list (plugin health + fuel-trap counters for UI) | plugin → ui | §4, this doc §7 |
 
 The control plane raises no sink state: `SinkKind`/`SinkState` (7-name enum, AM-2/AM-9) belong to `01`/`05`.
 
 ## 2. `PluginManifest`
 
-Package format (FROZEN, §3 Stage 3): a **`.gcplug`** package (folder or zip) whose metadata file is **`manifest.toml`** — TOML. Layout: `manifest.toml`, `plugin.wasm`, `shaders/*.wgsl`, `assets/`. Key set `id`, `version`, `params[]`, `requires[]`, `shaders[]` is FROZEN (map §2); AM-4 adds `api_version` (an `api_version` mismatch is `Rejected(api_version)`, no conversion), the per-plugin resource ceilings, and the trust rule (v2.0 enforces no plugin signatures).
+Package format (FROZEN, §3 Stage 3): a **`.gcplug`** package (folder or zip) whose metadata file is **`manifest.toml`** — TOML. Layout: `manifest.toml`, optional `plugin.wasm` (Tier 2), `shaders/*.wgsl`, `assets/`. Key set `id`, `version`, `api_version`, `params[]`, `requires[]`, `shaders[]` is FROZEN (map §2, AM-4, AM-32).
 
 | Field | Type | Validation rule | Versioned |
 | :--- | :--- | :--- | :--- |
 | `id` | string | `[a-z0-9_.-]{1,64}`, unique per loaded set, matches the package directory name | yes |
 | `version` | string | plugin's own SemVer; free-form, display-only | yes |
-| `api_version` | u32 | host ABI version the plugin was built against; accepted range `== HOST_API_VERSION`, else refuse load | yes |
-| `params` | array of param descriptors (§4) | 1..=64 entries; unique names; each has `kind`, `index`, `default`, `min`/`max` for numeric kinds | yes |
-| `shaders` | array of `{ name, path, entry }` | path must stay inside the package; 0..=16 entries; every file passes the loop lint (§7, §8.2.6) | yes |
-| `requires` | array of capability names | each must resolve in the capability registry (slice B) before the plugin loads | yes |
+| `api_version` | u32 | host ABI version the plugin was built against; accepted range `== HOST_API_VERSION`, else `Rejected(api_version)` | yes |
+| `wasm` | optional path | absent = Tier 1 declarative (0 Wasm cost); present (`plugin.wasm` inside package) = Tier 2 interactive `wasmi` plugin (AM-32) | yes |
+| `params` | array of param descriptors (§4) | 0..=64 entries; unique names; each has `kind`, `index`, `default`, `min`/`max` for numeric kinds | yes |
+| `shaders` | array of `{ name, path, entry, scale?, scope?, blend? }` | path inside package; 0..=16 entries; optional `scale` (`0.25 \| 0.5 \| 1.0`, default `1.0`, AM-28); optional `scope` (`All \| BackgroundOnly \| ForegroundOnly`, default `All`, AM-30); every file passes loop lint (§7, AM-21) | yes |
+| `requires` | array of capability names | e.g. `["matting"]`, `["hands"]` — drives demand-driven AI activation when the layer is enabled (AM-31); each must resolve in the capability registry | yes |
 | `limits` | struct (§6) | each field ≤ host ceiling; absent = host default | yes |
-| `trusted` | bool | `true` only if the package signature verifies against the trust root (OPEN-7) | yes |
-| `assets` | array of `{ name, kind }` | PNG/GIF/LUT paths inside the package; 0..=64 entries; decoded off the hot thread (§3 Stage 4) | yes |
+| `trusted` | bool | derived from signature verification (post-1.0) or local trust flag in v2.0 (AM-4) | yes |
+| `assets` | array of `{ name, kind }` | PNG/GIF/LUT paths inside package; 0..=64 entries; decoded on background asset worker (§3 Stage 4) | yes |
 
 `manifest.toml` parse failure, unknown key, or out-of-range field = the package is **not listed** (no `PipelineError`: nothing entered the pipeline).
 
@@ -58,31 +61,28 @@ Package format (FROZEN, §3 Stage 3): a **`.gcplug`** package (folder or zip) wh
 
 | Step | What happens | Failure outcome (AM-3 names) |
 | :--- | :--- | :--- |
-| discover | scan plugin dirs, open `manifest.toml`, set `trusted` from the local trust flag — v2.0 enforces **no** plugin signatures: installing is the user's act (AM-4) | package not listed; `PluginState::Rejected(reason)`; no `PipelineError` |
-| validate — manifest | schema + `api_version` range + `requires` resolvable | `PipelineError::ProviderUnavailable` (provider cannot be made available); plugin not loaded |
-| validate — ABI size asserts | compile-time `size_of` checks of every `#[repr(C)]` ABI struct at load (AGENTS.md) | `PipelineError::ProviderUnavailable`; plugin not loaded |
-| validate — shader lint | `naga` parse + loop lint at load, never on the hot thread (§3 Stage 3, §7, §8.2.6) | unbounded `loop`/`while` → `PipelineError::ShaderRejected`; whole plugin refused |
-| load | build wasmtime `Store` with fuel + epoch + memory ceiling; instantiate; compile WGSL; pre-size uniform buffers and command slots (§4, §5). AM-7: the plugin host is the **wasmtime 36.0.24** pin (MSRV 1.86, Apache-2.0 WITH LLVM-exception) — latest stable 51.0.1 needs Rust 1.97, so the pin is load-bearing for the 1.88 crate gate; the pin is recorded at M4 and the ladder re-checked at M0 | engine/fuel setup or WGSL compile failure → `PipelineError::ProviderUnavailable` / `PipelineError::ShaderRejected` |
-| `update()` per frame | params + landmarks in, **uniform bytes out** in v2.0 (AM-20; draw commands are the post-1.0 appendix) (§4, §5) | fuel exhausted, epoch deadline, panic, malformed output → `PipelineError::PluginTrapped` |
-| unload | drop store, release shader modules, uniform slots, texture handles | none named; a store that will not drop → `PluginTrapped` counter, forced unload |
+| discover | scan plugin dirs, open `manifest.toml`, set `trusted` from local trust flag — v2.0 enforces **no** plugin signatures (AM-4) | package not listed; `PluginState::Rejected(reason)`; no `PipelineError` |
+| validate — manifest | schema + `api_version` exact match + `requires` resolvable | `PipelineError::ProviderUnavailable` (or `Rejected(api_version)`); plugin not loaded |
+| validate — ABI size asserts | compile-time `size_of` checks of `FrameContext` / `UpdateResult` at load (AGENTS.md) | `PipelineError::ProviderUnavailable`; plugin not loaded |
+| validate — shader lint | `naga` parse + loop lint at load, never on the hot thread (§3 Stage 3, §7, AM-21) | unbounded `loop`/`while` → `PipelineError::ShaderRejected`; whole plugin refused |
+| load (Tier 1 vs Tier 2) | **Tier 1 (no `wasm`):** compile WGSL + pre-size uniform slot (0 Wasm cost). **Tier 2 (`wasm` present, v2.1):** build `wasmi` `Store` with deterministic fuel + memory ceiling, instantiate, call `init()`, pre-size uniform buffer (≤ 65,536 B). Unified workspace MSRV 1.92 (AM-32) | setup or WGSL compile failure → `PipelineError::ProviderUnavailable` / `PipelineError::ShaderRejected` |
+| `update()` per frame (enabled Tier 2 only) | `FrameContext` + params + `TrackingFrame` in → `UpdateResult { active, uniform_len }` + uniform bytes out (AM-32); if `active == 0`, Render skips GPU pass completely | fuel exhausted, trap, bad header, `uniform_len > 65,536` → `PipelineError::PluginTrapped` |
+| disable / unload | disabling a layer drops it from the active `Vec<Layer>` and decrements `requires[]` refcounts (**0 ms GPU/AI/Wasm**); unload drops `wasmi` store, shader modules, uniform slots, texture handles | forced unload + `PluginTrapped` counter on fault |
 
-`PipelineError` vocabulary (AM-3 + AM-6, closed by AM-18 with **exactly one** added variant): `ModelLoadFailed`, `ModelRunFailed(EpName)` (AM-18, raised by `greencam-ai`), `ShaderRejected`, `PluginTrapped`, `ProviderUnavailable`, `AssetBudgetExceeded`. The canonical list is `00` §2, which this doc follows. `ModelLoadFailed` is never raised by `greencam-plugin` — it is the inference plane's load failure (slice B). Policy denial is not a `PipelineError`: it is `PermissionDenied` with a `denied_by` detail whose value is exactly one of `policy` | `tcc` | `consent` | `portal` (AM-2, §9.5 named-state rule).
+`PipelineError` vocabulary (AM-3 + AM-6 + AM-18, canonical list in `00` §2): `ModelLoadFailed`, `ModelRunFailed(EpName)`, `ShaderRejected`, `PluginTrapped`, `ProviderUnavailable`, `AssetBudgetExceeded`.
 
 ## 4. Parameter plane
 
-`ParamBlock` layout rules (AGENTS.md plugin ABI rule; map §2 `UniformHeader` sketch):
+Layout rules (AGENTS.md plugin ABI rule; map §2 `FrameContext`/`UpdateResult` sketch):
 
 | Rule | Detail |
 | :--- | :--- |
-| Fixed size | every `ParamBlock`/uniform struct has a compile-time `size_of` assert executed at load; size is part of the ABI |
-| `#[repr(C)]` only | plain layouts; no `#[repr(Rust)]`, no unions, no `repr(align)` tricks |
-| No pointers | no `*const`, no `&[T]`, no `String`, no `Vec`, no `Box` in any crossed struct |
-| Enums | `#[repr(C, i32)]`-style discriminants only; nothing wider than `i32`; `bool` is `u32` on the wire |
-| Byte order | little-endian, native for the target set (map §3 targets); no packing padding beyond `repr(C)` rules |
-| Version field | first field is `abi_version: u16` (+ `magic: u32`, `kind`, `byte_len: u32` per the map §2 header, 12 bytes) |
-| No allocation | block sizes fixed at load; per-frame writes reuse them (AGENTS.md: nothing allocates in the render loop) |
+| Fixed size | every ABI header (`FrameContext`, `UpdateResult`) has a compile-time `size_of` assert; uniform buffer ceiling = **65,536 B per plugin per frame** (AM-27) |
+| `#[repr(C)]` only | plain layouts; no `#[repr(Rust)]`, no unions, no pointers, no `String`/`Vec`/`Box` across Wasm memory |
+| Enums & bools | `#[repr(C, u32)]` / `i32` discriminants; `bool` is `u32` (0/1) on the wire; little-endian |
+| No allocation | uniform staging buffers sized once at load and reused per frame (AGENTS.md render-loop rule) |
 
-Parameter schema exposed to the UI (`plugin → ui`, §4 Dynamic Inspector; kinds from §3 Stage 3 "sliders, color pickers, toggles" + §4 "dropdowns"):
+Parameter schema exposed to the UI (`plugin → ui`, §4 Dynamic Inspector):
 
 | Kind | Wire type | UI widget | Constraint |
 | :--- | :--- | :--- | :--- |
@@ -91,116 +91,127 @@ Parameter schema exposed to the UI (`plugin → ui`, §4 Dynamic Inspector; kind
 | `choice` | `i32` | dropdown | `0 <= index < options.len()` |
 | `color` | `[f32; 4]` | colour picker | each channel `0.0..=1.0` |
 | `vec2` | `[f32; 2]` | 2D pad | bounds from the manifest descriptor |
-| compound (example only) | `MatteEdge { feather_px: 0..=32, threshold: 0.0..=1.0 }` | two widgets | semantics owned by the render-plane spec (`04`); referenced here as an example, not defined |
+| compound (example only) | `MatteEdge { feather_px: 0..=32, threshold: 0.0..=1.0 }` | two widgets | semantics owned by render plane (`04`); referenced here as an example |
 
-Per-frame parameter update path (no allocation in the render loop):
+Per-frame parameter update path:
+1. **Tier 1 (Declarative):** UI commits an immutable `PipelineConfig` snapshot; Render packs `dt`, resolution, and validated slider values straight into the plugin's pre-sized uniform buffer (`Queue::write_buffer`) — no Wasm call.
+2. **Tier 2 (Interactive `wasmi`, v2.1):** Host writes `FrameContext` + current UI params + latest `TrackingFrame` (hands, host `GestureFlags`, capture `pts_ns`) into the plugin's pre-allocated Wasm linear-memory staging region, calls `update()` with a fresh deterministic fuel budget, and validates `UpdateResult { magic, abi_version, active, uniform_len }`:
+   * If `active == 0`: **Render skips the plugin's GPU pass completely (0 GPU bandwidth)** while keeping the plugin armed (AM-32).
+   * If `active != 0` and `uniform_len <= 65,536`: Render writes the validated uniform bytes into the plugin's uniform buffer and executes its WGSL pass.
+   * Invalid header or `uniform_len > 65,536`: write is dropped, previous block reused, and `PluginTrapped` increments (AM-27).
 
-1. UI mutates a parameter value on the UI thread; the host writes it into the plugin's **pre-sized `ParamBlock` slot** (double-buffered, index parity per frame).
-2. At the frame boundary the host copies the block into the plugin's pre-allocated Wasm staging buffer (fixed offset per plugin, sized at load) — copy, never a fresh allocation.
-3. `update(dt, ui_params, ai_landmarks)` returns uniform bytes; the host validates `magic`/`abi_version`/`byte_len` **against `GpuLimits.max_uniform_bytes` = 65,536 B per plugin per frame (AM-27: an over-run drops the write and counts `PluginTrapped`++, the same shape as the post-1.0 command validation)** and writes them into the render plane's **pre-sized uniform buffer ring** (`Queue::write_buffer`, §8.2.1).
-4. Unknown param index, out-of-range value, or bad header → the parameter write is dropped, the previous block is reused, and the `PluginTrapped` counter increments.
-5. Landmark input is the 1D capability output only (§3 Stage 2); no mask pixels cross the boundary.
+## 5. Interactive effect reference pattern — Energy Orb (AM-31, AM-32, AM-34)
 
-## 5. Command plane
+How an optional interactive proof plugin (e.g., `plugins/energy-orb.gcplug`, targeting v2.1 / M7) works on top of the frozen v2.0 contracts with zero pipeline rewrite:
 
-`DrawCommand` (AM-4 vocabulary, FROZEN field list; the record is **defined in `greencam-core`** as plain `#[repr(C)]` — map §2 marks it FROZEN by AM-4, so the joint OPEN-1 negotiation is closed; `greencam-gpu` only RESOLVES the opaque `u32` handles. The per-frame plugin return is `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }`, capacity checked against device limits at load, zero allocation per frame):
+1. **Manifest (`manifest.toml`):** Declares `requires = ["hands"]`, `wasm = "plugin.wasm"`, `shaders = [{ name = "orb", path = "shaders/orb.wgsl", blend = "Additive" }]`, and UI sliders (`color`, `orb_scale`, `throw_sensitivity`).
+2. **Demand-driven activation:** While disabled or uninstalled, `hands` inference does not run and `wasmi` is not instantiated (**0 ms total cost**). When the user enables it in the Layer Stack, `hands` tracking activates automatically.
+3. **Idle state (`active = 0`):** On each frame, `wasmi` reads `TrackingFrame` (`hands` + `GestureFlags` + `pts_ns`). Until the user performs `PalmHold → PalmOpen`, `update()` returns `UpdateResult { active: 0, uniform_len: 0 }` in ~20 µs, and Render **skips `orb.wgsl` completely (0 GPU bandwidth)**.
+4. **Charging, holding & throwing (`active = 1`):** `plugin.wasm` tracks a rolling palm-position history using capture `pts_ns` to compute throw velocity (`Δpos / Δt`). On open-palm flick, it detaches the orb into ballistic physics (`pos += vel * dt`) and writes `{ orb_pos, orb_radius, orb_intensity, orb_vel }` (64 bytes of uniforms) for `orb.wgsl`. Once off-screen, it transitions back to `Idle` (`active = 0`).
+5. **Composable depth layering (AM-30):** Because `PersonCutout` is a regular movable layer in `Vec<Layer>`, dragging `Energy Orb` above or below `PersonCutout` lets the orb fly in front of or behind the user with no `DrawCommand` or DAG machinery.
 
-| Field | Wire type | Allowed values | Resolved by |
-| :--- | :--- | :--- | :--- |
-| `layer_id` | `u32` | `0..=31`; must be a layer the plugin owns in the current `RenderPlan` | host adapter (control plane) |
-| `texture` | opaque `u32` handle | `0` = invalid; nonzero handle issued by the gpu texture manager at load/asset-register time only | `greencam-gpu` texture manager, at submission |
-| `blend_op` | `#[repr(C)] i32` enum | `SrcOver`, `Replace`, `Multiply`, `Screen`, `Add` (variant set OPEN with slice D) | host adapter validates the discriminant |
-| `rect` | `[f32; 4]` (x, y, w, h) | normalized frame space: `0.0..=1.0`, `w > 0`, `h > 0`, `x + w <= 1.0`, `y + h <= 1.0` | host adapter validates; gpu rasterizes |
-| `param_index` | `u16` | `0..=63`, must exist in the plugin's manifest `params[]` | host adapter |
-
-Command validation before submission (FROZEN rule): the host adapter validates every command in the batch. Unknown/zero texture handle, out-of-range `rect`, out-of-range `param_index`, unowned `layer_id`, out-of-range `blend_op`, batch larger than `limits.max_draw_commands` → **the command is dropped and the plugin's `PluginTrapped` counter increments**; valid commands in the same batch still submit, and the frame keeps rendering. Validation is O(n) over a batch with a fixed cap, on the control thread, so the render thread never validates.
+*(Legacy `DrawCommand`, `ParamBlock`, `ParamWrite`, and `CommandBatch` records from AM-4 remain retired from v2.0 per AM-20; dynamic multi-sprite particle emission, if ever needed beyond procedural WGSL uniforms, will use a simple fixed-capacity `QuadInstance` vertex buffer in a future minor release.)*
 
 ## 6. Trust model
 
 | Element | Rule |
 | :--- | :--- |
-| Trusted flag | manifest `trusted` is derived, not asserted: it is `true` only when the `.gcplug` signature verifies against the trust root (format OPEN-7); unsigned → `trusted = false` |
-| Untrusted shader policy | untrusted plugins: shaders must pass the loop lint (§8.2.6) and every loop must carry a static trip count; a shader needing an unprovable bound is refused with `PipelineError::ShaderRejected` and the plugin becomes `PluginState::Rejected(shader_lint)` — the local trust flag that gates untrusted WGSL is AM-4. `denied_by` is **not** used for shader policy: AM-2 reserves it for the four OS-policy values |
-| Trusted shader policy | loop lint still applies to all plugins (§7); the trust flag buys the **wider** resource ceilings below, never a lint exemption |
-| Policy denial shape | OS policy denial arrives as `PermissionDenied` with a `denied_by` detail that is exactly one of `policy` \| `tcc` \| `consent` \| `portal` (AM-2); the UI shows it with remediation. A package/trust refusal is a plugin state (`Disabled` / `Rejected(reason)`), never a fifth `denied_by` value and never a sink state |
+| Trusted flag | manifest `trusted` is derived, not asserted: `true` only when signature verifies (post-1.0); unsigned in v2.0 → `trusted = false` (AM-4) |
+| Untrusted shader policy | all plugins pass the `naga` loop lint at load (AM-21); untrusted packages require static trip counts (`04` §6) — failure yields `PipelineError::ShaderRejected` + `PluginState::Rejected(shader_lint)`. `denied_by` is **never** used for shader policy (reserved for OS policy values, AM-2) |
+| Trusted shader policy | loop lint still applies to all plugins (§7); trust flag buys wider resource ceilings below, never a lint exemption |
+| TDR quarantine (AM-29) | if `GpuDeviceLost` fires while third-party plugins are active, all active third-party plugin shaders are immediately quarantined (`Disabled`/`Trapped`) until manually re-enabled, preventing infinite GPU TDR loops |
 
 | Limit (manifest `limits`, host ceiling) | Trusted default | Untrusted ceiling | Notes |
 | :--- | :--- | :--- | :--- |
-| fuel per `update()` | 500 000 | 150 000 | fuel accounting on the engine (§3 Stage 3) |
-| epoch deadline | 1.0 ms wall per `update()` | 0.5 ms | epoch ticker enforces; overrun = kill (§8) |
-| per-plugin linear memory | 8 MiB | 2 MiB | store memory ceiling at store build (§3 Stage 3) |
-| draw commands per frame | 16 | 8 | validated in §5; AM-4 fixes `CommandBatch.commands` at **16** per plugin, so the device total is 128 = 8 plugins × 16 |
-| shader passes per plugin | 4 | 2 | charged to the §5 compositing row |
-| module cache size | 64 modules, LRU | shared with trusted | compiled modules are reused across frames; compiled off the hot thread (§3 Stage 3) |
-| assets per plugin | 64, 32 MiB decoded total | 16 | decode on the asset worker thread (§3 Stage 4) |
+| `wasmi` fuel per `update()` | 500 000 | 150 000 | deterministic fuel accounting inside `wasmi` (AM-32) |
+| per-plugin linear memory | 8 MiB | 2 MiB | `wasmi` store memory ceiling (Tier 2 only; 0 B for Tier 1) |
+| uniform output per frame | 65 536 B | 65 536 B | `GpuLimits.max_uniform_bytes` (AM-27); device total 8 × 64 KiB |
+| shader passes per plugin | 4 | 2 | charged to §5 compositing row; skipped when `active == 0` |
+| module cache size | 64 modules, LRU | shared with trusted | compiled off the hot thread |
+| assets per plugin | 64, 32 MiB decoded total | 16 | decoded on background asset worker (§3 Stage 4) |
 
-A plugin may **not**: run ML (host owns inference, §3 Stage 2); do file or network I/O in `update()` (the host imports no filesystem/socket/network functions — only time and the parameter/landmark buffers); read frame pixels (§3 Stage 2, AGENTS.md: plugins never touch raw frame memory); spawn threads (single-threaded store, no Wasm threads feature, no `std::thread` in the plugin layer); allocate GPU resources (handles are issued at load by the gpu texture manager).
+A plugin may **not**: run ML (host owns inference, §3 Stage 2); do file or network I/O (zero host imports for fs/net); read frame pixels (AGENTS.md); spawn threads; allocate GPU resources.
 
 ## 7. Isolation guarantees
 
 | Guarantee | Mechanism | Grounding |
 | :--- | :--- | :--- |
-| No panic crosses the FFI | `catch_unwind` at every `extern "C"` entry; the boundary returns a named error, never a panic | AGENTS.md, §8.2.7 |
-| Time bounded | fuel consumed per `update()` + epoch deadline enforced by the host ticker | §3 Stage 3 |
-| Space bounded | per-plugin linear-memory ceiling; the v2.0 uniform-output ceiling `max_uniform_bytes` 65,536 B per plugin per frame (AM-27, §5); command/uniform batch caps move with the post-1.0 machinery (AM-20) | §3 Stage 3 |
-| Plugin crash = plugin removed | trapped, fuel-exhausted, epoch-overrun, or panicking plugin is dropped from the layer stack; **the frame keeps rendering** with the remaining layers, no restart, no device reset from the control plane | §3 Stage 3, §7 |
-| Loop-free shaders | lint at load rejects unbounded `loop`/`while` → `ShaderRejected` | §7, §8.2.6 |
-| Recovery is render-side | device-lost recovery is the render plane's (`set_device_lost_callback`), not the plugin's | §7, slice D |
+| Safe sandbox | `wasmi` executes pure safe Rust bytecode with zero OS/fs/net imports (`catch_unwind` at any FFI boundary) | AGENTS.md, AM-32 |
+| Time bounded | deterministic `wasmi` fuel per `update()` (optional separate watchdog thread if wall-clock deadline is also enabled — never on the executing thread, fixing AM-16) | AM-32 |
+| Space bounded | per-plugin linear-memory ceiling + `max_uniform_bytes` 65,536 B/frame (AM-27) | §3 Stage 3, AM-27 |
+| Plugin fault = plugin removed | fuel-exhausted, trapped, or bad-header plugin is disabled (`PluginState::Trapped`) and skipped; **remaining layers keep rendering** | §3 Stage 3, §7 |
+| Loop-free shaders + TDR quarantine | `naga` loop lint at load (AM-21) + `GpuDeviceLost` rebuild + automatic third-party shader quarantine (AM-29) | §7, §8.2.6, AM-29 |
 
-`PluginState` shown to the UI — **FROZEN by AM-4, exactly four names**: `Enabled`, `Disabled`, `Trapped`, `Rejected(reason)`. An `api_version` mismatch is `Rejected(api_version)` with no conversion (OPEN-9 is closed by that rule). `Disabled` covers a user toggle and a policy/trust refusal; `Trapped` carries the trap counter as the `reason`. Transitions are host-side only; the UI reads the list, it never drives the lifecycle.
+`PluginState` shown to the UI — **FROZEN by AM-4, exactly four names**: `Enabled`, `Disabled`, `Trapped`, `Rejected(reason)`. An `api_version` mismatch is `Rejected(api_version)` with no conversion.
 
 ## 8. Budget
 
 | Row | Target (median) | p95 | Source |
 | :--- | :--- | :--- | :--- |
-| Wasm `update()` — all active plugins | ≤ **0.5 ms** at 8 active plugins | reported, not re-baselined | §5 row; gate defined at `06-roadmap.md` M4 |
-| One plugin's `update()` | ≤ 0.0625 ms (0.5 ms / 8) | reported | derived from the §5 row, reporting only |
-| Shader passes of plugins | charged to the compositing row (1.5–2.5 ms) | reported | §5 compositing row (AM-11: the gate lives in `06-roadmap.md`) |
-| Command validation + uniform write | inside the control row's 0.5 ms | reported | this doc §5 |
-| CPU-fallback **control share** | ≤ **2 ms** (AM-4) | reported | AM-4; the CPU frame target and its stage gates are gate rows in `06-roadmap.md` — this doc states no threshold and never quotes 16.67 ms for CPU |
+| Tier-1 declarative `.gcplug` CPU cost | **0.0 ms** (uniform copy only) | 0.0 ms | AM-32 |
+| Tier-2 `wasmi` `update()` — all active interactive plugins | ≤ **0.5 ms** at 8 active plugins | reported | §5 row; gate at `06-roadmap.md` M7 |
+| Idle interactive plugin (`active == 0`) GPU cost | **0.0 ms** (GPU pass skipped) | 0.0 ms | AM-32 |
+| Shader passes of active plugins | charged to compositing row (1.5–2.5 ms) | reported | §5 compositing row (AM-11) |
+| CPU-EP fallback control share | ≤ **2 ms** (AM-4) | reported | `06-roadmap.md` M-C1 |
 
-Measurement method (AGENTS.md): `cargo bench` (criterion, `crates/greencam-plugin/benches/`) for the `update()` row, plus per-stage frame-time histograms capture → inference → **control** → compositing → output, reporting **median and p95**; a zero per-frame allocation counter on the mock loop (`06-roadmap.md` M0/M4). Baselines are recorded; a stage over its §5 budget is a design-doc change with a written number, never a quiet re-baseline.
+## 9. Filter, effect, sticker, interactive — one composable vocabulary (AM-30, AM-32)
 
-Overrun path: epoch deadline fires → ticker kills the store → plugin removed → `PluginTrapped` counter increments → diagnostics line names `PluginTrapped(plugin_id, epoch_deadline)` plus the last measured `update()` median/p95. The frame is not lost, the pipeline does not restart, and the budget is not re-baselined (AGENTS.md).
-
-## 9. Filter, effect, sticker — one vocabulary
-
-| Row | Filter | Effect | Sticker |
+| Row | Filter (Tier 1) | Sticker / Overlay (Tier 1) | Interactive Effect (Tier 2, e.g. Energy Orb) |
 | :--- | :--- | :--- | :--- |
-| kind | chained colour/geometry pass | time-driven multi-pass transform | alpha-blended asset quad(s) |
-| params | manifest `params[]` (e.g. compound `MatteEdge`, §4 example owned by slice D) | manifest `params[]` + `dt` from `update()` | manifest `params[]`: anchor id, rect, scale, opacity |
-| shader passes | 1 declared in `shaders[]` | 1..`limits.max_shader_passes` declared in `shaders[]` | 0 (built-in quad blit) or 1 declared pass |
-| commands | 1 `DrawCommand` (`SrcOver`/`Replace`) | N commands, ≤ `max_draw_commands` (post-1.0 machinery, AM-20) | 1..N commands with asset handle + `rect` + `SrcOver`; **in v2.0 sticker/overlay geometry arrives through `PipelineConfig`, not through this row (AM-20)** |
-| lands in | §5 compositing row | §5 compositing row | §5 compositing row |
-
-No per-kind mechanism: v2.0 is `params in → uniform bytes out` (AM-20); `DrawCommand` emission is the post-1.0 appendix (§4, §5); asset handles come from the gpu texture manager (PNG uploaded once, GIF as a 2D array with a delay table, §3 Stage 4, §8.1), and the host picks the active slice — plugins never decode.
+| kind | full-frame or masked (`All`/`BackgroundOnly`/`ForegroundOnly`) WGSL pass | batched alpha-blended PNG/GIF quad(s) | stateful `wasmi` logic + additive/blended WGSL pass |
+| AI `requires[]` | `[]` or `["matting"]` | `[]` | e.g. `["hands"]` (demand-driven, 0 ms when disabled) |
+| `plugin.wasm` | none (0 Wasm cost) | none (0 Wasm cost) | optional `plugin.wasm` (`wasmi`, deterministic fuel) |
+| GPU cost when idle/disabled | 0 ms when disabled | 0 ms when disabled; batched when consecutive | **0 ms** when disabled **or** `active == 0` |
+| lands in | §5 compositing row | §5 compositing row (batched) | §5 control (`wasmi`) + compositing (only when `active == 1`) |
 
 ## 10. Test plan
 
 | Test | Kind | Pass condition |
 | :--- | :--- | :--- |
-| mock wasm plugin (fixture blur) | unit, headless | `init()` + 300 `update()` calls on mock frames produce valid uniform bytes and ≥ 1 validated command; zero per-frame allocation growth |
-| ABI size asserts | compile-time (`const _: () = assert!(size_of…)` at load) + a compile-fail fixture | size assert fires and load is refused with `ProviderUnavailable` |
-| fuel exhaustion | unit, spinning fixture plugin | fuel runs out → `PluginTrapped`, plugin removed, mock loop keeps rendering the remaining layers |
-| epoch deadline | unit, sleeping/busy-wait fixture | ticker kills the store within 1 frame; diagnostics names `epoch_deadline` |
-| shader lint rejection | unit, fixtures with unbounded `loop` and `while true` | `PipelineError::ShaderRejected` at load, nothing compiled, hot thread untouched |
-| command validation | unit | zero handle, out-of-range `rect`, out-of-range `param_index`, oversized batch → commands dropped + `PluginTrapped` counter, valid commands in the same batch survive |
-| manifest/ABI version gate | unit | `api_version` outside the accepted range → plugin not loaded |
-| untrusted shader policy | unit | untrusted package (local trust flag off, AM-4) + unprovable loop bound → `PipelineError::ShaderRejected` + `PluginState::Rejected(shader_lint)` |
-| GPU-dependent shader compile + render | `#[ignore]` | comment carries the setup command: `sudo apt install mesa-vulkan-drivers` (llvmpipe) or a hardware Vulkan/Metal adapter; run `cargo test -p greencam-plugin -- --ignored` |
+| Tier-1 declarative `.gcplug` (1–2 minimal proof plugins: filter + overlay) | unit, headless (M4) | loads `manifest.toml` + WGSL + assets with **0 Wasm instances**; validates params + `scale` + `scope`; zero render-loop allocation growth |
+| Tier-2 interactive `wasmi` proof plugin (mock Energy Orb) | unit, headless (M7) | `init()` + 300 `update()` calls fed synthetic `TrackingFrame` (`PalmHold → PalmOpen`): returns `active == 0` while idle (GPU pass skipped), `active == 1` + valid uniforms when triggered; zero per-frame allocation |
+| ABI size asserts | compile-time (`const _: () = assert!(size_of…)`) | `FrameContext` and `UpdateResult` match exact frozen byte layout |
+| fuel exhaustion | unit, spinning `wasmi` fixture (M7) | deterministic fuel runs out → `PluginTrapped`, plugin disabled, remaining layers keep rendering |
+| uniform ceiling validation | unit | `uniform_len > 65,536` or bad magic/version → write dropped + `PluginTrapped`++, previous uniforms preserved (AM-27) |
+| shader lint rejection | unit, unbounded `loop` / `while` fixtures | `PipelineError::ShaderRejected` at load, nothing compiled, hot loop untouched (AM-21) |
+| manifest/ABI version gate | unit | `api_version != HOST_API_VERSION` → `PluginState::Rejected(api_version)` |
+| GPU-dependent shader compile + render | `#[ignore]` | comment carries setup (`mesa-vulkan-drivers` or hardware GPU); `cargo test -p greencam-plugin -- --ignored` |
 
-Mock frames come from `MockCapture` (map §3), so every row above the last runs on any OS without hardware (AGENTS.md, map §3).
-
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-12)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-33)
 
 | ID | Challenge | Owner |
 | :--- | :--- | :--- |
-| OPEN-1 | uniforms vs draw commands: §3 Stage 3 says `update() -> UniformBytes`, the design stack index (`docs/design/README.md`) describes plugins as emitting draw commands (map C8) | this slice + `04` (joint) — **resolved by AM-4**: `CommandBatch { param_writes: [ParamWrite; 8], commands: [DrawCommand; 16] }`, records in `greencam-core`, render thread writes the uniforms |
-| OPEN-2 | plugin → gpu edge needed for `DrawCommand` types | map §3 (lead) — **resolved by AM-4/AM-5**: the records are defined in `greencam-core`, so `greencam-plugin → greencam-core` is its only crate edge; map §3 records the prohibition |
-| OPEN-3 | per-frame Wasm → uniform serialization cost at 60 Hz across 8 plugins is unmeasured (§8.3); the 0.5 ms row is unvalidated | **open, owned by M4** measurement |
-| OPEN-4 | shader lint is static; a hostile shader can still cost a device reset and recovery drops frames (§8.3, §8.2.6) | **open, owned by M3** (`04` device-lost recovery) |
-| OPEN-5 | the CPU-fallback path had no §5 budget row (map C3) | design doc §5 — the **CPU-fallback budget** rows: **resolved** — §5 carries the 2/35/2/5/2 allocation and the 50 ms/frame target, AM-4 sets the CPU control share ≤ 2 ms, and the CPU frame gates are rows in `06-roadmap.md` |
-| OPEN-6 | `PluginState` variant names and the `denied_by` detail field are this slice's proposal | `05-ui-and-virtual-camera.md` — **resolved by AM-4** (and AM-2 for `denied_by`): `PluginState` = `Enabled`, `Disabled`, `Trapped`, `Rejected(reason)`; `denied_by` = `policy` \| `tcc` \| `consent` \| `portal` |
-| OPEN-7 | `.gcplug` signature format and trust root (key, packaging, revocation) are undefined | **open, post-1.0** — AM-4: v2.0 enforces no plugin signatures; installing is the user's act, the local trust flag gates untrusted WGSL |
-| OPEN-8 | per-plugin uniform block size and ring depth depend on the device's limits; no measured number yet | **open, owned by M4** measurement with `04` (the `GpuLimits` ceilings are pending M3) |
-| OPEN-9 | `ParamBlock` migration policy when `api_version` bumps (reject, convert, or dual-read) | this slice — **resolved by AM-4**: an `api_version` mismatch is `Rejected(api_version)` with no conversion |
+| OPEN-1 | uniforms vs draw commands (map C8) | **resolved by AM-20 + AM-32**: v2.0 uses `UpdateResult { active, uniform_len }` + uniforms only; `DrawCommand`/`CommandBatch` retired from v2.0 |
+| OPEN-2 | plugin → gpu edge needed for `DrawCommand` types | **resolved by AM-4/AM-5**: `greencam-plugin → greencam-core` is its only crate edge |
+| OPEN-3 | per-frame `wasmi` `update()` cost across 8 interactive plugins at 60 Hz | **open, owned by M7** measurement |
+| OPEN-4 | shader lint is static; nested bounded loops can still cause a device reset | **resolved by AM-29**: `GpuDeviceLost` rebuild + automatic quarantine of active third-party shaders |
+| OPEN-5 | CPU-fallback budget row (map C3) | **resolved by AM-4 + AM-28**: CPU-EP fallback keeps `wgpu` compositing active; control share ≤ 2 ms at M-C1 |
+| OPEN-6 | `PluginState` variants & `denied_by` | **resolved by AM-2/AM-4**: `Enabled`, `Disabled`, `Trapped`, `Rejected(reason)`; `denied_by` reserved for OS policy |
+| OPEN-7 | `.gcplug` signature format and trust root | **open, post-1.0** — AM-4: local trust flag only in v2.0 |
+| OPEN-8 | per-plugin uniform block size & ring depth | **resolved by AM-27**: `max_uniform_bytes = 65,536 B` per plugin per frame; device limits verified at M2/M4 |
+| OPEN-9 | `api_version` mismatch policy | **resolved by AM-4**: `Rejected(api_version)` with no conversion |
+| OPEN-10 | `wasmtime` JIT footprint + broken same-thread epoch ticker (AM-16) | **resolved by AM-32**: replaced by opt-in `wasmi` (Tier 2 only) with deterministic fuel metering |
+| OPEN-11 | Remote install/remove of `.gcplug` bundles from GitHub/GitLab without giving the plugin runtime network access | **resolved by AM-35**: dedicated background installer in M5b (`ureq` + `rustls` + `zip`, pinned release tags/assets, atomic `.staging/` validation, `installed.toml` lockfile, `trusted = false` for unsigned community installs); runtime sandbox stays 100% network-blind |
+
+## 12. Plugin Manager — Remote Install & Hot-Uninstall (`M5b`, AM-35)
+
+The Plugin Manager installs and removes `.gcplug` packages strictly on a **background worker thread** — the plugin execution sandbox (`wasmi` / WGSL) remains 100% network-blind (§6).
+
+```rust
+pub enum PluginSource {
+    LocalPath(PathBuf),
+    GitHost { host: AllowedHost, repo: String, resolved_ref: String, sha256: String },
+    // Extensible without changing installed.toml format or plugin ABI
+}
+pub enum AllowedHost { GitHub, GitLab }
+```
+
+| Rule | Spec |
+| :--- | :--- |
+| Storage & lockfile | Installed plugins live in the OS user data dir (`$XDG_DATA_HOME/greencam/plugins/`, `~/Library/Application Support/greencam/plugins/`, `%LOCALAPPDATA%\greencam\plugins\`) alongside `installed.toml` recording `{ id, version, source, resolved_ref, sha256, signature }` |
+| Network stack | `ureq` + `rustls` + `zip` (all MIT/Apache-2.0 — no OpenSSL, no `tokio`, never shells out to `git`) |
+| Host allowlist & redirects | HTTPS only on `github.com`, `gitlab.com`, and their official release-asset CDN redirect hosts (`objects.githubusercontent.com`, `release-assets.githubusercontent.com`); requires a pinned release tag/asset (never a floating branch) |
+| Archive safety | Hard size caps (**32 MiB compressed / 64 MiB uncompressed**); reject symlinks, absolute paths, and `..` traversal (zip-slip) before writing to disk |
+| Atomic validate-before-install | Extract to `<plugins_dir>/.staging/<tmp>`, compute `sha256`, display manifest permission summary (`requires[]`, `wasm` present, `sha256`, *"Unverified community plugin"* badge) for explicit user confirmation, run full `manifest.toml` + `api_version` + `naga` loop-lint validation, then atomically rename into `<plugins_dir>/<plugin_id>/` and update `installed.toml`. Failure deletes `.staging/<tmp>` and surfaces `PluginState::Rejected(reason)` without touching the render loop |
+| Trust invariant | `trusted` is derived **strictly** from cryptographic signature verification — never from a host allowlist. All GitHub/GitLab installs remain `trusted = false` (enforcing §6 untrusted ceilings, loop lint, and TDR quarantine) |
+| Safe hot-uninstall | Remove every `LayerInstance` referencing `plugin_id` from active `PipelineConfig` → wait 1 frame boundary so Render drops GPU textures/pipelines and `greencam-ai` decrements `requires[]` refcounts → drop any `wasmi` store → remove `<plugins_dir>/<plugin_id>/` and update `installed.toml` (prevents open-file deletion failures on Windows) |
