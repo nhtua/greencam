@@ -1,8 +1,8 @@
 ---
 type: spec
 summary: Single-submitter device ownership, composable Vec<Layer> stack, low-tier GPU optimizations, readback rings, device-lost recovery
-status: await-reviewing
-date: 2026-12-14
+status: approved
+date: 2026-12-16
 ---
 
 # 04 — Render plane (`greencam-gpu`)

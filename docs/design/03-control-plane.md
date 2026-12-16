@@ -1,8 +1,8 @@
 ---
 type: spec
 summary: Two-tier .gcplug host (declarative Tier 1 + opt-in wasmi interactive Tier 2), manifest, ABI, trust and shader-lint gates
-status: await-reviewing
-date: 2026-12-14
+status: approved
+date: 2026-12-16
 ---
 
 # 03 — Control plane (`greencam-plugin`)

@@ -1,8 +1,8 @@
 ---
 type: plan
 summary: Framework-first milestones M0–M11 and M-C1 with exit tests, measured gates, spikes, amendment ledger
-status: await-reviewing
-date: 2026-12-14
+status: approved
+date: 2026-12-16
 ---
 
 # 06 — Roadmap: milestones, gates, spikes

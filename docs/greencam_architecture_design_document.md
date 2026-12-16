@@ -1,8 +1,8 @@
 ---
 type: architecture
 summary: Pipeline stages, crate boundaries, host contracts, and the AM-1…AM-35 rulings that own them
-status: await-reviewing
-date: 2026-12-14
+status: approved
+date: 2026-12-16
 ---
 
 # Architecture Design Document: `greencam` Real-Time Video Processing Engine

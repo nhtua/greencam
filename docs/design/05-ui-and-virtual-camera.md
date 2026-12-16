@@ -1,8 +1,8 @@
 ---
 type: ui-ux
 summary: Control surfaces, per-layer cost UX, diagnostics, host-state UX, per-OS onboarding for the virtual camera
-status: await-reviewing
-date: 2026-12-14
+status: approved
+date: 2026-12-16
 ---
 
 # 05 — UI and virtual camera (`greencam-ui`)

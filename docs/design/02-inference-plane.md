@@ -1,8 +1,8 @@
 ---
 type: spec
 summary: Demand-driven multi-capability VisionModel, low-tier EP chain, ROI scheduling, CPU-EP fallback, model registry
-status: await-reviewing
-date: 2026-12-14
+status: approved
+date: 2026-12-16
 ---
 
 # 02 — Inference plane (`greencam-ai`)

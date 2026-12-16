@@ -1,8 +1,8 @@
 ---
 type: spec
 summary: Crates, frozen contract rows, dependency direction, slice assignments, conflicts C1–C26
-status: await-reviewing
-date: 2026-12-14
+status: approved
+date: 2026-12-16
 ---
 
 # 00 — Component map

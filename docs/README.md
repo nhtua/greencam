@@ -1,8 +1,8 @@
 ---
 type: process
 summary: How documents live in this repo — the metadata block, the status vocabulary, the layout, and the doc gate
-status: await-reviewing
-date: 2026-12-14
+status: approved
+date: 2026-12-16
 ---
 
 # GreenCam docs — process

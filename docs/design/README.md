@@ -1,8 +1,8 @@
 ---
 type: process
 summary: Index of the v2 design stack — reading order, decisions left to the human, review record, reported gaps
-status: await-reviewing
-date: 2026-12-14
+status: approved
+date: 2026-12-16
 ---
 
 # GreenCam v2 — design documents

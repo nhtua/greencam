@@ -1,8 +1,8 @@
 ---
 type: spec
 summary: Capture and sink adapters per OS, host states with remediation strings, ingest formats, spikes
-status: await-reviewing
-date: 2026-12-14
+status: approved
+date: 2026-12-16
 ---
 
 # Slice A — IO portability (`greencam-io`)
