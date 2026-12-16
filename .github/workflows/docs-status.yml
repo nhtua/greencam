@@ -1,0 +1,104 @@
+name: docs-status
+
+# AGENTS.md "Documents and their metadata": a document that lands on main/master is
+# `approved`, unless its pull request carries the `submit-for-review` label — then it becomes
+# `await-reviewing` and keeps waiting for the people who must read it before development starts.
+# `Outdated` is a human call and is never touched here.
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - "docs/**"
+
+permissions:
+  contents: write
+  pull-requests: read
+
+jobs:
+  docs-status:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the merged pull request and its docs
+        id: pr
+        uses: actions/github-script@v7
+        with:
+          result-encoding: string
+          script: |
+            const { owner, repo } = context.repo;
+            // "Lists the merged pull request that introduced the commit to the repository"
+            // (docs.github.com REST — commits/{commit_sha}/pulls). Works for squash, merge-commit
+            // and rebase merges, and needs no scan window.
+            let found = await github.paginate(
+              "GET /repos/{owner}/{repo}/commits/{commit_sha}/pulls",
+              { owner, repo, commit_sha: context.sha, per_page: 100 }
+            );
+            let head = found[0];
+            if (!head) {
+              // Fallback: a closed PR whose merge commit is this commit.
+              const closed = await github.paginate(
+                "GET /repos/{owner}/{repo}/pulls",
+                { owner, repo, state: "closed", sort: "updated", direction: "desc", per_page: 100 }
+              );
+              head = closed.find((p) => p.merge_commit_sha === context.sha);
+            }
+            if (!head) {
+              core.warning(`no merged pull request owns ${context.sha} — direct push, status unchanged`);
+              return "";
+            }
+            // The commit endpoint returns the trimmed "Pull Request Simple" object; re-read the
+            // full PR for the authoritative label set.
+            const { data: pr } = await github.rest.pulls.get({
+              owner,
+              repo,
+              pull_number: head.number
+            });
+            const labels = pr.labels.map((l) => l.name);
+            const files = await github.paginate(
+              "GET /repos/{owner}/{repo}/pulls/{pull_number}/files",
+              { owner, repo, pull_number: pr.number, per_page: 100 }
+            );
+            const docs = files.map((f) => f.filename).filter(
+              (f) => f.startsWith("docs/") && f.endsWith(".md")
+            );
+            core.setOutput("number", String(pr.number));
+            core.setOutput("labels", labels.join(","));
+            core.setOutput("docs", docs.join("\n"));
+            return docs.length ? `${pr.number}:${docs.length}` : "";
+
+      - name: Choose the status
+        id: status
+        if: steps.pr.outputs.docs != ''
+        run: |
+          case ",${{ steps.pr.outputs.labels }}," in
+            *,submit-for-review,*) echo "target=await-reviewing" >> "$GITHUB_OUTPUT" ;;
+            *)                     echo "target=approved"      >> "$GITHUB_OUTPUT" ;;
+          esac
+          echo "PR #${{ steps.pr.outputs.number }} labels: ${{ steps.pr.outputs.labels }}"
+
+      - name: Write the status into the metadata block
+        if: steps.pr.outputs.docs != ''
+        run: |
+          printf '%s\n' '${{ steps.pr.outputs.docs }}' > "$RUNNER_TEMP/docs.txt"
+          python3 scripts/docs_status.py \
+            --status "${{ steps.status.outputs.target }}" \
+            --pr "${{ steps.pr.outputs.number }}" \
+            --files-from "$RUNNER_TEMP/docs.txt"
+
+      - name: Commit and push
+        if: steps.pr.outputs.docs != ''
+        run: |
+          git config user.name "greencam-docs-bot"
+          git config user.email "greencam-docs-bot@users.noreply.github.com"
+          git add docs/
+          if git diff --cached --quiet; then
+            echo "metadata already current — nothing to commit"
+            exit 0
+          fi
+          git commit -m "docs: set merged document status to ${{ steps.status.outputs.target }} (PR #${{ steps.pr.outputs.number }})"
+          git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "HEAD:${{ github.ref_name }}"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

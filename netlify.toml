@@ -1,0 +1,8 @@
+# The published site is the frozen v1 web app; v2 is a Rust desktop app with nothing to publish.
+# Base/publish are relative to the repo root and to the base directory respectively.
+"$schema" = "https://open-api.netlify.com/netlify.schema.json"
+
+[build]
+  base = "boneyard/"
+  command = "npm run build"
+  publish = "dist/"
