@@ -62,6 +62,8 @@ do not build label-timestamp matching for it.
 | [`design/`](design/) | `spec` / `ui-ux` / `plan` — the v2 design stack: component map, five slice specs, roadmap. Specs only: no crate, Cargo entry, test, or line of Rust |
 | [`modules/m0-greencam-core/README.md`](modules/m0-greencam-core/README.md) | `process` / `spec` / `plan` — M0 (`greencam-core`) module specification and agent implementation plan |
 | [`modules/m1-linux-capture-ingest/README.md`](modules/m1-linux-capture-ingest/README.md) | `process` / `spec` / `plan` — M1 (Linux capture + GPU ingest: `greencam-io` + `greencam-gpu` ingest) module specification and agent implementation plan |
+| [`modules/m2-render-framework/README.md`](modules/m2-render-framework/README.md) | `process` / `spec` / `plan` — M2 (Single-submitter render framework: `greencam-gpu` compositor, `MatteEdge`, texture manager, WGSL loop lint, TDR quarantine) module specification and agent implementation plan |
+| [`modules/m3-linux-output-qa/README.md`](modules/m3-linux-output-qa/README.md) | `process` / `spec` / `plan` — M3 (Linux virtual camera output & visual QA: `greencam-gpu` pack/readback + `greencam-io` `v4l2loopback` & PipeWire) module specification and agent implementation plan |
 | `research/`, `decisions/` | reserved for `type: research` notes and `type: process` decision records when they land; same block, same gate |
 
 A subdirectory of `docs/` may carry its own `README.md` index; it is a document like any other and
