@@ -19,7 +19,7 @@ lint, and TDR device-lost quarantine), the third milestone in
 | File | Type | Purpose |
 | :--- | :--- | :--- |
 | [`spec.md`](spec.md) | `spec` | Complete M2 contract spec: single-submitter frame execution, ping-pong & scaled scratch targets, `Fit`/`Fill` aspect transform, linear/premultiplied compositing, free-order `Vec<LayerInstance>` compositor, zero-pass passthrough, 256² `MatteEdge`, overlay batching, texture manager + disk re-decode worker, `naga` WGSL loop lint, pipeline cache, TDR device-lost recovery + quarantine, and exit gates |
-| [`plan.md`](plan.md) | `plan` | Dependency-ordered TDD implementation plan, atomic task breakdown (Tasks 1–10), parallelization map, checkpoints, and M2 exit-gate checklist |
+| [`plan.md`](plan.md) | `plan` | Dependency-ordered TDD implementation plan, atomic task breakdown (Tasks 1–11), parallelization map, checkpoints, and M2 exit-gate checklist |
 
 ## Reading order for implementing agents
 
