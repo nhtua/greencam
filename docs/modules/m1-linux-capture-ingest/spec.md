@@ -1,7 +1,7 @@
 ---
 type: spec
 summary: Implementation specification for M1 (Linux capture + GPU ingest) covering greencam-io capture and greencam-gpu ingest unpack
-status: drafting
+status: approved
 date: 2026-12-17
 ---
 

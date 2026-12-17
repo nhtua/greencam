@@ -1,7 +1,7 @@
 ---
 type: process
 summary: Index and agent handoff guide for the M1 (Linux capture + GPU ingest) module specification and implementation plan
-status: drafting
+status: approved
 date: 2026-12-17
 ---
 
