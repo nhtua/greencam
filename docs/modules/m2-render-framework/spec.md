@@ -1,7 +1,7 @@
 ---
 type: spec
 summary: Implementation specification for M2 (single-submitter render framework) covering greencam-gpu compositor, MatteEdge, texture manager, WGSL loop lint, and TDR quarantine
-status: drafting
+status: approved
 date: 2026-12-17
 ---
 

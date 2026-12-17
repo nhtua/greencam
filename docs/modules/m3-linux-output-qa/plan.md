@@ -1,7 +1,7 @@
 ---
 type: plan
 summary: Dependency-ordered TDD implementation plan, atomic tasks, parallelization map, and exit gates for M3 (Linux virtual camera output and visual QA)
-status: drafting
+status: approved
 date: 2026-12-17
 ---
 

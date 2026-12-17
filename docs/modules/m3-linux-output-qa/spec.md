@@ -1,7 +1,7 @@
 ---
 type: spec
 summary: Implementation specification for M3 (Linux virtual camera output and visual QA) covering GPU YUV pack, 4-slot readback mailbox, v4l2loopback, PipeWire, and system gates
-status: drafting
+status: approved
 date: 2026-12-17
 ---
 
