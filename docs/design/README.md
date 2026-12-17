@@ -29,7 +29,7 @@ stack and records its review state.
 | [`03-control-plane.md`](03-control-plane.md) | 2 | Two-tier `.gcplug` host (declarative Tier 1 + opt-in `wasmi` Tier 2), `PluginManifest`, `FrameContext`/`UpdateResult`, Energy Orb pattern, shader lint, Plugin Manager (`M5b`) | Written — for review |
 | [`04-render-plane.md`](04-render-plane.md) | 2 | Single-submitter device ownership, free-order composable `Vec<Layer>`, low-tier GPU optimizations, staging/readback rings, 256² `MatteEdge`, TDR quarantine | Written — for review |
 | [`05-ui-and-virtual-camera.md`](05-ui-and-virtual-camera.md) | 2 | `winit` + `egui-wgpu` integration, live Layer Stack editor (`LayerInstance` + Save/Revert) + Plugin Manager (`M5b`) + per-layer cost badges, diagnostics, host-state UX | Written — for review |
-| [`06-roadmap.md`](06-roadmap.md) | 4 | Framework-first milestones M0–M11 (incl. M5b) + M-C1, exit tests, measured gates, methods, spikes, amendment sync record | Written — for review |
+| [`06-roadmap.md`](06-roadmap.md) | 4 | Framework-first milestones M0–M11 (incl. M5b) + M-C1, exit tests, measured gates, methods, and spikes | Written — for review |
 
 `06-roadmap.md` is the **single** milestone/gate table; the component map points at it. The rulings
 these docs implement are recorded in the design doc's §10 (**AM-1 … AM-35**): contract ownership, the
@@ -65,8 +65,8 @@ no baseline, no merge) — the first baseline is recorded at M1; capture and vir
 
 **Review record:** nine review waves closed over the stack — contract, fact and citation passes by
 `@advisor` and `@advisor-contract`, ending in `CONTRACT CLEAN` (192 AM-citation sites checked, 0
-mismatches; 0 malformed table rows; 41 relative links resolve). Amendments AM-1 … AM-12 close those waves; the sync
-record is `06-roadmap.md` §"Amendment & Sync Record".
+mismatches; 0 malformed table rows; 41 relative links resolve). Amendments AM-1 … AM-12 close those waves; all
+rulings and challenge resolutions are recorded in design doc §10 and `00` §6.
 
 **Tenth wave — architecture review of the whole stack (2026-12-11, PR #22), then an adversarial audit
 of that review.** The review posted three Criticals (model-input readback shape and size; MJPG 1080p60
@@ -81,7 +81,7 @@ keeps the lint in v2.0). The audit also found the omissions the review had: sink
 (**AM-26**), the plugin output ceiling AM-20 deleted with the command caps (**AM-27**), and three
 verified facts stated loosely (nokhwa's license boundary, the USB2 isochronous ceiling, wgpu 31 NV12
 granting `COPY_DST` — **AM-24** records all three). Rulings are AM-13 … AM-27 in design doc §10, opened
-as challenges C10 … C18 in `00` §6; ledger rows L10–L14 record the roadmap fixes they require.
+as challenges C10 … C18 in `00` §6, and synced across the stack.
 
 **Eleventh wave — Principal Systems Architect review & product-direction alignment (2026-12-14).**
 Codified the project's **two top priorities** — (1) top render performance on low-tier consumer
@@ -106,8 +106,8 @@ plugins, and M4/M7 scoped to 1–2 minimal proof plugins each); and **AM-35** (l
 experimentation with multi-instance `LayerInstance` + explicit Save/Save-as-Preset/Revert, and
 **M5b Plugin Manager** installing/removing pinned GitHub/GitLab `.gcplug` releases over HTTPS via
 `ureq`+`rustls`+`zip`, `installed.toml` + `PluginSource`, `trusted = false`, atomic `.staging/`
-validation, and safe hot-uninstall). Recorded as challenges C19 … C26 in `00` §6 and ledger rows
-L15–L22 in `06-roadmap.md`.
+validation, and safe hot-uninstall). Recorded as challenges C19 … C26 in `00` §6 and synced across
+design doc §10 and `00`–`06`.
 
 ## Doc conventions
 
