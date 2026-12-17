@@ -40,7 +40,21 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Run workspace unit and integration tests
-        run: cargo test --locked --workspace
+        # Pin the Vulkan loader to Mesa's software driver (the only adapter a GPU-less
+        # runner has). With several ICDs installed and no GPU, loader 1.4.341 dlclose()s
+        # every ICD that reports no device inside vkEnumeratePhysicalDevices, while a
+        # second test thread dispatches on the lavapipe device it opened earlier: the
+        # dispatch then runs on unloaded code and the test binary dies with
+        # "signal: 11, SIGSEGV: invalid memory reference" at ~1 run in 3
+        # (KhronosGroup/Vulkan-Loader#2113, fixed in loader 1.4.344; ubuntu-latest
+        # ships 1.4.341). Restricting the loader to one ICD leaves nothing to unload.
+        run: |
+          lvp_icd=$(ls /usr/share/vulkan/icd.d/lvp_icd."$(uname -m)".json \
+                       /usr/share/vulkan/icd.d/lvp_icd.amd64.json \
+                       /usr/share/vulkan/icd.d/lvp_icd.json 2>/dev/null | head -1)
+          test -n "$lvp_icd" || { echo "::error::lavapipe ICD not found; is mesa-vulkan-drivers installed?" >&2; exit 1; }
+          echo "VK_DRIVER_FILES=$lvp_icd"
+          VK_DRIVER_FILES="$lvp_icd" cargo test --locked --workspace
 
       - name: Check docs gate
         run: python3 scripts/check-docs.py --strict
