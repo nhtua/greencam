@@ -1,0 +1,37 @@
+[package]
+name = "greencam-io"
+description = "GreenCam v2 platform capture and virtual-camera output backends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[features]
+default = ["backend-mock"]
+backend-mock = []
+backend-linux = ["dep:nix", "dep:libc", "dep:turbojpeg"]
+
+[dependencies]
+greencam-core = { path = "../greencam-core" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+nix = { version = "0.30", default-features = false, features = ["ioctl", "poll", "event", "mman", "fs"], optional = true }
+turbojpeg = { version = "1", default-features = false, features = ["pkg-config", "cmake"], optional = true }
+
+[dev-dependencies]
+greencam-gpu = { path = "../greencam-gpu" }
+criterion = "0.7"
+countme = { version = "3.0.1", features = ["enable"] }
+
+[[bench]]
+name = "capture_ingest_1080p"
+harness = false

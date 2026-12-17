@@ -61,6 +61,7 @@ do not build label-timestamp matching for it.
 | [`design/README.md`](design/README.md) | `process` — index of the v2 design stack: reading order, decisions left to the human, review record, reported gaps |
 | [`design/`](design/) | `spec` / `ui-ux` / `plan` — the v2 design stack: component map, five slice specs, roadmap. Specs only: no crate, Cargo entry, test, or line of Rust |
 | [`modules/m0-greencam-core/README.md`](modules/m0-greencam-core/README.md) | `process` / `spec` / `plan` — M0 (`greencam-core`) module specification and agent implementation plan |
+| [`modules/m1-linux-capture-ingest/README.md`](modules/m1-linux-capture-ingest/README.md) | `process` / `spec` / `plan` — M1 (Linux capture + GPU ingest: `greencam-io` + `greencam-gpu` ingest) module specification and agent implementation plan |
 | `research/`, `decisions/` | reserved for `type: research` notes and `type: process` decision records when they land; same block, same gate |
 
 A subdirectory of `docs/` may carry its own `README.md` index; it is a document like any other and

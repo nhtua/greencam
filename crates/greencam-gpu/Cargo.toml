@@ -1,0 +1,24 @@
+[package]
+name = "greencam-gpu"
+description = "GreenCam v2 wgpu ingest, unpack, and compute pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+greencam-core = { path = "../greencam-core" }
+wgpu = "31"
+
+[dev-dependencies]
+criterion = "0.7"
+countme = { version = "3.0.1", features = ["enable"] }
+
+[[bench]]
+name = "unpack_1080p"
+harness = false

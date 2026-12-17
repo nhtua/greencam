@@ -1,0 +1,135 @@
+//! GreenCam v2 platform capture and virtual-camera output backends.
+
+#![deny(unsafe_code)]
+
+use std::path::PathBuf;
+
+use greencam_core::{FrameFormat, FrameLayout, YuvColorSpace};
+
+pub mod mock;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+
+#[cfg(all(target_os = "linux", feature = "backend-linux"))]
+pub use linux::{CancelHandle, MjpgDecodeError, MjpgDecoder, V4l2Capture, WaitOutcome};
+
+/// OS-native ingest pixel formats (owned by `greencam-io`, AM-1, 01 §4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum RawCaptureFormat {
+    Yuyv,
+    Nv12,
+    Mjpg,
+    Rgba8,
+}
+
+impl RawCaptureFormat {
+    /// Maps a pipeline `FrameFormat` to its corresponding raw capture format, if one exists.
+    pub const fn from_frame_format(format: FrameFormat) -> Option<Self> {
+        match format {
+            FrameFormat::Yuyv => Some(Self::Yuyv),
+            FrameFormat::Nv12 => Some(Self::Nv12),
+            FrameFormat::Rgba8Unorm => Some(Self::Rgba8),
+            FrameFormat::Bgra8Unorm => None,
+        }
+    }
+}
+
+/// Planar YUV subsampling produced by `tjDecompressToYUV2` (AM-29).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum MjpgSubsampling {
+    Yuv420,
+    Yuv422,
+    Yuv444,
+}
+
+impl MjpgSubsampling {
+    /// Converts decoded MJPEG subsampling into the staging buffer encoding contract.
+    pub const fn to_ingest_encoding(self) -> IngestEncoding {
+        match self {
+            Self::Yuv420 => IngestEncoding::PlanarYuv420,
+            Self::Yuv422 => IngestEncoding::PlanarYuv422,
+            Self::Yuv444 => IngestEncoding::PlanarYuv444,
+        }
+    }
+}
+
+/// Exact decoded buffer encoding written into the Render-owned staging slot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum IngestEncoding {
+    Rgba8,
+    Yuyv,
+    Nv12,
+    PlanarYuv420,
+    PlanarYuv422,
+    PlanarYuv444,
+}
+
+/// Discovered Linux V4L2 capture device metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinuxCaptureDevice {
+    pub bus_info: String,
+    pub card: String,
+    pub driver: String,
+    pub path: PathBuf,
+}
+
+/// Active capture decode/format visibility for diagnostics (AM-2, AM-14, 05 §4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CaptureDiagnostics {
+    pub device_id: String,
+    pub card_name: String,
+    pub raw_format: RawCaptureFormat,
+    pub negotiated_layout: FrameLayout,
+    pub negotiated_fps: u32,
+    pub color: YuvColorSpace,
+    pub decode_mode: &'static str,
+}
+
+#[cfg(test)]
+mod tests {
+    use greencam_core::FrameFormat;
+
+    use super::{mock, IngestEncoding, MjpgSubsampling, RawCaptureFormat};
+
+    #[test]
+    fn mock_capture_smoke() {
+        let _capture = mock::MockCapture::new();
+    }
+
+    #[test]
+    fn mjpg_subsampling_maps_to_ingest_encoding() {
+        assert_eq!(
+            MjpgSubsampling::Yuv420.to_ingest_encoding(),
+            IngestEncoding::PlanarYuv420
+        );
+        assert_eq!(
+            MjpgSubsampling::Yuv422.to_ingest_encoding(),
+            IngestEncoding::PlanarYuv422
+        );
+        assert_eq!(
+            MjpgSubsampling::Yuv444.to_ingest_encoding(),
+            IngestEncoding::PlanarYuv444
+        );
+    }
+
+    #[test]
+    fn raw_capture_format_from_frame_format_maps_supported_variants() {
+        assert_eq!(
+            RawCaptureFormat::from_frame_format(FrameFormat::Yuyv),
+            Some(RawCaptureFormat::Yuyv)
+        );
+        assert_eq!(
+            RawCaptureFormat::from_frame_format(FrameFormat::Nv12),
+            Some(RawCaptureFormat::Nv12)
+        );
+        assert_eq!(
+            RawCaptureFormat::from_frame_format(FrameFormat::Rgba8Unorm),
+            Some(RawCaptureFormat::Rgba8)
+        );
+        assert_eq!(
+            RawCaptureFormat::from_frame_format(FrameFormat::Bgra8Unorm),
+            None
+        );
+    }
+}
