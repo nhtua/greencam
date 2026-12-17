@@ -2,13 +2,13 @@
 type: spec
 summary: Capture and sink adapters per OS, host states with remediation strings, ingest formats, spikes
 status: approved
-date: 2026-12-16
+date: 2026-12-17
 ---
 
 # Slice A — IO portability (`greencam-io`)
 
 Spec sheet for the OS-facing seam. Normative source: [architecture design document](../greencam_architecture_design_document.md)
-§9 (host boundary), §3 Stage 1 + Stage 5, §5 (budget), §8.2.1, §10 (AM-1 … AM-33), Appendix A; [AGENTS.md](../../AGENTS.md) (boundaries, gates).
+§9 (host boundary), §3 Stage 1 + Stage 5, §5 (budget), §8.2.1, §10 (AM-1 … AM-35), Appendix A; [AGENTS.md](../../AGENTS.md) (boundaries, gates).
 Contract **AM-1 / AM-29 / AM-33** are FROZEN — this sheet instantiates them and does not re-open them. Every research fact carries its §-citation;
 claims not groundable in those refs are marked `OPEN`.
 
@@ -222,7 +222,7 @@ Each spike ends as a written conclusion appended to §9 of the design doc; the z
 CI here is exactly one workflow — `docs-status`, the document-status writer — and it runs no code
 gate: an unrun per-OS gate is a **reported gap**, never a pass (§9.6, AGENTS.md).
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-34)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-35)
 
 | # | Challenge | Ground | Status |
 | :--- | :--- | :--- | :--- |
@@ -234,7 +234,7 @@ gate: an unrun per-OS gate is a **reported gap**, never a pass (§9.6, AGENTS.md
 | 6 | MJPEG decode is CPU work (mozjpeg + nasm on macOS) with no §8 budget line; needs a stated ingest exception | §8.2.9, §3 Stage 1 | **resolved by AM-2 (visibility) + AM-14 (charging)**: MJPG 1080p60 decode + upload is a design §5 **GPU-EP row** (proposed ≤ 5.0 ms, measured at M1) — AM-2's "CPU row only" clause superseded; decode mode prints in diagnostics |
 | 13 | `Yuyv`/`Nv12` carried no YUV range/matrix rule (only the macOS 420v/420y rows did): washed-out preview, clipped highlights, preview≠sink pixels | §4, design doc §3 Stage 1 | **resolved by AM-17**: limited-range default, BT.709 ≥720p / BT.601 legacy SD, range+matrix as uniforms in one shader, identical matrix in `pack_nv12`/`pack_yuyv` |
 | 14 | v4l2loopback NV12 support is kernel-header-conditional (`#ifdef`), not guaranteed | §5, §9.3 | **resolved by AM-24**: YUYV primary (unconditional), NV12 behind a build-time check; spike 9.7-3 negotiates YUYV |
-| 15 | End-to-end latency (glass-to-glass) was unbudgeted; §5 rows are busy-time only, and pipeline depth (ring, sink queue) inflates user-visible latency to several frame periods | design doc §5, §9.3 | **resolved by AM-15**: §5 latency block (median ≤ 3, p95 ≤ 4 frame periods at the design's own depth, frame-stamp echo; the 2-period figure is an M6 stretch measurement at ring depth 2 with `max_buffers = 2`), recorded at the M6 gate line, re-run M8/M9 |
+| 15 | End-to-end latency (glass-to-glass) was unbudgeted; §5 rows are busy-time only, and pipeline depth (ring, sink queue) inflates user-visible latency to several frame periods | design doc §5, §9.3 | **resolved by AM-15 + AM-34**: §5 latency block (median ≤ 3, p95 ≤ 4 frame periods at the design's own depth, frame-stamp echo; the 2-period figure is an M3 stretch measurement at ring depth 2 with `max_buffers = 2`), recorded at the M3 gate line, re-run M9/M10 |
 | 7 | Win32 per-app camera prompts land only in Windows 11 Insider builds (26340.x): first-run UX is a moving target | §9.2, §9.8 | open, owned by M5 |
 | 8 | HKLM COM registration needs an admin installer step while `Access_CurrentUser` is our default — installer/shipping split is unresolved | §9.3, §9.8 | open, owned by M9 |
 | 9 | PipeWire secondary sink (`pw-v4l2` shim, `MEDIA_CLASS=Video/Source`) ownership is not assigned to a slice | §3 Stage 5, §8.2.2 | **resolved by AM-2**: a second Linux `Output` backend inside `greencam-io` `backend-linux` (`SinkKind::VirtualCamera`, named `pipewire`), not a new plane |

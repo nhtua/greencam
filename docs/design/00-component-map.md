@@ -2,7 +2,7 @@
 type: spec
 summary: Crates, frozen contract rows, dependency direction, slice assignments, conflicts C1–C26
 status: approved
-date: 2026-12-16
+date: 2026-12-17
 ---
 
 # 00 — Component map
@@ -31,12 +31,12 @@ Reading conventions used throughout:
 
 | Plane | Owner crate | Responsibility (one sentence) | Boundary it exposes | Inherits (design doc) |
 | :--- | :--- | :--- | :--- | :--- |
-| Frame & pipeline vocabulary | `greencam-core` | Own the vocabulary every other plane speaks: pixel format, frame geometry + `pts_ns`, composable `Vec<Layer>` config, typed `ModelOutput`/`TrackingFrame`, lock-free mailboxes. | `FrameFormat`, `FrameLayout`, `CapturedMeta`, `OutputFrame`, `PipelineConfig`, `Layer`, `FrameSeq`, `ModelOutput`, `TrackingFrame`, `CapabilityId`; `Capture`/`Output`/`VisionModel` traits | §1, §2, §3 Stages 1–5, §5, §6, §9.1, AM-28…AM-33 |
+| Frame & pipeline vocabulary | `greencam-core` | Own the vocabulary every other plane speaks: pixel format, frame geometry + `pts_ns`, composable `Vec<Layer>` config, typed `ModelOutput`/`TrackingFrame`, lock-free mailboxes. | `FrameFormat`, `FrameLayout`, `CapturedMeta`, `OutputFrame`, `PipelineConfig`, `Layer`, `FrameSeq`, `ModelOutput`, `TrackingFrame`, `CapabilityId`; `Capture`/`Output`/`VisionModel` traits | §1, §2, §3 Stages 1–5, §5, §6, §9.1, AM-28…AM-35 |
 | Input portability adapter | `greencam-io` (V4L2, AVFoundation, Media Foundation, `MockCapture`) | Turn an OS camera into raw/YUV bytes inside a Render-owned staging slot on the pipeline's clock, latest-frame-wins, with stable-ID hot-plug and poll-cancellable shutdown. | `impl Capture`, `CaptureReq`, `PermissionState`, `RawCaptureFormat`, OS-error→`HostError` mapping | §3 Stage 1, §8.2.1, §8.2.9, §9.1, §9.2, §9.5, AM-29, AM-33 |
 | Demand-driven inference plane | `greencam-ai` | Run only the ONNX models required by enabled layers (`matting`, `hands`, future `face`/`pose`) through the low-tier EP chain (`TensorRT/CUDA/CoreML/DirectML/OpenVINO/XNNPACK/CPU`), sleeping at 0 ms when unused. | `VisionModel`, `TensorSpec`, `ModelOutput`, `TrackingFrame`, demand-driven capability scheduler, `"GPU provider: none"` status | §3 Stage 2, §5, §8.1, §8.2.4, §8.2.5, §8.2.10, AM-28, AM-31 |
-| Two-tier control plane (plugins, filters, interactive effects) | `greencam-plugin` | Load declarative `.gcplug` bundles (Tier 1, 0 Wasm cost) and run optional `plugin.wasm` via `wasmi` under deterministic fuel limits (Tier 2, v2.1) turning `FrameContext` + `TrackingFrame` into `UpdateResult { active, uniforms }`. | `.gcplug` package + `manifest.toml`, `PluginManifest`, `FrameContext`/`UpdateResult` ABI, WGSL lint gate, `PluginState` | §3 Stage 3, §4, §7, §8.2.6, AM-21, AM-27, AM-32 |
+| Two-tier control plane (plugins, filters, interactive effects) | `greencam-plugin` | Load declarative `.gcplug` bundles (Tier 1, 0 Wasm cost), run optional `plugin.wasm` via `wasmi` under deterministic fuel limits (Tier 2, v2.1), and manage GitHub/GitLab installs (M5b). | `.gcplug` package + `manifest.toml`, `FrameContext`/`UpdateResult` ABI, WGSL lint gate, `PluginState`, Plugin Manager installer | §3 Stage 3, §4, §7, §8.2.6, AM-21, AM-27, AM-32, AM-34, AM-35 |
 | Single-submitter render plane | `greencam-gpu` | Own `wgpu::Device`/`Queue`, execute the free-order composable `Vec<Layer>` stack with low-tier optimizations (mask-res feather blur, overlay batching, pass skipping, zero-pass passthrough), and manage assets/readback rings. | `Vec<Layer>` compositor, `MatteEdge`, `GpuLimits`, shader lint at load, `Device::set_device_lost_callback` recovery + third-party shader quarantine | §3 Stage 4, §5, §8.1, §8.2.1, §8.2.6, AM-28, AM-29, AM-30 |
-| UI | `greencam-ui` | Drive `winit` + `egui-winit` + `egui-wgpu` over the engine-owned `wgpu::Device`, show live preview, toggle/reorder every layer with per-layer cost badges, and report host states with remediation strings. | Immutable `PipelineConfig` snapshots out; `SinkKind::Preview` surface in; I/O bar + per-layer cost UX | §2 threading table, §4, §8.1, §9.1 rule 2, §9.5, AM-29, AM-33 |
+| UI | `greencam-ui` | Drive `winit` + `egui-winit` + `egui-wgpu` over the engine-owned `wgpu::Device`, show live preview, edit/save/revert `LayerInstance`s with per-layer cost badges, manage plugins (M5b), and report host states. | Immutable `PipelineConfig` snapshots out; `SinkKind::Preview` surface in; I/O bar, Save/Revert presets, Plugin Manager + per-layer cost UX | §2 threading table, §4, §8.1, §9.1 rule 2, §9.5, AM-29, AM-33, AM-35 |
 | Virtual camera outputs | `greencam-io` sinks + out-of-workspace macOS extension target | Drain acquired readback mailbox slots to preview, virtual cameras, and bridges, degrade along the ladder, expose install/approval as states. | `impl Output`, `SinkKind`, `SinkState`, per-OS frame handoff (4-slot mailbox ring; optional `hal-interop` for IOSurface/DXGI) | §3 Stage 5, §7, §8.2.2, §8.2.3, §8.2.8, §9.1, §9.3, §9.4, §9.5, §9.7, AM-29 |
 
 "Boundary it exposes" is the whole surface other planes may use. No row in that column may name an
@@ -68,7 +68,7 @@ sketches are signatures, not implementations. Field and parameter detail lands w
 | `Layer` stack (`Vec<LayerInstance>`) | `greencam-core` (config), `greencam-gpu` (executes) | ui/control → render | **FROZEN** (AM-30, AM-35); internals **OPEN** (AM-23) | Replaces chain-only DAG + `PlanRejected` + post-1.0 `DrawCommand`/`CommandBatch`. Free-order composable layer instances keyed by `instance_id: u64` (multiple instances of the same plugin supported), independently enabled/disabled/reordered (`PersonCutout`, filters with `All \| BackgroundOnly \| ForegroundOnly` scope, batched overlays, interactive shaders). |
 | `PluginManifest` + `FrameContext`/`UpdateResult` ABI | `greencam-core` / `greencam-plugin` | plugin boundary | **FROZEN** (invariants, AM-27, AM-32) | Two-tier `.gcplug`: Tier 1 declarative (0 Wasm cost, v2.0.0), Tier 2 optional `plugin.wasm` via `wasmi` (v2.1). `UpdateResult { active: u32, uniform_len: u32 }` (`active == 0` skips GPU pass; `uniform_len ≤ 65,536 B`). Plain `#[repr(C)]`, compile-time size assertions, deterministic fuel cap, shaders linted at load. |
 | Stage budget constants | `greencam-core` | all planes | **FROZEN** | The §5 numbers (1.5 / ≤5.0 MJPG / 3–6 / 0.5 / 1.5–2.5 / 1.0 ms) are the gate, per capture class (AM-25): 11.5 ms p95 on raw NV12/YUYV, 22 ms p95 on MJPG 1080p60 (30 Hz path); §5 also carries end-to-end latency (AM-15) and CPU-EP inference fallback with GPU render active (AM-28). |
-| `PipelineConfig` | `greencam-core` | ui → render | **FROZEN** (as a rule) | §2 threading table: the UI sends immutable snapshots (including ordered `layers: Vec<LayerConfig>`) to the render thread; exact field shape is OPEN. |
+| `PipelineConfig` | `greencam-core` | ui → render | **FROZEN** (as a rule) | §2 threading table: the UI sends immutable snapshots (including ordered `layers: Vec<LayerInstance>`, AM-35) to the render thread; exact field shape is OPEN. |
 | `PluginState` | `greencam-plugin` | plugin boundary | **FROZEN** (AM-4) | Exactly `Enabled`, `Disabled`, `Trapped`, `Rejected(reason)`; an `api_version` mismatch is `Rejected(api_version)` with no conversion. |
 | `PipelineError` | the plane that raises it | control → render → ui | **FROZEN** (AM-3, AM-6, AM-18) | Exactly `ModelLoadFailed` (`greencam-ai`), `ModelRunFailed(EpName)` (`greencam-ai`, AM-18), `ShaderRejected`, `PluginTrapped`, `ProviderUnavailable`, `AssetBudgetExceeded` (AM-6). `EpName` (`TensorRt \| Cuda \| CoreMl \| DirectMl \| OpenVino \| Xnnpack \| Cpu`, AM-28) is core vocabulary. Pipeline-side failures use `PipelineError`, never a sink state. |
 | `MatteEdge` | the render plane (`greencam-gpu`) | render ↔ ui | **FROZEN** (AM-3, AM-28) | `MatteEdge { feather_px: 0..=32, threshold: 0.0..=1.0 }`, owned by the render plane; feather blur executes at **256×256 mask resolution** before upsampling (AM-28). |
@@ -197,9 +197,9 @@ detail OPEN contracts; it may not re-open FROZEN ones.
 | :--- | :--- | :--- | :--- |
 | `01-io-portability.md` | Input + output adapters (capture, sinks, host states) | `greencam-io` backends; `CaptureReq`, `PermissionState`, `HostError` variant list; `MockCapture` | §9.1 rules 1–5, §9.2, §9.3, §9.4 (no new boundary), §9.5, §9.6, §8.2.1–8.2.3, §8.2.8, §8.2.9 |
 | `02-inference-plane.md` | Inference plane | `greencam-ai`; `TensorSpec`, `ModelOutput`, EP chain, capability registry, MODNet/RVM adapters | §3 Stage 2, §5 inference line, §8.1, §8.2.4, §8.2.5, §8.2.10, §7 licensing |
-| `03-control-plane.md` | Plugins, filters, effects | `greencam-plugin`; `PluginManifest`, uniform ABI bytes, `DrawCommand` emission proposal, lint gate | §3 Stage 3, §7 (TDR, trust flag), §8.2.6, plugin ABI rules in AGENTS.md |
-| `04-render-plane.md` | Render plane | `greencam-gpu`; `RenderPlan`, DAG, ping-pong pair, PNG/GIF array manager, device-lost recovery | §3 Stage 4, §5 compositing line, §8.1 (array textures, egui zero-copy), §8.2.1, §8.2.3 (DMA-BUF stays a spike) |
-| `05-ui-and-virtual-camera.md` | UI + output fan-out + host-state UX | `greencam-ui`; I/O bar, layer stack, inspector; sink lifecycle and the fallback ladder; the preview rule (AM-6): preview **targets** 60 fps and sheds to 30 fps only while the system gate is exceeded — the pipeline never sheds | §2 threading table, §4, §9.1 rule 2, §9.3 fallback ladder, §9.5 rules, §8.2.2, §8.2.8 |
+| `03-control-plane.md` | Plugins, filters, effects | `greencam-plugin`; two-tier `.gcplug` host (Tier-1 declarative + Tier-2 opt-in `wasmi`), `PluginManifest`, `FrameContext`/`UpdateResult` ABI, lint gate, Plugin Manager (`M5b`) | §3 Stage 3, §7 (TDR, trust flag), §8.2.6, plugin ABI rules in AGENTS.md |
+| `04-render-plane.md` | Render plane | `greencam-gpu`; single-submitter `LayerCompositor`, composable free-order `Vec<Layer>`, 256² `MatteEdge`, ping-pong pair, PNG/GIF array manager, TDR quarantine & device-lost recovery | §3 Stage 4, §5 compositing line, §8.1 (array textures, egui zero-copy), §8.2.1, §8.2.3 (DMA-BUF stays a spike) |
+| `05-ui-and-virtual-camera.md` | UI + output fan-out + host-state UX | `greencam-ui`; I/O bar, `LayerInstance` stack + Save/Revert + per-layer cost badges, inspector, Plugin Manager (`M5b`); sink lifecycle and the fallback ladder; the preview rule (AM-6): preview **targets** 60 fps and sheds to 30 fps only while the system gate is exceeded — the pipeline never sheds | §2 threading table, §4, §9.1 rule 2, §9.3 fallback ladder, §9.5 rules, §8.2.2, §8.2.8 |
 
 Cross-slice rules: under **AM-29 (Single GPU Submitter)**, `greencam-gpu` owns `wgpu::Device`/`Queue`
 exclusively; `greencam-io` and `greencam-ai` exchange mapped byte slices and typed `ModelOutput`
@@ -212,7 +212,7 @@ Tier 1; opt-in `wasmi` `FrameContext → UpdateResult { active, uniform_len }` T
 
 ## 5. Roadmap and gates
 
-Milestones M0..M11 and their measured gates live in [`06-roadmap.md`](06-roadmap.md), the single
+Milestones M0–M11 (including M5b) and M-C1 and their measured gates live in [`06-roadmap.md`](06-roadmap.md), the single
 gate source for this stack: no threshold is stated here, and no slice doc re-states one (AM-11).
 Gate reporting rules are unchanged: median **and** p95 per stage (AGENTS.md), "no numbers, no merge".
 
@@ -228,11 +228,11 @@ with the ruling name, or **open, owned by Mx**. Nothing here is re-litigated (AG
 
 ### C1 — `GpuFrame` sits in a crate that may not name `wgpu`
 
-**RESOLVED by AM-1** (frame types in `greencam-gpu`) and **AM-8** (core signatures are blind):
-`GpuFrame` and `IngestContext` are defined in `greencam-gpu`; `MaskHandle` is a core record whose
-handle value that texture manager allocates and resolves; `greencam-core` is OS-blind **and**
-GPU-blind (`FrameFormat`, `FrameLayout`, geometry only). The accepted `io → gpu` edge lets
-`greencam-io` call `device`/`queue` for ingest and readback without owning the `Device`.
+**RESOLVED by AM-1; SUPERSEDED by AM-29 & AM-31 (see C20):** AM-1 originally placed `IngestContext` in
+`greencam-gpu`, `MaskHandle` in `greencam-core`, and an unconditional `io → gpu` edge. AM-29
+removes `IngestContext` and `MaskHandle`: `greencam-core` stays OS-blind **and** GPU-blind, standard
+capture/sink paths pass mapped byte slices (`CapturedMeta` / `OutputFrame`), `ai → core` only, and
+`io → gpu` exists solely behind the optional `hal-interop` feature for M9/M10 DXGI/IOSurface spikes.
 
 ### C2 — `SinkState` (4) vs named host states (7)
 
@@ -250,15 +250,18 @@ Policy denial reports as `PermissionDenied` with the machine-readable `denied_by
 
 ### C4 — who uploads the captured frame
 
-**RESOLVED by AM-5** (staged raw bytes): `Capture::poll` returns `CapturedFrame { staging:
-BufferHandle, layout: FrameLayout }`; the RGBA texture exists only after the unpack pass on the
-render thread. `greencam-gpu` runs the unpack compute (AM-1, AM-5).
+**RESOLVED by AM-5; SUPERSEDED by AM-29 & AM-33 (see C20):** AM-5 originally proposed
+`Capture::poll` returning `CapturedFrame { staging: BufferHandle, layout: FrameLayout }`. Under
+AM-29 and AM-33, `Capture::poll(&mut [u8]) -> Result<Option<CapturedMeta>, HostError>` fills a
+Render-owned writable `MAP_WRITE | COPY_SRC` staging slice directly; `greencam-gpu` unmaps it and
+runs the WGSL unpack compute pass to `Rgba8Unorm`.
 
 ### C5 — ingest formats outside `FrameFormat`
 
-**RESOLVED by AM-2/AM-5**: raw bytes + a stride-carrying `FrameLayout`, unpacked in compute
+**RESOLVED by AM-2/AM-5/AM-34:** raw bytes + a stride-carrying `FrameLayout`, unpacked in compute
 (§8.2.1); `kCVPixelFormatType_24RGB` and `24BGR` are accepted ingest formats with the byte order
-recorded per device. The per-sink format/stride table is owned by `01` with a "measured at M6" gate.
+recorded per device. The per-sink format/stride table is owned by `01` and measured at M3 (Linux) /
+M9–M10 (Windows/macOS).
 
 ### C6 — `unsafe` outside `greencam-io`
 
@@ -273,18 +276,17 @@ each block with a `// SAFETY:` line; panics never cross `extern "C"` (`catch_unw
 
 ### C8 — "uniforms" vs "draw commands"
 
-**RESOLVED by AM-4** (records in `greencam-core`): `DrawCommand`, `ParamBlock`, `ParamWrite` and
-`CommandBatch` are plain `#[repr(C)]`, `CommandBatch { param_writes: [ParamWrite; 8], commands:
-[DrawCommand; 16] }` per plugin per frame, and the render thread consumes the batch and writes
-uniforms.
+**RESOLVED by AM-4; SUPERSEDED by AM-20 + AM-32 (see C17, C23):** AM-4 initially defined
+`DrawCommand`, `ParamBlock`, `ParamWrite`, and `CommandBatch`. AM-20 retired those four records
+from v2.0, and AM-32 finalized the two-tier `.gcplug` ABI (`FrameContext` → `UpdateResult { active,
+uniform_len }` + validated uniform bytes ≤ 65,536 B, AM-27).
 
 ### C9 — workspace MSRV below a dependency's MSRV
 
-**RESOLVED by §9.6 + AM-7** (MSRV per crate, and a crate inherits the MSRV of what it links):
-`core`/`io`/`gpu`/`plugin` 1.88, `greencam-ui` 1.92 (`eframe` 0.35, pinned — advisor research pass,
-Dec 2026), `greencam-ai` 1.92, the app 1.92, with the AM-7 pin — wasmtime **36.0.24** (MSRV 1.86,
-Apache-2.0 WITH LLVM-exception, the most recently patched release meeting the 1.88 gate) recorded at
-M4, ladder re-checked at M0.
+**RESOLVED by §9.6 + AM-7; SUPERSEDED by AM-29 + AM-32 (see C20, C23):** the earlier per-crate
+1.88/1.92 split (`eframe 0.35` + `wasmtime 36.0.24`) is superseded. The workspace uses one unified
+MSRV (**Rust 1.92**, AM-32) with `ort 2.0.0-rc.15`, `winit` + `egui-wgpu` (`egui 0.35`, AM-29), and
+opt-in `wasmi` (AM-32).
 
 ### C10 — the model-input readback had two sizes and one slot
 
@@ -300,14 +302,15 @@ so MJPG is the mainstream 60 Hz capture mode and §5 carries its decode + upload
 
 ### C12 — §5 measured busy time and promised nothing about latency
 
-**RESOLVED by AM-15**: §5 carries glass-to-glass targets (median ≤ 3 frame periods, p95 ≤ 4) whose floor follows
-from the design's own depth plus the consumer queue, with the 2-period figure as an M6 stretch measurement at
+**RESOLVED by AM-15 + AM-34:** §5 carries glass-to-glass targets (median ≤ 3 frame periods, p95 ≤ 4) whose floor follows
+from the design's own depth plus the consumer queue, with the 2-period figure as an **M3** stretch measurement at
 ring depth 2 and `max_buffers = 2`.
 
 ### C13 — the thread census had no thread to run `update()` in
 
-**RESOLVED by AM-16**: §2 gains the Control Thread (fuel/epoch, validation, ticker); render consumes validated
-output and never validates.
+**RESOLVED by AM-16; SUPERSEDED by AM-29 + AM-32 (see C20, C23):** AM-16's 6th Control Thread and
+same-thread epoch ticker are superseded; opt-in Tier-2 `wasmi` `update()` and uniform validation run
+on the Render + UI Thread under deterministic fuel metering (AM-29, AM-32).
 
 ### C14 — YUV range and matrix were stated only for the macOS formats
 
@@ -328,14 +331,14 @@ inference thread; the variant list in §2 of this map is the canonical set.
 **RESOLVED by AM-20 + AM-21 + AM-22 + AM-27**: `DrawCommand` / `ParamBlock` / `ParamWrite` / `CommandBatch` move
 to a post-1.0 appendix (the overlay/sticker path keeps its v2.0 geometry through `PipelineConfig`); the WGSL
 loop lint **stays in v2.0** because AM-4 leaves unsigned plugins untrusted *today*; `P1440`/`P2160` move
-post-1.0; and `GpuLimits.max_uniform_bytes` = 65,536 B per plugin per frame restores the ceiling AM-20 deleted.
+post-1.0; and `GpuLimits.max_uniform_bytes` = 65,536 B per plugin per frame restores the ceiling AM-20 deleted (with `UniformBytes` refined to `UpdateResult.uniform_len` by AM-32).
 
 ### C18 — the gate, the sink ring and the verified facts were left unstated
 
-**RESOLVED by AM-24 + AM-25 + AM-26**: facts recorded against source (nokhwa Apache-2.0 from 0.5.1, 0.5.0 and
+**RESOLVED by AM-24 + AM-25 + AM-26 + AM-29**: facts recorded against source (nokhwa Apache-2.0 from 0.5.1, 0.5.0 and
 0.4.x MPL-2.0; v4l2loopback NV12 `#ifdef`-conditional, YUYV unconditional; wgpu 31 NV12 *does* grant `COPY_DST`,
 so §8.2.1's "no `COPY_DST`" is a wgpu-25 fact corrected here; `wgpu::Queue` is mutexed); gates stated per
-capture class; sink-ring slot ownership ruled (publish/release, render skips held slots).
+capture class; 4-slot sink-ring ownership ruled (published vs acquired, render skips held slots).
 
 ### C19 — low-tier consumer hardware bottlenecks & separate CPU software compositor
 

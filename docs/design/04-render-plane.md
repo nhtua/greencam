@@ -2,7 +2,7 @@
 type: spec
 summary: Single-submitter device ownership, composable Vec<Layer> stack, low-tier GPU optimizations, readback rings, device-lost recovery
 status: approved
-date: 2026-12-16
+date: 2026-12-17
 ---
 
 # 04 — Render plane (`greencam-gpu`)
@@ -12,7 +12,7 @@ date: 2026-12-16
 ("CP", two-tier `.gcplug` uniform/skip ABI).
 
 Citations: `§n` → [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md); `AGENTS.md: …` → [`../../AGENTS.md`](../../AGENTS.md).
-**FROZEN** rows (map §2, AM-1 … AM-33) are followed exactly, not re-opened; **OPEN** rows are proposals; unanchored claims are marked `OPEN`.
+**FROZEN** rows (map §2, AM-1 … AM-35) are followed exactly, not re-opened; **OPEN** rows are proposals; unanchored claims are marked `OPEN`.
 
 ## 1. Purpose, boundary types, budget share (AM-28, AM-29, AM-30)
 
@@ -23,11 +23,11 @@ Single GPU Submitter owning `wgpu::Device` and `wgpu::Queue`, executing the **co
 | defines | `GpuFrame`, `LayerCompositor`, `MatteEdge`, `GpuLimits` | internal to `greencam-gpu` (no cross-crate opaque `u32` handle tables on the standard path, AM-29) | AM-28, AM-29, AM-30 |
 | consumes | `CapturedMeta` + Render-owned 3-slot `MAP_WRITE \| COPY_SRC` ingest ring | capture → render | AM-29, AM-33 |
 | consumes | `ModelOutput::Mask` (`u8` buffer uploaded via `Queue::write_texture`) | inference → render | AM-29, AM-31 |
-| consumes | `PipelineConfig.layers: Vec<LayerConfig>` + validated Tier-1/Tier-2 uniform bytes + `UpdateResult.active` | ui/control → render | AM-27, AM-30, AM-32 |
+| consumes | `PipelineConfig.layers: Vec<LayerInstance>` + validated Tier-1/Tier-2 uniform bytes + `UpdateResult.active` | ui/control → render | AM-27, AM-30, AM-32, AM-35 |
 | produces | 4-slot `MAP_READ \| COPY_DST` output mailbox (`OutputFrame<'_>`) + `TextureId::User` preview texture for `egui-wgpu` | render → output / ui | AM-29, AM-33 |
 | exposes (optional) | HAL interop module (`as_hal`, `create_texture_from_hal`) behind feature `hal-interop` | gpu → io (M9/M10 only) | §9.1 rule 3, AM-10, AM-29 |
 
-Budget share (§5 rows, FROZEN per map §2): unpack ~0.1 ms, compositing 1.5–2.5 ms (stays on GPU even under CPU-EP inference fallback, AM-28), pack + async readback 1.0 ms. System gate numbers live in `06-roadmap.md` (AM-11).
+Budget share (§5 rows, FROZEN per map §2): unpack ~0.1 ms (estimate, measured at M1), compositing 1.5–2.5 ms (stays on GPU even under CPU-EP inference fallback, AM-28), pack + async readback 1.0 ms. System gate numbers live in `06-roadmap.md` (AM-11).
 
 ## 2. Single-Submitter Device Ownership & TDR-Safe Recovery (AM-29)
 
@@ -65,7 +65,7 @@ Preset scope (AM-22): v2.0 ships `P360 P720 P1080` (`P1440`/`P2160` are post-1.0
 
 ## 4. Composable free-order layer stack (`Vec<Layer>`, AM-28, AM-30)
 
-Replaces the chain-only DAG and deletes `PlanRejected` (AM-30). Every layer — built-in or `.gcplug` — is independently **enabled/disabled** and **freely reorderable** in `PipelineConfig.layers: Vec<LayerConfig>`. Invalid graph topologies are unrepresentable.
+Replaces the chain-only DAG and deletes `PlanRejected` (AM-30). Every layer — built-in or `.gcplug` — is independently **enabled/disabled** and **freely reorderable** in `PipelineConfig.layers: Vec<LayerInstance>` (AM-35). Invalid graph topologies are unrepresentable.
 
 * **Zero-pass fast path (AM-28):** When 0 layers are enabled (raw camera passthrough), `camera_base` feeds preview and virtual-camera `pack` directly with **0 composite passes**.
 * **Read-only shared bindings:** `camera_base` (unpacked frame) and, whenever any enabled layer requires `matting`, the latest `mask` texture are bound read-only to every pass.
@@ -145,7 +145,7 @@ out   = mix(current_bg, camera_linear, alpha)
 
 | This plane's stage | Median gate | Source |
 | :--- | :--- | :--- |
-| YUV→RGBA unpack (compute) | ~0.1 ms | §3 Stage 1, §8.2.1 |
+| YUV→RGBA unpack (compute) | ~0.1 ms (estimate, measured at M1) | §3 Stage 1, §8.2.1 |
 | Multi-layer compositing (5–10 layers, low-tier optimizations active; 0 ms on passthrough) | 1.5–2.5 ms (≤ 3 ms on CPU-EP fallback machines) | §5, AM-28 |
 | RGBA→NV12/YUYV pack + async readback | 1.0 ms | §5 |
 | System gate: total active frame time | per capture class; numbers live in `docs/design/06-roadmap.md` | §5 total, AM-11, AM-25 |
@@ -161,7 +161,7 @@ out   = mix(current_bg, camera_linear, alpha)
 | Pack + 4-slot readback mailbox | `#[ignore]`, hardware (`v4l2loopback`) | YUYV frames visible in OBS + Chrome, stalled consumer never deadlocks render, packing median ≤ 1.0 ms |
 | criterion: `unpack_1080p`, `composite_5layers_1080p`, `composite_10layers_1080p`, `matte_edge_256`, `pack_yuyv_1080p`, `readback_ring_1080p`, `render_loop_alloc` | `cargo bench` | median + p95 vs recorded baseline (AGENTS.md) |
 
-## 12. Open challenges — reconciled with design doc §10 (AM-1 … AM-33)
+## 12. Open challenges — reconciled with design doc §10 (AM-1 … AM-35)
 
 | ID | Challenge | Owner |
 | :--- | :--- | :--- |

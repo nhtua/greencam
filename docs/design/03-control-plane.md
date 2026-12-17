@@ -2,7 +2,7 @@
 type: spec
 summary: Two-tier .gcplug host (declarative Tier 1 + opt-in wasmi interactive Tier 2), manifest, ABI, trust and shader-lint gates
 status: approved
-date: 2026-12-16
+date: 2026-12-17
 ---
 
 # 03 — Control plane (`greencam-plugin`)
@@ -10,7 +10,7 @@ date: 2026-12-16
 **Status: design phase — markdown only, nothing implemented.** Wave 2, slice C.
 
 * Citations `§n`, `§8.2.n`, `§8.3` → [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md). `AGENTS.md: …` → [`../../AGENTS.md`](../../AGENTS.md). `map §n` → [`00-component-map.md`](00-component-map.md).
-* **FROZEN** = AM-1 … AM-33 and the frozen rows of map §2–§3, followed verbatim; **OPEN** = not grounded in a section, listed in §11, not decided here.
+* **FROZEN** = AM-1 … AM-35 and the frozen rows of map §2–§3, followed verbatim; **OPEN** = not grounded in a section, listed in §11, not decided here.
 * Links are relative to `docs/design/` and resolve in the integrated v2 tree.
 
 ## 1. Purpose, two-tier model, boundary types, budget share (AM-28, AM-32)
@@ -177,7 +177,7 @@ A plugin may **not**: run ML (host owns inference, §3 Stage 2); do file or netw
 | manifest/ABI version gate | unit | `api_version != HOST_API_VERSION` → `PluginState::Rejected(api_version)` |
 | GPU-dependent shader compile + render | `#[ignore]` | comment carries setup (`mesa-vulkan-drivers` or hardware GPU); `cargo test -p greencam-plugin -- --ignored` |
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-33)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-35)
 
 | ID | Challenge | Owner |
 | :--- | :--- | :--- |
