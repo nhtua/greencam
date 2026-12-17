@@ -758,15 +758,18 @@ mod tests {
         let mb = Arc::new(SinkMailbox::new());
         let slots: Arc<[Mutex<u64>; SINK_MAILBOX_SLOTS]> =
             Arc::new([Mutex::new(0), Mutex::new(0), Mutex::new(0), Mutex::new(0)]);
+        let ready = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
 
         let mb_out = Arc::clone(&mb);
         let slots_out = Arc::clone(&slots);
+        let ready_out = Arc::clone(&ready);
         let done_out = Arc::clone(&done);
         let output = thread::spawn(move || {
             let mut last_seq = 0u64;
             let mut acquired_count = 0usize;
-            while !done_out.load(MemOrdering::Acquire) {
+            ready_out.store(true, MemOrdering::Release);
+            loop {
                 if let Some(slot) = mb_out.try_acquire() {
                     let seq = *slots_out[slot]
                         .try_lock()
@@ -778,12 +781,18 @@ mod tests {
                     last_seq = seq;
                     acquired_count += 1;
                     mb_out.release(slot);
+                } else if done_out.load(MemOrdering::Acquire) {
+                    break;
                 } else {
                     thread::yield_now();
                 }
             }
             acquired_count
         });
+
+        while !ready.load(MemOrdering::Acquire) {
+            thread::yield_now();
+        }
 
         for seq in 1..=5_000u64 {
             while let Some(_released) = mb.drain_released() {}
@@ -801,6 +810,9 @@ mod tests {
                 *guard = seq;
             }
             let _displaced = mb.publish(slot);
+            if seq.is_multiple_of(64) {
+                thread::yield_now();
+            }
         }
 
         done.store(true, MemOrdering::Release);
@@ -946,15 +958,18 @@ mod tests {
         let ring = Arc::new(ModelInputRing::new());
         let buffers: Arc<[Mutex<u64>; MODEL_INPUT_RING_SLOTS]> =
             Arc::new([Mutex::new(0), Mutex::new(0)]);
+        let ready = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
 
         let ring_inf = Arc::clone(&ring);
         let buf_inf = Arc::clone(&buffers);
+        let ready_inf = Arc::clone(&ready);
         let done_inf = Arc::clone(&done);
         let inference = thread::spawn(move || {
             let mut last_seq = 0u64;
             let mut processed = 0usize;
-            while !done_inf.load(MemOrdering::Acquire) {
+            ready_inf.store(true, MemOrdering::Release);
+            loop {
                 if let Some(slot) = ring_inf.try_acquire_ready() {
                     let seq = *buf_inf[slot]
                         .try_lock()
@@ -966,12 +981,18 @@ mod tests {
                     last_seq = seq;
                     processed += 1;
                     ring_inf.release(slot);
+                } else if done_inf.load(MemOrdering::Acquire) {
+                    break;
                 } else {
                     thread::yield_now();
                 }
             }
             processed
         });
+
+        while !ready.load(MemOrdering::Acquire) {
+            thread::yield_now();
+        }
 
         let mut skipped = 0usize;
         for seq in 1..=5_000u64 {
@@ -981,6 +1002,9 @@ mod tests {
                     .try_lock()
                     .expect("claimed model-input slot must not be contended") = seq;
                 ring.publish_ready(slot);
+                if seq.is_multiple_of(64) {
+                    thread::yield_now();
+                }
             } else {
                 skipped += 1;
                 thread::yield_now();
@@ -1023,12 +1047,15 @@ mod tests {
     fn triple_mailbox_vec_u8_multithread_reuse_capacity_unchanged() {
         const CAP: usize = 256;
         let (mut prod, mut cons) = triple_mailbox_with(|_| Vec::<u8>::with_capacity(CAP));
+        let ready = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
+        let ready_cons = Arc::clone(&ready);
         let done_cons = Arc::clone(&done);
 
         let consumer = thread::spawn(move || {
             let mut last_seq = 0u64;
             let mut reads = 0usize;
+            ready_cons.store(true, MemOrdering::Release);
             while !done_cons.load(MemOrdering::Acquire) {
                 if let Some((seq, cap)) = cons.try_read_with(|buf| {
                     assert!(buf.len() >= 8);
@@ -1059,6 +1086,10 @@ mod tests {
             (reads, last_seq, cons)
         });
 
+        while !ready.load(MemOrdering::Acquire) {
+            thread::yield_now();
+        }
+
         for seq in 1..=5_000u64 {
             prod.write_with(|buf| {
                 buf.clear();
@@ -1069,6 +1100,9 @@ mod tests {
                 assert_eq!(buf.capacity(), CAP, "producer buffer reallocated");
             });
             prod.publish();
+            if seq.is_multiple_of(64) {
+                thread::yield_now();
+            }
         }
         done.store(true, MemOrdering::Release);
 
