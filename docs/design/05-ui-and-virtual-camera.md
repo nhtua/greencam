@@ -2,12 +2,12 @@
 type: ui-ux
 summary: Control surfaces, per-layer cost UX, diagnostics, host-state UX, per-OS onboarding for the virtual camera
 status: approved
-date: 2026-12-16
+date: 2026-12-17
 ---
 
 # 05 — UI and virtual camera (`greencam-ui`)
 
-Slice E. Owner: [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md) §1, §4 (UI), §8.1 (egui/wgpu), §9.3 (outputs), §9.5 (host states), §10 (AM-1…AM-33). Contracts consumed: [`01-io-portability.md`](01-io-portability.md) §5–§6, [`03-control-plane.md`](03-control-plane.md) §2–§6, [`00-component-map.md`](00-component-map.md). Gates: [`../../AGENTS.md`](../../AGENTS.md).
+Slice E. Owner: [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md) §1, §4 (UI), §8.1 (egui/wgpu), §9.3 (outputs), §9.5 (host states), §10 (AM-1…AM-35). Contracts consumed: [`01-io-portability.md`](01-io-portability.md) §5–§6, [`03-control-plane.md`](03-control-plane.md) §2–§6, [`00-component-map.md`](00-component-map.md). Gates: [`../../AGENTS.md`](../../AGENTS.md).
 
 ## 1. Scope, owner crate, boundaries
 
@@ -144,7 +144,7 @@ is a different vocabulary (AM-9). The UI's I/O bar is the only place these are s
 | Test | Spec |
 | :--- | :--- |
 | State → remediation string | table-driven: every (`SinkState`, `denied_by`, OS) pair maps to exactly the §5 string, byte-for-byte, from the key table; a missing key fails the test — the strings are data, not literals (01 §6) |
-| `PipelineConfig` immutability | a published snapshot is `Arc`-shared and never mutated; a snapshot read on the render thread is identical to the one published; mutating a draft after commit does not change the published snapshot; two commits publish two distinct snapshots (AM) |
+| `PipelineConfig` immutability | a published snapshot is `Arc`-shared and never mutated; a snapshot read on the render thread is identical to the one published; mutating a draft after commit does not change the published snapshot; two commits publish two distinct snapshots (AM-6) |
 | Composable layer stack, multi-instance & Save/Revert | adding two instances of the same plugin gives distinct `instance_id`s and independent params; dragging layers above/below `PersonCutout` updates live preview immediately and sets dirty (`*`) without touching disk; **Revert** restores saved order; **Save** persists atomically; per-layer cost badges render from mock data (AM-30, AM-33, AM-35) |
 | Plugin Manager install & hot-uninstall (`M5b`) | mock HTTPS server fixture (GitHub/GitLab release asset + 302 CDN redirect): verifies allowlist, 32 MiB/64 MiB cap, zip-slip/symlink rejection, atomic `.staging/` lint validation, `installed.toml` `sha256` + `trusted = false`, and safe hot-uninstall (active `LayerInstance`s stripped before directory deletion, AM-35) |
 | UI state machine | driven by `MockCapture` (slice A, headless backend): start → preview → sink start → each of the 7 states → degrade ladder lands on `SinkKind::Preview` → recovery returns to `Ready`; retry cadence asserted as ≥2 s gaps (no hot loop) |
@@ -153,21 +153,21 @@ is a different vocabulary (AM-9). The UI's I/O bar is the only place these are s
 | Accessibility | focus order covers all §3 controls; state labels non-colour-only; scale factor 1/1.5/2 layout snapshots |
 | Hardware/GPU (`#[ignore]`, real hardware only) | `#[ignore] v4l2loopback sink` (`sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`); `#[ignore] PipeWire sink`; `#[ignore] macOS CMIO extension`; `#[ignore] Windows MF virtual camera`; `#[ignore] GPU device-lost recovery` — rebuilds `Device`/`Surface`/`egui_wgpu::Renderer`, quarantines third-party shaders, window stays live (AM-29) |
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-33)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-35)
 
 | ID | Challenge | Status |
 | :--- | :--- | :--- |
 | OPEN-UI-1 | UI delta target number | **resolved**: measured at M5 on its own line, outside the system gate (AM-11) |
-| OPEN-UI-2 | `PipelineConfig` field-level schema (types, coalescing window) | **open, owned by M5** — map §2 freezes immutability and `layers: Vec<LayerConfig>` |
+| OPEN-UI-2 | `PipelineConfig` field-level schema (types, coalescing window) | **open, owned by M5** — map §2 freezes immutability and `layers: Vec<LayerInstance>` (AM-35) |
 | OPEN-UI-3 | Layer stack contract (`DrawCommand` vs free-order `Vec<Layer>`) | **resolved by AM-20 + AM-30**: free-order `Vec<Layer>` with movable `PersonCutout` and mask scope; `DrawCommand`/`CommandBatch` retired from v2.0 |
 | OPEN-UI-4 | Texture budget ceiling numbers for the usage bar | **open, owned by M2** — verified at M2 gate |
 | OPEN-UI-5 | egui fractional-scaling behaviour on Wayland | **open, owned by M5** (measure) |
 | OPEN-UI-6 | §9.1 four-state sink sketch vs §9.5 seven states | **resolved by AM-2/AM-9**: 7 `SinkState` names + `denied_by` |
 | OPEN-UI-7 | MJPEG decode visibility & charging | **resolved by AM-2 + AM-14 + AM-29**: planar YUV decode mode printed in diagnostics, charged to §5 MJPG row |
 | OPEN-UI-8 | NDI/Syphon (`SinkKind::Bridge`) picker UX behind feature flag | **open** — bridge-only behind feature flag |
-| OPEN-UI-9 | Preset naming authority (`P360…P1080`, `M256/M512`) | **open, owned by `02`**; CPU-EP clamp to `M256` frozen by AM-6 |
+| OPEN-UI-9 | Preset naming authority (`P360…P1080`, `M256/M512`) | `P360 P720 P1080` frozen by AM-22; `M256`/`M512` owned by `02`/`04`; CPU-EP clamp to `M256` frozen by AM-6 |
 | OPEN-UI-10 | Diagnostics histogram window & per-layer GPU timestamp fallback when adapter lacks `TIMESTAMP_QUERY` | **open, owned by M5** |
 
 ## 12. Scope boundaries
 
-Text rendering in the compositor (out of scope for v2.0). Plugin signing and trust root (post-1.0; local trust flag + loop lint + post-TDR quarantine in v2.0). DirectShow consumer fallback (unspecified until spike 9.7-2). NDI/Syphon (`SinkKind::Bridge` feature flags). `P1440`/`P2160` presets and `DrawCommand`/`CommandBatch` (post-1.0). **Phased framework-first v2 rollout (AM-31, AM-32, AM-34):** M0–M3 build and visually verify the Linux pipeline framework; M4 lands Tier-1 declarative `.gcplug` (1–2 proof plugins); M5 lands the desktop UI; M6 lands demand-driven AI matting; and M7 (v2.1) activates opt-in `wasmi` Tier-2 plugins + `hands` ROI tracking (1–2 interactive proof plugins such as Energy Orb).
+Text rendering in the compositor (out of scope for v2.0). Plugin signing and trust root (post-1.0; local trust flag + loop lint + post-TDR quarantine in v2.0). DirectShow consumer fallback (unspecified until spike 9.7-2). NDI/Syphon (`SinkKind::Bridge` feature flags). `P1440`/`P2160` presets and `DrawCommand`/`CommandBatch` (post-1.0). **Phased framework-first v2 rollout (AM-31, AM-32, AM-34, AM-35):** M0–M3 build and visually verify the Linux pipeline framework; M4 lands Tier-1 declarative `.gcplug` (1–2 proof plugins); M5 lands the desktop UI; M5b lands the Plugin Manager; M6 lands demand-driven AI matting; and M7 (v2.1) activates opt-in `wasmi` Tier-2 plugins + `hands` ROI tracking (1–2 interactive proof plugins such as Energy Orb).

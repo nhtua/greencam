@@ -2,14 +2,14 @@
 type: spec
 summary: Demand-driven multi-capability VisionModel, low-tier EP chain, ROI scheduling, CPU-EP fallback, model registry
 status: approved
-date: 2026-12-16
+date: 2026-12-17
 ---
 
 # 02 — Inference plane (`greencam-ai`)
 
 **Status: Design phase — for human review, nothing implemented.** Wave 2 slice B. Contract sources:
 [`00-component-map.md`](00-component-map.md) (FROZEN rows, inherited not re-opened),
-[`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md) (§1, §3 Stage 2, §5, §8.1, §8.2.4, §8.2.5, §8.2.10, §9.1, §10 AM-1…AM-33), [`../../AGENTS.md`](../../AGENTS.md).
+[`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md) (§1, §3 Stage 2, §5, §8.1, §8.2.4, §8.2.5, §8.2.10, §9.1, §10 AM-1…AM-35), [`../../AGENTS.md`](../../AGENTS.md).
 
 ---
 
@@ -86,7 +86,7 @@ pub trait ModelAdapter: VisionModel { fn load(cfg: &ModelConfig) -> Result<Self>
 | Fit frame → model input | Render Thread, WGSL compute | `camera_base` (`Rgba8Unorm`) | letterboxed RGB8 written into a GPU-only `STORAGE \| COPY_SRC` scratch buffer |
 | Staging copy | Render Thread, same encoder | GPU scratch buffer | `copy_buffer_to_buffer` into a free slot of the **2-slot `MAP_READ \| COPY_DST` model-input ring** (AM-29: `MAP_READ` never combines with `STORAGE`) |
 | Slot → host | Render Thread (`Device::poll`) → Inference Thread | mapped `u8` slice (196,608 B at 256², 786,432 B at 512²) | copied/handed to pre-allocated Inference Thread buffer; Render drops `BufferView` and `unmap()`s |
-| Normalize → tensor | CPU, Inference Thread, pre-allocated buffer | CPU `u8` slice | `f32` NCHW tensor (256²×3×4 = 786,432 B) assembled **CPU-side, never crossing the `wgpu` bus** (AM-13) |
+| Normalize → tensor | CPU, Inference Thread, pre-allocated buffer | CPU `u8` slice | `f32` NCHW tensor (256²×3×4 = 786,432 B = 768 KiB) assembled **CPU-side, never crossing the `wgpu` bus** (AM-13) |
 
 * Letterbox: keep aspect, constant-color pad, record pad offsets so Render un-pads when sampling the mask and maps hand/face landmarks back to full-frame UV coordinates.
 * Buffer reuse (AGENTS.md hot path): scratch buffer, 2-slot staging ring, CPU `f32` tensor buffer, and output `u8` mask buffer are pre-sized at model load and reused — **nothing allocates per frame**.
@@ -199,21 +199,21 @@ SessionBuilder::new()?
 
 ---
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-33)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-35)
 
 | # | Challenge | Owner | Status |
 | :--- | :--- | :--- | :--- |
-| 1 | AM-3 accepted a `greencam-ai → greencam-gpu` edge the map §3 row listed as "May depend on: core" only | lead (amendment in map §3) | **resolved by AM-3**: `greencam-ai → greencam-gpu` is an accepted edge; map §3 records it |
-| 2 | `MaskHandle`/`GpuFrame` placement: a `wgpu` type in a core-declared signature (inherited C1/C4) | lead | **resolved by AM-8/AM-12**: `MaskHandle` and `FrameHandle` are core records whose values the gpu texture manager allocates; `GpuFrame` lives in `greencam-gpu` and never appears in a core signature |
-| 3 | GPU-EP zero-copy tensor binding: no portable wgpu↔ORT device-memory sharing, so §4 uses a small mapped readback, not a frame copy — tension with AGENTS "frames move GPU→GPU" | design doc §5/§8.1 | **resolved by AM-3 + AM-13**: ingest staging + the 3-slot ring + **the RGB8 model-input ring (2 slots)** + **the mask upload** is the allowed CPU contact; slot bytes (196,608 B at 256², 786,432 B at 512²) and upload cost are measured lines in the M2 gate |
-| 4 | CPU fallback had no §5 row (inherited C3) | design doc §5 — the **CPU-fallback budget** rows | **resolved**: §5 now carries the CPU-fallback budget (the 2/35/2/5/2 split, stated as an allocation), the CPU control share ≤ 2 ms is AM-4, and the CPU-path frame gate is a gate row in `06-roadmap.md` (AM-11); §7 of this doc states no threshold |
-| 5 | MSRV split 1.92 (`ort`, `eframe`) vs 1.88 (rest) | design doc §9.6 | **resolved by §9.6 + AM-7** (the pin): MSRV per crate — `core`/`io`/`gpu`/`plugin` 1.88, `greencam-ui` 1.92 (`eframe` 0.35), `greencam-ai` 1.92 (`ort`, §8.2.5), app 1.92 |
-| 6 | `ort` IO-binding API shape for pre-allocated outputs unconfirmed against 2.0.0-rc.15 | spike at code time | **open** (genuinely OPEN list in map §2) |
-| 7 | No landmark model chosen; capability registry keys unassigned | design doc §3 Stage 2 | **resolved by AM-3**: keys `matting.modnet.v1` and `matting.rvm.v1`; `landmark.*` reserved and out of scope for v2.0 |
+| 1 | AM-3 accepted a `greencam-ai → greencam-gpu` edge the map §3 row listed as "May depend on: core" only | lead (amendment in map §3) | **resolved by AM-3; SUPERSEDED by AM-29**: `greencam-ai → greencam-core` only (`greencam-ai` never links `wgpu` or `greencam-gpu`); map §3 and this doc §1 record it |
+| 2 | `MaskHandle`/`GpuFrame` placement: a `wgpu` type in a core-declared signature (inherited C1/C4) | lead | **resolved by AM-8/AM-12; SUPERSEDED by AM-29 + AM-31**: `MaskHandle` and `FrameHandle` removed; `VisionModel::infer` returns typed `ModelOutput` (`u8` mask uploaded via `Queue::write_texture`), and `Output::submit` takes `OutputFrame` |
+| 3 | GPU-EP zero-copy tensor binding: no portable wgpu↔ORT device-memory sharing, so §4 uses a small mapped readback, not a frame copy — tension with AGENTS "frames move GPU→GPU" | design doc §5/§8.1 | **resolved by AM-3 + AM-13 + AM-29 + AM-34**: 3-slot `MAP_WRITE` ingest staging ring + 2-slot `MAP_READ` RGB8 model-input ring (`196,608 B` at 256², `786,432 B` at 512²) + `Queue::write_texture` mask upload + 4-slot sink mailbox ring are the allowed CPU contacts; model-input readback and mask upload costs are measured lines in the **M6** gate |
+| 4 | CPU fallback had no §5 row (inherited C3) | design doc §5 — the **CPU-fallback budget** rows | **resolved by AM-4 + AM-28**: §5 carries the CPU-EP fallback budget (the **2/35/2/3/2** split with `wgpu` GPU compositing active ≤ 3 ms, stated as an allocation), control share ≤ 2 ms is AM-4, and the CPU-path gate is `M-C1` in `06-roadmap.md` (AM-11); §7 of this doc states no threshold |
+| 5 | MSRV split 1.92 (`ort`, `eframe`) vs 1.88 (rest) | design doc §9.6 | **resolved by §9.6 + AM-7; SUPERSEDED by AM-29 + AM-32**: unified workspace MSRV **1.92** (`ort 2.0.0-rc.15`, `egui 0.35` via `winit`+`egui-wgpu` replacing `eframe`, `wasmi` replacing `wasmtime`) |
+| 6 | `ort` IO-binding API shape for pre-allocated outputs unconfirmed against 2.0.0-rc.15 | spike at M6 | **open, owned by M6** (genuinely OPEN list in map §2) |
+| 7 | No landmark model chosen; capability registry keys unassigned | design doc §3 Stage 2 | **resolved by AM-3; UPDATED by AM-31 + AM-34**: v2.0 (`M6`) ships `matting.modnet.v1` and `matting.rvm.v1`; `hands.mediapipe.v1` (`CapabilityId::Hands`) ships in **v2.1 (`M7`)**, demand-driven (0 ms when disabled) |
 | 8 | Named host state for model-load failure (`ModelLoadFailed`?) absent from the §9.5 seven | design doc §9.5 + `01-io-portability.md` | **resolved by AM-3**: `PipelineError::ModelLoadFailed` owned by `greencam-ai`; no new host state |
 | 9 | `MatteEdge` parameter set and radius bounds unspec'd | `04-render-plane.md` (joint) | **resolved by AM-3**: one frozen shape, owned by the render plane |
 | 10 | Scene-change trigger that calls `reset_state()` has no owner | Inference Thread | **resolved by AM-31**: owned by the Inference Thread (fires automatically on input-size change, camera reconnect, or manual reset) |
-| 11 | TensorRT engine-cache persistence across runs unmeasured | `spike/` branch | **open** — AM-3 fixes only the location: the cache lives in the OS app-config dir, never the repo |
+| 11 | TensorRT engine-cache persistence across runs unmeasured | `M6` (`spike/` branch) | **open, owned by M6** — AM-3 fixes only the location: the cache lives in the OS app-cache/data dir (`05` §7), never the repo |
 | 12 | §4 said the tensor crossing the ring is `f32` NCHW (786,432 B at 256²) while `04` §7/AM-3 priced the slot as RGB8 (196,608 B) — a 4× contradiction in the only per-frame readback; the single slot also serialized render→inference, and the mask upload was an unlisted CPU contact | map C10 | **resolved by AM-13**: RGB8 slot (the bus number), CPU-side f32 assembly, 2-slot ping-pong ring, mask upload enumerated as the fourth contact |
 | 13 | MJPG 1080p60 — the only 60 Hz mode USB2 webcams offer — had its CPU decode excluded from the GPU-EP budget (AM-2 "CPU row only"), leaving the 16.67 ms gate measured against hardware most users don't own | map C11 | **resolved by AM-14**: §5 carries an MJPG decode + upload row (proposed ≤ 5.0 ms, measured at M1); the system gate is measured with the row in play on MJPG hardware |
 | 14 | An EP dying mid-run had no fitting `PipelineError` variant — `ModelLoadFailed` is load-scoped, `ProviderUnavailable` registration-scoped — inviting a raw error at the seam AM-3 bans | map C15 | **resolved by AM-18**: `PipelineError::ModelRunFailed(EpName)` + keep-last-good-mask policy + session rebuild on the inference thread |
