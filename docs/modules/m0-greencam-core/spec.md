@@ -1,7 +1,7 @@
 ---
 type: spec
 summary: Implementation specification for M0 (greencam-core) — frozen contracts, ABI layouts, lock-free mailboxes, metrics, and headless mock harness
-status: drafting
+status: approved
 date: 2026-12-17
 ---
 
