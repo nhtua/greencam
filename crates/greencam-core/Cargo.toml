@@ -10,3 +10,6 @@ publish = false
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+countme = { version = "3.0.1", features = ["enable"] }
