@@ -77,7 +77,7 @@ Task 1 (Workspace Cargo.toml + greencam-io/greencam-gpu manifests + mock re-expo
 #### Task 1: Add `crates/greencam-io` and `crates/greencam-gpu` to the Cargo workspace
 
 * **Commit prefix:** `chore(workspace):`
-* **Description:** Update root [`../../../Cargo.toml`](../../../Cargo.toml) `members` to `["crates/greencam-core", "crates/greencam-io", "crates/greencam-gpu"]`. Create `crates/greencam-io/Cargo.toml` (runtime deps: `greencam-core`, target-gated `nix`, `libc`, `turbojpeg` with `default-features = false, features = ["pkg-config"]`; dev-deps: `greencam-gpu`, `criterion`, `countme`; `[lints.rust] unsafe_code = "deny"`) and `crates/greencam-gpu/Cargo.toml` (`greencam-core`, `wgpu`, `[lints] workspace = true` inheriting `unsafe_code = "forbid"`, `criterion` + `countme` dev-deps). Add `src/lib.rs` stubs and `crates/greencam-io/src/mock.rs` re-exporting `greencam_core::mock::*`.
+* **Description:** Update root [`../../../Cargo.toml`](../../../Cargo.toml) `members` to `["crates/greencam-core", "crates/greencam-io", "crates/greencam-gpu"]`. Create `crates/greencam-io/Cargo.toml` (runtime deps: `greencam-core`, target-gated `nix`, `libc`, `turbojpeg` with `default-features = false, features = ["pkg-config", "cmake"]`; dev-deps: `greencam-gpu`, `criterion`, `countme`; `[lints.rust] unsafe_code = "deny"`) and `crates/greencam-gpu/Cargo.toml` (`greencam-core`, `wgpu`, `[lints] workspace = true` inheriting `unsafe_code = "forbid"`, `criterion` + `countme` dev-deps). Add `src/lib.rs` stubs and `crates/greencam-io/src/mock.rs` re-exporting `greencam_core::mock::*`.
 * **Acceptance criteria:**
   * [ ] `cargo check --workspace --all-targets --all-features` compiles cleanly on Linux without `nasm` or `libclang`.
   * [ ] `greencam_io::mock::{MockCapture, MockOutput}` re-export compiles and `greencam-io` runtime `[dependencies]` have zero `wgpu`.
@@ -232,7 +232,7 @@ Task 1 (Workspace Cargo.toml + greencam-io/greencam-gpu manifests + mock re-expo
 
 | Risk | Impact | Mitigation |
 | :--- | :--- | :--- |
-| `turbojpeg` crate accidentally runs `cmake` + `nasm` C build | High | Explicitly set `default-features = false, features = ["pkg-config"]` in `crates/greencam-io/Cargo.toml` so it links system `libturbojpeg` without `nasm` (§8.2.9) |
+| `turbojpeg` crate fails build if `nasm` is absent or Ubuntu `apt` only ships `libturbojpeg` 2.1.5 | High | Set `default-features = false, features = ["pkg-config", "cmake"]` (no `require-simd`, so missing `nasm` never fails locally), install `cmake`/`nasm` in CI, and allow `TURBOJPEG_SOURCE=pkg-config` where system `libturbojpeg >= 3.0` exists (§8.2.9) |
 | `v4l2_sys.rs` `#[repr(C)]` struct layout mismatch across `x86_64` / `aarch64` | High | Include compile-time `size_of` / `offset_of!` assertions verified against `<linux/videodev2.h>` in Task 3 and test on real `/dev/videoN` in Task 7 |
 | `wgpu 31` `BufferViewMut` lacks `DerefMut<Target = [u8]>` & `claim_unmapped()` is read-only | High | Fill pre-allocated cached-RAM scratch `Vec<u8>` via `Capture::poll(&mut scratch)`, copy linearly via `BufferViewMut::slice(0..len).copy_from_slice(...)`, track Render-private `SlotMapPhase::MapPending` per slot to prevent double `map_async`, and explicitly `take()` + drop `BufferViewMut` before `buffer.unmap()` |
 | Linux UVC webcams expose sibling `V4L2_CAP_META_CAPTURE` nodes (`/dev/video1`) and return `bytesperline == 0` for `MJPG` | High | Check `cap.device_caps` when `V4L2_CAP_DEVICE_CAPS` is set (Task 3) and validate `sizeimage > 0` instead of `bytesperline` for compressed `Mjpg` (Task 2) |

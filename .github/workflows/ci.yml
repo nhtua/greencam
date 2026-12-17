@@ -28,6 +28,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install Linux build and headless Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake nasm pkg-config libvulkan1 mesa-vulkan-drivers
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 

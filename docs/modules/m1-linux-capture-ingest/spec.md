@@ -55,7 +55,7 @@ first `cargo bench` performance baseline (`06-roadmap.md` §3–§4).
 | `greencam-io` | `greencam-core` | workspace path | Apache-2.0 | 1.92 | Frozen seam traits & vocabulary (`Capture`, `CapturedMeta`, `HostError`, `FrameLayout`, `YuvColorSpace`) |
 | `greencam-io` *(Linux)* | `nix` | `0.30.x` (`ioctl`, `poll`, `event`, `mman`, `fs`) | MIT | 1.69+ | Safe/idiomatic Linux `ioctl`, `poll()`, `eventfd`, `mmap` wrappers; avoids raw syscalls where `nix` wraps them (`01` §7) |
 | `greencam-io` *(Linux)* | `libc` | `0.2.x` | MIT OR Apache-2.0 | 1.63+ | Linux `errno`, `timespec`, and `v4l2` C types (`01` §7) |
-| `greencam-io` *(Linux)* | `turbojpeg` | `1.x`, `default-features = false, features = ["pkg-config"]` | Unlicense / public domain | Modern stable | Wraps system `libturbojpeg` (`tjDecompressToYUV2`) via `pkg-config` without compiling C/SIMD or requiring `nasm` (system `libturbojpeg >= 3.0` present; avoids §8.2.9 `nasm` hazard) |
+| `greencam-io` *(Linux)* | `turbojpeg` | `1.x`, `default-features = false, features = ["pkg-config", "cmake"]` | Unlicense / public domain | Modern stable | Wraps `libturbojpeg` 3.x (`tjDecompressToYUV2`) via bundled `cmake` fallback on Ubuntu 24.04 (where `apt` ships 2.1.5) or `TURBOJPEG_SOURCE=pkg-config` when system `libturbojpeg >= 3.0` is installed; `require-simd` disabled so missing `nasm` warns instead of failing (§8.2.9) |
 | `greencam-gpu` | `greencam-core` | workspace path | Apache-2.0 | 1.92 | `IngestRing`, `FrameLayout`, `YuvColorSpace`, `budget::*`, `metrics::*` |
 | `greencam-gpu` | `wgpu` | `31.x` | MIT OR Apache-2.0 | 1.87 | Single GPU Submitter device/queue, `MAP_WRITE \| COPY_SRC` buffers (`WriteOnly` copy), WGSL compute unpack (`00` §3, `04` §1) |
 | dev/bench *(`greencam-io` only)* | `greencam-gpu` | workspace path (`[dev-dependencies]`) | Apache-2.0 | 1.92 | Cross-crate M1 `capture_v4l2_1080p60` test and `capture_ingest_1080p` bench; acyclic `io -> gpu` dev-only edge, never in runtime `[dependencies]` |
@@ -114,7 +114,7 @@ rayloc scan --staged
 ```
 
 **System prerequisites on Linux build/test hosts:**
-* `libturbojpeg` development headers & pkg-config (`libturbojpeg.pc` / `/usr/include/turbojpeg.h`; no `nasm` required).
+* `turbojpeg` (`default-features = false, features = ["pkg-config", "cmake"]`) builds `libjpeg-turbo` 3.x via `cmake` when `TURBOJPEG_SOURCE` is unset (no `require-simd` failure if `nasm` is absent locally; CI installs `cmake` + `nasm`), or links system `libturbojpeg >= 3.0` instantly via `TURBOJPEG_SOURCE=pkg-config`.
 * Linux kernel V4L2 headers (`/usr/include/linux/videodev2.h`, standard; no `libclang` needed).
 * Real USB/UVC webcam on `/dev/videoN` (user in `video` group) for `#[ignore]` `capture_v4l2_1080p60`.
 

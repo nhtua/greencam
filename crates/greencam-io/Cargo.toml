@@ -25,7 +25,7 @@ greencam-core = { path = "../greencam-core" }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "0.2", optional = true }
 nix = { version = "0.30", default-features = false, features = ["ioctl", "poll", "event", "mman", "fs"], optional = true }
-turbojpeg = { version = "1", default-features = false, features = ["pkg-config"], optional = true }
+turbojpeg = { version = "1", default-features = false, features = ["pkg-config", "cmake"], optional = true }
 
 [dev-dependencies]
 greencam-gpu = { path = "../greencam-gpu" }
