@@ -548,6 +548,106 @@ impl IngestPipeline {
         }
     }
 
+    /// Consumes the latest `Filled` staging slot (if any), copies it to `gpu_ingest_buf`, and
+    /// encodes the WGSL unpack compute pass into the **caller's** `encoder` — the M2
+    /// single-submitter hook (plan Task 1, spec §5.8). Unlike [`Self::ingest_latest`] this
+    /// method creates no `CommandEncoder`, never calls `Queue::submit`, and never polls; the
+    /// caller owns `encoder.finish()` + submit for the whole frame.
+    ///
+    /// The consumed slot is left `Unmapped` without re-arming `map_async`: re-arming here would
+    /// issue a write-map for a buffer whose copy command is still unsubmitted inside the
+    /// caller's encoder. The caller must `submit` this encoder before calling this method again
+    /// (the same ordering guarantee [`Self::ingest_latest`] provides); the slot is then re-armed
+    /// by the next call or an explicit [`IngestStagingRing::render_prepare_slots`].
+    pub fn encode_latest_into(
+        &mut self,
+        ctx: &GpuContext,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> Result<Option<CapturedMeta>, IngestError> {
+        let device = ctx.device();
+        self.ring.render_prepare_slots(device)?;
+
+        let Some(slot_idx) = self.ring.shared.ring.take_latest_filled() else {
+            return Ok(None);
+        };
+
+        let result: Result<CapturedMeta, IngestError> = (|| {
+            let mut slot = self.ring.shared.slots[slot_idx]
+                .lock()
+                .map_err(|_| IngestError::SlotPoisoned { slot: slot_idx })?;
+
+            let meta = slot
+                .meta
+                .take()
+                .ok_or(IngestError::MissingFrameMetadata { slot: slot_idx })?;
+            let input_format = slot.input_format;
+            let copy_bytes = slot.copy_bytes;
+
+            // Drop `BufferViewMut` before calling `unmap()`.
+            drop(slot.view_mut.take());
+            slot.buffer.unmap();
+
+            let aligned_copy = if copy_bytes == 0 {
+                0
+            } else {
+                align_copy_bytes(copy_bytes) as u64
+            };
+            let gpu_capacity = self.gpu_ingest_buf.size();
+            if aligned_copy > slot.buffer.size() || aligned_copy > gpu_capacity {
+                return Err(IngestError::FrameTooLarge {
+                    copy_bytes,
+                    capacity: gpu_capacity as usize,
+                });
+            }
+
+            if meta.layout.width != self.width || meta.layout.height != self.height {
+                return Err(IngestError::DimensionMismatch {
+                    expected: (self.width, self.height),
+                    got: (meta.layout.width, meta.layout.height),
+                });
+            }
+
+            if aligned_copy > 0 {
+                encoder.copy_buffer_to_buffer(
+                    &slot.buffer,
+                    0,
+                    &self.gpu_ingest_buf,
+                    0,
+                    aligned_copy,
+                );
+            }
+            let uniforms = UnpackUniforms::for_format(meta.layout, input_format, meta.color);
+            self.unpack_pass.encode(
+                ctx.queue(),
+                encoder,
+                &self.pipelines,
+                input_format,
+                &uniforms,
+            );
+            Ok(meta)
+        })();
+
+        match result {
+            Ok(meta) => {
+                self.ring.phases[slot_idx] = SlotMapPhase::Unmapped;
+                self.ring.shared.ring.finish_consuming(slot_idx);
+                Ok(Some(meta))
+            }
+            Err(err) => {
+                // Nothing was encoded for this slot on every error path, so re-arming is safe.
+                if let Ok(mut slot) = self.ring.shared.slots[slot_idx].lock() {
+                    if slot.view_mut.take().is_some() {
+                        slot.buffer.unmap();
+                    }
+                }
+                self.ring.phases[slot_idx] = SlotMapPhase::Unmapped;
+                self.ring.shared.ring.finish_consuming(slot_idx);
+                let _ = self.ring.render_prepare_slots(device);
+                Err(err)
+            }
+        }
+    }
+
     /// Reads back the current `camera_base` `Rgba8Unorm` texture pixels into CPU memory.
     ///
     /// **Test and diagnostic helper only — do NOT call in the steady-state render loop**
@@ -624,5 +724,87 @@ impl IngestPipeline {
         drop(mapped);
         readback_buf.unmap();
         Ok(pixels)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use greencam_core::frame::{FrameFormat, FrameLayout, FrameSeq, YuvColorSpace};
+
+    #[test]
+    fn encode_latest_into_shares_caller_encoder_and_unpacks_latest_frame() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let mut pipeline = IngestPipeline::new(&ctx, 4, 4, 64).expect("IngestPipeline::new");
+        let mut writer = pipeline.writer();
+
+        let layout = FrameLayout {
+            width: 4,
+            height: 4,
+            stride_bytes: 16,
+            format: FrameFormat::Rgba8Unorm,
+        };
+        let mut src = [0u8; 64];
+        for (i, px) in src.chunks_mut(4).enumerate() {
+            px.copy_from_slice(&[i as u8, 255 - i as u8, (i * 7) as u8, 128]);
+        }
+        writer
+            .try_fill_writable(|dst| {
+                dst[..64].copy_from_slice(&src);
+                Ok(Some((
+                    CapturedMeta {
+                        seq: FrameSeq(1),
+                        pts_ns: 0,
+                        layout,
+                        color: YuvColorSpace::default(),
+                    },
+                    UnpackInputFormat::Rgba8Unorm,
+                    64,
+                )))
+            })
+            .expect("fill")
+            .expect("published");
+
+        // One caller-owned encoder, exactly like the M2 single-submitter frame loop.
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-shared-ingest-encoder"),
+            });
+        let meta = pipeline
+            .encode_latest_into(&ctx, &mut encoder)
+            .expect("encode_latest_into")
+            .expect("ingested frame");
+        assert_eq!(meta.seq, FrameSeq(1));
+
+        // The caller owns finish + submit, then (as in M1) submits before the next ingest call.
+        ctx.queue().submit([encoder.finish()]);
+        let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
+
+        // No frames pending: the second call must observe Ok(None) without touching buffers.
+        let mut encoder2 = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-shared-ingest-encoder-2"),
+            });
+        assert!(
+            pipeline
+                .encode_latest_into(&ctx, &mut encoder2)
+                .expect("empty encode")
+                .is_none(),
+            "no stale frames may remain pending"
+        );
+        ctx.queue().submit([encoder2.finish()]);
+
+        let pixels = pipeline
+            .readback_camera_base_rgba8(&ctx)
+            .expect("readback camera_base");
+        let expected: Vec<[u8; 4]> = src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| [px[0], px[1], px[2], px[3]])
+            .collect();
+        assert_eq!(pixels, expected);
     }
 }
