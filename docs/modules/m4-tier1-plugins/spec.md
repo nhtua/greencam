@@ -1,7 +1,7 @@
 ---
 type: spec
 summary: Implementation specification for M4 (Tier-1 declarative .gcplug plugin framework, greencam-gpu filter/JPEG extensions, and tint-color + image-sticker proof plugins)
-status: drafting
+status: approved
 date: 2026-12-18
 ---
 

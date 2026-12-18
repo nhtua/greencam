@@ -1,7 +1,7 @@
 ---
 type: plan
 summary: Dependency-ordered TDD implementation plan, atomic tasks, parallelization map, and exit gates for M4 (Tier-1 declarative .gcplug plugin framework)
-status: drafting
+status: approved
 date: 2026-12-18
 ---
 
