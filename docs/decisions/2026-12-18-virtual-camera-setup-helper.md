@@ -1,7 +1,7 @@
 ---
 type: process
 summary: Linux virtual-camera setup for non-expert users becomes a polkit-privileged helper behind a UI button, deferred until greencam-ui lands
-status: drafting
+status: approved
 date: 2026-12-18
 ---
 
