@@ -44,3 +44,17 @@ harness = false
 [[bench]]
 name = "render_loop_alloc"
 harness = false
+
+# M3 output benches (plan Task 10, 06-roadmap.md §4): pack_yuyv / pack_nv12 /
+# 4-slot readback ring at 1080p, output target <= 1.0 ms median and p95.
+[[bench]]
+name = "pack_yuyv_1080p"
+harness = false
+
+[[bench]]
+name = "pack_nv12_1080p"
+harness = false
+
+[[bench]]
+name = "readback_ring_1080p"
+harness = false
