@@ -7,12 +7,14 @@ use std::path::PathBuf;
 use greencam_core::{FrameFormat, FrameLayout, YuvColorSpace};
 
 pub mod mock;
+pub mod preview;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
 
 #[cfg(all(target_os = "linux", feature = "backend-linux"))]
 pub use linux::{CancelHandle, MjpgDecodeError, MjpgDecoder, V4l2Capture, WaitOutcome};
+pub use preview::{OutputDiagnostics, OutputRouter, PreviewSink};
 
 /// OS-native ingest pixel formats (owned by `greencam-io`, AM-1, 01 §4).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
