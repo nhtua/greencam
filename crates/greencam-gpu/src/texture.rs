@@ -14,6 +14,22 @@ use crate::limits::GpuLimits;
 /// Minimum on-screen time per GIF slice (spec §5.5: delays clamped to `>= 16 ms`).
 const MIN_GIF_SLICE_MS: u32 = 16;
 
+/// Largest accepted decoded asset side (PNG width/height, GIF canvas side), in pixels.
+/// [`GpuLimits`] (limits.rs) carries no dimension fields — only byte budgets — so this
+/// documented module constant bounds *declared* dimensions before any decoder allocates
+/// a pixel buffer (AM-28: bounded render-plane resource growth). 16384 is the largest
+/// side every supported backend samples reliably (typical `max_texture_size`); overlay
+/// assets are UI-sized, never photographic.
+const MAX_ASSET_DIMENSION: u32 = 16_384;
+
+/// Largest accepted compressed asset input (file or in-memory bytes), checked before
+/// any decode or file read allocates against it. No [`GpuLimits`] field covers
+/// compressed input size — limits.rs ceilings are decoded-VRAM only — so this
+/// documented module constant bounds `read_asset_file` and every decode entry
+/// (AM-28: bounded render-plane resource growth). 64 MiB is far above any realistic
+/// overlay PNG/GIF (typically < 1 MiB compressed) while still bounding the read.
+const MAX_ASSET_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
 /// Generation-tagged handle to a GPU texture or 2D array texture owned by [`TextureManager`].
 /// Stale generations (device loss, eviction, slot re-allocation) no longer resolve.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -43,6 +59,11 @@ pub enum AssetError {
     Decode(String),
     /// The animated GIF has more frames than `limits.max_array_layers`.
     TooManyLayers(usize),
+    /// A decode-time budget overrun: compressed input, declared dimensions, or
+    /// decoded pixel bytes exceeded a [`GpuLimits`] ceiling or the module caps.
+    /// [`TextureManager::poll_decoded`] surfaces this as
+    /// [`PipelineError::AssetBudgetExceeded`], never as a decode failure.
+    BudgetExceeded(String),
 }
 
 impl fmt::Display for AssetError {
@@ -50,6 +71,7 @@ impl fmt::Display for AssetError {
         match self {
             Self::Decode(msg) => write!(f, "asset decode failed: {msg}"),
             Self::TooManyLayers(frames) => write!(f, "asset has {frames} frames"),
+            Self::BudgetExceeded(msg) => write!(f, "asset budget exceeded: {msg}"),
         }
     }
 }
@@ -125,20 +147,82 @@ fn premultiply_in_place(pixels: &mut [u8]) {
 /// for determinism (spec §5.5).
 pub fn decode_asset(source: &AssetSource, limits: &GpuLimits) -> Result<DecodedAsset, AssetError> {
     match source {
-        AssetSource::PngFile(path) => decode_png(&read_asset_file(path)?),
+        AssetSource::PngFile(path) => decode_png(&read_asset_file(path)?, limits),
         AssetSource::GifFile(path) => decode_gif(&read_asset_file(path)?, limits),
-        AssetSource::EncodedPngBytes(bytes) => decode_png(bytes),
+        AssetSource::EncodedPngBytes(bytes) => decode_png(bytes, limits),
         AssetSource::EncodedGifBytes(bytes) => decode_gif(bytes, limits),
     }
 }
 
+/// Rejects compressed input larger than [`MAX_ASSET_COMPRESSED_BYTES`] before any
+/// decode or file read allocates against it (AM-28: bounded resource growth).
+fn ensure_compressed_input_within_cap(bytes: usize) -> Result<(), AssetError> {
+    if bytes > MAX_ASSET_COMPRESSED_BYTES {
+        return Err(AssetError::BudgetExceeded(format!(
+            "compressed asset is {bytes} bytes, max {MAX_ASSET_COMPRESSED_BYTES}"
+        )));
+    }
+    Ok(())
+}
+
+/// Per-asset decoded-byte ceiling: the per-plugin VRAM budget ([`GpuLimits`]). An
+/// asset decoding above it can never pass [`TextureManager::upload`], so decode
+/// never allocates beyond it.
+fn decoded_byte_budget(limits: &GpuLimits) -> u64 {
+    u64::try_from(limits.max_texture_bytes_per_plugin).unwrap_or(u64::MAX)
+}
+
+/// Maps image decode failures: limit overruns are budget violations (surfaced as
+/// [`PipelineError::AssetBudgetExceeded`] by [`TextureManager::poll_decoded`]);
+/// everything else is corrupt input.
+fn map_image_error(err: image::ImageError) -> AssetError {
+    match err {
+        image::ImageError::Limits(_) => AssetError::BudgetExceeded(format!("png: {err}")),
+        other => AssetError::Decode(format!("png: {other}")),
+    }
+}
+
 fn read_asset_file(path: &Path) -> Result<Vec<u8>, AssetError> {
+    let len = std::fs::metadata(path)
+        .map_err(|err| AssetError::Decode(format!("{}: {err}", path.display())))?
+        .len();
+    // Cap before reading: a multi-gigabyte file is never pulled into RAM.
+    ensure_compressed_input_within_cap(usize::try_from(len).unwrap_or(usize::MAX))?;
     std::fs::read(path).map_err(|err| AssetError::Decode(format!("{}: {err}", path.display())))
 }
 
-fn decode_png(bytes: &[u8]) -> Result<DecodedAsset, AssetError> {
-    let image =
-        image::load_from_memory(bytes).map_err(|err| AssetError::Decode(format!("png: {err}")))?;
+fn decode_png(bytes: &[u8], limits: &GpuLimits) -> Result<DecodedAsset, AssetError> {
+    ensure_compressed_input_within_cap(bytes.len())?;
+    // image 0.25 limits API: `max_image_width`/`max_image_height` are STRICT and are
+    // checked against the declared IHDR dimensions before any pixel buffer exists;
+    // `max_alloc` is reserved against the decoder's declared output size
+    // (width*height*channels) before pixel data is read. Both derive from the
+    // module cap and the [`GpuLimits`] per-plugin budget. (`Limits` is
+    // `#[non_exhaustive]`, so it is built from Default + field assignment.)
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+    let mut decode_limits = image::Limits::default();
+    decode_limits.max_image_width = Some(MAX_ASSET_DIMENSION);
+    decode_limits.max_image_height = Some(MAX_ASSET_DIMENSION);
+    decode_limits.max_alloc = Some(decoded_byte_budget(limits));
+    reader.limits(decode_limits);
+    let image = reader
+        .with_guessed_format()
+        .map_err(|err| AssetError::Decode(format!("png: {err}")))
+        .and_then(|reader| reader.decode().map_err(map_image_error))?;
+    // Explicit RGBA8 ceiling before `to_rgba8` allocates: the decoder's own reserve
+    // bounds the SOURCE channel count, and a 3-byte-per-pixel source expands past it
+    // at 4 bytes/pixel (e.g. 28.8 MiB RGB -> 38.4 MiB RGBA under a 32 MiB budget).
+    let pixel_bytes = u64::from(image.width())
+        .saturating_mul(u64::from(image.height()))
+        .saturating_mul(4);
+    let budget = decoded_byte_budget(limits);
+    if pixel_bytes > budget {
+        return Err(AssetError::BudgetExceeded(format!(
+            "png {}x{} decodes to {pixel_bytes} rgba bytes, max {budget} per plugin",
+            image.width(),
+            image.height()
+        )));
+    }
     let rgba = image.to_rgba8();
     let (width, height) = (rgba.width(), rgba.height());
     let mut pixels = rgba.into_raw();
@@ -156,6 +240,7 @@ fn decode_png(bytes: &[u8]) -> Result<DecodedAsset, AssetError> {
 /// is 1-bit, so compositing is an opaque replace; each slice is the fully composited
 /// canvas, premultiplied, with delays clamped to `>= 16 ms`.
 fn decode_gif(bytes: &[u8], limits: &GpuLimits) -> Result<DecodedAsset, AssetError> {
+    ensure_compressed_input_within_cap(bytes.len())?;
     let mut options = gif::DecodeOptions::new();
     options.set_color_output(gif::ColorOutput::RGBA);
     let mut decoder = options
@@ -166,7 +251,17 @@ fn decode_gif(bytes: &[u8], limits: &GpuLimits) -> Result<DecodedAsset, AssetErr
     if canvas_w == 0 || canvas_h == 0 {
         return Err(AssetError::Decode("gif canvas is empty".into()));
     }
+    // Canvas ceiling BEFORE the canvas allocation: a declared 65535x65535 canvas is
+    // ~17 GiB of RAM (u32 math would also overflow). u64 product, then compare.
+    let budget = decoded_byte_budget(limits);
+    let canvas_bytes = u64::from(canvas_w) * u64::from(canvas_h) * 4;
+    if canvas_bytes > budget {
+        return Err(AssetError::BudgetExceeded(format!(
+            "gif canvas {canvas_w}x{canvas_h} decodes to {canvas_bytes} bytes, max {budget} per plugin"
+        )));
+    }
     let stride = canvas_w as usize;
+    let budget_usize = usize::try_from(budget).unwrap_or(usize::MAX);
 
     // Straight-alpha composite canvas; the snapshot supports `Dispose::Previous` restore.
     let mut canvas = vec![0u8; stride * canvas_h as usize * 4];
@@ -210,6 +305,15 @@ fn decode_gif(bytes: &[u8], limits: &GpuLimits) -> Result<DecodedAsset, AssetErr
 
         let mut slice = canvas.clone();
         premultiply_in_place(&mut slice);
+        // Slice-accumulation ceiling BEFORE the extend (early exit, not after-cap):
+        // bounds decode-time RAM for frame counts under `max_array_layers`, which
+        // only fires after a full-canvas slice was already appended.
+        let projected = slices.len().saturating_add(slice.len());
+        if projected > budget_usize {
+            return Err(AssetError::BudgetExceeded(format!(
+                "gif slices would reach {projected} bytes, max {budget} decoded per plugin"
+            )));
+        }
         slices.extend_from_slice(&slice);
         delays_ms.push(
             u32::from(frame.delay)
@@ -459,6 +563,14 @@ impl TextureManager {
                         ));
                     }
                 }
+                Err(AssetError::BudgetExceeded(msg)) => {
+                    // Decode-time budget overruns surface as budget errors, never
+                    // as corrupt-decode diagnostics (AssetError contract).
+                    self.slots[report.slot].state = SlotState::Failed;
+                    if first_error.is_none() {
+                        first_error = Some(PipelineError::AssetBudgetExceeded(msg.into()));
+                    }
+                }
                 Err(err) => {
                     self.slots[report.slot].state = SlotState::Failed;
                     self.last_decode_error = Some(err);
@@ -577,7 +689,14 @@ impl TextureManager {
                 depth_or_array_layers: layers,
             },
         );
-        self.queue.submit([]);
+        // Single submitter (AM-29): NO submit here. The queued write flushes with the
+        // next `Queue::submit` — `RenderEngine::render_frame` submits exactly once per
+        // frame, after this `poll_decoded` upload at frame start, so wgpu orders the
+        // write ahead of that frame's encoder work (the same contract
+        // `RenderEngine::upload_matte_mask` relies on). The slot becomes Ready below
+        // and is consumed on subsequent frames; the only same-frame consumer path
+        // (post-rebuild overlay refresh) registers and draws inside that same single
+        // submit, where the write is flushed before the encoder executes.
 
         let delays_ms = std::mem::take(&mut asset.delays_ms);
         drop(asset); // AM-29: the decoded CPU bytes die here.
@@ -816,6 +935,63 @@ mod tests {
                 encoder.write_frame(frame).expect("gif frame write");
             }
         }
+        buf
+    }
+
+    /// Standard CRC-32 (reflected polynomial) for hand-built PNG chunk headers.
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc ^ 0xFFFF_FFFF
+    }
+
+    /// A PNG whose IHDR declares `width`x`height`: a real 1x1 PNG is encoded, then
+    /// the IHDR dimensions are patched and the chunk CRC recomputed. The header
+    /// parses cleanly (no truncated-stream EOF), so a bounded decoder must reject
+    /// the declared size from metadata alone, before any OOM-scale pixel buffer
+    /// exists.
+    fn png_with_declared_dimensions(width: u32, height: u32) -> Vec<u8> {
+        let mut buf = png_bytes(1, 1, &[[0, 0, 0, 255]]);
+        // IHDR layout: signature 0..8, length 8..12, type 12..16, data 16..29,
+        // CRC 29..33 (CRC covers type + data).
+        assert_eq!(&buf[12..16], b"IHDR", "unexpected PNG chunk layout");
+        buf[16..20].copy_from_slice(&width.to_be_bytes());
+        buf[20..24].copy_from_slice(&height.to_be_bytes());
+        let crc = crc32(&buf[12..29]);
+        buf[29..33].copy_from_slice(&crc.to_be_bytes());
+        buf
+    }
+
+    /// A GIF whose logical screen descriptor declares `width`x`height`: a real tiny
+    /// GIF is encoded, then the LSD canvas (signature 0..6, width 6..8 LE, height
+    /// 8..10 LE) is patched. The header parses cleanly; the canvas check must reject
+    /// the declared size before allocating the canvas vec.
+    fn gif_with_declared_canvas(width: u16, height: u16) -> Vec<u8> {
+        let mut buf = gif_bytes(
+            1,
+            1,
+            &[rgba_frame(
+                1,
+                1,
+                [255, 0, 0, 255],
+                1,
+                gif::DisposalMethod::Keep,
+                0,
+                0,
+            )],
+        );
+        assert_eq!(&buf[..6], b"GIF89a", "unexpected GIF signature");
+        buf[6..8].copy_from_slice(&width.to_le_bytes());
+        buf[8..10].copy_from_slice(&height.to_le_bytes());
         buf
     }
 
@@ -1080,6 +1256,161 @@ mod tests {
         assert_eq!(err, AssetError::TooManyLayers(65));
     }
 
+    // ------------------------------------------------------------------
+    // Review fix A (defect 1): bounded decode budgets — every rejection below
+    // fires before any OOM-scale allocation.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn png_decode_rejects_oversized_declared_dimensions_before_allocating() {
+        // 40000x40000 exceeds MAX_ASSET_DIMENSION: the strict image-crate dimension
+        // check fires on the patched IHDR header alone — a 6.4 GiB pixel buffer is
+        // never allocated (the fixture carries only a 1x1 pixel payload).
+        let png = png_with_declared_dimensions(40_000, 40_000);
+        let err = decode_asset(
+            &AssetSource::EncodedPngBytes(Arc::from(png)),
+            &GpuLimits::default(),
+        )
+        .expect_err("40000x40000 exceeds MAX_ASSET_DIMENSION");
+        assert!(
+            matches!(err, AssetError::BudgetExceeded(_)),
+            "dimension overrun must be a budget error, got {err:?}"
+        );
+
+        // 16384x16384 fits the dimension cap but declares 1 GiB of RGBA: the
+        // max_alloc reserve fires on the declared output size before the decoder
+        // allocates the pixel buffer (only a row-sized unfilter buffer exists).
+        let png = png_with_declared_dimensions(MAX_ASSET_DIMENSION, MAX_ASSET_DIMENSION);
+        let err = decode_asset(
+            &AssetSource::EncodedPngBytes(Arc::from(png)),
+            &GpuLimits::default(),
+        )
+        .expect_err("16384x16384 RGBA exceeds the per-plugin decode budget");
+        assert!(
+            matches!(err, AssetError::BudgetExceeded(_)),
+            "declared-size overrun must be a budget error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn png_decode_rejects_rgba_expansion_over_plugin_budget() {
+        // A 3-byte-per-pixel source within the budget expands past it at to_rgba8:
+        // 3200x3000 RGB declares 28.8 MiB (under the 32 MiB ceiling, so the decoder's
+        // own reserve passes) but decodes to 38.4 MiB RGBA — the explicit RGBA8 check
+        // must reject before to_rgba8 allocates.
+        use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+        let pixels = vec![[10, 20, 30u8]; 3200 * 3000];
+        let flat: Vec<u8> = pixels.iter().flat_map(|p| p.iter().copied()).collect();
+        let mut buf = Vec::new();
+        PngEncoder::new(&mut buf)
+            .write_image(&flat, 3200, 3000, ExtendedColorType::Rgb8)
+            .expect("rgb png encode");
+        let err = decode_asset(
+            &AssetSource::EncodedPngBytes(Arc::from(buf)),
+            &GpuLimits::default(),
+        )
+        .expect_err("38.4 MiB RGBA exceeds the 32 MiB per-plugin budget");
+        assert!(
+            matches!(err, AssetError::BudgetExceeded(_)),
+            "rgba expansion overrun must be a budget error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn gif_decode_rejects_huge_declared_canvas_before_allocating() {
+        // 65535x65535 declared canvas = ~17 GiB: the u64 canvas check fires before
+        // the vec![0u8; w*h*4] allocation (u32 math would also overflow). The
+        // patched-header fixture parses cleanly through read_info, so the rejection
+        // provably happens at the canvas budget check, not at stream EOF.
+        let gif = gif_with_declared_canvas(65_535, 65_535);
+        let err = decode_asset(
+            &AssetSource::EncodedGifBytes(Arc::from(gif)),
+            &GpuLimits::default(),
+        )
+        .expect_err("65535x65535 canvas exceeds the per-plugin decode budget");
+        assert!(
+            matches!(err, AssetError::BudgetExceeded(_)),
+            "canvas overrun must be a budget error, got {err:?}"
+        );
+
+        // Scaled budget: a valid tiny GIF whose 64-byte canvas exceeds a 32-byte
+        // per-plugin ceiling is rejected before the canvas allocation too.
+        let gif = gif_bytes(
+            4,
+            4,
+            &[rgba_frame(
+                4,
+                4,
+                [255, 0, 0, 255],
+                1,
+                gif::DisposalMethod::Keep,
+                0,
+                0,
+            )],
+        );
+        let limits = GpuLimits {
+            max_texture_bytes_per_plugin: 32,
+            ..GpuLimits::default()
+        };
+        let err = decode_asset(&AssetSource::EncodedGifBytes(Arc::from(gif)), &limits)
+            .expect_err("64-byte canvas exceeds the 32-byte budget");
+        assert!(
+            matches!(err, AssetError::BudgetExceeded(_)),
+            "canvas overrun must be a budget error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn gif_decode_bounded_by_byte_budget_before_slice_accumulation() {
+        // 10 frames x 16x16 (1 KiB/slice) under a 4 KiB per-plugin ceiling: the
+        // accumulation check fires at frame 5 BEFORE its slice is appended — frames
+        // 6..=10 are never decoded, and the 64-frame TooManyLayers cap (far away)
+        // stays authoritative for frame count only.
+        let frames: Vec<gif::Frame<'static>> = (0..10)
+            .map(|i| {
+                rgba_frame(
+                    16,
+                    16,
+                    [i as u8, 0, 0, 255],
+                    1,
+                    gif::DisposalMethod::Keep,
+                    0,
+                    0,
+                )
+            })
+            .collect();
+        let gif = gif_bytes(16, 16, &frames);
+        let limits = GpuLimits {
+            max_texture_bytes_per_plugin: 4 * 1024,
+            ..GpuLimits::default()
+        };
+        let err = decode_asset(&AssetSource::EncodedGifBytes(Arc::from(gif)), &limits)
+            .expect_err("slice accumulation exceeds the 4 KiB budget");
+        match err {
+            AssetError::BudgetExceeded(msg) => assert!(
+                msg.contains("4096"),
+                "budget message {msg:?} should mention the 4096-byte ceiling"
+            ),
+            other => panic!("expected BudgetExceeded, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compressed_input_over_cap_rejected_before_decode() {
+        // MAX_ASSET_COMPRESSED_BYTES + 1 synthetic bytes: the cap fires before any
+        // decode work (64 MiB fixture — bounded, not OOM-scale).
+        let huge = vec![0u8; MAX_ASSET_COMPRESSED_BYTES + 1];
+        let err = decode_asset(
+            &AssetSource::EncodedPngBytes(Arc::from(huge)),
+            &GpuLimits::default(),
+        )
+        .expect_err("compressed input exceeds MAX_ASSET_COMPRESSED_BYTES");
+        assert!(
+            matches!(err, AssetError::BudgetExceeded(_)),
+            "compressed overrun must be a budget error, got {err:?}"
+        );
+    }
+
     #[test]
     fn select_gif_slice_walks_clamped_delays_and_wraps_the_cycle() {
         // Clamped delays [16, 16, 50] -> total 82 ms cycle.
@@ -1297,6 +1628,41 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(mgr.resolve(&handle).is_none());
+    }
+
+    #[test]
+    fn decode_budget_violation_surfaces_as_asset_budget_exceeded() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        // 1 KiB per-plugin ceiling: a 32x32 PNG declares 4 KiB of RGBA, so the
+        // decode-time max_alloc reserve rejects it inside the AssetWorker.
+        let limits = GpuLimits {
+            max_texture_bytes_per_plugin: 1024,
+            ..GpuLimits::default()
+        };
+        let mut mgr = TextureManager::new(ctx.device(), ctx.queue(), limits);
+        let png = png_bytes(32, 32, &[[1, 2, 3, 255]; 32 * 32]);
+        let handle = mgr.request_asset(1, AssetSource::EncodedPngBytes(Arc::from(png)));
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match mgr.poll_decoded() {
+                Ok(()) => {}
+                Err(err) => {
+                    assert!(
+                        matches!(err, PipelineError::AssetBudgetExceeded(_)),
+                        "decode-time budget overrun must surface as AssetBudgetExceeded, got {err:?}"
+                    );
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "decode budget never rejected");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            mgr.resolve(&handle).is_none(),
+            "rejected asset has no live texture"
+        );
+        assert_eq!(mgr.total_vram_bytes(), 0);
     }
 
     #[test]
