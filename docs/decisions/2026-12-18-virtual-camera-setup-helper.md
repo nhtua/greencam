@@ -1,0 +1,62 @@
+---
+type: process
+summary: Linux virtual-camera setup for non-expert users becomes a polkit-privileged helper behind a UI button, deferred until greencam-ui lands
+status: drafting
+date: 2026-12-18
+---
+
+# Decision record: virtual-camera setup helper (Linux)
+
+## Context
+
+§9.5 of the design doc freezes the interim contract: the app never loads kernel modules, and
+`NeedsSystemInstall` shows the verbatim `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`.
+That string covers only the load step. The full non-expert path is longer and distro-specific
+(verified 2026-12-18):
+
+1. **Install the package.** Ubuntu/Debian: `v4l2loopback-dkms` (universe, official). Arch:
+   `v4l2loopback-dkms` in official `extra` (0.15.4-2, 2026-08); earlier installs — including the
+   dev host's — came from AUR (the module file is owned by no pacman package; `yay` present).
+   Fedora/RHEL: **not in Fedora's own repos** — RPM Fusion free must be enabled first, then
+   `v4l2loopback` / `kmod-v4l2loopback` / `akmod-v4l2loopback`. DKMS builds need kernel headers
+   matching the running kernel.
+2. **Persist the options.** `/etc/modules-load.d/` + `/etc/modprobe.d/` with `exclusive_caps=1`
+   and `video_nr=10`; without them the options silently vanish on reboot.
+3. **Load now** — the modprobe line above. On Secure Boot machines the module must be signed or a
+   MOK enrolled, or loading fails with "Required key not available".
+
+Target users have no terminal skills (product owner, 2026-12-18). Precedent: OBS already loads the
+module for non-root users through a working polkit setup (OBS wiki, install instructions).
+
+## Decision
+
+Ship a small polkit-privileged setup helper: a "Set up virtual camera" control in the UI triggers
+the native polkit password dialog; the helper performs steps 1–3 with distro detection. The app
+binary still never runs as root and never loads modules by itself — the helper is an explicit,
+user-initiated, polkit-gated action, so §9.5's rules hold unchanged. **Deferred until
+`greencam-ui` lands**; it gets specced with that module. Interim (today): unchanged —
+`NeedsSystemInstall` + the verbatim remediation string.
+
+## Alternatives considered
+
+* **Verbatim string only (status quo).** Fails the no-terminal bar; Fedora needs an RPM Fusion
+  enable step the string does not mention; Secure Boot adds MOK signing; options are lost on
+  reboot.
+* **Distro-detecting setup script (one sudo command).** Zero-knowledge but still terminal-based;
+  viable stopgap if the helper feels too heavy when the UI lands.
+* **Distro packages (.deb/.rpm) with postinst doing steps 1–3.** The package manager does the
+  work, but we own packaging and release cadence; Fedora still needs RPM Fusion enabled first.
+
+## Consequences & open items
+
+* New surface when it lands: helper binary, polkit policy, UI control; our packaging must install
+  the policy. The helper's distro matrix must cover Fedora's RPM Fusion step and Secure Boot
+  signing/MOK, not just apt/dnf/pacman installs.
+* Build-time package names diverge (Ubuntu `libpipewire-0.3-dev` + `libclang-dev` vs Arch
+  `libpipewire` + `clang`) — a build concern only; the runtime library `libpipewire-0.3.so.0`
+  ships with every modern desktop. Build scripts probe pkg-config modules (`libpipewire-0.3`,
+  `libspa-0.2`), never package names.
+* Open (packaging milestone): whether the shipped binary includes the optional `sink-pipewire`
+  feature at all.
+* Browsers cache the camera list — a virtual camera created after a browser started may need a
+  browser restart to appear; the UI copy should say so.
