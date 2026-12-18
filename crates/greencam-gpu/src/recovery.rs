@@ -61,6 +61,7 @@ use crate::compositor::{
 };
 use crate::ingest::{GpuContext, IngestPipeline};
 use crate::limits::{RenderCounters, ShaderHealth};
+use crate::output::{OutputReadbackReader, OutputReadbackRing, PackError, RingConfig};
 use crate::texture::{TextureHandle, TextureManager};
 
 /// Per-frame render failure surfaced to the single submitter.
@@ -138,6 +139,15 @@ pub struct RenderEngine {
     ingest_dims: (u32, u32),
     /// Aligned ingest capacity retained for the post-rebuild `IngestPipeline`.
     max_frame_bytes: usize,
+    /// Optional 4-slot output readback ring (spec §5.2), Render-Thread owned.
+    /// `None` until [`RenderEngine::attach_output`] and again transiently
+    /// during a failed rebuild; rebuilt fresh on every successful recovery.
+    output_ring: Option<OutputReadbackRing>,
+    /// The current Output-thread reader handle for [`Self::output_ring`].
+    output_reader: Option<OutputReadbackReader>,
+    /// The attached ring's config, retained so a device-loss rebuild can
+    /// recreate the ring on the new device with the same layout/color.
+    output_config: Option<RingConfig>,
 }
 
 impl RenderEngine {
@@ -166,6 +176,9 @@ impl RenderEngine {
             counters: RenderCounters::default(),
             last_sync: None,
             need_sync: true,
+            output_ring: None,
+            output_reader: None,
+            output_config: None,
         })
     }
 
@@ -178,6 +191,36 @@ impl RenderEngine {
     /// point at the old ring; take a fresh writer after recovery.
     pub fn ingest_mut(&mut self) -> &mut IngestPipeline {
         &mut self.ingest
+    }
+
+    /// Attaches the 4-slot output readback ring (spec §5.2) for `config`,
+    /// replacing any previously attached ring. Every GPU resource (scratch,
+    /// 4 `MAP_READ` slot buffers, pack pipelines, map signals) is allocated
+    /// here — off the hot path. Returns the Output-thread reader handle; the
+    /// config is retained so a device-loss rebuild recreates the ring.
+    pub fn attach_output(
+        &mut self,
+        config: &RingConfig,
+    ) -> Result<OutputReadbackReader, PackError> {
+        let (ring, reader) = OutputReadbackRing::configure(self.ctx.device(), config)?;
+        self.output_reader = Some(reader.clone());
+        self.output_ring = Some(ring);
+        self.output_config = Some(*config);
+        Ok(reader)
+    }
+
+    /// A clone of the current output reader handle, or `None` when no ring is
+    /// attached. After a device-loss rebuild this is the fresh reader for the
+    /// rebuilt ring; stale readers keep pointing at the dropped ring's shared
+    /// state and consume gracefully (`None`), never panicking.
+    pub fn output_reader(&self) -> Option<OutputReadbackReader> {
+        self.output_reader.clone()
+    }
+
+    /// Render-Thread pump access to the attached ring (test/diagnostic use):
+    /// `poll_and_publish` is Render-Thread exclusive (`unmap` lives here).
+    pub fn output_ring_mut(&mut self) -> Option<&mut OutputReadbackRing> {
+        self.output_ring.as_mut()
     }
 
     pub fn textures(&self) -> &TextureManager {
@@ -334,15 +377,43 @@ impl RenderEngine {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("greencam-render-frame"),
                 });
-        let _meta = self
+        let meta = self
             .ingest
             .encode_latest_into(&self.ctx, &mut encoder)
             .map_err(RenderError::Ingest)?;
         let frame =
             compositor.encode_frame(&mut encoder, self.ingest.camera_base(), config, inputs);
 
+        // spec §5.2: pump the output readback ring (recycle/map/publish), then
+        // encode the pack dispatch + slot copy into the SAME encoder — one
+        // submit per frame. No new capture frame this tick (`meta` is `None`)
+        // or no ring attached → readback is skipped cleanly, never blocked.
+        // Disjoint field borrows (`self.output_ring`, `self.ctx`) coexist with
+        // the live compositor reborrow behind `frame`.
+        let mut submitted: Option<usize> = None;
+        if self.output_ring.is_some() {
+            if let Some(ring) = self.output_ring.as_mut() {
+                ring.poll_and_publish(self.ctx.device());
+            }
+            if let (Some(meta), Some(ring)) = (meta, self.output_ring.as_mut()) {
+                submitted = ring.encode_pack_and_copy(
+                    self.ctx.device(),
+                    self.ctx.queue(),
+                    &mut encoder,
+                    frame.texture,
+                    meta.seq,
+                    meta.pts_ns,
+                );
+            }
+        }
+
         // One submit, one poll for the whole frame (spec §5.7 step 5 / §5.8).
         self.ctx.queue().submit([encoder.finish()]);
+        if let Some(slot) = submitted {
+            if let Some(ring) = self.output_ring.as_mut() {
+                ring.mark_copy_submitted(slot);
+            }
+        }
         let _ = self.ctx.device().poll(wgpu::PollType::Poll);
 
         self.counters.frames_rendered += 1;
@@ -412,6 +483,21 @@ impl RenderEngine {
             Err(_) => return Err(HostError::GpuDeviceLost),
         };
         self.compositor = Some(compositor);
+
+        // Step 4 (spec §5.2) — rebuild the output readback ring on the new
+        // device: drop the old ring first (never `buffer.destroy()` — mapped
+        // `BufferView`s on a lost device are dropped, not touched; stale
+        // reader handles map gracefully to `None`), then configure a fresh
+        // ring with the retained config. A failed configure leaves the ring
+        // `None`; `render_frame` skips readback until the next attach.
+        if let Some(config) = self.output_config {
+            self.output_ring = None;
+            self.output_reader = None;
+            if let Ok((ring, reader)) = OutputReadbackRing::configure(self.ctx.device(), &config) {
+                self.output_reader = Some(reader.clone());
+                self.output_ring = Some(ring);
+            }
+        }
 
         // Recreate built-in plugin pipelines for still-active shaders only;
         // quarantined shaders stay out until an explicit unquarantine_shader.

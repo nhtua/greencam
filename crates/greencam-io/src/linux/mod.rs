@@ -7,6 +7,10 @@ pub mod capture;
 #[cfg(feature = "backend-linux")]
 pub mod mjpg;
 pub mod negotiate;
+#[cfg(feature = "sink-pipewire")]
+pub mod pipewire_output;
+#[cfg(feature = "backend-linux")]
+pub mod v4l2_output;
 #[cfg(feature = "backend-linux")]
 pub mod v4l2_sys;
 
@@ -16,6 +20,10 @@ pub use cancel::{CancelHandle, WaitOutcome};
 pub use capture::V4l2Capture;
 #[cfg(feature = "backend-linux")]
 pub use mjpg::{MjpgDecodeError, MjpgDecoder};
+#[cfg(feature = "sink-pipewire")]
+pub use pipewire_output::{PipeWireOutput, PIPEWIRE_DAEMON_REMEDIATION, PIPEWIRE_V4L2_HINT};
+#[cfg(feature = "backend-linux")]
+pub use v4l2_output::{read_max_buffers_sysfs, V4l2LoopbackOutput, V4L2LOOPBACK_REMEDIATION};
 
 #[cfg(feature = "backend-linux")]
 use std::borrow::Cow;
@@ -39,6 +47,16 @@ use nix::sys::stat::Mode;
 use nix::unistd::{access, AccessFlags};
 
 use crate::LinuxCaptureDevice;
+
+/// Discovered Linux V4L2 virtual-camera output device metadata (e.g. `v4l2loopback`).
+#[cfg(feature = "backend-linux")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinuxOutputDevice {
+    pub bus_info: String,
+    pub card: String,
+    pub driver: String,
+    pub path: PathBuf,
+}
 
 /// Maps a Linux `errno` value into the frozen seam-facing `HostError` without leaking `std::io::Error`.
 #[cfg(feature = "backend-linux")]
@@ -68,6 +86,19 @@ pub fn is_video_capture_device(cap: &v4l2_sys::v4l2_capability) -> bool {
         cap.capabilities
     };
     let required = v4l2_sys::V4L2_CAP_VIDEO_CAPTURE | v4l2_sys::V4L2_CAP_STREAMING;
+    (effective_caps & required) == required
+}
+
+/// Checks whether a `v4l2_capability` represents a streaming video output node,
+/// honoring `V4L2_CAP_DEVICE_CAPS` so capture-only siblings are rejected.
+#[cfg(feature = "backend-linux")]
+pub fn is_video_output_device(cap: &v4l2_sys::v4l2_capability) -> bool {
+    let effective_caps = if (cap.capabilities & v4l2_sys::V4L2_CAP_DEVICE_CAPS) != 0 {
+        cap.device_caps
+    } else {
+        cap.capabilities
+    };
+    let required = v4l2_sys::V4L2_CAP_VIDEO_OUTPUT | v4l2_sys::V4L2_CAP_STREAMING;
     (effective_caps & required) == required
 }
 
@@ -102,6 +133,23 @@ pub fn enumerate_devices() -> Vec<LinuxCaptureDevice> {
         }
     }
     devices
+}
+
+/// Enumerates V4L2 video output devices (e.g. `v4l2loopback`) under `/dev/video*`,
+/// sorted lexicographically, opening each node `O_RDWR | O_NONBLOCK | O_CLOEXEC`.
+#[cfg(feature = "backend-linux")]
+pub fn enumerate_output_devices() -> Vec<LinuxOutputDevice> {
+    output_devices_from(list_video_nodes(Path::new("/dev")), query_output_device)
+}
+
+/// Maps enumerated node paths through `probe`, keeping only nodes that yield a device.
+/// The `probe` seam keeps enumeration logic unit-testable without real `/dev/video*` nodes.
+#[cfg(feature = "backend-linux")]
+fn output_devices_from<F>(paths: Vec<PathBuf>, probe: F) -> Vec<LinuxOutputDevice>
+where
+    F: Fn(&Path) -> Option<LinuxOutputDevice>,
+{
+    paths.iter().filter_map(|path| probe(path)).collect()
 }
 
 /// Probes `/dev/video*` `R_OK | W_OK` permissions before opening a capture stream.
@@ -193,6 +241,30 @@ fn query_capture_device(path: &Path) -> Option<LinuxCaptureDevice> {
         return None;
     }
     Some(LinuxCaptureDevice {
+        bus_info: trimmed_cstr(&cap.bus_info),
+        card: trimmed_cstr(&cap.card),
+        driver: trimmed_cstr(&cap.driver),
+        path: path.to_path_buf(),
+    })
+}
+
+#[cfg(feature = "backend-linux")]
+fn open_for_output(path: &Path) -> Result<std::os::fd::OwnedFd, Errno> {
+    open(
+        path,
+        OFlag::O_RDWR | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+#[cfg(feature = "backend-linux")]
+fn query_output_device(path: &Path) -> Option<LinuxOutputDevice> {
+    let fd = open_for_output(path).ok()?;
+    let cap = v4l2_sys::querycap(fd.as_fd()).ok()?;
+    if !is_video_output_device(&cap) {
+        return None;
+    }
+    Some(LinuxOutputDevice {
         bus_info: trimmed_cstr(&cap.bus_info),
         card: trimmed_cstr(&cap.card),
         driver: trimmed_cstr(&cap.driver),
@@ -304,6 +376,77 @@ mod tests {
             ..Default::default()
         };
         assert!(!is_video_capture_device(&no_streaming));
+    }
+
+    #[cfg(feature = "backend-linux")]
+    #[test]
+    fn device_caps_filters_out_non_output_siblings() {
+        use v4l2_sys::{
+            v4l2_capability, V4L2_CAP_DEVICE_CAPS, V4L2_CAP_META_CAPTURE, V4L2_CAP_STREAMING,
+            V4L2_CAP_VIDEO_CAPTURE, V4L2_CAP_VIDEO_OUTPUT,
+        };
+
+        // Typical v4l2loopback node with exclusive_caps=1: OUTPUT | STREAMING in device_caps.
+        let loopback_cap = v4l2_capability {
+            capabilities: V4L2_CAP_VIDEO_OUTPUT | V4L2_CAP_STREAMING | V4L2_CAP_DEVICE_CAPS,
+            device_caps: V4L2_CAP_VIDEO_OUTPUT | V4L2_CAP_STREAMING,
+            ..Default::default()
+        };
+        assert!(is_video_output_device(&loopback_cap));
+
+        // Typical UVC node: capabilities still advertises VIDEO_OUTPUT via sibling caps,
+        // but device_caps only has VIDEO_CAPTURE | STREAMING.
+        let capture_sibling = v4l2_capability {
+            capabilities: V4L2_CAP_VIDEO_CAPTURE
+                | V4L2_CAP_VIDEO_OUTPUT
+                | V4L2_CAP_META_CAPTURE
+                | V4L2_CAP_STREAMING
+                | V4L2_CAP_DEVICE_CAPS,
+            device_caps: V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING,
+            ..Default::default()
+        };
+        assert!(!is_video_output_device(&capture_sibling));
+
+        // Legacy driver without V4L2_CAP_DEVICE_CAPS falls back to `capabilities`.
+        let legacy_cap = v4l2_capability {
+            capabilities: V4L2_CAP_VIDEO_OUTPUT | V4L2_CAP_STREAMING,
+            device_caps: 0,
+            ..Default::default()
+        };
+        assert!(is_video_output_device(&legacy_cap));
+
+        // Missing STREAMING is rejected.
+        let no_streaming = v4l2_capability {
+            capabilities: V4L2_CAP_VIDEO_OUTPUT | V4L2_CAP_DEVICE_CAPS,
+            device_caps: V4L2_CAP_VIDEO_OUTPUT,
+            ..Default::default()
+        };
+        assert!(!is_video_output_device(&no_streaming));
+    }
+
+    #[cfg(feature = "backend-linux")]
+    #[test]
+    fn enumerate_output_devices_keeps_only_probed_output_nodes() {
+        let paths = vec![
+            PathBuf::from("/dev/video0"),
+            PathBuf::from("/dev/video10"),
+            PathBuf::from("/dev/video11"),
+        ];
+        let loopback = LinuxOutputDevice {
+            bus_info: "v4l2_loopback-0".to_owned(),
+            card: "v4l2loopback".to_owned(),
+            driver: "v4l2loopback".to_owned(),
+            path: PathBuf::from("/dev/video10"),
+        };
+        // Mock probe: only /dev/video10 is a video output node.
+        let devices = output_devices_from(paths, |path| {
+            if path == Path::new("/dev/video10") {
+                Some(loopback.clone())
+            } else {
+                None
+            }
+        });
+        assert_eq!(devices, vec![loopback]);
     }
 
     #[cfg(feature = "backend-linux")]

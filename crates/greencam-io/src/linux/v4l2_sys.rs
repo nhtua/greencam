@@ -24,11 +24,13 @@ pub const V4L2_PIX_FMT_NV12: u32 = v4l2_fourcc(b'N', b'V', b'1', b'2');
 pub const V4L2_PIX_FMT_MJPEG: u32 = v4l2_fourcc(b'M', b'J', b'P', b'G');
 
 pub const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
+pub const V4L2_CAP_VIDEO_OUTPUT: u32 = 0x0000_0002;
 pub const V4L2_CAP_META_CAPTURE: u32 = 0x0080_0000;
 pub const V4L2_CAP_STREAMING: u32 = 0x0400_0000;
 pub const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
 
 pub const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
+pub const V4L2_BUF_TYPE_VIDEO_OUTPUT: u32 = 2;
 pub const V4L2_MEMORY_MMAP: u32 = 1;
 pub const V4L2_FIELD_ANY: u32 = 0;
 pub const V4L2_FIELD_NONE: u32 = 1;
@@ -208,9 +210,21 @@ pub struct v4l2_captureparm {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct v4l2_outputparm {
+    pub capability: u32,
+    pub outputmode: u32,
+    pub timeperframe: v4l2_fract,
+    pub extendedmode: u32,
+    pub writebuffers: u32,
+    pub reserved: [u32; 4],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub union v4l2_streamparm_union {
     pub capture: v4l2_captureparm,
+    pub output: v4l2_outputparm,
     pub raw_data: [u8; 200],
 }
 
@@ -372,11 +386,28 @@ impl v4l2_frmivalenum {
 }
 
 impl v4l2_format {
-    /// Returns the single-planar `v4l2_pix_format` when `type_ == V4L2_BUF_TYPE_VIDEO_CAPTURE`.
+    /// Returns the single-planar `v4l2_pix_format` when `type_` is a video capture or output node.
     pub fn pix(&self) -> Option<v4l2_pix_format> {
-        if self.type_ == V4L2_BUF_TYPE_VIDEO_CAPTURE {
-            // SAFETY: Checked `self.type_ == V4L2_BUF_TYPE_VIDEO_CAPTURE`, selecting `fmt.pix` per V4L2 ABI.
+        if matches!(
+            self.type_,
+            V4L2_BUF_TYPE_VIDEO_CAPTURE | V4L2_BUF_TYPE_VIDEO_OUTPUT
+        ) {
+            // SAFETY: Checked `self.type_` is CAPTURE or OUTPUT, selecting `fmt.pix` per V4L2 ABI.
             Some(unsafe { self.fmt.pix })
+        } else {
+            None
+        }
+    }
+
+    /// Returns a mutable borrow of the single-planar `v4l2_pix_format` for video output nodes.
+    pub fn pix_mut(&mut self) -> Option<&mut v4l2_pix_format> {
+        if matches!(
+            self.type_,
+            V4L2_BUF_TYPE_VIDEO_CAPTURE | V4L2_BUF_TYPE_VIDEO_OUTPUT
+        ) {
+            // SAFETY: Checked `self.type_` is CAPTURE or OUTPUT, so `&mut self.fmt.pix` is valid
+            // for the `'a` lifetime of `&mut self` per V4L2 ABI and no other alias exists.
+            Some(unsafe { &mut self.fmt.pix })
         } else {
             None
         }
@@ -438,8 +469,12 @@ const _: () = {
     }
 
     assert!(size_of::<v4l2_captureparm>() == 40);
+    assert!(size_of::<v4l2_outputparm>() == 40);
     assert!(size_of::<v4l2_streamparm>() == 204);
     assert!(offset_of!(v4l2_streamparm, parm) == 4);
+    assert!(offset_of!(v4l2_outputparm, outputmode) == 4);
+    assert!(offset_of!(v4l2_outputparm, timeperframe) == 8);
+    assert!(offset_of!(v4l2_outputparm, writebuffers) == 20);
 
     assert!(size_of::<v4l2_requestbuffers>() == 20);
     assert!(size_of::<v4l2_timecode>() == 16);
@@ -609,6 +644,14 @@ impl MmapBuffer {
         // SAFETY: `self.ptr` points to a valid `MAP_SHARED` mapping of `self.len` bytes alive for `&self`.
         unsafe { core::slice::from_raw_parts(self.ptr.as_ptr().cast::<u8>(), count) }
     }
+
+    /// Exposes a mutable byte slice clamped to `[..len.min(self.len())]`.
+    pub fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
+        let count = len.min(self.len);
+        // SAFETY: `self.ptr` points to a valid `MAP_SHARED` `PROT_READ | PROT_WRITE` mapping of
+        // `self.len` bytes alive for `&mut self`, and the unique borrow guarantees no other alias.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.as_ptr().cast::<u8>(), count) }
+    }
 }
 
 impl Drop for MmapBuffer {
@@ -658,9 +701,31 @@ mod tests {
         }
 
         assert_eq!(size_of::<v4l2_captureparm>(), 40);
+        assert_eq!(size_of::<v4l2_outputparm>(), 40);
+        assert_eq!(offset_of!(v4l2_outputparm, outputmode), 4);
+        assert_eq!(offset_of!(v4l2_outputparm, timeperframe), 8);
+        assert_eq!(offset_of!(v4l2_outputparm, writebuffers), 20);
         assert_eq!(size_of::<v4l2_streamparm>(), 204);
         assert_eq!(offset_of!(v4l2_streamparm, parm), 4);
         assert_eq!(size_of::<v4l2_requestbuffers>(), 20);
+    }
+
+    #[test]
+    fn v4l2_format_pix_accepts_capture_and_output_types() {
+        let mut fmt = v4l2_format {
+            type_: V4L2_BUF_TYPE_VIDEO_OUTPUT,
+            ..Default::default()
+        };
+        fmt.pix_mut().expect("OUTPUT must expose pix_mut").width = 640;
+        assert_eq!(fmt.pix().expect("OUTPUT must expose pix").width, 640);
+
+        fmt.type_ = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        assert!(fmt.pix().is_some());
+        assert!(fmt.pix_mut().is_some());
+
+        fmt.type_ = 3; // V4L2_BUF_TYPE_VIDEO_OVERLAY: not a single-planar video node.
+        assert!(fmt.pix().is_none());
+        assert!(fmt.pix_mut().is_none());
     }
 
     #[test]

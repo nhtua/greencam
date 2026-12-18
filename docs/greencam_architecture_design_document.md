@@ -2,7 +2,7 @@
 type: architecture
 summary: Pipeline stages, crate boundaries, host contracts, and the AM-1…AM-35 rulings that own them
 status: approved
-date: 2026-12-17
+date: 2026-12-18
 ---
 
 # Architecture Design Document: `greencam` Real-Time Video Processing Engine
@@ -584,6 +584,15 @@ extension approved but switched off.
    frame server accepts a `MFCreateDXGISurfaceBuffer` (GPU) buffer or forces the 2D CPU path.
 3. **Linux**: v4l2loopback mmap write, YUYV 1080p60, consumed by OBS **and** Chrome (the
    `exclusive_caps=1` check).
+   **Conclusion — spike 9.7-3 (M3, measured 2026-12-18, real hardware):** v4l2loopback 7.3.9,
+   `exclusive_caps=1`, `max_buffers=2`. The production `V4l2LoopbackOutput` sink negotiated YUYV
+   1920×1080 unconditionally (`bytesperline=3840`, AM-24) and streamed 300 frames (~5 s at 60 fps)
+   with `frames_submitted=300`, `dropped_frames=0`, state `Ready`; a sustained 30 s run added 1800
+   frames, 0 drops. PCIe packed/RGBA byte ratio **0.500** (50% reduction; NV12 reference 0.375 /
+   62.5%). Manual verdict: an OBS Video Capture Device source **and** a Chrome getUserMedia page
+   (Zen) both showed live scrolling color bars while streaming, and the node is visible to readers
+   **only** while a producer streams — OUTPUT-only caps when idle, CAPTURE-only when streaming — so
+   the `exclusive_caps=1` check passes.
 4. **Seam honesty**: the same render thread and the same pipeline code drive preview on all three OS
    with no `#[cfg]` outside `greencam-io`.
 5. Deferred: DMA-BUF export (§8.2.3), NDI bridge.
