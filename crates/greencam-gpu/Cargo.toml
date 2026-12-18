@@ -27,3 +27,20 @@ countme = { version = "3.0.1", features = ["enable"] }
 [[bench]]
 name = "unpack_1080p"
 harness = false
+
+# M2 render-framework benches (plan Task 11).
+[[bench]]
+name = "composite_5layers_1080p"
+harness = false
+
+[[bench]]
+name = "composite_10layers_1080p"
+harness = false
+
+[[bench]]
+name = "matte_edge_256"
+harness = false
+
+[[bench]]
+name = "render_loop_alloc"
+harness = false
