@@ -1,1 +1,467 @@
+//! Single-submitter [`RenderEngine`] and the exact seven-step TDR
+//! `GpuDeviceLost` recovery + third-party shader quarantine (spec §5.8,
+//! `04` §2, AM-29, CH-8).
+//!
+//! # Single-submitter frame loop (AM-29)
+//!
+//! [`RenderEngine::render_frame`] executes ingest + matte-mask bindings +
+//! `MatteEdge` + the composable `Vec<LayerInstance>` stack in **one
+//! `CommandEncoder`, one `Queue::submit`, and one `device.poll(PollType::Poll)`**
+//! on the Render Thread. Nothing allocates in that path: the encoder is created
+//! per frame (wgpu requirement) but every target, ring, bind group and pipeline
+//! is pre-built off the hot path and only re-created on config change or device
+//! rebuild.
+//!
+//! # The seven-step recovery (spec §5.8)
+//!
+//! 1. [`GpuContext::is_device_lost`] is detected at the frame boundary; the
+//!    in-flight frame is dropped (never submitted).
+//! 2. Every **active** third-party plugin shader referenced by an enabled layer
+//!    transitions to [`ShaderHealth::Quarantined`]. Built-in shaders are never
+//!    quarantined; a quarantined shader stays disabled until an explicit
+//!    [`RenderEngine::unquarantine_shader`] call by user/UI (AM-29: never
+//!    auto-re-enable).
+//! 3. `TextureManager::on_device_lost` drops every GPU texture and bumps
+//!    generations; the [`LayerCompositor`] (with its device/queue clones,
+//!    ping-pong targets, built-in pipelines, plugin rings and overlay bind
+//!    groups) is dropped.
+//! 4. `GpuContext::rebuild_headless` re-requests adapter + device + queue and
+//!    re-registers the lost callback; `IngestPipeline`, `MattePipeline`, the
+//!    `LayerCompositor` (built-in pipelines, uniform/instance rings) and the
+//!    still-active plugin shaders are recreated on the new device.
+//! 5. `TextureManager::redecode_all_from_disk` re-enqueues every compressed
+//!    PNG/GIF source to the `AssetWorker` so decoded assets re-upload cleanly
+//!    over subsequent ticks (AM-29).
+//! 6. `counters.device_lost_count` and `counters.quarantined_shader_count` are
+//!    incremented and [`HostError::GpuDeviceLost`] is returned so callers/UI
+//!    transition to `SinkState::GpuDeviceLost`.
+//! 7. Subsequent `render_frame` calls succeed immediately with built-in layers
+//!    active and quarantined third-party shaders skipped (zero panics, zero
+//!    infinite TDR loops).
+//!
+//! # Matte ownership note
+//!
+//! [`LayerCompositor`] borrows `&'m MattePipeline`, and a struct cannot own both
+//! a value and a borrower of its own field in safe Rust (self-referential). The
+//! engine therefore owns the [`MattePipeline`] behind a `Box::leak` (`'static`)
+//! reference and **leaks the previous matte on every rebuild**. A leaked matte
+//! holds three `256x256 R8Unorm` textures (~192 KiB) plus small buffers; this is
+//! bounded by the (rare, catastrophic) device-loss count, never touched in the
+//! frame loop, and the only sound way to keep an owned matte + owned borrowing
+//! compositor under `unsafe_code = "forbid"`.
 
+use std::borrow::Cow;
+use std::fmt;
+
+use greencam_core::{HostError, PipelineConfig, PipelineError};
+
+use crate::compositor::{
+    CompositorError, CompositorFrame, LayerCompositor, LayerFrameInput, PluginShaderDesc,
+};
+use crate::ingest::{GpuContext, IngestPipeline};
+use crate::limits::{RenderCounters, ShaderHealth};
+use crate::matte::MattePipeline;
+use crate::texture::{TextureHandle, TextureManager};
+
+/// Per-frame render failure surfaced to the single submitter.
+///
+/// [`RenderError::DeviceLost`] always carries [`HostError::GpuDeviceLost`] and
+/// means the seven-step recovery already ran; callers/UI map it to
+/// `SinkState::GpuDeviceLost`.
+#[derive(Debug)]
+pub enum RenderError {
+    /// Device loss detected at the frame boundary; recovery completed and the
+    /// frame was dropped. Wraps [`HostError::GpuDeviceLost`].
+    DeviceLost(HostError),
+    /// The ingest staging ring rejected or failed to consume a captured frame.
+    Ingest(crate::ingest::IngestError),
+    /// An asset decode/upload budget failure surfaced at frame start (§5.5).
+    Asset(PipelineError),
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DeviceLost(err) => write!(f, "GPU device lost: {err}"),
+            Self::Ingest(err) => write!(f, "ingest failed: {err}"),
+            Self::Asset(err) => write!(f, "asset failure: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+/// One registered third-party plugin shader: its health plus the owned source
+/// kept so the pipeline can be re-registered after a device rebuild. Built-in
+/// shaders are never in this table and never quarantine.
+struct PluginState {
+    plugin_id: String,
+    wgsl: String,
+    vertex_entry: String,
+    fragment_entry: String,
+    health: ShaderHealth,
+}
+
+/// One registered overlay asset. The engine slot is the index in
+/// `RenderEngine::overlays`; because re-registration always walks the table in
+/// index order into a fresh compositor, the compositor slot equals the engine
+/// slot, so caller-supplied `OverlayInstanceInput::asset` needs no translation.
+struct OverlayReg {
+    /// Latest resolved handle (generation advances across device-loss re-decodes).
+    handle: TextureHandle,
+}
+
+/// The Render Thread's single GPU submitter: owns the context, ingest ring,
+/// texture manager, matte pipeline, composable compositor, and the third-party
+/// shader health table, and drives the one-encoder/one-submit/one-poll frame
+/// loop plus the seven-step TDR recovery (spec §5.8).
+pub struct RenderEngine {
+    ctx: GpuContext,
+    ingest: IngestPipeline,
+    textures: TextureManager,
+    /// Owned via `Box::leak` (`'static`) so the compositor can borrow it; see the
+    /// module-level matte ownership note.
+    matte: &'static MattePipeline,
+    /// `None` only transiently during a failed rebuild; `render_frame` then
+    /// keeps reporting `DeviceLost` instead of panicking.
+    compositor: Option<LayerCompositor<'static>>,
+    plugins: Vec<PluginState>,
+    overlays: Vec<OverlayReg>,
+    /// Set on rebuild: overlay assets must be re-registered (all-or-nothing) once
+    /// every re-decoded asset is Ready on the new device.
+    overlays_dirty: bool,
+    counters: RenderCounters,
+    /// Last synced config — `sync_pipelines` runs only when this changes or the
+    /// device was rebuilt, never per frame.
+    last_sync: Option<PipelineConfig>,
+    need_sync: bool,
+    ingest_dims: (u32, u32),
+    /// Aligned ingest capacity retained for the post-rebuild `IngestPipeline`.
+    max_frame_bytes: usize,
+}
+
+impl RenderEngine {
+    /// Builds the engine over an already-open context, ingest pipeline and
+    /// texture manager. Allocates the matte pipeline and the compositor off the
+    /// hot path; fails only if the context device is already lost.
+    pub fn new(
+        ctx: GpuContext,
+        ingest: IngestPipeline,
+        textures: TextureManager,
+    ) -> Result<Self, CompositorError> {
+        let matte: &'static MattePipeline =
+            Box::leak(Box::new(MattePipeline::new(ctx.device(), ctx.queue())));
+        let compositor = LayerCompositor::new(&ctx, matte)?;
+        let ingest_dims = ingest.dimensions();
+        Ok(Self {
+            ctx,
+            max_frame_bytes: ingest.gpu_ingest_buffer_size() as usize,
+            ingest_dims,
+            ingest,
+            textures,
+            matte,
+            compositor: Some(compositor),
+            plugins: Vec::new(),
+            overlays: Vec::new(),
+            overlays_dirty: false,
+            counters: RenderCounters::default(),
+            last_sync: None,
+            need_sync: true,
+        })
+    }
+
+    pub fn ctx(&self) -> &GpuContext {
+        &self.ctx
+    }
+
+    /// Mutable ingest access for the producer side (capturing a [`CaptureIngestWriter`]
+    /// and feeding captured frames). Stale writers from before a device rebuild
+    /// point at the old ring; take a fresh writer after recovery.
+    pub fn ingest_mut(&mut self) -> &mut IngestPipeline {
+        &mut self.ingest
+    }
+
+    pub fn textures(&self) -> &TextureManager {
+        &self.textures
+    }
+
+    pub fn textures_mut(&mut self) -> &mut TextureManager {
+        &mut self.textures
+    }
+
+    /// Render-plane diagnostic counters (`device_lost_count`,
+    /// `quarantined_shader_count`, `frames_rendered`, …).
+    pub fn counters(&self) -> &RenderCounters {
+        &self.counters
+    }
+
+    /// Health of a registered third-party plugin shader. Unknown plugin ids are
+    /// reported [`ShaderHealth::Active`] (never quarantined — they simply do not
+    /// exist); built-in layers are not tracked here and never quarantine.
+    pub fn shader_health(&self, plugin_id: &str) -> ShaderHealth {
+        self.plugins
+            .iter()
+            .find(|plugin| plugin.plugin_id == plugin_id)
+            .map_or(ShaderHealth::Active, |plugin| plugin.health)
+    }
+
+    /// Registers one third-party plugin shader (lint-validated at registration,
+    /// never on the hot path) and marks it [`ShaderHealth::Active`].
+    pub fn register_plugin_shader(
+        &mut self,
+        desc: PluginShaderDesc<'_>,
+    ) -> Result<(), CompositorError> {
+        let compositor = self
+            .compositor
+            .as_mut()
+            .ok_or(CompositorError::DeviceLost)?;
+        compositor.register_plugin_shader(desc)?;
+        self.plugins.push(PluginState {
+            plugin_id: desc.plugin_id.to_owned(),
+            wgsl: desc.wgsl.to_owned(),
+            vertex_entry: desc.vertex_entry.to_owned(),
+            fragment_entry: desc.fragment_entry.to_owned(),
+            health: ShaderHealth::Active,
+        });
+        Ok(())
+    }
+
+    /// Re-enables a quarantined third-party shader after an explicit user/UI
+    /// action (AM-29: recovery never auto-re-enables). Marks it Active and
+    /// re-registers its pipeline into the current compositor off the hot path.
+    pub fn unquarantine_shader(&mut self, plugin_id: &str) -> Result<(), CompositorError> {
+        let plugin = self
+            .plugins
+            .iter_mut()
+            .find(|plugin| plugin.plugin_id == plugin_id)
+            .ok_or(CompositorError::ShaderRejected(Cow::Borrowed(
+                "unknown plugin shader",
+            )))?;
+        plugin.health = ShaderHealth::Active;
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.register_plugin_shader(PluginShaderDesc {
+                plugin_id: &plugin.plugin_id,
+                wgsl: &plugin.wgsl,
+                vertex_entry: &plugin.vertex_entry,
+                fragment_entry: &plugin.fragment_entry,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Registers a decoded overlay asset and returns its slot. The slot is an
+    /// explicit `D2Array` view bind group built once off the hot path. Returns
+    /// `None` while the asset is still decoding or the compositor is gone.
+    pub fn register_overlay_asset(&mut self, handle: &TextureHandle) -> Option<u32> {
+        let compositor = self.compositor.as_mut()?;
+        let asset = self.textures.resolve(handle)?;
+        let view = asset.texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let slot = compositor.register_overlay_asset(&view);
+        self.overlays.push(OverlayReg { handle: *handle });
+        Some(slot)
+    }
+
+    /// Uploads the `256x256 R8Unorm` matte mask via `Queue::write_texture`
+    /// (ordered with the next submit — zero extra submit, AM-29). Off the hot
+    /// path: called when inference publishes a new mask, and re-called after a
+    /// device rebuild because the rebuilt matte pipeline starts zeroed.
+    pub fn upload_matte_mask(&mut self, mask: &[u8]) {
+        self.matte.upload_mask_r8(self.ctx.queue(), mask);
+    }
+
+    /// Renders one frame in a single `CommandEncoder` / `Queue::submit` /
+    /// `device.poll(PollType::Poll)` (AM-29). If the device is lost, runs the
+    /// seven-step recovery and returns [`RenderError::DeviceLost`] without
+    /// submitting; subsequent calls succeed with built-ins active and
+    /// quarantined third-party shaders skipped.
+    pub fn render_frame<'a>(
+        &'a mut self,
+        config: &'a PipelineConfig,
+        inputs: &[LayerFrameInput<'a>],
+    ) -> Result<CompositorFrame<'a>, RenderError> {
+        // Step 1 — detect loss at the frame boundary; drop the in-flight frame.
+        if self.ctx.is_device_lost() {
+            return match self.recover_from_device_lost() {
+                Err(host_err) => Err(RenderError::DeviceLost(host_err)),
+                // Unreachable while the flag is set, but kept panic-free.
+                Ok(()) => Err(RenderError::DeviceLost(HostError::GpuDeviceLost)),
+            };
+        }
+        // Frame-start asset upload (spec §5.5): non-blocking, uploads any asset
+        // the AssetWorker finished decoding onto the current device.
+        self.textures.poll_decoded().map_err(RenderError::Asset)?;
+
+        // From here on `compositor` holds a reborrow of `self.compositor` that
+        // must stay live until the returned frame, so every other access below
+        // is a disjoint field path — never a whole-`self` method call.
+        let compositor = self
+            .compositor
+            .as_mut()
+            .ok_or(RenderError::DeviceLost(HostError::GpuDeviceLost))?;
+
+        // Off-hot-path reconciliation only when the config or device changed.
+        if self.need_sync || self.last_sync.as_ref() != Some(config) {
+            self.need_sync = false;
+            self.last_sync = Some(config.clone());
+            compositor.sync_pipelines(self.ingest.camera_base(), config);
+        }
+
+        // Re-register overlay assets after a rebuild once every asset is Ready.
+        if self.overlays_dirty && !self.overlays.is_empty() {
+            refresh_overlays(&mut self.textures, &mut self.overlays, compositor);
+            self.overlays_dirty = false;
+        }
+
+        // One encoder: ingest copy + unpack, then matte + composite stack.
+        let mut encoder =
+            self.ctx
+                .device()
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("greencam-render-frame"),
+                });
+        let _meta = self
+            .ingest
+            .encode_latest_into(&self.ctx, &mut encoder)
+            .map_err(RenderError::Ingest)?;
+        let frame =
+            compositor.encode_frame(&mut encoder, self.ingest.camera_base(), config, inputs);
+
+        // One submit, one poll for the whole frame (spec §5.7 step 5 / §5.8).
+        self.ctx.queue().submit([encoder.finish()]);
+        let _ = self.ctx.device().poll(wgpu::PollType::Poll);
+
+        self.counters.frames_rendered += 1;
+        Ok(frame)
+    }
+
+    /// Runs the exact seven-step TDR recovery (spec §5.8). Returns
+    /// [`HostError::GpuDeviceLost`] after a successful rebuild so callers/UI
+    /// transition to `SinkState::GpuDeviceLost`; returns `Ok(())` when the
+    /// device is not lost (nothing to recover). Idempotent: a second call after
+    /// a successful recovery is a no-op and never double-counts.
+    pub fn recover_from_device_lost(&mut self) -> Result<(), HostError> {
+        if !self.ctx.is_device_lost() {
+            return Ok(());
+        }
+
+        // Step 2 — quarantine every active third-party shader referenced by an
+        // enabled layer. Built-ins are never quarantined. Field-disjoint borrows
+        // (`self.plugins` mutated, `self.last_sync` read) keep this borrow-safe.
+        let mut quarantined = 0u64;
+        for plugin in &mut self.plugins {
+            let referenced = match &self.last_sync {
+                Some(config) => config
+                    .layers
+                    .iter()
+                    .any(|layer| layer.enabled && layer.plugin_id == plugin.plugin_id),
+                // No frame ever rendered: conservatively treat every registered
+                // shader as referenced on a catastrophic loss.
+                None => true,
+            };
+            if plugin.health == ShaderHealth::Active && referenced {
+                plugin.health = ShaderHealth::Quarantined;
+                quarantined += 1;
+            }
+        }
+
+        // Step 3 — drop GPU resources: textures (bump generations, re-enqueue
+        // re-decodes) and the compositor (device clones, targets, pipelines,
+        // plugin rings, overlay bind groups). The previous leaked matte is
+        // abandoned (bounded recovery-path leak, see module docs).
+        self.textures.on_device_lost();
+        self.compositor = None;
+
+        // Step 4 — rebuild the context, then every GPU resource on the new device.
+        // A failed rebuild leaves the lost flag set (or the compositor `None`),
+        // so `render_frame` keeps reporting DeviceLost instead of panicking.
+        if self.ctx.rebuild_headless().is_err() {
+            return Err(HostError::GpuDeviceLost);
+        }
+        let rebuilt = IngestPipeline::new(
+            &self.ctx,
+            self.ingest_dims.0,
+            self.ingest_dims.1,
+            self.max_frame_bytes,
+        );
+        let Ok(rebuilt) = rebuilt else {
+            return Err(HostError::GpuDeviceLost);
+        };
+        self.ingest = rebuilt;
+
+        let matte: &'static MattePipeline = Box::leak(Box::new(MattePipeline::new(
+            self.ctx.device(),
+            self.ctx.queue(),
+        )));
+        self.matte = matte;
+        let compositor = match LayerCompositor::new(&self.ctx, matte) {
+            Ok(compositor) => compositor,
+            Err(_) => return Err(HostError::GpuDeviceLost),
+        };
+        self.compositor = Some(compositor);
+
+        // Recreate built-in plugin pipelines for still-active shaders only;
+        // quarantined shaders stay out until an explicit unquarantine_shader.
+        if let Some(compositor) = self.compositor.as_mut() {
+            for plugin in &self.plugins {
+                if plugin.health == ShaderHealth::Active {
+                    let _ = compositor.register_plugin_shader(PluginShaderDesc {
+                        plugin_id: &plugin.plugin_id,
+                        wgsl: &plugin.wgsl,
+                        vertex_entry: &plugin.vertex_entry,
+                        fragment_entry: &plugin.fragment_entry,
+                    });
+                }
+            }
+        }
+
+        // Step 5 — trigger disk re-decode so PNG/GIF assets re-upload cleanly
+        // over subsequent ticks, rebound onto the rebuilt device.
+        self.textures
+            .rebind_device(self.ctx.device(), self.ctx.queue());
+        self.textures.redecode_all_from_disk();
+        self.overlays_dirty = true;
+        self.need_sync = true;
+        self.last_sync = None;
+
+        // Step 6 — counters, then report the loss to callers/UI.
+        self.counters.device_lost_count += 1;
+        self.counters.quarantined_shader_count += quarantined;
+        Err(HostError::GpuDeviceLost)
+    }
+}
+
+/// All-or-nothing overlay re-registration after a rebuild: walks the table in
+/// index order and re-registers every asset once each is Ready on the new
+/// device, so compositor slots stay equal to engine slots. No-op in steady
+/// state (zero per-frame work). A free function so `render_frame` can pass the
+/// three disjoint field borrows while the compositor reborrow is alive.
+fn refresh_overlays(
+    textures: &mut TextureManager,
+    overlays: &mut [OverlayReg],
+    compositor: &mut LayerCompositor<'static>,
+) {
+    // Pass 1 — every registered asset must be Ready on the rebuilt device;
+    // otherwise retry the whole refresh on the next frame.
+    let all_ready = overlays
+        .iter()
+        .all(|reg| textures.current_handle(reg.handle.index).is_some());
+    if !all_ready {
+        return;
+    }
+    // Pass 2 — re-register all in index order (fresh compositor: slot == index).
+    for reg in overlays.iter_mut() {
+        if let Some(current) = textures.current_handle(reg.handle.index) {
+            if let Some(asset) = textures.resolve(&current) {
+                let view = asset.texture.create_view(&wgpu::TextureViewDescriptor {
+                    dimension: Some(wgpu::TextureViewDimension::D2Array),
+                    ..Default::default()
+                });
+                let _ = compositor.register_overlay_asset(&view);
+                reg.handle = current;
+            }
+        }
+    }
+}
