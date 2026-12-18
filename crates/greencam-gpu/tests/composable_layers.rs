@@ -1,0 +1,868 @@
+//! Task 8 integration gate (plan §4 Task 8, spec §5.7): the free-order
+//! `LayerCompositor` must composite `Vec<LayerInstance>` in exact list order
+//! on a headless `GpuContext`, proving every acceptance clause below with real
+//! GPU pixels:
+//!
+//! (a) 0 enabled layers → zero-pass passthrough (`render_passes_executed == 0`,
+//!     `passthrough == true`);
+//! (b) an `Overlay` **below** `PersonCutout` renders behind the foreground
+//!     mask; **above** renders in front of it;
+//! (c) `BackgroundOnly` / `ForegroundOnly` filters affect only scoped pixels;
+//! (d) 4 consecutive `SrcOver` overlays execute in **1 batched** render pass
+//!     with zero ping-pong swaps (`Replace` never merges);
+//! (e) an `Interactive` layer with `active == false` executes 0 passes;
+//! (f) `uniform_bytes.len() > MAX_UNIFORM_BYTES` drops the write and
+//!     increments `uniform_overruns`;
+//! (g) reordering the layer stack creates zero pipelines.
+//!
+//! All tests run on `GpuContext::new_headless()`; no display, no capture
+//! hardware, no model weights.
+
+use greencam_core::{
+    budget::MAX_UNIFORM_BYTES,
+    layer::{
+        BlendMode, LayerInstance, LayerKind, LayerScope, OutputPreset, ParamValue, PassScale,
+        PipelineConfig,
+    },
+};
+use greencam_gpu::{
+    compositor::{LayerCompositor, LayerFrameInput, OverlayInstanceInput, PluginShaderDesc},
+    ingest::{create_camera_base_texture, GpuContext},
+    matte::MattePipeline,
+};
+
+/// P360 output: 640x360 keeps headless readback buffers small.
+const W: u32 = 640;
+const H: u32 = 360;
+/// 256x256 R8Unorm matte mask, exactly `MattePipeline::MASK_BYTES`.
+const MASK_SIZE: u32 = 256;
+
+/// A trivial plugin shader for the `Interactive` tests: a fullscreen triangle
+/// whose fragment outputs its 16-byte uniform verbatim. No loops, small const
+/// array — passes the house WGSL lint (`lint.rs`, AM-21).
+const PLUGIN_WGSL: &str = r#"
+@group(0) @binding(0) var<uniform> tint: vec4<f32>;
+
+const TRIANGLE_XY: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
+    vec2<f32>(0.0, 0.0),
+    vec2<f32>(2.0, 0.0),
+    vec2<f32>(0.0, 2.0),
+);
+
+struct VOut {
+    @builtin(position) position: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> VOut {
+    var out: VOut;
+    out.position = vec4<f32>(TRIANGLE_XY[index] * 2.0 - 1.0, 0.0, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+    return tint;
+}
+"#;
+
+fn headless() -> GpuContext {
+    GpuContext::new_headless().expect("headless wgpu context")
+}
+
+/// `PLUGIN_WGSL` reads its uniform as `vec4<f32>`, so the magenta payload is
+/// the IEEE-754 little-endian encoding of (255.0, 0.0, 255.0, 255.0) — raw
+/// byte values would land as denormal floats and render black.
+fn plugin_magenta_uniform() -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    for (i, channel) in [255.0f32, 0.0, 255.0, 255.0].iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&channel.to_bits().to_le_bytes());
+    }
+    bytes
+}
+
+fn compositor<'m>(ctx: &GpuContext, matte: &'m MattePipeline) -> LayerCompositor<'m> {
+    LayerCompositor::new(ctx, matte).expect("LayerCompositor::new")
+}
+
+fn config(layers: Vec<LayerInstance>) -> PipelineConfig {
+    PipelineConfig {
+        layers,
+        output_preset: OutputPreset::P360,
+        ..Default::default()
+    }
+}
+
+fn layer(id: u64, kind: LayerKind) -> LayerInstance {
+    LayerInstance {
+        instance_id: id,
+        plugin_id: String::new(),
+        kind,
+        enabled: true,
+        scope: LayerScope::default(),
+        opacity: 1.0,
+        blend: BlendMode::default(),
+        scale: PassScale::default(),
+        requires: Vec::new(),
+        params: Vec::new(),
+    }
+}
+
+fn filter_layer(id: u64, scope: LayerScope, exposure: f32) -> LayerInstance {
+    let mut f = layer(id, LayerKind::Filter);
+    f.scope = scope;
+    f.params = vec![("exposure".to_owned(), ParamValue::Slider(exposure))];
+    f
+}
+
+fn overlay_layer(id: u64, blend: BlendMode) -> LayerInstance {
+    let mut o = layer(id, LayerKind::Overlay);
+    o.blend = blend;
+    o
+}
+
+fn rt(id: u64) -> LayerFrameInput<'static> {
+    LayerFrameInput {
+        instance_id: id,
+        active: true,
+        uniform_bytes: &[],
+        overlay: None,
+    }
+}
+
+fn rt_overlay(id: u64, overlay: OverlayInstanceInput) -> LayerFrameInput<'static> {
+    LayerFrameInput {
+        instance_id: id,
+        active: true,
+        uniform_bytes: &[],
+        overlay: Some(overlay),
+    }
+}
+
+fn overlay_input(asset: u32) -> OverlayInstanceInput {
+    OverlayInstanceInput {
+        asset,
+        array_slice: 0,
+        // Full-screen quad, full-asset UVs, opaque.
+        rect: [0.0, 0.0, 1.0, 1.0],
+        uv_rect: [0.0, 0.0, 1.0, 1.0],
+        opacity: 1.0,
+    }
+}
+
+fn encoder(device: &wgpu::Device, label: &str) -> wgpu::CommandEncoder {
+    device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) })
+}
+
+/// Fills `texture` (`COPY_DST`) with a per-pixel RGBA pattern.
+fn fill_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    row_pixel: impl Fn(u32, u32) -> [u8; 4],
+) {
+    let size = texture.size();
+    let (w, h) = (size.width, size.height);
+    let stride = (w as usize * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+    let mut data = vec![0u8; stride * h as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let px = row_pixel(x, y);
+            let o = y as usize * stride + x as usize * 4;
+            data[o..o + 4].copy_from_slice(&px);
+        }
+    }
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test-fill-staging"),
+        size: data.len() as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&staging, 0, &data);
+    let mut enc = encoder(device, "test-fill");
+    enc.copy_buffer_to_texture(
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride as u32),
+                rows_per_image: Some(h),
+            },
+        },
+        texture.as_image_copy(),
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([enc.finish()]);
+}
+
+/// Reads back one pixel of `texture` (whole-texture copy, 256-aligned stride).
+fn pixel(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    x: u32,
+    y: u32,
+) -> [u8; 4] {
+    let size = texture.size();
+    let (w, h) = (size.width, size.height);
+    let stride = (w as usize * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+    let readback = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test-pixel-readback"),
+        size: (stride * h as usize) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = encoder(device, "test-pixel");
+    enc.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride as u32),
+                rows_per_image: Some(h),
+            },
+        },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([enc.finish()]);
+
+    let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready_cb = std::sync::Arc::clone(&ready);
+    let (tx, rx) = std::sync::mpsc::channel();
+    readback
+        .slice(..)
+        .map_async(wgpu::MapMode::Read, move |res| {
+            ready_cb.store(true, std::sync::atomic::Ordering::Release);
+            let _ = tx.send(res);
+        });
+    while !ready.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = device.poll(wgpu::PollType::Poll);
+    }
+    rx.recv().unwrap().unwrap();
+
+    let mapped = readback.slice(..).get_mapped_range().unwrap();
+    let o = y as usize * stride + x as usize * 4;
+    let px = [mapped[o], mapped[o + 1], mapped[o + 2], mapped[o + 3]];
+    drop(mapped);
+    readback.unmap();
+    px
+}
+
+/// 256x256 mask: `left` for x < 128 (person region), 0 elsewhere.
+fn half_mask(left: u8) -> [u8; (MASK_SIZE * MASK_SIZE) as usize] {
+    let mut mask = [0u8; (MASK_SIZE * MASK_SIZE) as usize];
+    for y in 0..MASK_SIZE as usize {
+        for x in 0..(MASK_SIZE / 2) as usize {
+            mask[y * MASK_SIZE as usize + x] = left;
+        }
+    }
+    mask
+}
+
+/// One 64x64 `Rgba8UnormSrgb` premultiplied array texture. The view is an
+/// explicit `D2Array` view (and the texture declares
+/// `texture_binding_view_dimension: D2Array`) so single-layer PNGs share the
+/// one `texture_2d_array` binding contract of `overlay_batch.wgsl`.
+fn solid_asset(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    color: [u8; 4],
+    layers: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("test-overlay-asset"),
+        size: wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: layers,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: Some(wgpu::TextureViewDimension::D2Array),
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let stride = (64usize * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+    let mut data = vec![0u8; stride * 64 * layers as usize];
+    for l in 0..layers as usize {
+        for y in 0..64usize {
+            for x in 0..64usize {
+                let o = l * stride * 64 + y * stride + x * 4;
+                data[o..o + 4].copy_from_slice(&color);
+            }
+        }
+    }
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test-asset-staging"),
+        size: data.len() as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&staging, 0, &data);
+    let mut enc = encoder(device, "test-asset");
+    enc.copy_buffer_to_texture(
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride as u32),
+                rows_per_image: Some(64 * layers),
+            },
+        },
+        texture.as_image_copy(),
+        wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: layers,
+        },
+    );
+    queue.submit([enc.finish()]);
+    (texture, view)
+}
+
+// Exact IEC 61966-2-1 transforms — the same math `filter_builtin.wgsl` uses,
+// so expected graded bytes are computed, not guessed.
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// One `filter_builtin` exposure op (`rgb *= 2^exposure`) on an sRGB byte.
+fn graded_exposure_byte(v: u8, exposure: f32) -> u8 {
+    let lin = srgb_to_linear(v as f32 / 255.0) * 2f32.powf(exposure);
+    (linear_to_srgb(lin.clamp(0.0, 1.0)) * 255.0).round() as u8
+}
+
+fn assert_gray(actual: [u8; 4], expected: u8, tol: u8, what: &str) {
+    for c in 0..3 {
+        assert!(
+            actual[c].abs_diff(expected) <= tol,
+            "{what}: channel {c} of {actual:?} not within {tol} of {expected}"
+        );
+    }
+    assert_eq!(actual[3], 255, "{what}: alpha must stay opaque");
+}
+
+fn assert_solid(actual: [u8; 4], expected: [u8; 4], tol: u8, what: &str) {
+    for c in 0..4 {
+        assert!(
+            actual[c].abs_diff(expected[c]) <= tol,
+            "{what}: channel {c} of {actual:?} not within {tol} of {expected:?}"
+        );
+    }
+}
+
+/// (a) Zero enabled layers → zero-pass passthrough; a capture aspect differing
+/// from the output preset under passthrough still blits exactly once
+/// (spec §5.7 step 1).
+#[test]
+fn a_zero_enabled_layers_take_zero_pass_passthrough() {
+    let ctx = headless();
+    let matte = MattePipeline::new(ctx.device(), ctx.queue());
+    let mut comp = compositor(&ctx, &matte);
+
+    let cam = create_camera_base_texture(ctx.device(), W, H);
+    let cfg = config(Vec::new());
+    comp.sync_pipelines(&cam, &cfg);
+
+    let mut enc = encoder(ctx.device(), "test-a");
+    let frame = comp.encode_frame(&mut enc, &cam, &cfg, &[]);
+    assert!(frame.passthrough, "0 enabled layers must be passthrough");
+    assert_eq!(frame.render_passes_executed, 0, "zero-pass passthrough");
+    assert_eq!(frame.ping_pong_swaps, 0);
+    assert!(
+        std::ptr::eq(frame.texture, &cam),
+        "passthrough returns camera_base itself"
+    );
+
+    // Capture aspect differs from the P360 preset (1280x720 → 640x360): the
+    // passthrough path runs exactly one `blit_aspect` pass (spec §5.7 step 1).
+    let cam_hd = create_camera_base_texture(ctx.device(), 1280, 720);
+    comp.sync_pipelines(&cam_hd, &cfg);
+    let mut enc = encoder(ctx.device(), "test-a-hd");
+    let frame = comp.encode_frame(&mut enc, &cam_hd, &cfg, &[]);
+    assert!(frame.passthrough);
+    assert_eq!(
+        frame.render_passes_executed, 1,
+        "aspect-mismatch blit is one pass"
+    );
+    assert_eq!(comp.counters().passthrough_frames, 2);
+}
+
+/// (b) `Overlay` below `PersonCutout` renders behind the foreground mask;
+/// above renders in front of it (AM-30 movable layer).
+#[test]
+fn b_overlay_below_vs_above_person_cutout() {
+    let ctx = headless();
+    let matte = MattePipeline::new(ctx.device(), ctx.queue());
+    matte.upload_mask_r8(ctx.queue(), &half_mask(255));
+    let mut comp = compositor(&ctx, &matte);
+
+    // Camera: solid red. Overlay asset: solid green, full screen, opaque.
+    let cam = create_camera_base_texture(ctx.device(), W, H);
+    fill_texture(ctx.device(), ctx.queue(), &cam, |_, _| [255, 0, 0, 255]);
+    let (_asset_tex, asset_view) = solid_asset(ctx.device(), ctx.queue(), [0, 255, 0, 255], 1);
+    let slot = comp.register_overlay_asset(&asset_view);
+    let input = overlay_input(slot);
+
+    let left = (160u32, 180u32); // mask = 255 → person region
+    let right = (480, 180); // mask = 0 → background region
+
+    // Overlay BELOW cutout: the cutout (alpha 1 in the mask region) replaces
+    // the overlay with the camera there; outside the mask the overlay stays.
+    let cfg = config(vec![
+        layer(1, LayerKind::Overlay),
+        layer(2, LayerKind::PersonCutout),
+    ]);
+    comp.sync_pipelines(&cam, &cfg);
+    let mut enc = encoder(ctx.device(), "test-b-below");
+    let frame = comp.encode_frame(&mut enc, &cam, &cfg, &[rt_overlay(1, input), rt(2)]);
+    ctx.queue().submit([enc.finish()]);
+    assert_eq!(
+        frame.render_passes_executed, 3,
+        "base blit + 1 overlay batch + cutout"
+    );
+    assert_solid(
+        pixel(ctx.device(), ctx.queue(), frame.texture, left.0, left.1),
+        [255, 0, 0, 255],
+        8,
+        "overlay below cutout: mask region shows the camera",
+    );
+    assert_solid(
+        pixel(ctx.device(), ctx.queue(), frame.texture, right.0, right.1),
+        [0, 255, 0, 255],
+        8,
+        "overlay below cutout: background region shows the overlay",
+    );
+
+    // Overlay ABOVE cutout: drawn last, it covers the cutout everywhere.
+    let cfg = config(vec![
+        layer(1, LayerKind::PersonCutout),
+        layer(2, LayerKind::Overlay),
+    ]);
+    comp.sync_pipelines(&cam, &cfg);
+    let mut enc = encoder(ctx.device(), "test-b-above");
+    let frame = comp.encode_frame(&mut enc, &cam, &cfg, &[rt(1), rt_overlay(2, input)]);
+    ctx.queue().submit([enc.finish()]);
+    assert_solid(
+        pixel(ctx.device(), ctx.queue(), frame.texture, left.0, left.1),
+        [0, 255, 0, 255],
+        8,
+        "overlay above cutout: mask region shows the overlay",
+    );
+}
+
+/// (c) `BackgroundOnly` / `ForegroundOnly` filters affect only scoped pixels
+/// (mask semantics: person = left half; matte never ran would mean an all-zero
+/// mask, so `BackgroundOnly` grades everything and `ForegroundOnly` nothing).
+#[test]
+fn c_scoped_filters_affect_only_their_pixels() {
+    let ctx = headless();
+    let matte = MattePipeline::new(ctx.device(), ctx.queue());
+    matte.upload_mask_r8(ctx.queue(), &half_mask(255));
+    let mut comp = compositor(&ctx, &matte);
+
+    // Camera: gray 100 on the person (left) half, gray 32 on the background.
+    let cam = create_camera_base_texture(ctx.device(), W, H);
+    fill_texture(ctx.device(), ctx.queue(), &cam, |x, _| {
+        if x < W / 2 {
+            [100, 100, 100, 255]
+        } else {
+            [32, 32, 32, 255]
+        }
+    });
+
+    // BackgroundOnly: weight = 1 - person → person (left) untouched,
+    // background (right) graded by 2^1 in linear space.
+    let cfg_bg = config(vec![
+        layer(0, LayerKind::Background),
+        filter_layer(1, LayerScope::BackgroundOnly, 1.0),
+    ]);
+    comp.sync_pipelines(&cam, &cfg_bg);
+    let mut enc = encoder(ctx.device(), "test-c-bg");
+    let frame_bg = comp.encode_frame(&mut enc, &cam, &cfg_bg, &[rt(0), rt(1)]);
+    ctx.queue().submit([enc.finish()]);
+    let bg_left = pixel(ctx.device(), ctx.queue(), frame_bg.texture, 160, 180);
+    let bg_right = pixel(ctx.device(), ctx.queue(), frame_bg.texture, 480, 180);
+    // `CompositorFrame` is Copy: the borrow of `comp` ends at the last field
+    // use above, so `sync_pipelines` below may re-borrow mutably.
+
+    // ForegroundOnly: weight = person → left graded, right untouched.
+    let cfg_fg = config(vec![
+        layer(0, LayerKind::Background),
+        filter_layer(1, LayerScope::ForegroundOnly, 1.0),
+    ]);
+    comp.sync_pipelines(&cam, &cfg_fg);
+    let mut enc = encoder(ctx.device(), "test-c-fg");
+    let frame_fg = comp.encode_frame(&mut enc, &cam, &cfg_fg, &[rt(0), rt(1)]);
+    ctx.queue().submit([enc.finish()]);
+    let fg_left = pixel(ctx.device(), ctx.queue(), frame_fg.texture, 160, 180);
+    let fg_right = pixel(ctx.device(), ctx.queue(), frame_fg.texture, 480, 180);
+
+    let graded_32 = graded_exposure_byte(32, 1.0);
+    let graded_100 = graded_exposure_byte(100, 1.0);
+    assert!(
+        graded_32 > 32 && graded_100 > 100,
+        "exposure must lift both grays"
+    );
+
+    assert_gray(
+        bg_left,
+        100,
+        4,
+        "BackgroundOnly must not touch the person region",
+    );
+    assert_gray(
+        bg_right,
+        graded_32,
+        4,
+        "BackgroundOnly must grade the background region",
+    );
+    assert_gray(
+        fg_left,
+        graded_100,
+        4,
+        "ForegroundOnly must grade the person region",
+    );
+    assert_gray(
+        fg_right,
+        32,
+        4,
+        "ForegroundOnly must not touch the background region",
+    );
+}
+
+/// (d) 4 consecutive `SrcOver` overlays → 1 batched pass, 0 ping-pong swaps;
+/// `Replace` never merges; mixed blends split into one pass per contiguous run.
+#[test]
+fn d_consecutive_overlays_batch_into_one_pass() {
+    let ctx = headless();
+    let matte = MattePipeline::new(ctx.device(), ctx.queue());
+    let mut comp = compositor(&ctx, &matte);
+
+    let cam = create_camera_base_texture(ctx.device(), W, H);
+    fill_texture(ctx.device(), ctx.queue(), &cam, |_, _| [255, 0, 0, 255]);
+    let (_asset_tex, asset_view) = solid_asset(ctx.device(), ctx.queue(), [0, 255, 0, 255], 1);
+    let slot = comp.register_overlay_asset(&asset_view);
+    let input = overlay_input(slot);
+
+    // 4 consecutive SrcOver overlays: base blit + ONE batched overlay pass.
+    let cfg = config(
+        (0..4u64)
+            .map(|i| overlay_layer(i + 1, BlendMode::SrcOver))
+            .collect(),
+    );
+    let runtime: Vec<LayerFrameInput<'static>> =
+        (0..4u64).map(|i| rt_overlay(i + 1, input)).collect();
+    comp.sync_pipelines(&cam, &cfg);
+    let mut enc = encoder(ctx.device(), "test-d-batch");
+    let frame = comp.encode_frame(&mut enc, &cam, &cfg, &runtime);
+    ctx.queue().submit([enc.finish()]);
+    assert_eq!(
+        frame.render_passes_executed, 2,
+        "base blit + 1 batched overlay pass for 4 SrcOver overlays"
+    );
+    assert_eq!(
+        frame.ping_pong_swaps, 0,
+        "overlay batching must not swap ping-pong targets"
+    );
+    assert_solid(
+        pixel(ctx.device(), ctx.queue(), frame.texture, 320, 180),
+        [0, 255, 0, 255],
+        8,
+        "batched overlay must paint the asset",
+    );
+
+    // 4 consecutive Replace overlays: each runs as its own pass (1 + 4 = 5).
+    let cfg_replace = config(
+        (0..4u64)
+            .map(|i| overlay_layer(i + 1, BlendMode::Replace))
+            .collect(),
+    );
+    comp.sync_pipelines(&cam, &cfg_replace);
+    let mut enc = encoder(ctx.device(), "test-d-replace");
+    let frame = comp.encode_frame(&mut enc, &cam, &cfg_replace, &runtime);
+    ctx.queue().submit([enc.finish()]);
+    assert_eq!(
+        frame.render_passes_executed, 5,
+        "Replace overlays must never merge into a batch"
+    );
+
+    // Mixed runs [SrcOver, SrcOver, Additive] → 2 batches (1 + 2 = 3 passes).
+    let cfg_mixed = config(vec![
+        overlay_layer(1, BlendMode::SrcOver),
+        overlay_layer(2, BlendMode::SrcOver),
+        overlay_layer(3, BlendMode::Additive),
+    ]);
+    let runtime_mixed: Vec<LayerFrameInput<'static>> =
+        (0..3u64).map(|i| rt_overlay(i + 1, input)).collect();
+    comp.sync_pipelines(&cam, &cfg_mixed);
+    let mut enc = encoder(ctx.device(), "test-d-mixed");
+    let frame = comp.encode_frame(&mut enc, &cam, &cfg_mixed, &runtime_mixed);
+    ctx.queue().submit([enc.finish()]);
+    assert_eq!(
+        frame.render_passes_executed, 3,
+        "one batched pass per contiguous same-blend run"
+    );
+}
+
+/// (e) `Interactive` layer with `active == false` executes 0 GPU passes
+/// (AM-32); `active == true` runs its plugin pass and reads its uniform.
+#[test]
+fn e_inactive_interactive_layer_runs_zero_passes() {
+    let ctx = headless();
+    let matte = MattePipeline::new(ctx.device(), ctx.queue());
+    let mut comp = compositor(&ctx, &matte);
+    comp.register_plugin_shader(PluginShaderDesc {
+        plugin_id: "test.magenta",
+        wgsl: PLUGIN_WGSL,
+        vertex_entry: "vs_main",
+        fragment_entry: "fs_main",
+    })
+    .expect("register test plugin");
+
+    let cam = create_camera_base_texture(ctx.device(), W, H);
+    fill_texture(ctx.device(), ctx.queue(), &cam, |_, _| [255, 0, 0, 255]);
+
+    let mut interactive = layer(1, LayerKind::Interactive);
+    interactive.plugin_id = "test.magenta".to_owned();
+    let cfg = config(vec![layer(0, LayerKind::Background), interactive]);
+    comp.sync_pipelines(&cam, &cfg);
+
+    // active == false → the layer contributes 0 passes: only the base blit
+    // runs, 0 ping-pong swaps, and the skip is counted (AM-32).
+    let mut enc = encoder(ctx.device(), "test-e-inactive");
+    let frame = comp.encode_frame(
+        &mut enc,
+        &cam,
+        &cfg,
+        &[
+            rt(0),
+            LayerFrameInput {
+                instance_id: 1,
+                active: false,
+                uniform_bytes: &[255, 0, 255, 255],
+                overlay: None,
+            },
+        ],
+    );
+    ctx.queue().submit([enc.finish()]);
+    assert_eq!(
+        frame.render_passes_executed, 1,
+        "an inactive Interactive layer must contribute 0 passes (only the base blit runs)"
+    );
+    assert_eq!(frame.ping_pong_swaps, 0);
+    assert_eq!(comp.counters().skipped_inactive_passes, 1);
+
+    // active == true → base blit + plugin pass (1 swap), uniform colors it.
+    let mut enc = encoder(ctx.device(), "test-e-active");
+    let frame = comp.encode_frame(
+        &mut enc,
+        &cam,
+        &cfg,
+        &[
+            rt(0),
+            LayerFrameInput {
+                instance_id: 1,
+                active: true,
+                uniform_bytes: &plugin_magenta_uniform(),
+                overlay: None,
+            },
+        ],
+    );
+    ctx.queue().submit([enc.finish()]);
+    assert_eq!(frame.render_passes_executed, 2);
+    assert_eq!(frame.ping_pong_swaps, 1);
+    assert_solid(
+        pixel(ctx.device(), ctx.queue(), frame.texture, 320, 180),
+        [255, 0, 255, 255],
+        4,
+        "active plugin pass must output its uniform",
+    );
+}
+
+/// (f) `uniform_bytes.len() > MAX_UNIFORM_BYTES` drops the write and
+/// increments `uniform_overruns` (AM-27); the exact limit is still accepted.
+#[test]
+fn f_oversized_uniform_drops_write_and_counts_overrun() {
+    let ctx = headless();
+    let matte = MattePipeline::new(ctx.device(), ctx.queue());
+    let mut comp = compositor(&ctx, &matte);
+    comp.register_plugin_shader(PluginShaderDesc {
+        plugin_id: "test.magenta",
+        wgsl: PLUGIN_WGSL,
+        vertex_entry: "vs_main",
+        fragment_entry: "fs_main",
+    })
+    .expect("register test plugin");
+
+    let cam = create_camera_base_texture(ctx.device(), W, H);
+    fill_texture(ctx.device(), ctx.queue(), &cam, |_, _| [255, 0, 0, 255]);
+
+    let mut interactive = layer(1, LayerKind::Interactive);
+    interactive.plugin_id = "test.magenta".to_owned();
+    let cfg = config(vec![layer(0, LayerKind::Background), interactive]);
+    comp.sync_pipelines(&cam, &cfg);
+
+    // Over the limit: write dropped, pass skipped, overrun counted.
+    let oversized = vec![7u8; MAX_UNIFORM_BYTES + 1];
+    let mut enc = encoder(ctx.device(), "test-f-over");
+    let frame = comp.encode_frame(
+        &mut enc,
+        &cam,
+        &cfg,
+        &[
+            rt(0),
+            LayerFrameInput {
+                instance_id: 1,
+                active: true,
+                uniform_bytes: &oversized,
+                overlay: None,
+            },
+        ],
+    );
+    ctx.queue().submit([enc.finish()]);
+    assert_eq!(
+        frame.render_passes_executed, 1,
+        "overrun layer must not render"
+    );
+    assert_eq!(comp.counters().uniform_overruns, 1);
+
+    // Exactly at the limit: accepted (`>` not `>=`), pass runs, uniform lands.
+    let mut at_limit = vec![0u8; MAX_UNIFORM_BYTES];
+    at_limit[..16].copy_from_slice(&plugin_magenta_uniform());
+    let mut enc = encoder(ctx.device(), "test-f-limit");
+    let frame = comp.encode_frame(
+        &mut enc,
+        &cam,
+        &cfg,
+        &[
+            rt(0),
+            LayerFrameInput {
+                instance_id: 1,
+                active: true,
+                uniform_bytes: &at_limit,
+                overlay: None,
+            },
+        ],
+    );
+    ctx.queue().submit([enc.finish()]);
+    assert_eq!(
+        frame.render_passes_executed, 2,
+        "at-limit uniform must render"
+    );
+    // Probe before reading counters: `frame` borrows `comp`, so the pixel
+    // read ends that borrow and `comp.counters()` may follow.
+    let observed = pixel(ctx.device(), ctx.queue(), frame.texture, 320, 180);
+    assert_eq!(
+        comp.counters().uniform_overruns,
+        1,
+        "the at-limit write is not an overrun"
+    );
+    assert_solid(
+        observed,
+        [255, 0, 255, 255],
+        4,
+        "at-limit plugin pass must output its uniform",
+    );
+}
+
+/// (g) Reordering the layer stack creates zero pipelines: the frame-time
+/// `PipelineCache` is keyed by shader state, not by list position (AM-30).
+#[test]
+fn g_layer_reordering_creates_zero_pipelines() {
+    let ctx = headless();
+    let matte = MattePipeline::new(ctx.device(), ctx.queue());
+    matte.upload_mask_r8(ctx.queue(), &half_mask(255));
+    let mut comp = compositor(&ctx, &matte);
+
+    let cam = create_camera_base_texture(ctx.device(), W, H);
+    fill_texture(ctx.device(), ctx.queue(), &cam, |_, _| [255, 0, 0, 255]);
+    let (_asset_tex, asset_view) = solid_asset(ctx.device(), ctx.queue(), [0, 255, 0, 255], 1);
+    let slot = comp.register_overlay_asset(&asset_view);
+
+    let ordered = config(vec![
+        layer(1, LayerKind::Background),
+        filter_layer(2, LayerScope::All, 0.5),
+        overlay_layer(3, BlendMode::SrcOver),
+        layer(4, LayerKind::PersonCutout),
+    ]);
+    comp.sync_pipelines(&cam, &ordered);
+    let stats_1 = comp.cache_stats();
+    let misses_1 = comp.counters().pipeline_cache_misses;
+    assert!(stats_1.cache_misses > 0, "first sync must create pipelines");
+
+    // Same layers, different order: every pipeline key already exists.
+    let reordered = config(vec![
+        overlay_layer(3, BlendMode::SrcOver),
+        layer(4, LayerKind::PersonCutout),
+        filter_layer(2, LayerScope::All, 0.5),
+        layer(1, LayerKind::Background),
+    ]);
+    comp.sync_pipelines(&cam, &reordered);
+    let stats_2 = comp.cache_stats();
+    let misses_2 = comp.counters().pipeline_cache_misses;
+
+    assert_eq!(
+        stats_2.cache_misses, stats_1.cache_misses,
+        "reordering must create zero pipelines"
+    );
+    assert_eq!(stats_2.occupancy, stats_1.occupancy);
+    assert_eq!(misses_2, misses_1);
+    assert!(
+        stats_2.cache_hits > stats_1.cache_hits,
+        "re-sync must hit the warm cache"
+    );
+
+    // The reordered stack still renders in free order: base blit + overlay
+    // batch + filter + cutout = 4 passes, 2 swaps, and the overlay drawn
+    // first is still visible outside the mask while the cutout wins inside.
+    let mut enc = encoder(ctx.device(), "test-g-render");
+    let frame = comp.encode_frame(
+        &mut enc,
+        &cam,
+        &reordered,
+        &[rt_overlay(3, overlay_input(slot)), rt(4), rt(2), rt(1)],
+    );
+    ctx.queue().submit([enc.finish()]);
+    assert_eq!(frame.render_passes_executed, 4);
+    assert_eq!(frame.ping_pong_swaps, 2);
+    assert_solid(
+        pixel(ctx.device(), ctx.queue(), frame.texture, 160, 180),
+        [255, 0, 0, 255],
+        8,
+        "free order: cutout still wins inside the mask region",
+    );
+    assert_solid(
+        pixel(ctx.device(), ctx.queue(), frame.texture, 480, 180),
+        [0, 255, 0, 255],
+        8,
+        "free order: overlay drawn first still visible outside the mask",
+    );
+}
