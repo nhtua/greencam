@@ -57,7 +57,9 @@ const OVERLAY_PNG: [u8; 72] = [
 ///
 /// Passes: base blit + cutout + 2 filters + 1 batched overlay = 5;
 /// swaps: cutout + 2 filters = 3.
+#[cfg(all(target_os = "linux", feature = "backend-linux"))]
 const V4L2_PASSES: u32 = 5;
+#[cfg(all(target_os = "linux", feature = "backend-linux"))]
 const V4L2_SWAPS: u32 = 3;
 
 fn elapsed_ns(start: Instant) -> u32 {
