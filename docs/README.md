@@ -2,7 +2,7 @@
 type: process
 summary: How documents live in this repo — the metadata block, the status vocabulary, the layout, and the doc gate
 status: approved
-date: 2026-12-17
+date: 2026-12-18
 ---
 
 # GreenCam docs — process
@@ -64,6 +64,7 @@ do not build label-timestamp matching for it.
 | [`modules/m1-linux-capture-ingest/README.md`](modules/m1-linux-capture-ingest/README.md) | `process` / `spec` / `plan` — M1 (Linux capture + GPU ingest: `greencam-io` + `greencam-gpu` ingest) module specification and agent implementation plan |
 | [`modules/m2-render-framework/README.md`](modules/m2-render-framework/README.md) | `process` / `spec` / `plan` — M2 (Single-submitter render framework: `greencam-gpu` compositor, `MatteEdge`, texture manager, WGSL loop lint, TDR quarantine) module specification and agent implementation plan |
 | [`modules/m3-linux-output-qa/README.md`](modules/m3-linux-output-qa/README.md) | `process` / `spec` / `plan` — M3 (Linux virtual camera output & visual QA: `greencam-gpu` pack/readback + `greencam-io` `v4l2loopback` & PipeWire) module specification and agent implementation plan |
+| [`modules/m4-tier1-plugins/README.md`](modules/m4-tier1-plugins/README.md) | `process` / `spec` / `plan` — M4 (Tier-1 declarative `.gcplug` plugin framework: `greencam-plugin`, `greencam-gpu` Tier-1 filter & JPEG/PNG/GIF assets, `tint-color` & `image-sticker` proof plugins) module specification and agent implementation plan |
 | `research/`, `decisions/` | reserved for `type: research` notes and `type: process` decision records when they land; same block, same gate |
 
 A subdirectory of `docs/` may carry its own `README.md` index; it is a document like any other and
