@@ -18,9 +18,7 @@
 use std::borrow::Cow;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(test)]
-use std::sync::Mutex;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -539,6 +537,11 @@ fn pipewire_worker(
 
     let mut negotiated = false;
     let mut consumer: Option<TripleConsumer<PipeWireFrameBuf>> = None;
+    // The negotiated layout, published once by `param_changed` and read by
+    // every `process` callback to describe the frame it copies (the chunk
+    // metadata); `OnceLock` keeps that per-frame read allocation-free.
+    let negotiated_shared = Arc::new(OnceLock::new());
+    let negotiated_for_param = Arc::clone(&negotiated_shared);
     let result_tx_register = result_tx.clone();
     let _listener = stream
         .add_local_listener::<()>()
@@ -550,7 +553,14 @@ fn pipewire_worker(
                 return;
             };
             negotiated = true;
-            let _ = result_tx.send(negotiate_layout(pod));
+            let layout = negotiate_layout(pod);
+            if let Ok(layout) = layout {
+                // Published before the Ok result: once the sink is `Ready`
+                // and its consumer handed over, the layout the chunk metadata
+                // needs is always visible.
+                let _ = negotiated_for_param.set(layout);
+            }
+            let _ = result_tx.send(layout);
         })
         .process(move |stream, _user_data| {
             // The handoff happens once, after `start`; until then hold the
@@ -567,13 +577,22 @@ fn pipewire_worker(
                 // Re-queued on drop: hold-last-frame (black until the first).
                 return;
             };
+            let Some(layout) = negotiated_shared.get().copied() else {
+                // No negotiated layout yet: hold the buffer, publish nothing.
+                return;
+            };
             // Latest-frame-wins: `try_read_with` takes only the newest
             // published snapshot; stale frames are never copied.
             active.try_read_with(|slot| {
                 if let Some(data) = buffer.datas_mut().first_mut() {
                     if let Some(dst) = data.data() {
-                        let len = dst.len().min(slot.bytes.len());
-                        dst[..len].copy_from_slice(&slot.bytes[..len]);
+                        let (offset, stride, size) = copy_frame(dst, slot, layout);
+                        // Chunk metadata: without it a PipeWire client reads
+                        // an empty or stale chunk despite the payload copy.
+                        let chunk = data.chunk_mut();
+                        *chunk.offset_mut() = offset;
+                        *chunk.stride_mut() = stride;
+                        *chunk.size_mut() = size;
                     }
                 }
             });
@@ -591,6 +610,22 @@ fn pipewire_worker(
         let _ = mainloop.loop_().iterate(Timeout::Finite(WORKER_POLL));
     }
     Ok(())
+}
+
+/// The process callback's per-buffer core: copies the newest frame into the
+/// mapped buffer data and returns the chunk metadata `(offset, stride, size)`
+/// describing it — `offset` at the frame head, the negotiated row `stride`,
+/// and the copied frame `size` — so the consumer never reads an empty or
+/// stale chunk. Pure over plain slices, so the headless test drives the same
+/// production path the `process` callback runs per buffer.
+fn copy_frame(dst: &mut [u8], slot: &PipeWireFrameBuf, layout: FrameLayout) -> (u32, i32, u32) {
+    let len = dst.len().min(slot.bytes.len());
+    dst[..len].copy_from_slice(&slot.bytes[..len]);
+    (
+        0,
+        i32::try_from(layout.stride_bytes).unwrap_or(i32::MAX),
+        u32::try_from(len).unwrap_or(u32::MAX),
+    )
 }
 
 /// Builds the SPA `EnumFormat` params pod offered at connect: Video/Raw,
@@ -688,15 +723,10 @@ mod tests {
 
     use greencam_core::FrameFormat;
 
-    use super::*;
+    use crate::preview::test_lock::lock_tests;
+    use crate::preview::OutputRouter;
 
-    /// Serializes every test in this module: the zero-alloc window measures
-    /// process-global `countme` counters for `PipeWireFrameBuf`, and every
-    /// test that starts the sink creates mailbox slots.
-    fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
+    use super::*;
 
     const YUYV_640X480: FrameLayout = FrameLayout {
         width: 640,
@@ -708,6 +738,22 @@ mod tests {
         width: 640,
         height: 480,
         stride_bytes: 640,
+        format: FrameFormat::Nv12,
+    };
+
+    /// Small layouts for the process-callback metadata test: 8x4 YUYV is
+    /// 64 B at stride 16; 8x4 NV12 is 48 B at stride 8 (luma + half-height
+    /// chroma planes, [`FrameLayout::byte_len`]).
+    const META_YUYV_8X4: FrameLayout = FrameLayout {
+        width: 8,
+        height: 4,
+        stride_bytes: 16,
+        format: FrameFormat::Yuyv,
+    };
+    const META_NV12_8X4: FrameLayout = FrameLayout {
+        width: 8,
+        height: 4,
+        stride_bytes: 8,
         format: FrameFormat::Nv12,
     };
 
@@ -725,6 +771,8 @@ mod tests {
         consumer: Option<TripleConsumer<PipeWireFrameBuf>>,
         /// Shared so the drop-teardown test can observe `stop` after the sink.
         stop_calls: Arc<AtomicU32>,
+        /// Shared so the QA-wiring test can observe exactly one `start`.
+        start_calls: Arc<AtomicU32>,
     }
 
     impl Default for MockPipeWireBackend {
@@ -735,6 +783,7 @@ mod tests {
                 properties: Vec::new(),
                 consumer: None,
                 stop_calls: Arc::new(AtomicU32::new(0)),
+                start_calls: Arc::new(AtomicU32::new(0)),
             }
         }
     }
@@ -745,6 +794,7 @@ mod tests {
             layout: FrameLayout,
             properties: &[(&str, &str)],
         ) -> Result<FrameLayout, PipeWireError> {
+            self.start_calls.fetch_add(1, Ordering::Relaxed);
             self.properties = properties
                 .iter()
                 .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
@@ -1014,5 +1064,93 @@ mod tests {
         out.start(YUYV_640X480).expect("start");
         drop(out);
         assert_eq!(stop_calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// M3 review P1: the production `process` callback must copy the frame
+    /// AND describe it via the chunk offset/stride/size — without the chunk
+    /// metadata a PipeWire client reads an empty or stale chunk despite the
+    /// payload copy. Headless: drives [`copy_frame`], the same core the
+    /// callback runs per buffer (no daemon, no PipeWire).
+    #[test]
+    fn process_callback_copies_frame_and_sets_chunk_metadata() {
+        let _guard = lock_tests();
+
+        // YUYV 8x4: every mapped byte carries the submitted frame, and the
+        // chunk describes offset 0, the negotiated stride, and the whole frame.
+        let mut slot = PipeWireFrameBuf::with_capacity(META_YUYV_8X4.byte_len());
+        for byte in slot.bytes.iter_mut() {
+            *byte = 0xAB;
+        }
+        let mut dst = [0u8; 64];
+        let (offset, stride, size) = copy_frame(&mut dst, &slot, META_YUYV_8X4);
+        assert!(
+            dst.iter().all(|&byte| byte == 0xAB),
+            "the frame bytes are copied into the mapped buffer"
+        );
+        assert_eq!(offset, 0, "chunk starts at the frame head");
+        assert_eq!(stride, 16, "chunk stride is the negotiated bytesperline");
+        assert_eq!(size, 64, "chunk size is the whole frame");
+        assert_eq!(
+            size as usize,
+            META_YUYV_8X4.byte_len(),
+            "size matches the layout"
+        );
+        assert!(
+            stride as usize >= META_YUYV_8X4.format.min_row_bytes(META_YUYV_8X4.width),
+            "stride covers one row of pixels"
+        );
+
+        // NV12 8x4: the chunk size covers both planes (luma 32 B + chroma
+        // 16 B) at the luma stride — never inherited from the stale chunk.
+        let mut nv12_slot = PipeWireFrameBuf::with_capacity(META_NV12_8X4.byte_len());
+        for byte in nv12_slot.bytes.iter_mut() {
+            *byte = 0xCD;
+        }
+        let mut nv12_dst = [0u8; 48];
+        let (nv12_offset, nv12_stride, nv12_size) =
+            copy_frame(&mut nv12_dst, &nv12_slot, META_NV12_8X4);
+        assert!(
+            nv12_dst.iter().all(|&byte| byte == 0xCD),
+            "the NV12 frame bytes are copied into the mapped buffer"
+        );
+        assert_eq!(nv12_offset, 0);
+        assert_eq!(nv12_stride, 8, "NV12 chunk stride is the luma plane stride");
+        assert_eq!(nv12_size, 48);
+        assert_eq!(
+            nv12_size as usize,
+            META_NV12_8X4.byte_len(),
+            "NV12 chunk size covers both planes"
+        );
+    }
+
+    /// M3 review P1 (`m3_vcam_qa` wiring): the runner starts the sink once to
+    /// read the driver-negotiated layout (AM-33), then hands it to the router.
+    /// The router must not re-start a `Ready` primary — the real backend
+    /// rejects a second start, which would flip a healthy PipeWire sink to
+    /// `DeviceLost` and degrade the ladder. Exactly one start call.
+    #[test]
+    fn qa_wiring_starts_the_pipewire_sink_exactly_once() {
+        let _guard = lock_tests();
+        let mock = MockPipeWireBackend::default();
+        let start_calls = Arc::clone(&mock.start_calls);
+        let mut sink = PipeWireOutput::with_backend(mock);
+        sink.start(YUYV_640X480).expect("first start");
+        let mut router = OutputRouter::with_primary(Box::new(sink), "pipewire");
+        router.start(YUYV_640X480);
+        assert_eq!(
+            start_calls.load(Ordering::Relaxed),
+            1,
+            "the sink must be started exactly once by the whole wiring"
+        );
+        assert_eq!(router.active_sink(), Some("pipewire"));
+        assert_eq!(router.primary_state(), Some(SinkState::Ready));
+        assert_eq!(router.degraded_state(), None);
+        // Frames flow through the router without degrading the ladder.
+        let bytes = frame_bytes(YUYV_640X480.byte_len(), 0);
+        router
+            .submit(frame(YUYV_640X480, 0, 0, &bytes))
+            .expect("router submit");
+        assert_eq!(router.degraded_state(), None);
+        assert_eq!(router.preview().frames_submitted(), 1);
     }
 }
