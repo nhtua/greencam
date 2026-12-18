@@ -54,7 +54,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use greencam_core::{HostError, PipelineConfig, PipelineError};
+use greencam_core::{HostError, PipelineConfig, PipelineError, StageTimingRing};
 
 use crate::compositor::{
     CompositorError, CompositorFrame, LayerCompositor, LayerFrameInput, PluginShaderDesc,
@@ -192,6 +192,15 @@ impl RenderEngine {
     /// `quarantined_shader_count`, `frames_rendered`, …).
     pub fn counters(&self) -> &RenderCounters {
         &self.counters
+    }
+
+    /// CPU wall-clock composite-timing ring (spec §5.7 step 5 fallback): holds
+    /// samples only when the adapter lacks `TIMESTAMP_QUERY`. `None` only
+    /// transiently during a failed rebuild. The ring is reused for the whole
+    /// compositor lifetime — drain into a `StageHistogram` at
+    /// `StageId::Composite`; never allocate one per frame.
+    pub fn timing_ring(&self) -> Option<&StageTimingRing> {
+        self.compositor.as_ref().map(LayerCompositor::timing_ring)
     }
 
     /// Health of a registered third-party plugin shader. Unknown plugin ids are

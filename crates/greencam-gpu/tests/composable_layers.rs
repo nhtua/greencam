@@ -13,7 +13,13 @@
 //! (e) an `Interactive` layer with `active == false` executes 0 passes;
 //! (f) `uniform_bytes.len() > MAX_UNIFORM_BYTES` drops the write and
 //!     increments `uniform_overruns`;
-//! (g) reordering the layer stack creates zero pipelines.
+//! (g) reordering the layer stack creates zero pipelines;
+//! (h) vertical orientation survives every `PassScale` and the `Background`
+//!     blur chain (audit DEFECT 1: `fs_blur` must share `fs_main`'s
+//!     `1.0 - uv.y` v-flip, or scaled filters come back mirrored);
+//! (i) the spec §5.7 step 5 timing fallback: one reused `StageTimingRing`,
+//!     empty on the GPU-timestamp path, one CPU wall-clock sample per frame
+//!     on adapters without `TIMESTAMP_QUERY`.
 //!
 //! All tests run on `GpuContext::new_headless()`; no display, no capture
 //! hardware, no model weights.
@@ -24,6 +30,7 @@ use greencam_core::{
         BlendMode, LayerInstance, LayerKind, LayerScope, OutputPreset, ParamValue, PassScale,
         PipelineConfig,
     },
+    metrics::{StageHistogram, StageTimingRing},
 };
 use greencam_gpu::{
     compositor::{LayerCompositor, LayerFrameInput, OverlayInstanceInput, PluginShaderDesc},
@@ -865,4 +872,147 @@ fn g_layer_reordering_creates_zero_pipelines() {
         8,
         "free order: overlay drawn first still visible outside the mask",
     );
+}
+
+/// (h) Orientation regression (audit DEFECT 1): the v-flip convention must be
+/// unified across every built-in pass. Camera: top half gray 64, bottom half
+/// gray 160. A `Filter` at exposure 1.0 grades them to ~90 / ~218 at *every*
+/// `PassScale` — Half/Quarter came back vertically mirrored before the fix
+/// (`fs_blur` sampled identity uv while `fs_main` samples `1.0 - uv.y`, so the
+/// scaled upsample left one net mirror). The `Background` blur chain
+/// (radius 16) must preserve the raw grays: four row-preserving passes, not
+/// four accidentally-cancelling mirrors.
+#[test]
+fn h_filter_scale_and_blur_chain_preserve_orientation() {
+    let ctx = headless();
+    let matte = MattePipeline::new(ctx.device(), ctx.queue());
+    let mut comp = compositor(&ctx, &matte);
+
+    let cam = create_camera_base_texture(ctx.device(), W, H);
+    fill_texture(ctx.device(), ctx.queue(), &cam, |_, y| {
+        let gray = if y < H / 2 { 64 } else { 160 };
+        [gray, gray, gray, 255]
+    });
+
+    let graded_64 = graded_exposure_byte(64, 1.0);
+    let graded_160 = graded_exposure_byte(160, 1.0);
+    assert!(
+        graded_64 > 64 && graded_160 > 160,
+        "exposure 1.0 must lift both grays (got {graded_64}/{graded_160})"
+    );
+
+    // Sample well inside each half so resampling taps never straddle the
+    // 64/160 boundary at any scale.
+    let (top_y, bottom_y) = (H / 4, 3 * H / 4);
+    // Collect every mismatch so one red run shows all flipped scales.
+    let mut failures: Vec<String> = Vec::new();
+
+    for (scale, name) in [
+        (PassScale::Full, "full"),
+        (PassScale::Half, "half"),
+        (PassScale::Quarter, "quarter"),
+    ] {
+        let mut filter = filter_layer(1, LayerScope::All, 1.0);
+        filter.scale = scale;
+        let cfg = config(vec![filter]);
+        comp.sync_pipelines(&cam, &cfg);
+        let mut enc = encoder(ctx.device(), "test-h-filter");
+        let frame = comp.encode_frame(&mut enc, &cam, &cfg, &[rt(1)]);
+        ctx.queue().submit([enc.finish()]);
+        let top = pixel(ctx.device(), ctx.queue(), frame.texture, W / 2, top_y);
+        let bottom = pixel(ctx.device(), ctx.queue(), frame.texture, W / 2, bottom_y);
+        for (what, actual, expected) in [("top", top, graded_64), ("bottom", bottom, graded_160)] {
+            for (channel, &value) in actual.iter().enumerate().take(3) {
+                if value.abs_diff(expected) > 4 {
+                    failures.push(format!(
+                        "filter {name}: {what} channel {channel} is {value}, expected ~{expected}"
+                    ));
+                }
+            }
+            assert_eq!(
+                actual[3], 255,
+                "filter {name}: {what} alpha must stay opaque"
+            );
+        }
+    }
+
+    // Background blur radius 16: the quarter-res chain must keep orientation
+    // (and the raw grays — a blur of a constant half-plane is that constant).
+    let mut background = layer(0, LayerKind::Background);
+    background.params = vec![("radius".to_owned(), ParamValue::Slider(16.0))];
+    let cfg_blur = config(vec![background]);
+    comp.sync_pipelines(&cam, &cfg_blur);
+    let mut enc = encoder(ctx.device(), "test-h-blur");
+    let frame = comp.encode_frame(&mut enc, &cam, &cfg_blur, &[rt(0)]);
+    ctx.queue().submit([enc.finish()]);
+    let top = pixel(ctx.device(), ctx.queue(), frame.texture, W / 2, top_y);
+    let bottom = pixel(ctx.device(), ctx.queue(), frame.texture, W / 2, bottom_y);
+    for (what, actual, expected) in [("top", top, 64u8), ("bottom", bottom, 160)] {
+        for (channel, &value) in actual.iter().enumerate().take(3) {
+            if value.abs_diff(expected) > 4 {
+                failures.push(format!(
+                    "background blur: {what} channel {channel} is {value}, expected ~{expected}"
+                ));
+            }
+        }
+        assert_eq!(
+            actual[3], 255,
+            "background blur: {what} alpha must stay opaque"
+        );
+    }
+
+    assert!(
+        failures.is_empty(),
+        "orientation must survive every scale and the blur chain:\n{}",
+        failures.join("\n")
+    );
+}
+
+/// (i) spec §5.7 step 5 timing fallback: the compositor exposes **one reused**
+/// `StageTimingRing` (same instance every frame, never per-frame). Adapters
+/// with `TIMESTAMP_QUERY` keep the GPU query path and record nothing on the
+/// CPU ring; adapters without it push exactly one CPU wall-clock sample per
+/// encoded frame.
+#[test]
+fn i_timing_ring_is_reused_and_gated_on_timestamp_support() {
+    let ctx = headless();
+    let matte = MattePipeline::new(ctx.device(), ctx.queue());
+    let mut comp = compositor(&ctx, &matte);
+
+    let cam = create_camera_base_texture(ctx.device(), W, H);
+    fill_texture(ctx.device(), ctx.queue(), &cam, |_, _| [64, 64, 64, 255]);
+    let cfg = config(vec![filter_layer(1, LayerScope::All, 1.0)]);
+    comp.sync_pipelines(&cam, &cfg);
+
+    // Address identity proves reuse without holding a borrow across frames
+    // (the workspace forbids `unsafe`; the cast itself is safe).
+    let ring_addr = comp.timing_ring() as *const StageTimingRing;
+    let mut total = 0usize;
+    for _ in 0..3 {
+        let mut enc = encoder(ctx.device(), "test-i");
+        // The frame handle is not needed here; dropping it ends the borrow.
+        comp.encode_frame(&mut enc, &cam, &cfg, &[rt(1)]);
+        ctx.queue().submit([enc.finish()]);
+        assert_eq!(
+            comp.timing_ring() as *const StageTimingRing,
+            ring_addr,
+            "the timing ring must be reused, never recreated per frame"
+        );
+        let mut hist = StageHistogram::new();
+        total += comp.timing_ring().drain_into(&mut hist);
+    }
+
+    if ctx.supports_timestamp_queries() {
+        eprintln!("timing branch: GPU timestamps supported (CPU ring must stay empty)");
+        assert_eq!(
+            total, 0,
+            "the GPU timestamp path must not pollute the CPU ring"
+        );
+    } else {
+        eprintln!("timing branch: CPU wall-clock fallback");
+        assert_eq!(
+            total, 3,
+            "the CPU fallback must record one sample per frame"
+        );
+    }
 }

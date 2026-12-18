@@ -47,6 +47,7 @@ use greencam_core::{
         BlendMode, LayerInstance, LayerKind, LayerScope, MatteEdgeBand, OutputPreset, ParamValue,
         PassScale, PipelineConfig,
     },
+    metrics::StageTimingRing,
 };
 
 use crate::cache::{PipelineCache, PipelineCacheKey, PipelineCacheStats};
@@ -295,6 +296,12 @@ pub struct LayerCompositor<'m> {
     limits: GpuLimits,
     cache: PipelineCache,
     counters: RenderCounters,
+    /// CPU wall-clock composite timing (spec §5.7 step 5 fallback): recorded
+    /// by `encode_frame` only when the adapter lacks `TIMESTAMP_QUERY` (the
+    /// GPU path attaches queries instead). One ring per compositor lifetime —
+    /// never per frame; a device rebuild replaces it with the new compositor.
+    /// Consumers drain it into a `StageHistogram` at `StageId::Composite`.
+    timing: StageTimingRing,
     /// Shared linear/ClampToEdge sampler (spec §5.7).
     linear_sampler: wgpu::Sampler,
 
@@ -530,6 +537,7 @@ impl<'m> LayerCompositor<'m> {
             limits,
             cache: PipelineCache::new(limits),
             counters: RenderCounters::default(),
+            timing: StageTimingRing::new(),
             linear_sampler,
             blit_module,
             cutout_module,
@@ -566,7 +574,10 @@ impl<'m> LayerCompositor<'m> {
 
 /// One ping-pong target: plain `Rgba8Unorm` view + `Rgba8UnormSrgb` view of the
 /// same bytes (AM-33 overlay blending contract). `COPY_SRC` keeps the target
-/// readable by downstream sinks and headless pixel probes.
+/// readable by downstream sinks and headless pixel probes; `COPY_DST` completes
+/// the full-resolution pair's usage contract (spec §5.3). The scaled scratch
+/// pair deliberately keeps the minimal `RENDER_ATTACHMENT | TEXTURE_BINDING`
+/// set — it is never a copy destination.
 fn allocate_target(device: &wgpu::Device, width: u32, height: u32) -> PingPongTarget {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("greencam-compositor-target"),
@@ -581,7 +592,8 @@ fn allocate_target(device: &wgpu::Device, width: u32, height: u32) -> PingPongTa
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC,
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
         texture_binding_view_dimension: None,
     });
@@ -723,6 +735,14 @@ impl<'m> LayerCompositor<'m> {
     /// Current render counters (CH-10 / AM-27 / AM-28 / AM-32 observability).
     pub fn counters(&self) -> &RenderCounters {
         &self.counters
+    }
+
+    /// CPU wall-clock composite-timing ring (spec §5.7 step 5 fallback). Holds
+    /// samples only when the adapter lacks `TIMESTAMP_QUERY`; drain into a
+    /// `StageHistogram` at `StageId::Composite` from the consumer thread. The
+    /// ring itself is reused for the compositor's whole lifetime.
+    pub fn timing_ring(&self) -> &StageTimingRing {
+        &self.timing
     }
 
     /// CH-10 pipeline-cache churn snapshot.

@@ -26,9 +26,10 @@
 //   pre-clamped on the CPU to <= 16 taps per side), then upsamples into the
 //   target. Same constant-bound loop shape as `matte_edge.wgsl`, but RGB and
 //   sRGB-decoded: taps are averaged in linear space, the result is encoded on
-//   write, and the center tap's alpha passes through. Identity uv convention
-//   (no v-flip): a box blur commutes with flipping, and row-preserving passes
-//   keep the downsample/blur/upsample chain aligned.
+//   write, and the center tap's alpha passes through. Sampling uses the same
+//   `1.0 - uv.y` v-flip as `fs_main` — the one convention every built-in pass
+//   shares — so each pass is row-preserving and the chains they compose into
+//   (downsample/blur/upsample, scaled-`Filter` upsample) stay aligned.
 //
 // Color space (AM-33, spec §5.3): `src_tex` holds sRGB-encoded `Rgba8Unorm`
 // bytes (ping-pong source, or a quarter-res scratch inside the blur chain);
@@ -143,6 +144,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_blur(in: VertexOut) -> @location(0) vec4<f32> {
+    // Same v-flip convention as `fs_main` (audit DEFECT 1): sampling identity
+    // uv here mirrors the frame vertically on every blur pass, which flips
+    // scaled-`Filter` output and only cancels by accident in even-pass chains.
+    let base = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
     // Clamp defensively even though the CPU already bounds radius to 0..=16.
     let r = min(uniforms.radius, MAX_TAPS_PER_SIDE);
     let dir = vec2<f32>(uniforms.dir_x, uniforms.dir_y);
@@ -157,12 +162,12 @@ fn fs_blur(in: VertexOut) -> @location(0) vec4<f32> {
         if (o > i32(r)) {
             break;
         }
-        let uv = in.uv + dir * (uniforms.texel_step * f32(o));
+        let uv = base + dir * (uniforms.texel_step * f32(o));
         sum += srgb_to_linear(textureSampleLevel(src_tex, linear_sampler, uv, 0.0).rgb);
         count += 1.0;
     }
     let blurred = sum / count;
     // Alpha passes through from the exact center texel.
-    let a = textureSampleLevel(src_tex, linear_sampler, in.uv, 0.0).a;
+    let a = textureSampleLevel(src_tex, linear_sampler, base, 0.0).a;
     return vec4<f32>(linear_to_srgb(blurred), a);
 }

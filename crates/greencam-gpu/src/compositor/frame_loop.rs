@@ -16,6 +16,8 @@
 //! place on the active target through its `Rgba8UnormSrgb` view with
 //! `LoadOp::Load` and never swap (AM-28).
 
+use std::time::Instant;
+
 use greencam_core::{
     budget::MAX_UNIFORM_BYTES,
     layer::{
@@ -76,6 +78,12 @@ fn put_u32(dst: &mut [u8], at: usize, value: u32) {
     dst[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+/// Saturating wall-clock span in ns for a `StageTimingRing` sample; the u32
+/// sample caps at ~4.29 s, far beyond any composite encode.
+fn elapsed_ns(start: Instant) -> u32 {
+    u32::try_from(start.elapsed().as_nanos()).unwrap_or(u32::MAX)
+}
+
 /// Pack the `fs_blur` fields of `FilterUniforms` (`radius`@40 u32, `dir_x`@44,
 /// `dir_y`@48, `texel_step`@52; every other field stays zero — `fs_blur`
 /// reads only these four). `radius = 0` with a zero dir/step is the identity
@@ -119,6 +127,13 @@ impl<'m> LayerCompositor<'m> {
         config: &'a PipelineConfig,
         inputs: &[LayerFrameInput<'_>],
     ) -> CompositorFrame<'a> {
+        // spec §5.7 step 5 fallback: when the adapter lacks `TIMESTAMP_QUERY`,
+        // record a CPU wall-clock span of this encode into the compositor's
+        // `StageTimingRing` (`StageId::Composite`). Stack-only — `Instant` is
+        // Copy and `push` is an atomic store — so the hot path stays
+        // allocation-free; the GPU timestamp path is untouched when queries
+        // exist.
+        let cpu_span = self.timestamps.is_none().then(Instant::now);
         self.counters.frames_rendered += 1;
         let mut state = FrameState::default();
         let (pw, ph) = config.output_preset.dimensions();
@@ -132,13 +147,15 @@ impl<'m> LayerCompositor<'m> {
                     .camera_view
                     .as_ref()
                     .expect("sync_pipelines must precede encode_frame");
-                return CompositorFrame {
+                let frame = CompositorFrame {
                     texture: camera_base,
                     view,
                     passthrough: true,
                     render_passes_executed: 0,
                     ping_pong_swaps: 0,
                 };
+                self.record_cpu_span(cpu_span);
+                return frame;
             }
             // Capture aspect/mirror mismatch under passthrough: exactly one
             // `blit_aspect` pass into TexA (spec §5.7 step 1), still
@@ -146,13 +163,15 @@ impl<'m> LayerCompositor<'m> {
             self.encode_blit(encoder, camera_base, config, 0, &mut state);
             self.resolve_timestamps(encoder, &state);
             let target = &self.targets[0];
-            return CompositorFrame {
+            let frame = CompositorFrame {
                 texture: &target.texture,
                 view: &target.view,
                 passthrough: true,
                 render_passes_executed: state.passes,
                 ping_pong_swaps: 0,
             };
+            self.record_cpu_span(cpu_span);
+            return frame;
         }
 
         // Step 2 — base fill: `camera_base` -> TexA (AM-28).
@@ -179,12 +198,23 @@ impl<'m> LayerCompositor<'m> {
 
         // Step 6 — the final active texture.
         let target = &self.targets[current];
-        CompositorFrame {
+        let frame = CompositorFrame {
             texture: &target.texture,
             view: &target.view,
             passthrough: false,
             render_passes_executed: state.passes,
             ping_pong_swaps: state.swaps,
+        };
+        self.record_cpu_span(cpu_span);
+        frame
+    }
+
+    /// Records one CPU wall-clock composite sample when the adapter lacks GPU
+    /// timestamp queries (spec §5.7 step 5 fallback); a no-op otherwise.
+    /// Allocation-free: `push` is an atomic store into the inline ring.
+    fn record_cpu_span(&self, start: Option<Instant>) {
+        if let Some(start) = start {
+            self.timing.push(elapsed_ns(start));
         }
     }
 
@@ -761,10 +791,10 @@ impl<'m> LayerCompositor<'m> {
             if has_timestamps {
                 state.query_idx += 2;
             }
-            // Upsample: `fs_blur` identity resample into the opposite target.
-            // fs_main writes with the v-flip convention and fs_blur samples
-            // identity uv, so the two flips cancel — the final target matches
-            // the full-res path pixel-for-pixel up to resampling.
+            // Upsample: `fs_blur` resample into the opposite target. `fs_blur`
+            // samples with the same `1.0 - uv.y` v-flip as `fs_main`, so both
+            // passes are row-preserving and the final target matches the
+            // full-res path pixel-for-pixel up to resampling.
             let up = blur_uniform(0, 0.0, 0.0, 0.0);
             let slot = (pos as u64 * 4 + 1) * self.ring_stride;
             self.encode_blur_pass(

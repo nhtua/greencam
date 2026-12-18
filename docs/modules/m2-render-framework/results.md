@@ -1,8 +1,8 @@
 ---
 type: research
-summary: Measured M2 exit-gate results — criterion bench medians/p95 on a real GPU, CH-6/CH-10/OPEN-UI-4 numbers, dependency notes, gate exit codes, and the AM-28/matte-leak review-fix re-measurement
+summary: Measured M2 exit-gate results — criterion bench medians/p95 on a real GPU, CH-6/CH-10/OPEN-UI-4 numbers, dependency notes, gate exit codes, the AM-28/matte-leak review-fix re-measurement, and the fix-round-2 fusion-interpretation note with re-measurement
 status: drafting
-date: 2026-12-17
+date: 2026-12-18
 ---
 
 # M2 results — render-framework bench gates and measurements
@@ -245,7 +245,76 @@ no regression. Same adapter and methodology as §1–§2; every cargo command ra
   previous compositor **together with its owned `MattePipeline`**. `Box::leak` is gone from the
   crate and the rebuild path leaks nothing per recovery.
 
-## 10. Verdict
+## 10. Fix round 2 — spec-audit defects: fusion-interpretation note + re-measurement
+
+The lead's spec-vs-code audit of the M2 commits `0dfea2a..9bc10e3` found four defects, fixed on
+this branch as three code commits plus this note:
+
+1. **Vertical flip at scaled `Filter` (critical):** `fs_blur` sampled identity `uv` while every
+   other built-in pass samples `1.0 - uv.y`, so `PassScale::Half`/`Quarter` shipped mirrored
+   frames. `fs_blur` now shares the `fs_main` convention; regression test `(h)` in
+   `crates/greencam-gpu/tests/composable_layers.rs` asserts graded orientation at Full/Half/
+   Quarter plus `Background` blur-chain orientation (it failed on Half/Quarter before the fix:
+   top 218 / bottom 90 instead of ~90 / ~218).
+2. **spec §5.7 step-5 timing fallback:** adapters without `TIMESTAMP_QUERY` now record a CPU
+   wall-clock composite span into one reused `StageTimingRing` (`StageId::Composite`), exposed
+   via `LayerCompositor::timing_ring` / `RenderEngine::timing_ring`. The record path is
+   stack-only (`Instant` is `Copy`; `StageTimingRing::push` is an atomic store into the inline
+   ring, greencam-core metrics.rs:79-87), and the `render_loop_alloc` bench below printed
+   `alloc_delta=0` with this code in tree. The GPU timestamp path is untouched when queries
+   exist; regression test `(i)` asserts ring reuse by address identity and an empty CPU ring on
+   the GPU path.
+3. **`COPY_DST` on the full-resolution ping-pong pair:** spec §5.3 (spec.md:237) fixes the
+   pair's usage at `RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC | COPY_DST`; the code had
+   only the first three. Added in `allocate_target` only — the scaled scratch pair keeps the
+   minimal set because it is never a copy destination.
+4. **This note** (fusion interpretation) plus the re-measurement below.
+
+### Filter-fusion interpretation (honest note)
+
+spec §5.7 (spec.md:354) words the built-in fusion as *"consecutive enabled built-in color
+filters … sharing the same `scope` merge their parameters into a single `filter_builtin`
+pass."* The shipped implementation reads that fusion **per `Filter` layer, not across
+consecutive layers**: each `Filter` layer's exposure/contrast/saturation/tint all execute in
+**one** `filter_builtin` pass (`encode_filter`, frame_loop.rs:648 — the four ops share one
+64-byte uniform slot in the layer ring, frame_loop.rs:686-690), but two consecutive `Filter`
+layers — same scope or not — each run their own pass. The only consecutive-run merging in the
+frame loop is overlay batching (same blend + same asset, frame_loop.rs:309). This matches the
+design doc's wording (*"built-in pixel-local color ops … fuse into one pass"*,
+04-render-plane.md:76). Cross-layer parameter merging is deliberately **not** implemented:
+the matte-derived scope weight and the per-layer parameter composition would not survive a
+merge (two consecutive `BackgroundOnly` tints compose differently than one merged application),
+and the pipeline cache keys on shader/scale/scope/format with params riding the uniform ring.
+What AM-28 delivers is *four color ops → one pass per layer*, not *N filter layers → one pass*.
+
+### Re-measurement (`cargo bench -p greencam-gpu`, exit 0)
+
+Same adapter and methodology as §1; default features (the `#`-path turbojpeg issue only bites
+`--all-features`, which round 2 never ran). Baseline column is the recorded §9 "After" figures.
+
+| Bench | Measure | Recorded (§9) | Round 2 | Delta |
+| :--- | :--- | :--- | :--- | :--- |
+| `composite_5layers_1080p` | histogram median | 0.250 ms | 0.250 ms | unchanged |
+| `composite_5layers_1080p` | histogram p95 | 0.350 ms | 0.350 ms | unchanged |
+| `composite_5layers_1080p` | criterion point estimate | 245.76 µs [245.14–246.41] | 251.71 µs [251.32–252.13] | +6.0 µs (run variance) |
+| `composite_10layers_1080p` | histogram median | 0.350 ms | 0.350 ms | unchanged |
+| `composite_10layers_1080p` | histogram p95 | 0.450 ms | 0.450 ms | unchanged |
+| `composite_10layers_1080p` | criterion point estimate | 335.77 µs [335.08–336.59] | 337.03 µs [335.49–338.97] | +1.3 µs (noise) |
+| `matte_edge_256` | histogram median (none/small/medium/wide) | 0.050 / 0.100 / 0.100 / 0.100 ms | 0.050 / 0.100 / 0.100 / 0.100 ms | unchanged |
+| `matte_edge_256` | histogram p95 (none/small/medium/wide) | 0.050 / 0.150 / 0.150 / 0.150 ms | 0.050 / 0.150 / 0.150 / 0.150 ms | unchanged |
+| `matte_edge_256` | criterion point estimates (none/small/medium/wide) | 38.4 / 65.4 / 65.2 / 63.1 µs | 32.7 / 65.5 / 67.3 / 62.4 µs | within noise |
+| `render_loop_alloc` | median / p95 (both stacks) | 0.100 / 0.150 ms | 0.100 / 0.150 ms | unchanged; `alloc_delta=0` |
+| passthrough (0 layers) | histogram median / p95 | ≤ 0.050 / ≤ 0.050 ms | 0.050 / 0.050 ms (10-layer bench); 0.050 / 0.100 ms (5-layer bench) | one p95 bucket up on the 5-layer bench — CPU-timing noise on the empty-encoder path; the structural 0-passes/0-swaps assertion and the in-bench < 1 ms assertion still hold |
+
+* **Composite verdict unchanged:** medians and p95s are bit-identical to the recorded baseline —
+  the v-flip fix (same tap count), the timing ring (stack-only push, no-op on this
+  timestamp-capable adapter), and the `COPY_DST` usage bit add no measurable hot-path cost. The
+  §3 gate verdict stands: p95 ≤ 2.5 ms on both stacks, passthrough structurally 0 ms.
+* **Test count:** `cargo test -p greencam-gpu` — **93 passed, 0 failed, 1 ignored** (the
+  `#[ignore]` hardware variant, per §8), including the two new regression tests `(h)` and `(i)`
+  in `composable_layers` (9 integration tests total).
+
+## 11. Verdict
 
 M2 exit gate: **PASS** on every runnable condition — composite p95 ≤ 2.5 ms on real GPU and real
 capture, passthrough verified at 0 passes / 0 swaps, CH-6 / CH-10 / OPEN-UI-4 settled with measured
