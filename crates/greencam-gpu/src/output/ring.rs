@@ -249,10 +249,11 @@ impl OutputReadbackRing {
 
     /// Cold-path stall triage summary (never called in the render loop):
     /// per-slot phases, in-flight depth, skip count, and an `environmental`
-    /// classification. `true` means the signature of a dropped `map_async`
-    /// callback — a lone `MapPending` slot with a clean mailbox (`skipped == 0`)
-    /// — i.e. a wgpu/driver-level fault outside the ring's control; `false`
-    /// means mailbox saturation or multiple stuck slots (a genuine ring fault).
+    /// classification. `true` means the signature of environmental map-
+    /// completion latency — a lone `MapPending` slot with a clean mailbox
+    /// (`skipped == 0`) — i.e. a RADV completion tail outside the ring's
+    /// control; `false` means mailbox saturation or multiple stuck slots (a
+    /// genuine ring fault).
     #[must_use]
     pub fn stall_dump(&self) -> (String, bool) {
         let mut map_pending = 0usize;

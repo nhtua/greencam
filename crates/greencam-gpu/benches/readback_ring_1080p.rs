@@ -39,12 +39,13 @@ const HIST_FRAMES: usize = 300;
 /// yields only (no timed sleeps): a timed sleep would quantize the measured
 /// publish latency, which is exactly what this bench reports.
 const PUMP_ATTEMPTS: u32 = 5_000;
-/// Sustained-phase bounds. wgpu 31.0.1 / RADV occasionally drops a
-/// `map_async` callback under sustained map churn (observed ~1 per 30k-100k
-/// cycles; a lone `MapPending` slot, clean mailbox — see M3 PR report gap
-/// list). The window stays far above the 300-frame gate histogram, and
-/// [`MAX_ENV_STALLS`] bounds how many environmental stalls the run tolerates
-/// before declaring a real fault.
+/// Sustained-phase bounds. On RADV/GFX1201 a map completion after a 4 MB
+/// copy can exceed this bench's 5,000-pump budget (diagnostic 2026-12-18:
+/// up to ~3,000 strict polls for one copy, with a tail past the budget; a
+/// lone `MapPending` slot, clean mailbox — see M3 PR report gap list). The
+/// window stays far above the 300-frame gate histogram, and [`MAX_ENV_STALLS`]
+/// bounds how many environmental stalls the run tolerates before declaring
+/// a real fault.
 const SUSTAINED_SAMPLE_MS: u64 = 50;
 const MAX_ENV_STALLS: usize = 3;
 
@@ -52,8 +53,9 @@ const MAX_ENV_STALLS: usize = 3;
 enum CycleOutcome {
     /// A frame was packed, published, and consumed.
     Consumed(usize),
-    /// An environmental `map_async` callback drop stalled the frame; the ring
-    /// continues on the remaining slots (tolerated up to [`MAX_ENV_STALLS`]).
+    /// Environmental map-completion latency exceeded the pump budget and
+    /// stalled the frame; the ring continues on the remaining slots (tolerated
+    /// up to [`MAX_ENV_STALLS`]).
     EnvStall,
 }
 
@@ -135,7 +137,7 @@ impl RingBench {
     /// One full output-stage frame: pack + copy encode, single submit, map
     /// publish pump, and zero-copy reader consume. Returns [`CycleOutcome`];
     /// a lone `MapPending` stall with a clean mailbox is the environmental
-    /// `map_async` callback-drop signature and is tolerated up to
+    /// map-completion-latency signature and is tolerated up to
     /// [`MAX_ENV_STALLS`], while any other stall pattern panics (genuine
     /// ring fault — never silently swallowed).
     fn frame_cycle(&mut self) -> CycleOutcome {
@@ -177,7 +179,7 @@ impl RingBench {
         if environmental && self.env_stalls < MAX_ENV_STALLS {
             self.env_stalls += 1;
             eprintln!(
-                "[readback_ring_1080p] WARNING: environmental map stall {} of {} — wgpu 31.0.1/RADV dropped the map_async callback (lone MapPending slot, clean mailbox); continuing on the remaining slots",
+                "[readback_ring_1080p] WARNING: environmental map stall {} of {} — RADV map completion exceeded the 5,000-pump budget (lone MapPending slot, clean mailbox); continuing on the remaining slots",
                 self.env_stalls, MAX_ENV_STALLS
             );
             return CycleOutcome::EnvStall;
@@ -225,8 +227,8 @@ fn bench_readback_ring_1080p(c: &mut Criterion) {
 
     // Bounded sustained window (~7k frames total at 10 samples x 50 ms, far
     // above the 300-frame gate histogram): long criterion defaults used to run
-    // 30k-180k frames, which maximizes exposure to the stochastic
-    // wgpu/RADV map-callback drop without adding gate information (see the
+    // 30k-180k frames, which maximized exposure to the environmental
+    // RADV map-completion tail without adding gate information (see the
     // SUSTAINED_SAMPLE_MS doc above).
     let mut group = c.benchmark_group("readback_ring_1080p");
     group.warm_up_time(Duration::from_millis(SUSTAINED_SAMPLE_MS));
@@ -240,7 +242,7 @@ fn bench_readback_ring_1080p(c: &mut Criterion) {
     group.finish();
     if bench.env_stalls > 0 {
         println!(
-            "[readback_ring_1080p] WARNING: {} environmental map stall(s) in the sustained phase — wgpu 31.0.1/RADV stochastic map_async callback drop under sustained map churn; measurements remain valid on the remaining slots. Recorded as an environment gap for the M3 PR report.",
+            "[readback_ring_1080p] WARNING: {} environmental map stall(s) in the sustained phase — RADV map-completion latency exceeded the 5,000-pump budget under sustained churn (up to ~3,000 strict polls per copy observed, tail past the budget); measurements remain valid on the remaining slots. Recorded as an environment gap for the M3 PR report.",
             bench.env_stalls
         );
     }
