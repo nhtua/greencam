@@ -321,7 +321,10 @@ fn open_v4l2loopback(output_path: &str, requested: FrameLayout) -> OutputSetup {
 #[cfg(all(target_os = "linux", feature = "sink-pipewire"))]
 fn open_pipewire(requested: FrameLayout) -> OutputSetup {
     let mut sink = PipeWireOutput::new();
-    // AM-33 negotiation order, identical to the v4l2loopback sink.
+    // AM-33 negotiation order, identical to the v4l2loopback sink — and this
+    // is the sole start of the sink: the router attaches a `Ready` primary
+    // without re-starting it, because the PipeWire backend rejects a second
+    // start (it would degrade the ladder to preview).
     let ring_layout = match sink.start(requested) {
         Ok(()) => sink.negotiated_layout().unwrap_or(requested),
         Err(_) => requested,

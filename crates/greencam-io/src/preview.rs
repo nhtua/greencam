@@ -10,6 +10,22 @@
 
 use greencam_core::{FrameLayout, FrameSeq, HostError, Output, OutputFrame, SinkKind, SinkState};
 
+/// Crate-wide test serialization for the countme zero-alloc windows: countme
+/// counters are process-global, so a test in one module creating a sink must
+/// never overlap a measurement window in another module (a router test creates
+/// a `PreviewSink` wherever it runs).
+#[cfg(test)]
+pub(crate) mod test_lock {
+    use std::sync::{Mutex, MutexGuard};
+
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    /// Acquires the crate-wide test serialization lock (poison-tolerant).
+    pub(crate) fn lock_tests() -> MutexGuard<'static, ()> {
+        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// `SinkKind::Preview` output sink: immediately `Ready`, zero-alloc `submit`.
 #[derive(Debug)]
 pub struct PreviewSink {
@@ -182,9 +198,18 @@ impl OutputRouter {
     /// Starts preview (never fails) and then the primary. A degrading primary
     /// failure moves the ladder to preview instead of failing the pipeline (§9.3,
     /// §9.1 rule 2); `ProducerNotConnected` keeps the primary attached for retry.
+    /// A `Ready` primary is never re-started: the QA runner starts the sink
+    /// first to read its driver-negotiated layout (AM-33), and backends that
+    /// hold a session (PipeWire) reject a second start — re-starting would
+    /// degrade a healthy sink to `DeviceLost`.
     pub fn start(&mut self, layout: FrameLayout) {
         let _ = self.preview.start(layout);
         if let Some(mut primary) = self.primary.take() {
+            if primary.state() == SinkState::Ready {
+                // Already started (AM-33): attach it, do not re-start it.
+                self.primary = Some(primary);
+                return;
+            }
             match primary.start(layout) {
                 Ok(()) => self.primary = Some(primary),
                 Err(err) => {
@@ -284,22 +309,15 @@ impl Default for OutputRouter {
 mod tests {
     use std::borrow::Cow;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use greencam_core::{
         DeniedBy, FrameFormat, FrameLayout, FrameSeq, HostError, Output, OutputFrame, SinkKind,
         SinkState,
     };
 
+    use crate::preview::test_lock::lock_tests;
     use crate::preview::{OutputDiagnostics, OutputRouter, PreviewSink};
-
-    /// Serializes every test in this module: the zero-alloc window measures
-    /// process-global `countme` counters for `PreviewSink`, and every router test
-    /// creates one.
-    fn lock_tests() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
 
     /// Small layout for frame-path tests (64x32 RGBA at a 256 B stride).
     const LAYOUT: FrameLayout = FrameLayout {
