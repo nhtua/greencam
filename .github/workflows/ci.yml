@@ -31,7 +31,8 @@ jobs:
       - name: Install Linux build and headless Vulkan dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake nasm pkg-config libvulkan1 mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends cmake nasm pkg-config libvulkan1 mesa-vulkan-drivers \
+            libpipewire-0.3-dev libclang-dev
 
       - name: Check formatting
         run: cargo fmt --all -- --check

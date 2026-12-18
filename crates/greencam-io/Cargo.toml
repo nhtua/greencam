@@ -17,7 +17,9 @@ all = { level = "warn", priority = -1 }
 [features]
 default = ["backend-mock"]
 backend-mock = []
-backend-linux = ["dep:nix", "dep:libc", "dep:turbojpeg"]
+backend-linux = ["dep:nix", "dep:libc", "dep:turbojpeg", "sink-v4l2loopback"]
+sink-v4l2loopback = []
+sink-pipewire = ["dep:pipewire"]
 
 [dependencies]
 greencam-core = { path = "../greencam-core" }
@@ -26,6 +28,7 @@ greencam-core = { path = "../greencam-core" }
 libc = { version = "0.2", optional = true }
 nix = { version = "0.30", default-features = false, features = ["ioctl", "poll", "event", "mman", "fs"], optional = true }
 turbojpeg = { version = "1", default-features = false, features = ["pkg-config", "cmake"], optional = true }
+pipewire = { version = "0.10", optional = true }
 
 [dev-dependencies]
 greencam-gpu = { path = "../greencam-gpu" }
