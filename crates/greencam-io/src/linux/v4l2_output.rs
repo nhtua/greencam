@@ -466,13 +466,18 @@ impl<B: V4l2OutputBackend> V4l2LoopbackOutput<B> {
         }
         // Drain completed buffers first: on VIDEO_OUTPUT the consumer returns
         // finished buffers via DQBUF; EAGAIN means "queue empty", never a
-        // block (plan §2 decision 2).
+        // block (plan §2 decision 2). Bounded by the owned-buffer count: we
+        // can never own more than `free_len` buffers, so anything past that
+        // is kernel noise, not our queue. v4l2loopback with `exclusive_caps=1`
+        // and no actively reading consumer has been observed cycling buffers
+        // back without ever answering EAGAIN (hardware observation
+        // 2026-12-18) — an unbounded drain livelocked at 100% CPU there.
         if self.streaming {
-            loop {
+            for _ in 0..self.free_len {
                 match self.backend.try_dequeue() {
                     Ok(Some(index)) => {
                         let idx = index as usize;
-                        if idx < MAX_OUTPUT_BUFFERS {
+                        if idx < self.free_len {
                             self.free[idx] = true;
                         }
                     }
@@ -621,6 +626,15 @@ mod tests {
         panic_on_queue: bool,
         /// Indices the simulated consumer has finished reading (DQBUF source).
         completed: Vec<u32>,
+        /// Simulates the observed kernel state where DQBUF never yields
+        /// EAGAIN (v4l2loopback `exclusive_caps=1` with no active reader:
+        /// buffers cycle back without bound — hardware observation
+        /// 2026-12-18). Every call answers `Ok(Some(0))` and panics past
+        /// [`MAX_OUTPUT_BUFFERS`] so an unbounded drain fails fast instead
+        /// of hanging the suite.
+        dequeue_forever: bool,
+        /// `try_dequeue` calls while [`Self::dequeue_forever`] is armed.
+        dequeue_forever_calls: u32,
         /// Observed calls.
         opened: Vec<PathBuf>,
         set_formats: Vec<(u32, u32, u32)>,
@@ -684,6 +698,14 @@ mod tests {
         }
 
         fn try_dequeue(&mut self) -> Result<Option<u32>, i32> {
+            if self.dequeue_forever {
+                self.dequeue_forever_calls += 1;
+                assert!(
+                    self.dequeue_forever_calls <= MAX_OUTPUT_BUFFERS as u32,
+                    "drain exceeded {MAX_OUTPUT_BUFFERS} dequeues — unbounded drain livelock"
+                );
+                return Ok(Some(0));
+            }
             if let Some(errno) = self.dequeue_error {
                 return Err(errno);
             }
@@ -915,6 +937,28 @@ mod tests {
             .expect("frame queued after drain");
         assert_eq!(out.backend.queued.last(), Some(&(0, 5)));
         assert_eq!(out.frames_submitted(), 5);
+    }
+
+    #[test]
+    fn drain_stays_bounded_when_dequeue_never_yields_eagain() {
+        // Hardware-observed kernel state (v4l2loopback, `exclusive_caps=1`,
+        // no actively reading consumer — 2026-12-18): producer-side DQBUF
+        // cycles the owned buffers back without ever answering EAGAIN. The
+        // drain must stay bounded by the owned-buffer count; an unbounded
+        // drain livelocked at 100% CPU and queued no frames (OBS showed
+        // all-green zeros). The mock panics past MAX_OUTPUT_BUFFERS dequeues
+        // and `catch_unwind` turns that into Err, so the bug fails fast as
+        // Err instead of hanging the suite.
+        let mut out = started(MockV4l2OutputDevice {
+            dequeue_forever: true,
+            ..Default::default()
+        });
+        let bytes = frame_bytes(YUYV_640X480.byte_len(), 0x77);
+        out.submit(frame(YUYV_640X480, 0, &bytes))
+            .expect("first frame streams");
+        out.submit(frame(YUYV_640X480, 1, &bytes))
+            .expect("bounded drain must still submit");
+        assert!(out.backend.dequeue_forever_calls <= MAX_OUTPUT_BUFFERS as u32);
     }
 
     #[test]
