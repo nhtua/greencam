@@ -8,6 +8,7 @@ pub mod ingest;
 pub mod limits;
 pub mod lint;
 pub mod matte;
+pub mod output;
 pub mod recovery;
 pub mod targets;
 pub mod texture;
@@ -17,6 +18,7 @@ pub use ingest::{
     IngestError, IngestPipeline, IngestStagingRing, UnpackInputFormat, UnpackPass, UnpackPipelines,
     UnpackUniforms,
 };
+pub use output::{decode_watermark_seq_yuyv, PackError, PackPass, PackPipelines, PackUniforms};
 
 #[cfg(test)]
 mod tests {
