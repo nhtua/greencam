@@ -205,8 +205,8 @@ mod linux_glass_to_glass {
         SINK_MAILBOX_SLOTS,
     };
     use greencam_core::{
-        Capture, CaptureReq, FrameFormat, FrameLayout, FrameSeq, Output, StageHistogram,
-        YuvColorSpace,
+        Capture, CaptureReq, FrameFormat, FrameLayout, FrameSeq, Output, OutputFrame,
+        StageHistogram, YuvColorSpace,
     };
     use greencam_gpu::{
         create_camera_base_texture, decode_watermark_seq_yuyv,
@@ -270,6 +270,22 @@ mod linux_glass_to_glass {
             .negotiated_layout()
             .expect("negotiated layout after start");
 
+        // exclusive_caps=1 flip (hardware observation 2026-12-18): the node
+        // reports the CAPTURE capability only while the producer is streaming,
+        // and `start` alone never STREAMONs (plan §2 decision 2). Queue one
+        // warmup frame to flip the node before enumerating the capture side —
+        // otherwise the loopback node is invisible to `enumerate_devices` and
+        // the echo can never start. The frame carries no watermark and seq 0,
+        // so `observe_one` never counts it toward the AM-15 gate.
+        let warmup = vec![16u8; out_layout.byte_len()];
+        sink.submit(OutputFrame {
+            seq: FrameSeq(0),
+            pts_ns: 0,
+            layout: out_layout,
+            bytes: &warmup,
+        })
+        .expect("warmup frame should queue (flips exclusive_caps to capture)");
+
         // Capture side: the loopback node's capture half (exclusive_caps=1).
         let devices = enumerate_devices();
         let loopback = devices
@@ -314,7 +330,19 @@ mod linux_glass_to_glass {
         let mut dst = vec![0u8; cap_layout.byte_len()];
         let mut hist = StageHistogram::new();
 
+        // Pace at 60 Hz: production's Output thread is driven by capture rate,
+        // and map completion on this host takes milliseconds of wall time
+        // (diagnostic 2026-12-18: up to ~3000 strict polls for a 4 MB copy —
+        // never a dropped callback). An unpaced loop arms every in-flight slot
+        // within microseconds — faster than any copy completes — saturating
+        // the ring; pacing keeps it flowing exactly like production.
+        let mut next_write = Instant::now();
         for frame_idx in 1..=TARGET_FRAMES {
+            let now = Instant::now();
+            if next_write > now {
+                std::thread::sleep(next_write - now);
+            }
+            next_write += Duration::from_nanos(FRAME_PERIOD_60HZ_NS);
             write_times[frame_idx - 1] = Instant::now();
             let pts_ns = frame_idx as u64 * FRAME_PERIOD_60HZ_NS;
             let mut encoder = device.create_command_encoder(&Default::default());
@@ -354,14 +382,10 @@ mod linux_glass_to_glass {
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        // Report median AND p95 frame periods, then assert the AM-15 gates
-        // (integer ns arithmetic — no float comparison in assertions).
+        // Report median AND p95 frame periods first (diagnostics precede the
+        // gate asserts so a failing variant still prints its counters), then
+        // assert the AM-15 gates (integer ns arithmetic — no float in asserts).
         let summary = hist.summary().expect("echo histogram summary");
-        assert!(
-            summary.count >= MIN_SAMPLES,
-            "too few echoed samples for the AM-15 gate: {} < {MIN_SAMPLES}",
-            summary.count
-        );
         let period_f64 =
             f64::from(u32::try_from(FRAME_PERIOD_60HZ_NS).expect("60 Hz frame period fits u32"));
         let median_periods = f64::from(summary.median_ns) / period_f64;
@@ -377,6 +401,11 @@ mod linux_glass_to_glass {
             sink.dropped_frames(),
             ring.skipped_readbacks(),
             read_max_buffers_sysfs(),
+        );
+        assert!(
+            summary.count >= MIN_SAMPLES,
+            "too few echoed samples for the AM-15 gate: {} < {MIN_SAMPLES}",
+            summary.count
         );
         assert!(
             u64::from(summary.median_ns)
