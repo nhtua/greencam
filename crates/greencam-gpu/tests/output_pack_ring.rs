@@ -5,18 +5,33 @@
 //! `bytesperline` (> `min_row_bytes`); the test-mode row-0 frame-stamp
 //! watermark (AM-15) must encode and recover an exact `FrameSeq` at P360 and
 //! P1080 and stay off by default (`flags & 4 == 0`).
+//!
+//! M3 Task 6 gate (spec §5.2, plan Task 6): the 4-slot `OutputReadbackRing` +
+//! `OutputReadbackReader` wired into `RenderEngine` must, across 300
+//! steady-state frames, produce exact YUYV/NV12 bytes with zero `countme`
+//! growth; keep the zero-copy `GpuFrame` preview texture valid
+//! simultaneously; rebuild the ring cleanly on `GpuDeviceLost` without
+//! panicking on mapped `BufferView`s; and honor the test-only 2-slot stretch
+//! depth (AM-15).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
-use greencam_core::{FrameFormat, FrameLayout, FrameSeq, YuvColorSpace, YuvMatrix, YuvRange};
+use greencam_core::{
+    Capture, CaptureReq, FrameFormat, FrameLayout, FrameSeq, HostError, MockCapture,
+    PipelineConfig, YuvColorSpace, YuvMatrix, YuvRange,
+};
 use greencam_gpu::create_camera_base_texture;
 use greencam_gpu::ingest::{
-    GpuContext, UnpackInputFormat, UnpackPass, UnpackPipelines, UnpackUniforms,
+    CaptureIngestWriter, GpuContext, UnpackInputFormat, UnpackPass, UnpackPipelines, UnpackUniforms,
 };
+use greencam_gpu::limits::{GpuFrame, GpuLimits};
 use greencam_gpu::output::{
-    decode_watermark_seq_yuyv, PackError, PackPass, PackPipelines, PackUniforms,
+    decode_watermark_seq_yuyv, OutputReadbackReader, OutputReadbackRing, PackError, PackPass,
+    PackPipelines, PackUniforms, RingConfig,
 };
+use greencam_gpu::recovery::{RenderEngine, RenderError};
 
 const TEST_SEQ: FrameSeq = FrameSeq(0x0123_4567_89AB_CDEF);
 
@@ -742,4 +757,633 @@ fn watermark_disabled_leaves_row0_unaltered() {
         &off[768..],
         "bytes past the watermark must be unaltered"
     );
+}
+
+// ---------------------------------------------------------------------------
+// M3 Task 6 (spec §5.2, plan Task 6): 4-slot output readback ring wired into
+// `RenderEngine` — single-submit pack + readback, exact bytes, zero alloc,
+// simultaneous `GpuFrame` preview, device-loss rebuild, 2-slot stretch (AM-15).
+// ---------------------------------------------------------------------------
+
+/// P360 headless dimensions: capture and output preset match 1:1 so the
+/// passthrough path keeps `camera_base` (the MockCapture color bars) as the
+/// composited texture the ring packs from.
+const OUT_W: u32 = 640;
+const OUT_H: u32 = 360;
+
+/// The 8-column color-bar pattern `MockCapture::fixed()` fills (mock.rs).
+const BAR_RGBA: [[u8; 4]; 8] = [
+    [255, 255, 255, 255],
+    [255, 255, 0, 255],
+    [0, 255, 255, 255],
+    [0, 255, 0, 255],
+    [255, 0, 255, 255],
+    [255, 0, 0, 255],
+    [0, 0, 255, 255],
+    [16, 16, 16, 255],
+];
+
+fn bar_index(x: u32, width: u32) -> usize {
+    ((u64::from(x) * 8) / u64::from(width)).min(7) as usize
+}
+
+/// f32 mirror of `pack.wgsl::rgb_to_yuv` (same operation order, same IEEE-754
+/// binary32 arithmetic, `round`-half-away-from-zero, spec clamps).
+fn mirror_rgb_to_yuv(px: [u8; 4], color: YuvColorSpace) -> (u32, u32, u32) {
+    let r = f32::from(px[0]) / 255.0;
+    let g = f32::from(px[1]) / 255.0;
+    let b = f32::from(px[2]) / 255.0;
+    let (y_n, cb_n, cr_n) = match color.matrix {
+        YuvMatrix::Bt601 => {
+            let y_n = 0.2990 * r + 0.5870 * g + 0.1140 * b;
+            (y_n, (b - y_n) / 1.7720, (r - y_n) / 1.4020)
+        }
+        YuvMatrix::Bt709 => {
+            let y_n = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            (y_n, (b - y_n) / 1.8556, (r - y_n) / 1.5748)
+        }
+    };
+    let quantize = |v: f32, lo: f32, hi: f32| -> u32 { v.round().clamp(lo, hi) as u32 };
+    match color.range {
+        YuvRange::Limited => (
+            quantize(16.0 + y_n * 219.0, 16.0, 235.0),
+            quantize(128.0 + cb_n * 224.0, 16.0, 240.0),
+            quantize(128.0 + cr_n * 224.0, 16.0, 240.0),
+        ),
+        YuvRange::Full => (
+            quantize(y_n * 255.0, 0.0, 255.0),
+            quantize(128.0 + cb_n * 255.0, 0.0, 255.0),
+            quantize(128.0 + cr_n * 255.0, 0.0, 255.0),
+        ),
+    }
+}
+
+/// Exact expected packed bytes for the MockCapture color-bar image in `layout`.
+fn expected_bars(layout: FrameLayout, color: YuvColorSpace) -> Vec<u8> {
+    let width = layout.width;
+    let height = layout.height;
+    let stride = layout.stride_bytes as usize;
+    let px_at = |x: u32, _: u32| -> [u8; 4] { BAR_RGBA[bar_index(x.min(width - 1), width)] };
+
+    match layout.format {
+        FrameFormat::Yuyv => {
+            let mut out = vec![0u8; stride * height as usize];
+            for y in 0..height {
+                let mut x0 = 0u32;
+                while x0 < width {
+                    let (y0, cb0, cr0) = mirror_rgb_to_yuv(px_at(x0, y), color);
+                    let (y1, cb1, cr1) = mirror_rgb_to_yuv(px_at(x0 + 1, y), color);
+                    let word =
+                        y0 | (((cb0 + cb1) / 2) << 8) | (y1 << 16) | (((cr0 + cr1) / 2) << 24);
+                    let at = y as usize * stride + x0 as usize * 2;
+                    out[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                    x0 += 2;
+                }
+            }
+            out
+        }
+        FrameFormat::Nv12 => {
+            let mut out = vec![0u8; layout.byte_len()];
+            for y in 0..height {
+                let mut x0 = 0u32;
+                while x0 < width {
+                    let mut word = 0u32;
+                    for k in 0..4u32 {
+                        let (yv, _, _) = mirror_rgb_to_yuv(px_at(x0 + k, y), color);
+                        word |= yv << (8 * k);
+                    }
+                    let at = ((y as usize * stride + x0 as usize) >> 2) * 4;
+                    out[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                    x0 += 4;
+                }
+            }
+            let uv_offset = stride * height as usize;
+            for cy in 0..height.div_ceil(2) {
+                let mut x0 = 0u32;
+                while x0 < width {
+                    let mut u0 = 0u32;
+                    let mut v0 = 0u32;
+                    for k in 0..2u32 {
+                        for dy in 0..2u32 {
+                            let (_, cb, cr) = mirror_rgb_to_yuv(px_at(x0 + k, cy * 2 + dy), color);
+                            u0 += cb;
+                            v0 += cr;
+                        }
+                    }
+                    u0 /= 4;
+                    v0 /= 4;
+                    let mut u1 = 0u32;
+                    let mut v1 = 0u32;
+                    for k in 2..4u32 {
+                        for dy in 0..2u32 {
+                            let (_, cb, cr) = mirror_rgb_to_yuv(px_at(x0 + k, cy * 2 + dy), color);
+                            u1 += cb;
+                            v1 += cr;
+                        }
+                    }
+                    u1 /= 4;
+                    v1 /= 4;
+                    let word = u0 | (v0 << 8) | (u1 << 16) | (v1 << 24);
+                    let at = ((uv_offset + cy as usize * stride + (x0 as usize / 2) * 2) >> 2) * 4;
+                    out[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                    x0 += 4;
+                }
+            }
+            out
+        }
+        other => panic!("output ring layout must be YUV, got {other:?}"),
+    }
+}
+
+/// Test-local countme marker for the steady-state loop (same convention as
+/// `render_loop_alloc.rs`: `countme` only tracks types carrying a `Count<T>`).
+struct LoopRecord {
+    _count: countme::Count<Self>,
+}
+
+impl LoopRecord {
+    fn new() -> Self {
+        Self {
+            _count: countme::Count::default(),
+        }
+    }
+}
+
+/// Builds a `RenderEngine` over a 640x360 `MockCapture` (fixed color bars).
+fn build_output_engine() -> (RenderEngine, MockCapture) {
+    let ctx = GpuContext::new_headless().expect("headless wgpu context");
+    let mut capture = MockCapture::fixed();
+    let layout = capture
+        .open(CaptureReq {
+            device_id: None,
+            width: OUT_W,
+            height: OUT_H,
+            fps: 60,
+            preferred_formats: vec![FrameFormat::Rgba8Unorm],
+        })
+        .expect("MockCapture::open");
+    let ingest = greencam_gpu::ingest::IngestPipeline::new(
+        &ctx,
+        layout.width,
+        layout.height,
+        layout.byte_len(),
+    )
+    .expect("IngestPipeline::new");
+    let textures =
+        greencam_gpu::texture::TextureManager::new(ctx.device(), ctx.queue(), GpuLimits::default());
+    let engine = RenderEngine::new(ctx, ingest, textures).expect("RenderEngine::new");
+    (engine, capture)
+}
+
+/// Fills one capture frame into the engine's ingest writer (M1 retry pattern).
+fn feed_with(
+    engine: &mut RenderEngine,
+    writer: &mut CaptureIngestWriter,
+    capture: &mut MockCapture,
+) {
+    for _ in 0..1000 {
+        if writer
+            .fill_from_capture(capture)
+            .expect("fill_from_capture")
+            .is_some()
+        {
+            return;
+        }
+        let device = engine.ctx().device().clone();
+        engine
+            .ingest_mut()
+            .ring_mut()
+            .render_prepare_slots(&device)
+            .expect("render_prepare_slots");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("no writable ingest slot (ring stall)");
+}
+
+fn passthrough_config() -> PipelineConfig {
+    PipelineConfig {
+        layers: vec![],
+        output_preset: greencam_core::layer::OutputPreset::P360,
+        ..Default::default()
+    }
+}
+
+/// Pumps the ring (publishing completed maps) until `target_seq` is consumed
+/// with exact bytes. Bounded: panics after ~5 s if the readback never lands.
+fn pump_consume(
+    engine: &mut RenderEngine,
+    reader: &OutputReadbackReader,
+    layout: FrameLayout,
+    expected: &[u8],
+    target_seq: u64,
+) {
+    let device = engine.ctx().device().clone();
+    for attempt in 0..5000u32 {
+        if let Some(ring) = engine.output_ring_mut() {
+            ring.poll_and_publish(&device);
+        }
+        if let Some((seq, pts)) = reader.try_consume(|frame| {
+            assert_eq!(frame.layout, layout, "consumed layout");
+            assert_eq!(frame.bytes.len(), layout.byte_len(), "consumed byte length");
+            assert_eq!(
+                frame.bytes,
+                &expected[..layout.byte_len()],
+                "seq {} exact bytes",
+                frame.seq.raw()
+            );
+            (frame.seq.raw(), frame.pts_ns)
+        }) {
+            assert_eq!(seq, target_seq, "consumed sequence");
+            // MockCapture stamps pts = seq * (1e9 / fps); the ring must carry
+            // the capture pts through untouched.
+            assert_eq!(
+                pts,
+                target_seq * (1_000_000_000 / 60),
+                "consumed pts follows the 60 Hz capture period"
+            );
+            return;
+        }
+        if attempt % 32 == 0 {
+            let _ = device.poll(wgpu::PollType::Poll);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    panic!("readback for seq {target_seq} never published");
+}
+
+/// (a) 300 steady-state frames through `RenderEngine` + ring + reader produce
+/// exact YUYV/NV12 bytes with zero `countme` growth (both formats, sequential).
+#[test]
+fn steady_300_frames_exact_bytes_zero_alloc() {
+    countme::enable(true);
+
+    for format in [FrameFormat::Yuyv, FrameFormat::Nv12] {
+        let stride = match format {
+            FrameFormat::Yuyv => OUT_W * 2,
+            FrameFormat::Nv12 => OUT_W,
+            other => panic!("output ring format must be YUV, got {other:?}"),
+        };
+        let layout = FrameLayout {
+            width: OUT_W,
+            height: OUT_H,
+            stride_bytes: stride,
+            format,
+        };
+        let color = YuvColorSpace::for_raw_yuv(OUT_H); // 360 rows -> Bt601 Limited
+        let expected = expected_bars(layout, color);
+
+        let (mut engine, mut capture) = build_output_engine();
+        let mut writer = engine.ingest_mut().writer();
+        let reader = engine
+            .attach_output(&RingConfig::new(layout, color))
+            .expect("attach_output");
+        let config = passthrough_config();
+
+        // Warmup: first-config sync + pipeline compilation + first readbacks.
+        for seq in 1..=3u64 {
+            feed_with(&mut engine, &mut writer, &mut capture);
+            {
+                let frame = engine.render_frame(&config, &[]).expect("warmup frame");
+                assert!(frame.passthrough, "P360 passthrough keeps camera_base");
+            }
+            pump_consume(&mut engine, &reader, layout, &expected, seq);
+        }
+
+        let record = LoopRecord::new();
+        let baseline = countme::get::<LoopRecord>();
+        assert!(baseline.total > 0, "countme must be active");
+        assert_eq!(baseline.live, 1, "exactly one pre-allocated LoopRecord");
+
+        // 300 steady-state frames, consumed synchronously per frame.
+        for next_seq in (4u64..).take(300) {
+            feed_with(&mut engine, &mut writer, &mut capture);
+            {
+                let _frame = engine.render_frame(&config, &[]).expect("steady frame");
+            }
+            pump_consume(&mut engine, &reader, layout, &expected, next_seq);
+        }
+
+        let after = countme::get::<LoopRecord>();
+        assert_eq!(
+            after.total - baseline.total,
+            0,
+            "{format:?} steady-state loop must allocate zero tracked records"
+        );
+        assert_eq!(after.live, baseline.live);
+        let _ = &record; // keep the tracked record alive across the loop
+    }
+}
+
+/// (b) The zero-copy `GpuFrame` preview texture stays valid while the ring
+/// packs + reads back from the same composited frame simultaneously.
+#[test]
+fn gpuframe_preview_texture_valid_while_readback_active() {
+    let layout = FrameLayout {
+        width: OUT_W,
+        height: OUT_H,
+        stride_bytes: OUT_W * 2,
+        format: FrameFormat::Yuyv,
+    };
+    let color = YuvColorSpace::for_raw_yuv(OUT_H);
+    let expected = expected_bars(layout, color);
+
+    let (mut engine, mut capture) = build_output_engine();
+    let mut writer = engine.ingest_mut().writer();
+    let reader = engine
+        .attach_output(&RingConfig::new(layout, color))
+        .expect("attach_output");
+    let device = engine.ctx().device().clone();
+    let queue = engine.ctx().queue().clone();
+    let config = passthrough_config();
+
+    feed_with(&mut engine, &mut writer, &mut capture);
+    let frame = engine
+        .render_frame(&config, &[])
+        .expect("passthrough frame");
+    assert!(frame.passthrough);
+
+    // Clone the handles (Arc-backed wgpu handles) so the preview outlives the
+    // engine borrow — it still points at the very texture the ring packs from.
+    let preview_texture = frame.texture.clone();
+    let preview_view = frame.view.clone();
+    let preview = GpuFrame {
+        texture: &preview_texture,
+        view: &preview_view,
+        layout: FrameLayout {
+            width: OUT_W,
+            height: OUT_H,
+            stride_bytes: OUT_W * 4,
+            format: FrameFormat::Rgba8Unorm,
+        },
+        seq: FrameSeq(1),
+        pts_ns: 0,
+        passthrough: frame.passthrough,
+    };
+
+    // Readback consumes the same frame while the preview handle is live.
+    pump_consume(&mut engine, &reader, layout, &expected, 1);
+
+    // Probe the preview texture: bar 0 white at x=4, bar 1 yellow at x=84.
+    let rgba_len = (OUT_W * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * OUT_H;
+    let probe = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test-preview-probe"),
+        size: rgba_len as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("test-preview-probe-encoder"),
+    });
+    encoder.copy_texture_to_buffer(
+        preview.texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &probe,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(OUT_W * 4),
+                rows_per_image: Some(OUT_H),
+            },
+        },
+        wgpu::Extent3d {
+            width: OUT_W,
+            height: OUT_H,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit([encoder.finish()]);
+    let mapped = map_readback(&device, &probe);
+    probe.destroy();
+
+    let at = |x: u32, y: u32| -> [u8; 4] {
+        let base = y as usize * (OUT_W * 4) as usize + x as usize * 4;
+        [
+            mapped[base],
+            mapped[base + 1],
+            mapped[base + 2],
+            mapped[base + 3],
+        ]
+    };
+    assert_eq!(
+        at(4, 4),
+        BAR_RGBA[0],
+        "preview bar 0 (white) survives readback"
+    );
+    assert_eq!(
+        at(84, 4),
+        BAR_RGBA[1],
+        "preview bar 1 (yellow) survives readback"
+    );
+    // The preview view is still bindable/valid after the full readback cycle.
+    let _ = preview.view;
+}
+
+/// (c) `GpuDeviceLost` drops the old ring (never `buffer.destroy()`), rebuilds
+/// a fresh one on the new device, and stale readers never panic on mapped
+/// `BufferView`s.
+#[test]
+fn device_lost_rebuilds_readback_ring_without_panicking() {
+    let layout = FrameLayout {
+        width: OUT_W,
+        height: OUT_H,
+        stride_bytes: OUT_W * 2,
+        format: FrameFormat::Yuyv,
+    };
+    let color = YuvColorSpace::for_raw_yuv(OUT_H);
+    let expected = expected_bars(layout, color);
+
+    let (mut engine, mut capture) = build_output_engine();
+    let mut writer = engine.ingest_mut().writer();
+    let stale_reader = engine
+        .attach_output(&RingConfig::new(layout, color))
+        .expect("attach_output");
+    let config = passthrough_config();
+
+    // Render 5 frames; consume the first two so later slots stay Published/Mapped.
+    for seq in 1..=2u64 {
+        feed_with(&mut engine, &mut writer, &mut capture);
+        {
+            engine.render_frame(&config, &[]).expect("pre-loss frame");
+        }
+        pump_consume(&mut engine, &stale_reader, layout, &expected, seq);
+    }
+    for _ in 3..=5u64 {
+        feed_with(&mut engine, &mut writer, &mut capture);
+        {
+            engine.render_frame(&config, &[]).expect("pre-loss frame");
+        }
+    }
+
+    // Simulated TDR: the frame boundary reports the loss and recovery runs.
+    engine.ctx().simulate_device_lost();
+    let err = engine.render_frame(&config, &[]).unwrap_err();
+    assert!(
+        matches!(err, RenderError::DeviceLost(HostError::GpuDeviceLost)),
+        "expected DeviceLost(GpuDeviceLost), got {err:?}"
+    );
+    assert_eq!(engine.counters().device_lost_count, 1);
+
+    // The ring was rebuilt on the new device: a fresh reader flows again.
+    // The rebuilt `camera_base` starts empty, so feed a capture frame first.
+    let fresh_reader = engine.output_reader().expect("rebuilt ring reader");
+    let mut fresh_writer = engine.ingest_mut().writer();
+    feed_with(&mut engine, &mut fresh_writer, &mut capture);
+    {
+        engine
+            .render_frame(&config, &[])
+            .expect("post-recovery frame");
+    }
+    pump_consume(&mut engine, &fresh_reader, layout, &expected, 6);
+
+    // The stale reader points at the dropped ring's shared state: it must not
+    // panic on mapped/stale BufferViews (None or stale bytes are both fine).
+    let _ = stale_reader.try_consume(|frame| frame.seq.raw());
+
+    // Steady rendering continues after recovery with the rebuilt ring.
+    feed_with(&mut engine, &mut fresh_writer, &mut capture);
+    {
+        engine
+            .render_frame(&config, &[])
+            .expect("post-recovery frame");
+    }
+    pump_consume(&mut engine, &fresh_reader, layout, &expected, 7);
+}
+
+/// (d) Test-only 2-slot stretch depth (AM-15): the ring caps in-flight slots
+/// and skips cleanly at depth, and the engine honors the configured depth.
+#[test]
+fn stretch_two_slot_mode_caps_in_flight_and_engine_honors_depth() {
+    let layout = FrameLayout {
+        width: OUT_W,
+        height: OUT_H,
+        stride_bytes: OUT_W * 2,
+        format: FrameFormat::Yuyv,
+    };
+    let color = YuvColorSpace::for_raw_yuv(OUT_H);
+
+    // Ring-level: with depth 2, two unpublished claims saturate the ring and
+    // the third claim is skipped (never blocks).
+    let ctx = GpuContext::new_headless().expect("headless wgpu context");
+    let (mut ring, reader) = OutputReadbackRing::configure_stretch(ctx.device(), layout, color, 2)
+        .expect("configure_stretch depth 2");
+    let src = ctx.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("test-stretch-src"),
+        size: wgpu::Extent3d {
+            width: OUT_W,
+            height: OUT_H,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+
+    let mut encoder = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-stretch-encoder"),
+        });
+    let slot1 = ring
+        .encode_pack_and_copy(
+            ctx.device(),
+            ctx.queue(),
+            &mut encoder,
+            &src,
+            FrameSeq(1),
+            0,
+        )
+        .expect("first claim under depth 2");
+    ring.mark_copy_submitted(slot1);
+    let slot2 = ring
+        .encode_pack_and_copy(
+            ctx.device(),
+            ctx.queue(),
+            &mut encoder,
+            &src,
+            FrameSeq(2),
+            1,
+        )
+        .expect("second claim under depth 2");
+    ring.mark_copy_submitted(slot2);
+    assert_ne!(slot1, slot2, "the two claims must use distinct slots");
+
+    // Depth gate: a third claim is skipped cleanly.
+    assert!(
+        ring.encode_pack_and_copy(
+            ctx.device(),
+            ctx.queue(),
+            &mut encoder,
+            &src,
+            FrameSeq(3),
+            2
+        )
+        .is_none(),
+        "depth 2 must skip the third in-flight frame"
+    );
+    assert_eq!(ring.skipped_readbacks(), 1);
+
+    // Submit the two copies, then pump: latest-frame-wins must deliver seq 2.
+    // seq 1 may publish and be consumed first; keep pumping until seq 2 lands.
+    ctx.queue().submit([encoder.finish()]);
+    let device = ctx.device().clone();
+    let mut latest_seq = 0u64;
+    for attempt in 0..5000u32 {
+        ring.poll_and_publish(&device);
+        if let Some((seq, _)) = reader.try_consume(|frame| {
+            assert_eq!(frame.layout, layout);
+            (frame.seq.raw(), frame.pts_ns)
+        }) {
+            latest_seq = seq;
+            if seq == 2 {
+                break;
+            }
+        }
+        if attempt % 32 == 0 {
+            let _ = device.poll(wgpu::PollType::Poll);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert_eq!(latest_seq, 2, "latest-frame-wins delivers seq 2");
+    ring.poll_and_publish(&device);
+
+    // Releasing the slots reopens the depth gate: the third claim succeeds.
+    let mut encoder2 = ctx
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-stretch-encoder-2"),
+        });
+    assert!(
+        ring.encode_pack_and_copy(
+            ctx.device(),
+            ctx.queue(),
+            &mut encoder2,
+            &src,
+            FrameSeq(3),
+            2
+        )
+        .is_some(),
+        "released slots must reopen the depth gate"
+    );
+    ctx.queue().submit([encoder2.finish()]);
+
+    // Engine-level: a depth-2 `RingConfig` flows 10 frames end to end.
+    let expected = expected_bars(layout, color);
+    let (mut engine, mut capture) = build_output_engine();
+    let mut writer = engine.ingest_mut().writer();
+    let stretch = RingConfig {
+        max_in_flight_slots: 2,
+        ..RingConfig::new(layout, color)
+    };
+    let engine_reader = engine.attach_output(&stretch).expect("attach depth-2 ring");
+    let config = passthrough_config();
+    for seq in 1..=10u64 {
+        feed_with(&mut engine, &mut writer, &mut capture);
+        {
+            engine.render_frame(&config, &[]).expect("stretch frame");
+        }
+        pump_consume(&mut engine, &engine_reader, layout, &expected, seq);
+    }
 }

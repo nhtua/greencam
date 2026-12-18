@@ -10,6 +10,16 @@
 //! Zero allocation in the frame loop: [`PackUniforms::to_le_bytes`] returns a
 //! fixed `[u8; 32]`, [`PackPipelines`] compiles once, and [`PackPass`] binds
 //! textures/buffers once — `encode` only writes uniforms and dispatches.
+//!
+//! The 4-slot [`ring::OutputReadbackRing`] + [`ring::OutputReadbackReader`]
+//! (spec §5.2) pair the pack output with the core `SinkMailbox`: the Render
+//! Thread owns the scratch + `MAP_READ` slots and pumps them in the single
+//! submit; the Output Thread consumes scoped mapped views without touching
+//! any device state.
+
+pub mod ring;
+
+pub use ring::{OutputReadbackReader, OutputReadbackRing, RingConfig};
 
 use std::fmt;
 use std::num::NonZeroU64;
