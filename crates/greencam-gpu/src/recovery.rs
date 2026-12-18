@@ -23,8 +23,8 @@
 //!    auto-re-enable).
 //! 3. `TextureManager::on_device_lost` drops every GPU texture and bumps
 //!    generations; the [`LayerCompositor`] (with its device/queue clones,
-//!    ping-pong targets, built-in pipelines, plugin rings and overlay bind
-//!    groups) is dropped.
+//!    ping-pong targets, built-in pipelines, plugin rings, overlay bind
+//!    groups **and its owned [`crate::matte::MattePipeline`])** is dropped.
 //! 4. `GpuContext::rebuild_headless` re-requests adapter + device + queue and
 //!    re-registers the lost callback; `IngestPipeline`, `MattePipeline`, the
 //!    `LayerCompositor` (built-in pipelines, uniform/instance rings) and the
@@ -41,14 +41,15 @@
 //!
 //! # Matte ownership note
 //!
-//! [`LayerCompositor`] borrows `&'m MattePipeline`, and a struct cannot own both
-//! a value and a borrower of its own field in safe Rust (self-referential). The
-//! engine therefore owns the [`MattePipeline`] behind a `Box::leak` (`'static`)
-//! reference and **leaks the previous matte on every rebuild**. A leaked matte
-//! holds three `256x256 R8Unorm` textures (~192 KiB) plus small buffers; this is
-//! bounded by the (rare, catastrophic) device-loss count, never touched in the
-//! frame loop, and the only sound way to keep an owned matte + owned borrowing
-//! compositor under `unsafe_code = "forbid"`.
+//! [`LayerCompositor`] can own its [`crate::matte::MattePipeline`]
+//! ([`LayerCompositor::new_owning`]); [`RenderEngine`] builds it that way, so
+//! the engine holds a `LayerCompositor<'static>` with **no `Box::leak`** and no
+//! self-referential borrow. A device-loss rebuild drops the previous
+//! compositor **together with its owned matte** — the rebuild path is bounded
+//! by construction and leaks nothing per recovery (review DEFECT 4; the
+//! previous implementation leaked one matte — three `256x256 R8Unorm` textures
+//! plus buffers — per rebuild). The borrowing [`LayerCompositor::new`] remains
+//! for callers that own the matte themselves.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -60,7 +61,6 @@ use crate::compositor::{
 };
 use crate::ingest::{GpuContext, IngestPipeline};
 use crate::limits::{RenderCounters, ShaderHealth};
-use crate::matte::MattePipeline;
 use crate::texture::{TextureHandle, TextureManager};
 
 /// Per-frame render failure surfaced to the single submitter.
@@ -119,11 +119,11 @@ pub struct RenderEngine {
     ctx: GpuContext,
     ingest: IngestPipeline,
     textures: TextureManager,
-    /// Owned via `Box::leak` (`'static`) so the compositor can borrow it; see the
-    /// module-level matte ownership note.
-    matte: &'static MattePipeline,
     /// `None` only transiently during a failed rebuild; `render_frame` then
-    /// keeps reporting `DeviceLost` instead of panicking.
+    /// keeps reporting `DeviceLost` instead of panicking. The compositor
+    /// **owns its [`crate::matte::MattePipeline`]** (built via
+    /// `LayerCompositor::new_owning`), so dropping the compositor on a device
+    /// rebuild drops the matte with it — no leak, no `Box::leak` (DEFECT 4).
     compositor: Option<LayerCompositor<'static>>,
     plugins: Vec<PluginState>,
     overlays: Vec<OverlayReg>,
@@ -149,9 +149,9 @@ impl RenderEngine {
         ingest: IngestPipeline,
         textures: TextureManager,
     ) -> Result<Self, CompositorError> {
-        let matte: &'static MattePipeline =
-            Box::leak(Box::new(MattePipeline::new(ctx.device(), ctx.queue())));
-        let compositor = LayerCompositor::new(&ctx, matte)?;
+        // The compositor owns its matte pipeline (DEFECT 4): nothing is
+        // leaked, and the rebuild path drops both together.
+        let compositor = LayerCompositor::new_owning(&ctx)?;
         let ingest_dims = ingest.dimensions();
         Ok(Self {
             ctx,
@@ -159,7 +159,6 @@ impl RenderEngine {
             ingest_dims,
             ingest,
             textures,
-            matte,
             compositor: Some(compositor),
             plugins: Vec::new(),
             overlays: Vec::new(),
@@ -267,9 +266,13 @@ impl RenderEngine {
     /// Uploads the `256x256 R8Unorm` matte mask via `Queue::write_texture`
     /// (ordered with the next submit — zero extra submit, AM-29). Off the hot
     /// path: called when inference publishes a new mask, and re-called after a
-    /// device rebuild because the rebuilt matte pipeline starts zeroed.
+    /// device rebuild because the rebuilt matte pipeline starts zeroed. A
+    /// transiently absent compositor (failed rebuild) has no matte to upload
+    /// to; the mask is re-published on the next inference tick anyway.
     pub fn upload_matte_mask(&mut self, mask: &[u8]) {
-        self.matte.upload_mask_r8(self.ctx.queue(), mask);
+        if let Some(compositor) = self.compositor.as_ref() {
+            compositor.matte().upload_mask_r8(self.ctx.queue(), mask);
+        }
     }
 
     /// Renders one frame in a single `CommandEncoder` / `Queue::submit` /
@@ -369,8 +372,9 @@ impl RenderEngine {
 
         // Step 3 — drop GPU resources: textures (bump generations, re-enqueue
         // re-decodes) and the compositor (device clones, targets, pipelines,
-        // plugin rings, overlay bind groups). The previous leaked matte is
-        // abandoned (bounded recovery-path leak, see module docs).
+        // plugin rings, overlay bind groups, **and its owned matte pipeline** —
+        // dropped here with the compositor, so repeated recoveries leak
+        // nothing; DEFECT 4).
         self.textures.on_device_lost();
         self.compositor = None;
 
@@ -391,12 +395,10 @@ impl RenderEngine {
         };
         self.ingest = rebuilt;
 
-        let matte: &'static MattePipeline = Box::leak(Box::new(MattePipeline::new(
-            self.ctx.device(),
-            self.ctx.queue(),
-        )));
-        self.matte = matte;
-        let compositor = match LayerCompositor::new(&self.ctx, matte) {
+        // The fresh compositor owns a fresh matte on the new device (no
+        // `Box::leak`: the previous one died with the old compositor in
+        // step 3).
+        let compositor = match LayerCompositor::new_owning(&self.ctx) {
             Ok(compositor) => compositor,
             Err(_) => return Err(HostError::GpuDeviceLost),
         };

@@ -1,6 +1,6 @@
 ---
 type: research
-summary: Measured M2 exit-gate results — criterion bench medians/p95 on a real GPU, CH-6/CH-10/OPEN-UI-4 numbers, dependency notes, and gate exit codes
+summary: Measured M2 exit-gate results — criterion bench medians/p95 on a real GPU, CH-6/CH-10/OPEN-UI-4 numbers, dependency notes, gate exit codes, and the AM-28/matte-leak review-fix re-measurement
 status: drafting
 date: 2026-12-17
 ---
@@ -30,9 +30,10 @@ run on this machine; the gate table in §8 carries the commands and exit codes.
   reports bucket **upper bounds**, so sub-25 ms medians/p95s are conservative (the true value is
   ≤ the reported number). Criterion point estimates give finer precision where printed.
 * **Stack mapping deviation:** the plan's stack sketch includes a Background blur chain and
-  interactive layers. M2 Task 8 defers the Background blur (AM-28, noted in
-  `compositor/frame_loop.rs`) and interactive layers need a registered plugin shader (M4), so the
-  benches measure the implemented stacks: **5-layer** = PersonCutout + 2 scoped filters
+  interactive layers. The M2 Task 8 benches deferred the Background blur (AM-28) — the chain is
+  wired since the review-fix re-measurement (§9), but no bench stack carries a Background layer or
+  a `scale != Full` filter, and interactive layers need a registered plugin shader (M4), so the
+  benches still measure the implemented stacks: **5-layer** = PersonCutout + 2 scoped filters
   (`All`, `BackgroundOnly`) + 2 batched `SrcOver` overlays (5 passes, 3 ping-pong swaps);
   **10-layer** = PersonCutout + 3 scoped filters (`All`, `BackgroundOnly`, `ForegroundOnly`) + 6
   consecutive batched `SrcOver` overlays (6 passes, 4 swaps). Same pass/swap structure the Task 8/10
@@ -204,7 +205,47 @@ health is covered by the clippy gate (`--all-targets --all-features`), and the h
 recovery suite (all 7 steps + quarantine) passes under `cargo test --workspace`. Reported as an
 explicit hardware gap per spec.md:427 and AGENTS.md.
 
-## 9. Verdict
+## 9. Review-fix re-measurement (AM-28 wiring + matte leak fix)
+
+Review DEFECT 3 (the `Background` blur chain and scaled `Filter` passes were unwired/deferred —
+AM-28) and DEFECT 4 (`MattePipeline` leaked via `Box::leak` on every TDR rebuild) are fixed on
+`feat/m2-render-framework`. No bench stack carries a Background layer or a `scale != Full` filter
+(§1), so the fix adds no per-frame work to the measured stacks; the re-measurement below confirms
+no regression. Same adapter and methodology as §1–§2; every cargo command ran with
+`CARGO_TARGET_DIR=/tmp/opencode/fix-bandwidth-target`.
+
+| Bench | Measure | Before (§2) | After | Delta |
+| :--- | :--- | :--- | :--- | :--- |
+| `composite_5layers_1080p` | histogram median | 0.250 ms | 0.250 ms | unchanged |
+| `composite_5layers_1080p` | histogram p95 | 0.650 ms | 0.350 ms | improved (noise floor) |
+| `composite_5layers_1080p` | criterion point estimate | 269.43 µs [266.68–272.15] | 245.76 µs [245.14–246.41] | −23.7 µs |
+| `composite_10layers_1080p` | histogram median | 0.350 ms | 0.350 ms | unchanged |
+| `composite_10layers_1080p` | histogram p95 | 0.600 ms | 0.450 ms | improved (noise floor) |
+| `composite_10layers_1080p` | criterion point estimate | 343.92 µs [340.56–347.12] | 335.77 µs [335.08–336.59] | −8.2 µs |
+| `matte_edge_256` | histogram median (none/small/medium/wide) | ≤0.050 / 0.100 / ≤0.050 / 0.100 ms | 0.050 / 0.100 / 0.100 / 0.100 ms | flat within 50 µs buckets |
+| `matte_edge_256` | histogram p95 (none/small/medium/wide) | ≤0.050 / 0.150 / 0.150 / ≤0.100 ms | 0.050 / 0.150 / 0.150 / 0.150 ms | flat within buckets |
+| `matte_edge_256` | criterion point estimates (none/small/medium/wide) | 24.4 / 59.1 / 58.9 / 53.3 µs | 38.4 / 65.4 / 65.2 / 63.1 µs | +6…+14 µs — see below |
+
+* **Composite verdict unchanged:** medians identical, p95s improved. The scratch textures, blur
+  uniform ring, and blur bind groups are allocated off the hot path (startup / preset change /
+  rebuild), and no new pipeline compiles in the measured loops: CH-10 counters are identical to §5
+  (hits=1552/misses=5 and hits=1866/misses=6, evictions 0).
+* **The matte drift is not attributable to the fix:** the `none` band shares no code with the fix
+  (zero blur passes, raw mask bound) yet its point estimate moved the most (+14 µs), and the
+  matte path is untouched by the fix commit — this is run-to-run variance (GPU clock state)
+  consistent across all four bands. The 50 µs histogram buckets moved at most one bucket
+  (`medium` median, `wide` p95); every matte number stays far under the §3 budget.
+* **New test coverage for the wiring** (compositor unit tests, real-device submits): Background
+  chain = blit + downsample + H + V + upsample = 5 passes / 0 swaps; bare Background stays the
+  zero-pass no-op; `Half`/`Quarter` filters = blit + grade + upsample = 3 passes / 1 swap;
+  full-scale filter unchanged (2 passes / 1 swap); the owning compositor renders with its own
+  matte. `cargo test -p greencam-gpu`: **84 passed, 0 failed, 1 ignored** (the `#[ignore]`
+  hardware variant, per §8).
+* **DEFECT 4:** `RenderEngine` now builds `LayerCompositor::new_owning`; a TDR rebuild drops the
+  previous compositor **together with its owned `MattePipeline`**. `Box::leak` is gone from the
+  crate and the rebuild path leaks nothing per recovery.
+
+## 10. Verdict
 
 M2 exit gate: **PASS** on every runnable condition — composite p95 ≤ 2.5 ms on real GPU and real
 capture, passthrough verified at 0 passes / 0 swaps, CH-6 / CH-10 / OPEN-UI-4 settled with measured

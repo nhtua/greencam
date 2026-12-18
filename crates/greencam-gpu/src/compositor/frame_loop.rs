@@ -9,9 +9,12 @@
 //!
 //! Ping-pong bookkeeping: the base blit always lands on TexA (a fresh frame
 //! starts from `camera_base`, never a swap); every full-frame pass
-//! (`PersonCutout`, `Filter`, `Interactive`) writes the opposite target and
-//! swaps; overlay batches draw in place on the active target through its
-//! `Rgba8UnormSrgb` view with `LoadOp::Load` and never swap (AM-28).
+//! (`PersonCutout`, full-scale `Filter`, `Interactive`) writes the opposite
+//! target and swaps; a `Background` blur chain or scaled `Filter` (AM-28)
+//! runs its grade/resample passes inside the half/quarter scratch pair and
+//! lands on the ping-pong chain with a single swap; overlay batches draw in
+//! place on the active target through its `Rgba8UnormSrgb` view with
+//! `LoadOp::Load` and never swap (AM-28).
 
 use greencam_core::{
     budget::MAX_UNIFORM_BYTES,
@@ -23,8 +26,9 @@ use greencam_core::{
 
 use crate::cache::PipelineCacheKey;
 use crate::compositor::{
-    overlay_shader_id, CompositorFrame, LayerCompositor, LayerFrameInput, OverlayInstanceInput,
-    OVERLAY_INSTANCE_STRIDE, OVERLAY_VERTICES_PER_QUAD, SHADER_BLIT, SHADER_CUTOUT, SHADER_FILTER,
+    background_blur_radius, blur_cache_key, overlay_shader_id, CompositorFrame, LayerCompositor,
+    LayerFrameInput, OverlayInstanceInput, OVERLAY_INSTANCE_STRIDE, OVERLAY_VERTICES_PER_QUAD,
+    SHADER_BLIT, SHADER_CUTOUT, SHADER_FILTER,
 };
 use crate::targets::compute_aspect_uv_scale_offset;
 
@@ -70,6 +74,19 @@ fn put_f32(dst: &mut [u8], at: usize, value: f32) {
 
 fn put_u32(dst: &mut [u8], at: usize, value: u32) {
     dst[at..at + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Pack the `fs_blur` fields of `FilterUniforms` (`radius`@40 u32, `dir_x`@44,
+/// `dir_y`@48, `texel_step`@52; every other field stays zero — `fs_blur`
+/// reads only these four). `radius = 0` with a zero dir/step is the identity
+/// resample used by the downsample and upsample passes.
+fn blur_uniform(radius: u32, dir_x: f32, dir_y: f32, texel_step: f32) -> [u8; 64] {
+    let mut uniform = [0u8; 64];
+    put_u32(&mut uniform, 40, radius);
+    put_f32(&mut uniform, 44, dir_x);
+    put_f32(&mut uniform, 48, dir_y);
+    put_f32(&mut uniform, 52, texel_step);
+    uniform
 }
 
 /// Pack one `OverlayQuadInstance` (spec §5.7, 48 B stride) into `scratch`.
@@ -149,7 +166,7 @@ impl<'m> LayerCompositor<'m> {
                 && (layer.kind == LayerKind::PersonCutout || layer.scope != LayerScope::All)
         });
         if needs_matte {
-            self.matte.apply(encoder);
+            self.matte.get().apply(encoder);
         }
 
         // Step 4 — walk the layer stack in exact list order (AM-30).
@@ -203,8 +220,12 @@ impl<'m> LayerCompositor<'m> {
                     continue;
                 }
                 match layer.kind {
-                    // M2 Task 8: no Background blur chain (AM-28 deferred).
-                    LayerKind::Background => {}
+                    // AM-28: a `Background` with a positive `radius` runs the
+                    // quarter-res blur chain; a bare Background stays a
+                    // zero-pass no-op (the encoder re-checks the radius).
+                    LayerKind::Background => {
+                        self.encode_background(encoder, config, layer, pos, current, state);
+                    }
                     LayerKind::PersonCutout => {
                         self.encode_cutout(encoder, config, layer, pos, &mut current, state);
                     }
@@ -437,8 +458,163 @@ impl<'m> LayerCompositor<'m> {
         state.swaps += 1;
     }
 
+    /// `Background` blur chain (AM-28, design §4): only layers with a positive
+    /// `radius` param reach a pass — a bare Background stays a zero-pass
+    /// no-op. Four `fs_blur` passes entirely inside the quarter-res scratch
+    /// pair, **zero ping-pong swaps** (the chain overwrites the active target
+    /// in place, so later full-frame passes see the same orientation):
+    ///
+    /// 1. downsample: `targets[current]` -> quarter A (`radius = 0` — an exact
+    ///    box average at integer ratios),
+    /// 2. H blur: A -> B (`dir = (1, 0)`, step = 1/quarter width),
+    /// 3. V blur: B -> A (`dir = (0, 1)`, step = 1/quarter height),
+    /// 4. upsample: A -> `targets[current]` (identity bilinear resample).
+    ///
+    /// Every pass writes **its own slot** of `blur_uniform_ring` (four per
+    /// layer position): all `write_buffer` calls land before the single
+    /// submit, so a shared slot would leave the last write visible to all
+    /// four passes.
+    fn encode_background(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        config: &PipelineConfig,
+        layer: &LayerInstance,
+        pos: usize,
+        current: usize,
+        state: &mut FrameState,
+    ) {
+        let radius = match background_blur_radius(layer) {
+            Some(radius) => radius,
+            // Bare Background: zero-pass no-op (unchanged from M2 Task 8).
+            None => return,
+        };
+        // One cache entry for the whole chain (shared by every blur pass and
+        // every scaled filter's upsample); a miss skips the layer entirely —
+        // never compiles mid-frame, ping-pong stays consistent.
+        let pipeline = match self.cache.get(&blur_cache_key(config)) {
+            Some(pipeline) => {
+                self.cache.record_lookup(true);
+                pipeline
+            }
+            None => {
+                self.cache.record_lookup(false);
+                self.counters.pipeline_cache_misses += 1;
+                return;
+            }
+        };
+        let blur = match &self.blur_bind_groups {
+            Some(blur) => blur,
+            None => return,
+        };
+        let (quarter_w, quarter_h) = self.scratch_quarter.dims;
+        let stride = self.ring_stride;
+        let base = pos as u64 * 4 * stride;
+        // 1 — downsample: full-res source -> quarter A.
+        let down = blur_uniform(0, 0.0, 0.0, 0.0);
+        self.encode_blur_pass(
+            encoder,
+            pipeline,
+            &blur.down[current],
+            base as u32,
+            &self.scratch_quarter.view_a,
+            base,
+            &down,
+            "greencam-compositor-blur-down",
+            state,
+        );
+        // 2 — horizontal blur: quarter A -> quarter B.
+        let h = blur_uniform(radius, 1.0, 0.0, 1.0 / quarter_w as f32);
+        self.encode_blur_pass(
+            encoder,
+            pipeline,
+            &blur.quarter_a,
+            (base + stride) as u32,
+            &self.scratch_quarter.view_b,
+            base + stride,
+            &h,
+            "greencam-compositor-blur-h",
+            state,
+        );
+        // 3 — vertical blur: quarter B -> quarter A.
+        let v = blur_uniform(radius, 0.0, 1.0, 1.0 / quarter_h as f32);
+        self.encode_blur_pass(
+            encoder,
+            pipeline,
+            &blur.quarter_b,
+            (base + 2 * stride) as u32,
+            &self.scratch_quarter.view_a,
+            base + 2 * stride,
+            &v,
+            "greencam-compositor-blur-v",
+            state,
+        );
+        // 4 — upsample: quarter A -> active target (overwrite, no swap).
+        let up = blur_uniform(0, 0.0, 0.0, 0.0);
+        self.encode_blur_pass(
+            encoder,
+            pipeline,
+            &blur.quarter_a,
+            (base + 3 * stride) as u32,
+            &self.targets[current].view,
+            base + 3 * stride,
+            &up,
+            "greencam-compositor-blur-up",
+            state,
+        );
+    }
+
+    /// One `fs_blur` pass of an AM-28 chain: the 64 B `FilterUniforms` were
+    /// already packed by the caller (written into `blur_uniform_ring` at
+    /// `ring_slot` bytes), the bind group and attachment view are pre-built.
+    /// Read-only on `self` — every GPU resource here was created off the hot
+    /// path in `sync_pipelines`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_blur_pass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::RenderPipeline,
+        bind_group: &wgpu::BindGroup,
+        ring_offset: u32,
+        dst_view: &wgpu::TextureView,
+        ring_slot: u64,
+        uniform: &[u8; 64],
+        label: &str,
+        state: &mut FrameState,
+    ) {
+        self.queue
+            .write_buffer(&self.blur_uniform_ring, ring_slot, uniform);
+        let ts = self.timestamp_writes(state);
+        let has_timestamps = ts.is_some();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: dst_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: ts,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind_group, &[ring_offset]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        state.passes += 1;
+        if has_timestamps {
+            state.query_idx += 2;
+        }
+    }
+
     /// Built-in pixel-local `Filter` (AM-28): grade params parsed from
     /// `layer.params`, mask-derived scope weight, opposite target + swap.
+    /// `scale != Full` (AM-28) grades into the half/quarter scratch instead
+    /// of the full-res target — see the scaled branch below.
     fn encode_filter(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -504,7 +680,108 @@ impl<'m> LayerCompositor<'m> {
                 return;
             }
         };
+        // AM-28 scaled Filter (`scale != Full`): the grade runs `fs_main` at
+        // the reduced resolution into the half/quarter scratch (its bind group
+        // reads the full-res source and writes a reduced attachment — the
+        // bilinear fetch is the downsample), then one `fs_blur` identity pass
+        // upsamples the scratch into the opposite target. Two passes, one
+        // swap, and the grade never touches a full-res attachment. Both
+        // pipelines resolve before any pass is encoded so a cache miss skips
+        // the whole layer and the ping-pong chain stays consistent.
+        let scaled = layer.scale != PassScale::Full;
+        let blur_pipeline = if scaled {
+            match self.cache.get(&blur_cache_key(config)) {
+                Some(pipeline) => {
+                    self.cache.record_lookup(true);
+                    Some(pipeline)
+                }
+                None => {
+                    self.cache.record_lookup(false);
+                    self.counters.pipeline_cache_misses += 1;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if scaled && blur_pipeline.is_none() {
+            return;
+        }
         let dst = 1 - *current;
+        if let Some(blur_pipeline) = blur_pipeline {
+            let (src_view, up_bind) = match layer.scale {
+                PassScale::Half => (
+                    &self.scratch_half.view_a,
+                    &self
+                        .blur_bind_groups
+                        .as_ref()
+                        .expect("sync_pipelines must precede encode_frame")
+                        .half_a,
+                ),
+                PassScale::Quarter => (
+                    &self.scratch_quarter.view_a,
+                    &self
+                        .blur_bind_groups
+                        .as_ref()
+                        .expect("sync_pipelines must precede encode_frame")
+                        .quarter_a,
+                ),
+                // `scaled` is false for Full, so this arm is unreachable.
+                PassScale::Full => unreachable!("scale == Full takes the full-res path"),
+            };
+            // Grade into the scratch attachment (same uniform/bind group as
+            // the full-res path — only the attachment view differs).
+            let bind_group = &self
+                .filter_bind_groups
+                .as_ref()
+                .expect("sync_pipelines must precede encode_frame")[*current];
+            let ts = self.timestamp_writes(state);
+            let has_timestamps = ts.is_some();
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("greencam-compositor-filter-down"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: src_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: ts,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind_group, &[pos as u32 * self.ring_stride as u32]);
+            pass.draw(0..3, 0..1);
+            drop(pass);
+            state.passes += 1;
+            if has_timestamps {
+                state.query_idx += 2;
+            }
+            // Upsample: `fs_blur` identity resample into the opposite target.
+            // fs_main writes with the v-flip convention and fs_blur samples
+            // identity uv, so the two flips cancel — the final target matches
+            // the full-res path pixel-for-pixel up to resampling.
+            let up = blur_uniform(0, 0.0, 0.0, 0.0);
+            let slot = (pos as u64 * 4 + 1) * self.ring_stride;
+            self.encode_blur_pass(
+                encoder,
+                blur_pipeline,
+                up_bind,
+                slot as u32,
+                &self.targets[dst].view,
+                slot,
+                &up,
+                "greencam-compositor-filter-up",
+                state,
+            );
+            *current = dst;
+            state.swaps += 1;
+            return;
+        }
         let bind_group = &self
             .filter_bind_groups
             .as_ref()

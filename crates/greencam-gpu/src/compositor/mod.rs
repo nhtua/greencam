@@ -44,8 +44,8 @@ use greencam_core::{
     budget::MAX_UNIFORM_BYTES,
     inference::PipelineError,
     layer::{
-        BlendMode, LayerInstance, LayerKind, LayerScope, MatteEdgeBand, OutputPreset, PassScale,
-        PipelineConfig,
+        BlendMode, LayerInstance, LayerKind, LayerScope, MatteEdgeBand, OutputPreset, ParamValue,
+        PassScale, PipelineConfig,
     },
 };
 
@@ -66,6 +66,10 @@ const SHADER_FILTER: u64 = 2;
 const SHADER_OVERLAY_SRC_OVER: u64 = 3;
 const SHADER_OVERLAY_ADDITIVE: u64 = 4;
 const SHADER_OVERLAY_REPLACE: u64 = 5;
+/// `filter_builtin.wgsl` `fs_blur` — the separable box-blur entry point shared
+/// by the `Background` quarter-res chain (downsample / H / V / upsample, the
+/// resample passes run with `radius = 0`) and the scaled-`Filter` upsample.
+const SHADER_BLUR: u64 = 6;
 
 /// Largest built-in uniform struct: `filter_builtin` `FilterUniforms` (64 B).
 const BUILTIN_UNIFORM_BYTES: u64 = 64;
@@ -196,10 +200,96 @@ struct TimestampState {
     query_count: u32,
 }
 
+/// How the compositor reaches the [`MattePipeline`]: [`LayerCompositor::new`]
+/// borrows a caller-owned matte; [`LayerCompositor::new_owning`] owns it. The
+/// owning variant is what `RenderEngine` builds with, so a TDR rebuild drops
+/// the previous matte together with the old compositor instead of leaking it
+/// (`Box::leak` per rebuild grew without bound, spec §5.8 / review DEFECT 4).
+enum MatteSlot<'m> {
+    Borrowed(&'m MattePipeline),
+    Owned(MattePipeline),
+}
+
+impl MatteSlot<'_> {
+    fn get(&self) -> &MattePipeline {
+        match self {
+            Self::Borrowed(matte) => matte,
+            Self::Owned(matte) => matte,
+        }
+    }
+}
+
+/// One resolution-scaled scratch pair (0.5× or 0.25× of the output preset) for
+/// the `Background` blur chain and scaled `Filter` passes (AM-28, design §4):
+/// allocated once at startup / preset change / device rebuild, never in the
+/// frame loop. `Rgba8Unorm` is never storage-bound (AM-29) — scratch is a
+/// render attachment here and sampled with the linear ClampToEdge sampler.
+// The `texture_*` fields are never read: they exist solely so the scratch
+// textures outlive their views (dropping a texture invalidates its views).
+#[allow(dead_code)]
+struct ScratchTextures {
+    dims: (u32, u32),
+    texture_a: wgpu::Texture,
+    view_a: wgpu::TextureView,
+    texture_b: wgpu::Texture,
+    view_b: wgpu::TextureView,
+}
+
+fn allocate_scratch(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    label: &str,
+) -> ScratchTextures {
+    let texture = |name: &str| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(name),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    };
+    let texture_a = texture(&format!("{label}-a"));
+    let texture_b = texture(&format!("{label}-b"));
+    ScratchTextures {
+        dims: (width, height),
+        view_a: texture_a.create_view(&wgpu::TextureViewDescriptor::default()),
+        texture_a,
+        view_b: texture_b.create_view(&wgpu::TextureViewDescriptor::default()),
+        texture_b,
+    }
+}
+
+/// Pre-built bind groups for the blur-chain / scaled-`Filter` passes. All bind
+/// the dedicated `blur_uniform_ring` (dynamic offset selects the layer's slot);
+/// only the bound source view differs per pass.
+struct BlurBindGroups {
+    /// Source = full-res ping-pong target, per source state: the `Background`
+    /// downsample and the scaled-`Filter` grade read the full-res source.
+    down: [wgpu::BindGroup; 2],
+    /// Source = quarter scratch A: the H-blur input and both upsamples' source.
+    quarter_a: wgpu::BindGroup,
+    /// Source = quarter scratch B: the V-blur input.
+    quarter_b: wgpu::BindGroup,
+    /// Source = half scratch A: the `scale = 0.5` filter upsample's source.
+    half_a: wgpu::BindGroup,
+}
+
 /// The free-order composable layer stack renderer (spec §5.7).
-/// `'m` ties the compositor to its [`MattePipeline`].
+/// `'m` ties the compositor to a borrowed [`MattePipeline`] (the `Owned`
+/// [`MatteSlot`] variant borrows nothing, so `LayerCompositor<'static>` is
+/// sound for engine-owned mattes).
 pub struct LayerCompositor<'m> {
-    matte: &'m MattePipeline,
+    matte: MatteSlot<'m>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     limits: GpuLimits,
@@ -228,6 +318,11 @@ pub struct LayerCompositor<'m> {
     // preset change in `sync_pipelines`, never in the frame loop).
     targets: [PingPongTarget; 2],
     target_dims: (u32, u32),
+    /// 0.5× and 0.25× scratch pairs at the current preset (AM-28): the
+    /// `Background` blur chain runs entirely inside `scratch_quarter`; a
+    /// scaled `Filter` grades into `scratch_half` / `scratch_quarter`.
+    scratch_half: ScratchTextures,
+    scratch_quarter: ScratchTextures,
 
     // Pre-built frame-time bindings (rebuilt off the hot path in sync).
     camera_view: Option<wgpu::TextureView>,
@@ -235,10 +330,18 @@ pub struct LayerCompositor<'m> {
     /// Cutout bind groups indexed by ping-pong source state (bg = that target).
     cutout_bind_groups: Option<[wgpu::BindGroup; 2]>,
     filter_bind_groups: Option<[wgpu::BindGroup; 2]>,
+    /// Blur-chain / scaled-filter bind groups (rebuilt with the targets).
+    blur_bind_groups: Option<BlurBindGroups>,
 
     // Uniform rings (spec §5.7): built-in `max_layers`-slot ring addressed by
     // layer position; per-plugin `max_layers` × MAX_UNIFORM_BYTES rings.
     layer_uniform_ring: wgpu::Buffer,
+    /// Dedicated ring for the blur-chain / scaled-`Filter` passes: four
+    /// `ring_stride` slots per layer position (down / H / V / up), because
+    /// `Queue::write_buffer` calls all land before the submit — every pass in
+    /// one chain needs its own slot or the last write would win for all of
+    /// them. Sized `max_layers * 4` slots.
+    blur_uniform_ring: wgpu::Buffer,
     ring_stride: u64,
     aspect_uniform: wgpu::Buffer,
     /// One instance buffer per overlay pass (batch or Replace) so consecutive
@@ -254,9 +357,27 @@ impl<'m> LayerCompositor<'m> {
     /// Allocates every GPU resource off the hot path (spec §5.7): the linear
     /// sampler, the four built-in shader modules and layouts, the ping-pong
     /// targets (initially P1080; [`Self::sync_pipelines`] re-creates them at
-    /// the config preset), the uniform rings, the instance buffers, and the
-    /// optional timestamp query set. Fails only on a lost device.
+    /// the config preset), the 0.5×/0.25× scratch pairs, the uniform rings,
+    /// the instance buffers, and the optional timestamp query set. Fails only
+    /// on a lost device. Borrows the caller-owned [`MattePipeline`].
     pub fn new(ctx: &GpuContext, matte: &'m MattePipeline) -> Result<Self, CompositorError> {
+        Self::build(ctx, MatteSlot::Borrowed(matte))
+    }
+
+    /// Same as [`Self::new`], but the compositor **owns** its
+    /// [`MattePipeline`]. `RenderEngine` uses this so a device-loss rebuild
+    /// drops the previous matte with the old compositor instead of leaking it
+    /// (review DEFECT 4): the owning variant borrows nothing, so the engine
+    /// holds a `LayerCompositor<'static>` without `Box::leak`.
+    pub fn new_owning(ctx: &GpuContext) -> Result<Self, CompositorError> {
+        if ctx.is_device_lost() {
+            return Err(CompositorError::DeviceLost);
+        }
+        let matte = MattePipeline::new(ctx.device(), ctx.queue());
+        Self::build(ctx, MatteSlot::Owned(matte))
+    }
+
+    fn build(ctx: &GpuContext, matte: MatteSlot<'m>) -> Result<Self, CompositorError> {
         if ctx.is_device_lost() {
             return Err(CompositorError::DeviceLost);
         }
@@ -330,6 +451,18 @@ impl<'m> LayerCompositor<'m> {
             allocate_target(&device, init_w, init_h),
             allocate_target(&device, init_w, init_h),
         ];
+        let scratch_half = allocate_scratch(
+            &device,
+            (init_w / 2).max(1),
+            (init_h / 2).max(1),
+            "greencam-compositor-scratch-half",
+        );
+        let scratch_quarter = allocate_scratch(
+            &device,
+            (init_w / 4).max(1),
+            (init_h / 4).max(1),
+            "greencam-compositor-scratch-quarter",
+        );
 
         // Built-in uniform ring: one slot per layer position, stride aligned to
         // the device's uniform offset alignment and at least one FilterUniforms.
@@ -338,6 +471,13 @@ impl<'m> LayerCompositor<'m> {
         let layer_uniform_ring = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("greencam-compositor-uniform-ring"),
             size: limits.max_layers as u64 * ring_stride,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // Blur-chain ring: four slots per layer position (see the field docs).
+        let blur_uniform_ring = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("greencam-compositor-blur-uniform-ring"),
+            size: limits.max_layers as u64 * 4 * ring_stride,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -405,11 +545,15 @@ impl<'m> LayerCompositor<'m> {
             overlay_layout,
             targets,
             target_dims: (init_w, init_h),
+            scratch_half,
+            scratch_quarter,
             camera_view: None,
             blit_bind_group: None,
             cutout_bind_groups: None,
             filter_bind_groups: None,
+            blur_bind_groups: None,
             layer_uniform_ring,
+            blur_uniform_ring,
             ring_stride,
             aspect_uniform,
             instance_buffers,
@@ -536,6 +680,45 @@ fn overlay_shader_id(blend: BlendMode) -> u64 {
     }
 }
 
+/// The `Background` blur radius in quarter-scratch texels (AM-28, design §4):
+/// the layer's `radius` param is an output-pixel-equivalent, scaled to the
+/// 0.25× chain and clamped to the shader's `MAX_TAPS_PER_SIDE` (16), matching
+/// the matte's CPU-side radius clamp. Returns `None` when the layer declares
+/// no positive radius — a bare `Background` stays a zero-pass no-op.
+fn background_blur_radius(layer: &LayerInstance) -> Option<u32> {
+    let value = layer.params.iter().find_map(|(name, value)| {
+        (name == "radius")
+            .then_some(value)
+            .and_then(|value| match value {
+                ParamValue::Slider(value) => Some(*value),
+                _ => None,
+            })
+    })?;
+    // NaN-safe: rejects NaN, zero, and negatives alike.
+    if value.is_nan() || value <= 0.0 {
+        return None;
+    }
+    let texels = (value * 0.25).round().max(1.0) as u32;
+    Some(texels.min(16))
+}
+
+/// The single [`PipelineCacheKey`] for the `fs_blur` pipeline: the entry point
+/// is resolution- and scope-agnostic (the resample passes run `radius = 0`,
+/// the blur passes read only `radius`/`dir`/`texel_step`), so every blur-chain
+/// and scaled-filter upsample pass shares one cache entry per preset.
+fn blur_cache_key(config: &PipelineConfig) -> PipelineCacheKey {
+    PipelineCacheKey {
+        shader_id: SHADER_BLUR,
+        matte_band: MatteEdgeBand::None,
+        src_format: wgpu::TextureFormat::Rgba8Unorm,
+        dst_format: wgpu::TextureFormat::Rgba8Unorm,
+        blend: BlendMode::SrcOver,
+        scale: PassScale::Full,
+        scope: LayerScope::All,
+        preset: config.output_preset,
+    }
+}
+
 impl<'m> LayerCompositor<'m> {
     /// Current render counters (CH-10 / AM-27 / AM-28 / AM-32 observability).
     pub fn counters(&self) -> &RenderCounters {
@@ -545,6 +728,12 @@ impl<'m> LayerCompositor<'m> {
     /// CH-10 pipeline-cache churn snapshot.
     pub fn cache_stats(&self) -> PipelineCacheStats {
         self.cache.stats()
+    }
+
+    /// The matte pipeline this compositor drives (borrowed or owned — the
+    /// engine reaches it through here after `upload_matte_mask`-style calls).
+    pub fn matte(&self) -> &MattePipeline {
+        self.matte.get()
     }
 
     /// Off-hot-path reconciliation (spec §5.7, AM-30): recreate the ping-pong
@@ -561,16 +750,29 @@ impl<'m> LayerCompositor<'m> {
                 allocate_target(&self.device, pw, ph),
                 allocate_target(&self.device, pw, ph),
             ];
+            self.scratch_half = allocate_scratch(
+                &self.device,
+                (pw / 2).max(1),
+                (ph / 2).max(1),
+                "greencam-compositor-scratch-half",
+            );
+            self.scratch_quarter = allocate_scratch(
+                &self.device,
+                (pw / 4).max(1),
+                (ph / 4).max(1),
+                "greencam-compositor-scratch-quarter",
+            );
         }
 
         // The config owns the matte edge: push it off the hot path so
         // `MattePipeline::apply` and our pre-built mask bindings agree on the
         // band (raw view when `None`, feathered otherwise).
         self.matte
+            .get()
             .set_matte_edge(&self.queue, config.matte_edge, ph);
         let mask_view = match config.matte_edge.band() {
-            MatteEdgeBand::None => self.matte.raw_mask_view(),
-            _ => self.matte.feathered_mask_view(),
+            MatteEdgeBand::None => self.matte.get().raw_mask_view(),
+            _ => self.matte.get().feathered_mask_view(),
         };
 
         // Camera view + blit bind group (the camera texture may have changed).
@@ -603,6 +805,7 @@ impl<'m> LayerCompositor<'m> {
         // never in the bind group).
         let cutout_a = self.built_in_bg(
             &self.cutout_bgl,
+            &self.layer_uniform_ring,
             &self.targets[0].view,
             &cam_view,
             mask_view,
@@ -610,6 +813,7 @@ impl<'m> LayerCompositor<'m> {
         );
         let cutout_b = self.built_in_bg(
             &self.cutout_bgl,
+            &self.layer_uniform_ring,
             &self.targets[1].view,
             &cam_view,
             mask_view,
@@ -617,6 +821,7 @@ impl<'m> LayerCompositor<'m> {
         );
         let filter_a = self.built_in_bg(
             &self.filter_bgl,
+            &self.layer_uniform_ring,
             &self.targets[0].view,
             &cam_view,
             mask_view,
@@ -624,6 +829,7 @@ impl<'m> LayerCompositor<'m> {
         );
         let filter_b = self.built_in_bg(
             &self.filter_bgl,
+            &self.layer_uniform_ring,
             &self.targets[1].view,
             &cam_view,
             mask_view,
@@ -631,6 +837,58 @@ impl<'m> LayerCompositor<'m> {
         );
         self.cutout_bind_groups = Some([cutout_a, cutout_b]);
         self.filter_bind_groups = Some([filter_a, filter_b]);
+
+        // Blur-chain / scaled-filter bind groups (AM-28): same binding shape as
+        // the built-in passes, but over the dedicated `blur_uniform_ring` and
+        // the scratch sources. Rebuilt with the targets on every preset change.
+        let blur_down = [
+            self.built_in_bg(
+                &self.filter_bgl,
+                &self.blur_uniform_ring,
+                &self.targets[0].view,
+                &cam_view,
+                mask_view,
+                "greencam-compositor-blur-down-a",
+            ),
+            self.built_in_bg(
+                &self.filter_bgl,
+                &self.blur_uniform_ring,
+                &self.targets[1].view,
+                &cam_view,
+                mask_view,
+                "greencam-compositor-blur-down-b",
+            ),
+        ];
+        let quarter_a = self.built_in_bg(
+            &self.filter_bgl,
+            &self.blur_uniform_ring,
+            &self.scratch_quarter.view_a,
+            &cam_view,
+            mask_view,
+            "greencam-compositor-blur-quarter-a",
+        );
+        let quarter_b = self.built_in_bg(
+            &self.filter_bgl,
+            &self.blur_uniform_ring,
+            &self.scratch_quarter.view_b,
+            &cam_view,
+            mask_view,
+            "greencam-compositor-blur-quarter-b",
+        );
+        let half_a = self.built_in_bg(
+            &self.filter_bgl,
+            &self.blur_uniform_ring,
+            &self.scratch_half.view_a,
+            &cam_view,
+            mask_view,
+            "greencam-compositor-blur-half-a",
+        );
+        self.blur_bind_groups = Some(BlurBindGroups {
+            down: blur_down,
+            quarter_a,
+            quarter_b,
+            half_a,
+        });
         self.camera_view = Some(cam_view);
 
         self.warm_blit(config);
@@ -639,22 +897,37 @@ impl<'m> LayerCompositor<'m> {
                 continue;
             }
             match layer.kind {
-                LayerKind::Filter => self.warm_filter(layer, config),
+                LayerKind::Filter => {
+                    self.warm_filter(layer, config);
+                    // Scaled filters add the identity-upsample blur pass.
+                    if layer.scale != PassScale::Full {
+                        self.warm_blur(config);
+                    }
+                }
                 LayerKind::PersonCutout => self.warm_cutout(layer, config),
                 LayerKind::Overlay => self.warm_overlay(layer, config),
-                // Background has no M2 Task 8 pass (AM-28 blur chain deferred);
+                // A `Background` layer with a positive `radius` runs the
+                // quarter-res blur chain (all `fs_blur` passes); a bare
+                // Background stays a zero-pass no-op and warms nothing.
                 // Interactive pipelines are built at plugin registration.
-                LayerKind::Background | LayerKind::Interactive => {}
+                LayerKind::Background => {
+                    if background_blur_radius(layer).is_some() {
+                        self.warm_blur(config);
+                    }
+                }
+                LayerKind::Interactive => {}
             }
         }
     }
 
-    /// The shared cutout/filter bind group: dynamic uniform-ring slot 0,
-    /// `bg_tex`, `cam_tex`, `mask_tex`, `linear_sampler` (binding order per
-    /// `person_cutout.wgsl` / `filter_builtin.wgsl`).
+    /// The shared cutout/filter/blur bind group: dynamic uniform-ring slot 0
+    /// (the caller picks which ring), `bg_tex`, `cam_tex`, `mask_tex`,
+    /// `linear_sampler` (binding order per `person_cutout.wgsl` /
+    /// `filter_builtin.wgsl`).
     fn built_in_bg(
         &self,
         layout: &wgpu::BindGroupLayout,
+        ring: &wgpu::Buffer,
         bg_view: &wgpu::TextureView,
         cam_view: &wgpu::TextureView,
         mask_view: &wgpu::TextureView,
@@ -667,7 +940,7 @@ impl<'m> LayerCompositor<'m> {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.layer_uniform_ring,
+                        buffer: ring,
                         offset: 0,
                         size: std::num::NonZeroU64::new(self.ring_stride),
                     }),
@@ -783,6 +1056,27 @@ impl<'m> LayerCompositor<'m> {
                 vertex_entry: "vs_main",
                 buffers: &[],
                 fragment_entry: "fs_main",
+                blend: None,
+                target_format: wgpu::TextureFormat::Rgba8Unorm,
+            },
+        );
+    }
+
+    /// Warms the `fs_blur` pipeline (AM-28 blur chain / scaled-filter
+    /// upsample): one entry point, one cache key per preset, shared by every
+    /// blur-chain pass and every scaled filter's upsample pass.
+    fn warm_blur(&mut self, config: &PipelineConfig) {
+        let layout = self.filter_layout.clone();
+        let module = self.filter_module.clone();
+        let key = blur_cache_key(config);
+        self.warm(
+            key,
+            PipelineSpec {
+                layout: &layout,
+                module: &module,
+                vertex_entry: "vs_main",
+                buffers: &[],
+                fragment_entry: "fs_blur",
                 blend: None,
                 target_format: wgpu::TextureFormat::Rgba8Unorm,
             },
@@ -1022,5 +1316,174 @@ fn plugin_error(err: PipelineError) -> CompositorError {
     match err {
         PipelineError::ShaderRejected(msg) => CompositorError::ShaderRejected(msg),
         other => CompositorError::ShaderRejected(Cow::Owned(other.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! AM-28 chain-wiring gates (review fix B): the Background blur chain and
+    //! the scaled-`Filter` scratch routing must encode the documented pass
+    //! counts, keep the ping-pong bookkeeping intact, and submit cleanly to a
+    //! real device (validation catches bind-group/attachment mismatches).
+
+    use super::*;
+
+    fn headless() -> GpuContext {
+        GpuContext::new_headless().expect("headless wgpu context")
+    }
+
+    fn layer(id: u64, kind: LayerKind) -> LayerInstance {
+        LayerInstance {
+            instance_id: id,
+            plugin_id: String::new(),
+            kind,
+            enabled: true,
+            scope: LayerScope::default(),
+            opacity: 1.0,
+            blend: BlendMode::default(),
+            scale: PassScale::default(),
+            requires: Vec::new(),
+            params: Vec::new(),
+        }
+    }
+
+    fn input(id: u64) -> LayerFrameInput<'static> {
+        LayerFrameInput {
+            instance_id: id,
+            active: true,
+            uniform_bytes: &[],
+            overlay: None,
+        }
+    }
+
+    /// A `640x360 Rgba8Unorm` camera stand-in (the blit only samples it).
+    fn camera_base(ctx: &GpuContext) -> wgpu::Texture {
+        ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-camera-base"),
+            size: wgpu::Extent3d {
+                width: 640,
+                height: 360,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        })
+    }
+
+    fn config(layers: Vec<LayerInstance>) -> PipelineConfig {
+        PipelineConfig {
+            layers,
+            output_preset: OutputPreset::P360,
+            ..Default::default()
+        }
+    }
+
+    /// Encodes + submits one frame and returns `(passes, swaps)`.
+    fn render(
+        ctx: &GpuContext,
+        compositor: &mut LayerCompositor<'_>,
+        config: &PipelineConfig,
+    ) -> (u32, u32) {
+        let camera = camera_base(ctx);
+        compositor.sync_pipelines(&camera, config);
+        let inputs = config
+            .layers
+            .iter()
+            .map(|layer| input(layer.instance_id))
+            .collect::<Vec<_>>();
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-frame"),
+            });
+        let frame = compositor.encode_frame(&mut encoder, &camera, config, &inputs);
+        ctx.queue().submit([encoder.finish()]);
+        let _ = ctx.device().poll(wgpu::PollType::Poll);
+        (frame.render_passes_executed, frame.ping_pong_swaps)
+    }
+
+    /// A `Background` with a positive `radius` runs the AM-28 chain: base
+    /// blit + downsample + H + V + upsample = 5 passes, **zero swaps** (the
+    /// chain overwrites the active target in place).
+    #[test]
+    fn background_blur_chain_is_four_blur_passes_zero_swaps() {
+        let ctx = headless();
+        let matte = MattePipeline::new(ctx.device(), ctx.queue());
+        let mut compositor = LayerCompositor::new(&ctx, &matte).expect("compositor");
+        let mut background = layer(0, LayerKind::Background);
+        background.params = vec![("radius".to_owned(), ParamValue::Slider(16.0))];
+        let (passes, swaps) = render(&ctx, &mut compositor, &config(vec![background]));
+        assert_eq!(passes, 5, "blit + downsample + H + V + upsample");
+        assert_eq!(swaps, 0, "the blur chain never swaps the ping-pong chain");
+    }
+
+    /// A bare `Background` (no `radius` param) stays the M2 Task 8 zero-pass
+    /// no-op: base blit only.
+    #[test]
+    fn bare_background_remains_zero_pass() {
+        let ctx = headless();
+        let matte = MattePipeline::new(ctx.device(), ctx.queue());
+        let mut compositor = LayerCompositor::new(&ctx, &matte).expect("compositor");
+        let (passes, swaps) = render(
+            &ctx,
+            &mut compositor,
+            &config(vec![layer(0, LayerKind::Background)]),
+        );
+        assert_eq!(passes, 1, "base blit only");
+        assert_eq!(swaps, 0);
+    }
+
+    /// `scale != Full` filters grade into the scratch and upsample: base
+    /// blit + grade + upsample = 3 passes, one swap (AM-28).
+    #[test]
+    fn scaled_filters_route_through_scratch() {
+        for scale in [PassScale::Half, PassScale::Quarter] {
+            let ctx = headless();
+            let matte = MattePipeline::new(ctx.device(), ctx.queue());
+            let mut compositor = LayerCompositor::new(&ctx, &matte).expect("compositor");
+            let mut filter = layer(0, LayerKind::Filter);
+            filter.scale = scale;
+            filter.params = vec![("exposure".to_owned(), ParamValue::Slider(0.5))];
+            let (passes, swaps) = render(&ctx, &mut compositor, &config(vec![filter]));
+            assert_eq!(passes, 3, "blit + grade + upsample for {scale:?}");
+            assert_eq!(swaps, 1, "one full-frame swap for {scale:?}");
+        }
+    }
+
+    /// A full-scale filter keeps the single-pass path: base blit + grade.
+    #[test]
+    fn full_scale_filter_is_unchanged() {
+        let ctx = headless();
+        let matte = MattePipeline::new(ctx.device(), ctx.queue());
+        let mut compositor = LayerCompositor::new(&ctx, &matte).expect("compositor");
+        let mut filter = layer(0, LayerKind::Filter);
+        filter.params = vec![("exposure".to_owned(), ParamValue::Slider(0.5))];
+        let (passes, swaps) = render(&ctx, &mut compositor, &config(vec![filter]));
+        assert_eq!(passes, 2, "blit + grade");
+        assert_eq!(swaps, 1);
+    }
+
+    /// The owning constructor (DEFECT 4): the compositor drives its own
+    /// matte — `LayerCompositor<'static>` with no borrow, no `Box::leak`.
+    #[test]
+    fn owning_compositor_renders_with_its_own_matte() {
+        let ctx = headless();
+        let mut compositor = LayerCompositor::new_owning(&ctx).expect("owning compositor");
+        let cutout = layer(0, LayerKind::PersonCutout);
+        let (passes, swaps) = render(&ctx, &mut compositor, &config(vec![cutout]));
+        // PersonCutout needs matte + scope machinery: blit + matte passes are
+        // internal, the compositor counts blit + cutout = 2, one swap.
+        assert_eq!(passes, 2);
+        assert_eq!(swaps, 1);
+        // The matte is reachable through the accessor the engine uses.
+        compositor.matte().upload_mask_r8(
+            ctx.queue(),
+            &vec![0u8; crate::matte::MASK_SIZE as usize * crate::matte::MASK_SIZE as usize],
+        );
     }
 }
