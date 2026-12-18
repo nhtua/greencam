@@ -7,6 +7,8 @@ pub mod capture;
 #[cfg(feature = "backend-linux")]
 pub mod mjpg;
 pub mod negotiate;
+#[cfg(feature = "sink-pipewire")]
+pub mod pipewire_output;
 #[cfg(feature = "backend-linux")]
 pub mod v4l2_output;
 #[cfg(feature = "backend-linux")]
@@ -18,6 +20,8 @@ pub use cancel::{CancelHandle, WaitOutcome};
 pub use capture::V4l2Capture;
 #[cfg(feature = "backend-linux")]
 pub use mjpg::{MjpgDecodeError, MjpgDecoder};
+#[cfg(feature = "sink-pipewire")]
+pub use pipewire_output::{PipeWireOutput, PIPEWIRE_DAEMON_REMEDIATION, PIPEWIRE_V4L2_HINT};
 #[cfg(feature = "backend-linux")]
 pub use v4l2_output::{read_max_buffers_sysfs, V4l2LoopbackOutput, V4L2LOOPBACK_REMEDIATION};
 

@@ -17,6 +17,8 @@ pub use linux::{
     read_max_buffers_sysfs, CancelHandle, MjpgDecodeError, MjpgDecoder, V4l2Capture,
     V4l2LoopbackOutput, WaitOutcome, V4L2LOOPBACK_REMEDIATION,
 };
+#[cfg(all(target_os = "linux", feature = "sink-pipewire"))]
+pub use linux::{PipeWireOutput, PIPEWIRE_DAEMON_REMEDIATION, PIPEWIRE_V4L2_HINT};
 pub use preview::{OutputDiagnostics, OutputRouter, PreviewSink};
 
 /// OS-native ingest pixel formats (owned by `greencam-io`, AM-1, 01 §4).
