@@ -1,7 +1,7 @@
 ---
 type: research
 summary: Measured M2 exit-gate results — criterion bench medians/p95 on a real GPU, CH-6/CH-10/OPEN-UI-4 numbers, dependency notes, gate exit codes, the AM-28/matte-leak review-fix re-measurement, and the fix-round-2 fusion-interpretation note with re-measurement
-status: drafting
+status: approved
 date: 2026-12-18
 ---
 
