@@ -14,6 +14,11 @@ workspace = true
 [dependencies]
 greencam-core = { path = "../greencam-core" }
 wgpu = "31"
+# M2 render framework (plan Task 1). naga reuses the 31.0.1 already locked by wgpu 31
+# (zero new transitive crates); image/gif decode PNG/GIF overlays off the hot path.
+naga = { version = "31", default-features = false, features = ["wgsl-in"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+gif = "0.13"
 
 [dev-dependencies]
 criterion = "0.7"
@@ -21,4 +26,21 @@ countme = { version = "3.0.1", features = ["enable"] }
 
 [[bench]]
 name = "unpack_1080p"
+harness = false
+
+# M2 render-framework benches (plan Task 11).
+[[bench]]
+name = "composite_5layers_1080p"
+harness = false
+
+[[bench]]
+name = "composite_10layers_1080p"
+harness = false
+
+[[bench]]
+name = "matte_edge_256"
+harness = false
+
+[[bench]]
+name = "render_loop_alloc"
 harness = false

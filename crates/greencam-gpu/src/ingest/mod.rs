@@ -4,6 +4,7 @@ use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
@@ -68,35 +69,72 @@ impl std::error::Error for GpuInitError {
 
 /// Owns the Render Thread `wgpu::Instance`, `Adapter`, `Device`, and `Queue`.
 pub struct GpuContext {
-    _instance: wgpu::Instance,
+    instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// Set by the real device-lost callback (non-`Destroyed` reasons) or by
+    /// [`Self::simulate_device_lost`] for deterministic headless TDR testing (spec §5.8, CH-8).
+    device_lost: Arc<AtomicBool>,
+    /// Whether the adapter reported `Features::TIMESTAMP_QUERY` and the device requested it.
+    timestamp_queries: bool,
 }
 
 impl GpuContext {
     /// Initializes a headless `wgpu` context without a display handle or surface.
     pub fn new_headless() -> Result<Self, GpuInitError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = match block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let adapter = Self::request_adapter(&instance)?;
+        let (device, queue, timestamp_queries) = Self::request_device(&adapter)?;
+
+        let device_lost = Arc::new(AtomicBool::new(false));
+        Self::register_device_lost_callback(&device, Arc::clone(&device_lost));
+
+        Ok(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            device_lost,
+            timestamp_queries,
+        })
+    }
+
+    /// Requests the HighPerformance adapter, falling back to LowPower + forced fallback with
+    /// the exact M1 options and `NoAdapter(primary_err)` error mapping.
+    fn request_adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter, GpuInitError> {
+        match block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
             compatible_surface: None,
             ..Default::default()
         })) {
-            Ok(adapter) => adapter,
+            Ok(adapter) => Ok(adapter),
             Err(primary_err) => block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::LowPower,
                 force_fallback_adapter: true,
                 compatible_surface: None,
                 ..Default::default()
             }))
-            .map_err(|_| GpuInitError::NoAdapter(primary_err))?,
+            .map_err(|_| GpuInitError::NoAdapter(primary_err)),
+        }
+    }
+
+    /// Requests the device, probing `Features::TIMESTAMP_QUERY` on the adapter and requesting
+    /// it when available (spec §5.8). Returns `(device, queue, timestamp_queries)`.
+    fn request_device(
+        adapter: &wgpu::Adapter,
+    ) -> Result<(wgpu::Device, wgpu::Queue, bool), GpuInitError> {
+        let timestamp_queries = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
+        let required_features = if timestamp_queries {
+            wgpu::Features::TIMESTAMP_QUERY
+        } else {
+            wgpu::Features::empty()
         };
 
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("greencam-headless-device"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: wgpu::Limits::default(),
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
@@ -105,12 +143,17 @@ impl GpuContext {
         }))
         .map_err(GpuInitError::RequestDevice)?;
 
-        Ok(Self {
-            _instance: instance,
-            adapter,
-            device,
-            queue,
-        })
+        Ok((device, queue, timestamp_queries))
+    }
+
+    /// Registers the device-lost callback: the closure never blocks or allocates and filters
+    /// out intentional `DeviceLostReason::Destroyed` drops during shutdown / rebuild (spec §5.8).
+    fn register_device_lost_callback(device: &wgpu::Device, flag: Arc<AtomicBool>) {
+        device.set_device_lost_callback(move |reason, _message| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                flag.store(true, Ordering::Release);
+            }
+        });
     }
 
     pub fn device(&self) -> &wgpu::Device {
@@ -123,6 +166,38 @@ impl GpuContext {
 
     pub fn adapter_info(&self) -> wgpu::AdapterInfo {
         self.adapter.get_info()
+    }
+
+    /// Whether the render thread observed a device loss — a real callback with a non-`Destroyed`
+    /// reason, or [`Self::simulate_device_lost`] in headless CI.
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
+    }
+
+    /// Sets the same atomic flag a real `DeviceLostReason::Unknown` callback would set, so the
+    /// full TDR recovery + quarantine path is tested deterministically in headless CI (CH-8).
+    pub fn simulate_device_lost(&self) {
+        self.device_lost.store(true, Ordering::Release);
+    }
+
+    /// Whether `Features::TIMESTAMP_QUERY` was probed on the adapter and requested on the device.
+    pub fn supports_timestamp_queries(&self) -> bool {
+        self.timestamp_queries
+    }
+
+    /// Re-requests adapter + device + queue on the existing instance and re-registers the
+    /// device-lost callback, clearing the lost flag (spec §5.8 `rebuild_headless`).
+    pub fn rebuild_headless(&mut self) -> Result<(), GpuInitError> {
+        let adapter = Self::request_adapter(&self.instance)?;
+        let (device, queue, timestamp_queries) = Self::request_device(&adapter)?;
+        Self::register_device_lost_callback(&device, Arc::clone(&self.device_lost));
+
+        self.adapter = adapter;
+        self.device = device;
+        self.queue = queue;
+        self.timestamp_queries = timestamp_queries;
+        self.device_lost.store(false, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -1115,5 +1190,29 @@ mod tests {
         let val = block_on(DelayedValue { ready, waker });
         handle.join().unwrap();
         assert_eq!(val, 42);
+    }
+
+    #[test]
+    fn simulate_device_lost_flips_is_device_lost() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        assert!(!ctx.is_device_lost());
+        ctx.simulate_device_lost();
+        assert!(ctx.is_device_lost());
+    }
+
+    #[test]
+    fn rebuild_headless_clears_device_lost_and_stays_usable() {
+        let mut ctx = GpuContext::new_headless().expect("headless wgpu context");
+        ctx.simulate_device_lost();
+        assert!(ctx.is_device_lost());
+        ctx.rebuild_headless().expect("rebuild_headless");
+        assert!(!ctx.is_device_lost());
+        // The rebuilt device must still be usable for encoding.
+        let _encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-rebuilt-encoder"),
+            });
+        assert!(!ctx.adapter_info().name.is_empty());
     }
 }

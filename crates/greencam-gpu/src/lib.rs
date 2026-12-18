@@ -1,6 +1,16 @@
 //! GreenCam v2 GPU ingest, unpack, and compositing pipeline.
 
+// M2 render-framework modules (plan Task 1). Stubs are declared now so later parallel
+// waves fill them without touching this file; each lands with its own task's commit.
+pub mod cache;
+pub mod compositor;
 pub mod ingest;
+pub mod limits;
+pub mod lint;
+pub mod matte;
+pub mod recovery;
+pub mod targets;
+pub mod texture;
 
 pub use ingest::{
     align_copy_bytes, create_camera_base_texture, CaptureIngestWriter, GpuContext, GpuInitError,
