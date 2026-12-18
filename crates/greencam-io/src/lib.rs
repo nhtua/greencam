@@ -13,7 +13,10 @@ pub mod preview;
 pub mod linux;
 
 #[cfg(all(target_os = "linux", feature = "backend-linux"))]
-pub use linux::{CancelHandle, MjpgDecodeError, MjpgDecoder, V4l2Capture, WaitOutcome};
+pub use linux::{
+    read_max_buffers_sysfs, CancelHandle, MjpgDecodeError, MjpgDecoder, V4l2Capture,
+    V4l2LoopbackOutput, WaitOutcome, V4L2LOOPBACK_REMEDIATION,
+};
 pub use preview::{OutputDiagnostics, OutputRouter, PreviewSink};
 
 /// OS-native ingest pixel formats (owned by `greencam-io`, AM-1, 01 §4).
