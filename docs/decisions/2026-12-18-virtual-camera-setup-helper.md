@@ -14,12 +14,11 @@ date: 2026-12-18
 That string covers only the load step. The full non-expert path is longer and distro-specific
 (verified 2026-12-18):
 
-1. **Install the package.** Ubuntu/Debian: `v4l2loopback-dkms` (universe, official). Arch:
-   `v4l2loopback-dkms` in official `extra` (0.15.4-2, 2026-08); earlier installs — including the
-   dev host's — came from AUR (the module file is owned by no pacman package; `yay` present).
-   Fedora/RHEL: **not in Fedora's own repos** — RPM Fusion free must be enabled first, then
-   `v4l2loopback` / `kmod-v4l2loopback` / `akmod-v4l2loopback`. DKMS builds need kernel headers
-   matching the running kernel.
+1. **Install the package.** Ubuntu/Debian: `v4l2loopback-dkms` (universe, official). Arch/Manjaro:
+   `v4l2loopback-dkms` in official `extra` (0.15.4-2; the dev host is verified installed from
+   `extra`, DKMS-built against the running kernel). Fedora/RHEL: **not in Fedora's own repos** —
+   RPM Fusion free must be enabled first, then `v4l2loopback` / `kmod-v4l2loopback` /
+   `akmod-v4l2loopback`. DKMS builds need kernel headers matching the running kernel.
 2. **Persist the options.** `/etc/modules-load.d/` + `/etc/modprobe.d/` with `exclusive_caps=1`
    and `video_nr=10`; without them the options silently vanish on reboot.
 3. **Load now** — the modprobe line above. On Secure Boot machines the module must be signed or a
@@ -27,6 +26,35 @@ That string covers only the load step. The full non-expert path is longer and di
 
 Target users have no terminal skills (product owner, 2026-12-18). Precedent: OBS already loads the
 module for non-root users through a working polkit setup (OBS wiki, install instructions).
+
+## Reference recipes (verified commands)
+
+The helper's distro matrix is built from verified per-distro command sets. Fill each slot only
+after a real-hardware run; the first entry is the product owner's verified steps from the dev host
+(Manjaro, kernel 7.3.9, checked 2026-12-18: repo package `extra` 0.15.4-2, `dkms status` installed,
+both config files present).
+
+### Arch / Manjaro — verified
+
+```sh
+## Install (the headers package name follows the running kernel — 7.3 → linux73-headers)
+sudo pacman -S --needed linux73-headers v4l2loopback-dkms dkms base-devel
+
+## Permanent enable
+echo "v4l2loopback" | sudo tee /etc/modules-load.d/v4l2loopback.conf
+echo 'options v4l2loopback video_nr=10 exclusive_caps=1 card_label="VirtualCam"' \
+  | sudo tee /etc/modprobe.d/v4l2loopback.conf
+
+## Enable for this session (skip if the module is already loaded)
+sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1 card_label="VirtualCam"
+
+## Validate
+v4l2-ctl --list-devices
+```
+
+### Ubuntu / Debian — recipe pending a verified real-hardware run
+
+### Fedora — recipe pending a verified real-hardware run (RPM Fusion enable + Secure Boot MOK)
 
 ## Decision
 
