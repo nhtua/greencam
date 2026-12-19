@@ -7,3 +7,6 @@ pub mod lint;
 pub mod manifest;
 pub mod state;
 pub mod uniform;
+
+// Flat top-level re-exports of the M4 Task 6 host API (spec.md §5.5).
+pub use crate::host::{LoadedPlugin, PluginHost, PluginRegistry, PreparedLayer};
