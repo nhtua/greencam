@@ -127,6 +127,96 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
     )
 });
 
+/// `loop_conditional_step.wgsl`: guard and constant init are fine, but the
+/// `+ 1` step sits inside an `if` with no `else` — on iterations where the
+/// condition is false the counter never advances, so the loop can spin
+/// forever even though the store walk sees exactly one `+ 1`. `LOOP_UNBOUNDED`
+/// must fire: the increment has to execute on every iteration.
+static LOOP_CONDITIONAL_STEP_SHADER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"{CONTRACT_PRELUDE}
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
+    var i: u32 = 0u;
+    var acc: f32 = 0.0;
+    loop {{
+        if i >= 8u {{
+            break;
+        }}
+        if params.opacity > 0.5 {{
+            i += 1u;
+        }}
+        acc += f32(i);
+    }}
+    let src = textureSampleLevel(src_tex, lin_sampler, uv, 0.0);
+    return src * acc;
+}}"#
+    )
+});
+
+/// `loop_nested_outer_step.wgsl`: a nested `loop` advances the *outer* loop's
+/// counter a variable number of times per outer iteration — ambiguous control
+/// flow. Even though the outer `for` step is a clean `+ 1`, `LOOP_UNBOUNDED`
+/// must fire.
+static LOOP_NESTED_OUTER_STEP_SHADER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"{CONTRACT_PRELUDE}
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
+    var acc: f32 = 0.0;
+    for (var i: u32 = 0u; i < 8u; i += 1u) {{
+        loop {{
+            if i >= 4u {{
+                break;
+            }}
+            i += 1u;
+        }}
+        acc += f32(i);
+    }}
+    let src = textureSampleLevel(src_tex, lin_sampler, uv, 0.0);
+    return src * acc;
+}}"#
+    )
+});
+
+/// `loop_u32_overflow.wgsl`: u32 counter initialized at `u32::MAX` with an
+/// inclusive `<= u32::MAX` guard and a `+ 1` step. The trip math says 1, but
+/// the first increment wraps the u32 to 0 and the guard never fires — the
+/// counter arithmetic overflows the counter type, so `LOOP_UNBOUNDED` must
+/// fire.
+static LOOP_U32_OVERFLOW_SHADER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"{CONTRACT_PRELUDE}
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
+    var acc: f32 = 0.0;
+    for (var i: u32 = 4294967295u; i <= 4294967295u; i += 1u) {{
+        acc += f32(i);
+    }}
+    let src = textureSampleLevel(src_tex, lin_sampler, uv, 0.0);
+    return src * acc;
+}}"#
+    )
+});
+
+/// `loop_i32_overflow.wgsl`: the signed variant — an i32 counter at
+/// `i32::MAX` with `<= i32::MAX`: the step wraps to `i32::MIN`, the guard
+/// stays true, and the loop never ends. `LOOP_UNBOUNDED` must fire.
+static LOOP_I32_OVERFLOW_SHADER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"{CONTRACT_PRELUDE}
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
+    var acc: f32 = 0.0;
+    for (var i: i32 = 2147483647; i <= 2147483647; i += 1) {{
+        acc += f32(i);
+    }}
+    let src = textureSampleLevel(src_tex, lin_sampler, uv, 0.0);
+    return src * acc;
+}}"#
+    )
+});
+
 /// `uniform_bound.wgsl`: the loop bound is read from the uniform buffer at
 /// runtime — `UNIFORM_BOUND` must fire (array lint and loop walk run before
 /// the binding contract, so this is not a binding violation).
@@ -428,6 +518,33 @@ fn rejects_trip_bound_at_custom_limit() {
 #[test]
 fn rejects_nested_unbounded_loop() {
     assert_rejected_with(&NESTED_UNBOUNDED_SHADER, "LOOP_UNBOUNDED");
+}
+
+#[test]
+fn rejects_conditional_counter_step() {
+    // The `+ 1` store only executes when `params.opacity > 0.5`: without the
+    // increment on every iteration the guard can never fire.
+    assert_rejected_with(&LOOP_CONDITIONAL_STEP_SHADER, "LOOP_UNBOUNDED");
+}
+
+#[test]
+fn rejects_nested_loop_step_on_outer_counter() {
+    // The nested loop advances the outer counter a variable number of times
+    // per outer iteration — ambiguous control flow.
+    assert_rejected_with(&LOOP_NESTED_OUTER_STEP_SHADER, "LOOP_UNBOUNDED");
+}
+
+#[test]
+fn rejects_u32_counter_overflow_at_max() {
+    // init = u32::MAX with `<= u32::MAX`: trip math says 1, but the first
+    // `+ 1` wraps to 0 and the loop never ends.
+    assert_rejected_with(&LOOP_U32_OVERFLOW_SHADER, "LOOP_UNBOUNDED");
+}
+
+#[test]
+fn rejects_i32_counter_overflow_at_max() {
+    // Signed variant: i32::MAX + 1 wraps to i32::MIN, guard stays true.
+    assert_rejected_with(&LOOP_I32_OVERFLOW_SHADER, "LOOP_UNBOUNDED");
 }
 
 #[test]

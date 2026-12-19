@@ -358,8 +358,9 @@ struct LoopGuard {
 
 /// Enforces the bounded-loop contract on one `Statement::Loop` (spec.md §5.3):
 /// a constant-initialized `i32`/`u32` counter, a constant-bounded guard at the
-/// loop top or a `break if`, a single literal `+ 1` step, and a trip count
-/// within `limits.max_loop_trip_bound`.
+/// loop top or a `break if`, a single literal `+ 1` step that executes
+/// unconditionally, and a trip count within `limits.max_loop_trip_bound` whose
+/// counter arithmetic never wraps the counter type.
 fn check_loop(
     module: &Module,
     function: &Function,
@@ -417,7 +418,11 @@ fn check_loop(
         }
     };
 
-    // 4. Trip count within the limit.
+    // 4. Trip count within the limit — and the counter arithmetic must not
+    //    wrap. WGSL scalar `+ 1` wraps at the counter type's maximum, so a
+    //    guard value past that maximum is unreachable: a u32 counter
+    //    initialized at `u32::MAX` with `<= u32::MAX` computes a trip of 1
+    //    but the first increment wraps to 0 and the loop spins forever.
     let trip = bound
         .saturating_sub(init)
         .saturating_add(i64::from(guard.inclusive))
@@ -428,9 +433,53 @@ fn check_loop(
             limits.max_loop_trip_bound
         )));
     }
+    if trip > 0 {
+        let (min, max) = counter_range(module, function, guard.counter).ok_or_else(|| {
+            rejected("LOOP_UNBOUNDED: loop counter type is not an i32/u32 scalar".to_owned())
+        })?;
+        if init < min || init > max {
+            return Err(rejected(
+                "LOOP_UNBOUNDED: loop counter initial value overflows the counter type".to_owned(),
+            ));
+        }
+        // The counter takes values `init..=guard_end`, where `guard_end` is
+        // the last value it can hold before the guard fires: `bound + 1` for
+        // an inclusive guard (`<=` / `>`), `bound` otherwise.
+        let guard_end = bound
+            .checked_add(i64::from(guard.inclusive))
+            .ok_or_else(|| {
+                rejected(
+                    "LOOP_UNBOUNDED: loop guard value overflows the counter arithmetic".to_owned(),
+                )
+            })?;
+        if guard_end > max {
+            return Err(rejected(format!(
+                "LOOP_UNBOUNDED: loop counter arithmetic overflows the counter type (trip {trip} wraps past the counter maximum)"
+            )));
+        }
+    }
 
     // 5. Exactly one counter mutation per iteration, and it is `counter += 1`.
     check_counter_step(function, body, continuing, guard.counter)
+}
+
+/// Inclusive `(min, max)` of the 4-byte scalar counter type as `i64` values:
+/// the `i32` range for a signed counter, `0..=u32::MAX` for an unsigned one.
+/// `None` for any other type (unreachable for a validated guard —
+/// [`local_counter`] only yields width-4 `Sint`/`Uint` locals).
+fn counter_range(
+    module: &Module,
+    function: &Function,
+    counter: Handle<LocalVariable>,
+) -> Option<(i64, i64)> {
+    match module.types[function.local_variables[counter].ty].inner {
+        TypeInner::Scalar(s) => match s.kind {
+            ScalarKind::Sint if s.width == 4 => Some((i64::from(i32::MIN), i64::from(i32::MAX))),
+            ScalarKind::Uint if s.width == 4 => Some((0, i64::from(u32::MAX))),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The loop-top guard `If`, if the first meaningful (non-`Emit`) statement of
@@ -581,11 +630,15 @@ fn local_counter(
     }
 }
 
-/// Verifies the counter step: exactly one store to the counter across `body`
-/// and `continuing` (recursively, nested loops included), and that store must
-/// be a literal `+ 1` (`counter = counter + 1`). Any other mutation —
-/// backwards, duplicated, or from a runtime value — leaves the bound
-/// unproven (spec.md §5.3).
+/// Verifies the counter step: exactly one store to the counter on the
+/// unconditional path of `body` and `continuing` — descending only through
+/// unconditional `Block` grouping (naga wraps a `for` body's statements in
+/// one) — and that store must be a literal `+ 1` (`counter = counter + 1`).
+/// A store nested in an `If`, `Switch`, or a nested `Loop` executes
+/// conditionally or a variable number of times per iteration, so it cannot
+/// prove the increment happens every iteration; any such store rejects the
+/// loop. Any other mutation — backwards, duplicated, or from a runtime value
+/// — likewise leaves the bound unproven (spec.md §5.3).
 fn check_counter_step(
     function: &Function,
     body: &Block,
@@ -593,14 +646,15 @@ fn check_counter_step(
     counter: Handle<LocalVariable>,
 ) -> Result<(), PipelineError> {
     let mut stores = Vec::new();
-    collect_counter_stores(function, body, counter, &mut stores);
-    collect_counter_stores(function, continuing, counter, &mut stores);
+    let mut ambiguous = Vec::new();
+    collect_counter_stores(function, body, counter, &mut stores, &mut ambiguous);
+    collect_counter_stores(function, continuing, counter, &mut stores, &mut ambiguous);
 
-    if stores.len() != 1 {
-        let detail = if stores.is_empty() {
-            "loop counter is never incremented"
-        } else {
-            "loop counter is mutated more than once per iteration"
+    if !ambiguous.is_empty() || stores.len() != 1 {
+        let detail = match (stores.is_empty(), ambiguous.is_empty()) {
+            (true, true) => "loop counter is never incremented",
+            (false, true) => "loop counter is mutated more than once per iteration",
+            (_, false) => "loop counter step must execute unconditionally every iteration",
         };
         return Err(rejected(format!("LOOP_UNBOUNDED: {detail}")));
     }
@@ -636,33 +690,92 @@ fn check_counter_step(
     }
 }
 
+/// Collects stores to `counter`: `unconditional` receives stores on the
+/// loop's straight-line path (through unconditional `Block` grouping only);
+/// `ambiguous` receives stores nested under `If` / `Switch` / a nested `Loop`,
+/// where execution is conditional or the count per iteration is variable.
 fn collect_counter_stores(
     function: &Function,
     block: &Block,
     counter: Handle<LocalVariable>,
-    out: &mut Vec<Handle<Expression>>,
+    unconditional: &mut Vec<Handle<Expression>>,
+    ambiguous: &mut Vec<Handle<Expression>>,
+) {
+    collect_counter_stores_in(function, block, counter, unconditional, ambiguous, false);
+}
+
+fn collect_counter_stores_in(
+    function: &Function,
+    block: &Block,
+    counter: Handle<LocalVariable>,
+    unconditional: &mut Vec<Handle<Expression>>,
+    ambiguous: &mut Vec<Handle<Expression>>,
+    conditional: bool,
 ) {
     for stmt in block.iter() {
         match stmt {
             Statement::Store { pointer, value } => {
                 if points_at_local(function, *pointer, counter) {
-                    out.push(*value);
+                    if conditional {
+                        ambiguous.push(*value);
+                    } else {
+                        unconditional.push(*value);
+                    }
                 }
             }
-            Statement::Block(inner) => collect_counter_stores(function, inner, counter, out),
+            // A nested block is unconditional grouping (naga wraps a `for`
+            // body's statements in one); `If` / `Switch` / nested `Loop` make
+            // any store inside them conditional or variable-count per
+            // iteration, so those recursions flag `conditional`.
+            Statement::Block(inner) => collect_counter_stores_in(
+                function,
+                inner,
+                counter,
+                unconditional,
+                ambiguous,
+                conditional,
+            ),
             Statement::If { accept, reject, .. } => {
-                collect_counter_stores(function, accept, counter, out);
-                collect_counter_stores(function, reject, counter, out);
+                collect_counter_stores_in(
+                    function,
+                    accept,
+                    counter,
+                    unconditional,
+                    ambiguous,
+                    true,
+                );
+                collect_counter_stores_in(
+                    function,
+                    reject,
+                    counter,
+                    unconditional,
+                    ambiguous,
+                    true,
+                );
             }
             Statement::Loop {
                 body, continuing, ..
             } => {
-                collect_counter_stores(function, body, counter, out);
-                collect_counter_stores(function, continuing, counter, out);
+                collect_counter_stores_in(function, body, counter, unconditional, ambiguous, true);
+                collect_counter_stores_in(
+                    function,
+                    continuing,
+                    counter,
+                    unconditional,
+                    ambiguous,
+                    true,
+                );
             }
             Statement::Switch { cases, .. } => {
                 for case in cases {
-                    collect_counter_stores(function, &case.body, counter, out);
+                    collect_counter_stores_in(
+                        function,
+                        &case.body,
+                        counter,
+                        unconditional,
+                        ambiguous,
+                        true,
+                    );
                 }
             }
             _ => {}
