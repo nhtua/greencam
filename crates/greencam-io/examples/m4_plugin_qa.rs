@@ -189,6 +189,7 @@ struct Args {
     output_path: String,
     capture_hint: Option<String>,
     tint_strength: f32,
+    tint_color: Option<[f32; 4]>,
     sticker: Sticker,
     no_plugins: bool,
 }
@@ -201,6 +202,7 @@ fn parse_args() -> Result<Args, String> {
         output_path: "/dev/video10".to_string(),
         capture_hint: None,
         tint_strength: 0.5,
+        tint_color: None,
         sticker: Sticker::Png,
         no_plugins: false,
     };
@@ -232,13 +234,38 @@ fn parse_args() -> Result<Args, String> {
                 }
                 args.tint_strength = strength;
             }
+            "--tint-color" => {
+                let value = iter.next().ok_or("--tint-color requires R,G,B,A")?;
+                let parts: Vec<&str> = value.split(',').collect();
+                if parts.len() != 4 {
+                    return Err(format!(
+                        "--tint-color needs 4 comma-separated values 0.0..=1.0, got {value:?}"
+                    ));
+                }
+                let mut rgba = [0.0f32; 4];
+                for (i, part) in parts.iter().enumerate() {
+                    let v: f32 = part.trim().parse().map_err(|_| {
+                        format!(
+                            "--tint-color component {} is not a number, got {part:?}",
+                            i + 1
+                        )
+                    })?;
+                    if !(0.0..=1.0).contains(&v) {
+                        return Err(format!(
+                            "--tint-color components must be 0.0..=1.0, got {v}"
+                        ));
+                    }
+                    rgba[i] = v;
+                }
+                args.tint_color = Some(rgba);
+            }
             "--sticker" => {
                 let value = iter.next().ok_or("--sticker requires png|jpeg|gif")?;
                 args.sticker = Sticker::parse(&value)?;
             }
             other => {
                 return Err(format!(
-                    "unknown argument {other:?} (try --mock, --pipewire, --no-plugins, --frames N, --output PATH, --capture BUS_INFO, --tint-strength F, --sticker png|jpeg|gif)"
+                    "unknown argument {other:?} (try --mock, --pipewire, --no-plugins, --frames N, --output PATH, --capture BUS_INFO, --tint-strength F, --tint-color R,G,B,A, --sticker png|jpeg|gif)"
                 ));
             }
         }
@@ -852,6 +879,9 @@ fn run(args: &Args) -> Result<(), String> {
             "strength",
             ParamValue::Slider(args.tint_strength),
         );
+        if let Some(color) = args.tint_color {
+            set_param(&mut tint_layer, "color", ParamValue::Color(color));
+        }
         let mut sticker_layer = registry
             .instantiate_layer(STICKER_PLUGIN_ID, 3)
             .ok_or("image-sticker layer instantiation failed")?;
