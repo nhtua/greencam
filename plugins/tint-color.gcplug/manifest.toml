@@ -1,0 +1,30 @@
+# Tier-1 declarative proof plugin 1 (spec.md §5.7): sRGB-round-trip tint filter.
+# Field names mirror the frozen `PluginManifest` schema in manifest.rs exactly.
+id = "tint-color"
+version = "1.0.0"
+api_version = 1
+kind = "filter"
+requires = []
+
+[[shaders]]
+name = "tint"
+path = "shaders/tint.wgsl"
+entry = "fs_main"
+vertex_entry = "vs_main"
+scale = 1.0
+scope = "All"
+blend = "Replace"
+
+[[params]]
+name = "color"
+kind = "color"
+index = 0
+default = [1.0, 0.85, 0.65, 1.0]
+
+[[params]]
+name = "strength"
+kind = "slider"
+index = 1
+default = 0.5
+min = 0.0
+max = 1.0

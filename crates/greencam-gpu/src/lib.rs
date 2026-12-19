@@ -13,11 +13,13 @@ pub mod recovery;
 pub mod targets;
 pub mod texture;
 
+pub use compositor::{FilterPluginShaderDesc, PluginShaderDesc};
 pub use ingest::{
     align_copy_bytes, create_camera_base_texture, CaptureIngestWriter, GpuContext, GpuInitError,
     IngestError, IngestPipeline, IngestStagingRing, UnpackInputFormat, UnpackPass, UnpackPipelines,
     UnpackUniforms,
 };
+pub use limits::{verify_uniform_limits, UniformLimitReport};
 pub use output::{decode_watermark_seq_yuyv, PackError, PackPass, PackPipelines, PackUniforms};
 
 #[cfg(test)]

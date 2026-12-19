@@ -29,8 +29,8 @@ use greencam_core::{
 use crate::cache::PipelineCacheKey;
 use crate::compositor::{
     background_blur_radius, blur_cache_key, overlay_shader_id, CompositorFrame, LayerCompositor,
-    LayerFrameInput, OverlayInstanceInput, OVERLAY_INSTANCE_STRIDE, OVERLAY_VERTICES_PER_QUAD,
-    SHADER_BLIT, SHADER_CUTOUT, SHADER_FILTER,
+    LayerFrameInput, OverlayInstanceInput, PluginShaderKind, OVERLAY_INSTANCE_STRIDE,
+    OVERLAY_VERTICES_PER_QUAD, SHADER_BLIT, SHADER_CUTOUT, SHADER_FILTER,
 };
 use crate::targets::compute_aspect_uv_scale_offset;
 
@@ -260,7 +260,7 @@ impl<'m> LayerCompositor<'m> {
                         self.encode_cutout(encoder, config, layer, pos, &mut current, state);
                     }
                     LayerKind::Filter => {
-                        self.encode_filter(encoder, config, layer, pos, &mut current, state);
+                        self.encode_filter(encoder, config, layer, input, pos, &mut current, state);
                     }
                     LayerKind::Interactive => {
                         self.encode_interactive(encoder, layer, input, pos, &mut current, state);
@@ -644,16 +644,24 @@ impl<'m> LayerCompositor<'m> {
     /// Built-in pixel-local `Filter` (AM-28): grade params parsed from
     /// `layer.params`, mask-derived scope weight, opposite target + swap.
     /// `scale != Full` (AM-28) grades into the half/quarter scratch instead
-    /// of the full-res target — see the scaled branch below.
+    /// of the full-res target — see the scaled branch below. A non-empty
+    /// `plugin_id` routes to the external Tier-1 dispatch
+    /// ([`Self::encode_filter_plugin`]) instead, never to this built-in path.
+    #[allow(clippy::too_many_arguments)]
     fn encode_filter(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
         config: &PipelineConfig,
         layer: &LayerInstance,
+        input: &LayerFrameInput<'_>,
         pos: usize,
         current: &mut usize,
         state: &mut FrameState,
     ) {
+        if !layer.plugin_id.is_empty() {
+            self.encode_filter_plugin(encoder, config, layer, input, pos, current, state);
+            return;
+        }
         let mut exposure = 0.0f32;
         let mut contrast = 1.0f32;
         let mut saturation = 1.0f32;
@@ -846,6 +854,180 @@ impl<'m> LayerCompositor<'m> {
         state.swaps += 1;
     }
 
+    /// Tier-1 filter plugin dispatch (spec §5.6B): external filter plugins run
+    /// their registered pipeline over the 5-binding filter layout — dynamic
+    /// uniform slot at `pos * MAX_UNIFORM_BYTES`, `src_tex` = the active
+    /// ping-pong source, `cam_tex` + `mask_tex` + sampler. AM-27 overruns are
+    /// counted and skipped like the `Interactive` path. `scale != Full` (AM-28)
+    /// mirrors the built-in scaled branch: grade into the half/quarter scratch
+    /// (the bilinear fetch is the downsample), then one `fs_blur` identity pass
+    /// (radius 0) upsamples into the opposite target. An unregistered,
+    /// Interactive-registered, quarantined (a device rebuild drops it from the
+    /// table), or not-yet-synced plugin skips the pass cleanly — there is
+    /// **never** a fallback to `filter_builtin.wgsl`.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_filter_plugin(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        config: &PipelineConfig,
+        layer: &LayerInstance,
+        input: &LayerFrameInput<'_>,
+        pos: usize,
+        current: &mut usize,
+        state: &mut FrameState,
+    ) {
+        if input.uniform_bytes.len() > MAX_UNIFORM_BYTES {
+            self.counters.uniform_overruns += 1;
+            return;
+        }
+        let plugin = match self
+            .plugins
+            .iter()
+            .find(|entry| entry.plugin_id == layer.plugin_id)
+        {
+            Some(entry) if entry.kind == PluginShaderKind::Filter => entry,
+            // Unregistered, Interactive-registered, or quarantined (rebuilds
+            // drop it from the table): skip cleanly, never built-in fallback.
+            _ => return,
+        };
+        let bind_groups = match &plugin.filter_bind_groups {
+            Some(groups) => groups,
+            // Registered but not synced yet: skip until `sync_pipelines` builds
+            // the pair (the engine marks `need_sync` on filter registration).
+            None => return,
+        };
+        self.queue.write_buffer(
+            &plugin.uniform_ring,
+            pos as u64 * MAX_UNIFORM_BYTES as u64,
+            input.uniform_bytes,
+        );
+        let offset = pos as u32 * MAX_UNIFORM_BYTES as u32;
+
+        // Scaled plugins resolve the pre-warmed `fs_blur` upsample pipeline
+        // before any pass is encoded (a cache miss skips the whole layer, like
+        // the built-in scaled branch).
+        let scaled = layer.scale != PassScale::Full;
+        let blur_pipeline = if scaled {
+            match self.cache.get(&blur_cache_key(config)) {
+                Some(pipeline) => {
+                    self.cache.record_lookup(true);
+                    Some(pipeline)
+                }
+                None => {
+                    self.cache.record_lookup(false);
+                    self.counters.pipeline_cache_misses += 1;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if scaled && blur_pipeline.is_none() {
+            return;
+        }
+
+        let dst = 1 - *current;
+        if let Some(blur_pipeline) = blur_pipeline {
+            let (src_view, up_bind) = match layer.scale {
+                PassScale::Half => (
+                    &self.scratch_half.view_a,
+                    &self
+                        .blur_bind_groups
+                        .as_ref()
+                        .expect("sync_pipelines must precede encode_frame")
+                        .half_a,
+                ),
+                PassScale::Quarter => (
+                    &self.scratch_quarter.view_a,
+                    &self
+                        .blur_bind_groups
+                        .as_ref()
+                        .expect("sync_pipelines must precede encode_frame")
+                        .quarter_a,
+                ),
+                // `scaled` is false for Full, so this arm is unreachable.
+                PassScale::Full => unreachable!("scale == Full takes the full-res path"),
+            };
+            // Grade into the scratch attachment over the plugin's bind group.
+            let bind_group = &bind_groups[*current];
+            let ts = self.timestamp_writes(state);
+            let has_timestamps = ts.is_some();
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("greencam-compositor-filter-plugin-down"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: src_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: ts,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&plugin.pipeline);
+            pass.set_bind_group(0, bind_group, &[offset]);
+            pass.draw(0..3, 0..1);
+            drop(pass);
+            state.passes += 1;
+            if has_timestamps {
+                state.query_idx += 2;
+            }
+            // Upsample: `fs_blur` resample into the opposite target (radius 0).
+            let up = blur_uniform(0, 0.0, 0.0, 0.0);
+            let slot = (pos as u64 * 4 + 1) * self.ring_stride;
+            self.encode_blur_pass(
+                encoder,
+                blur_pipeline,
+                up_bind,
+                slot as u32,
+                &self.targets[dst].view,
+                slot,
+                &up,
+                "greencam-compositor-filter-plugin-up",
+                state,
+            );
+            *current = dst;
+            state.swaps += 1;
+            return;
+        }
+
+        // Full-res path: one pass into the opposite target + swap (AM-33
+        // Replace semantics — `LoadOp::Clear`, `blend: None` in the pipeline).
+        let bind_group = &bind_groups[*current];
+        let ts = self.timestamp_writes(state);
+        let has_timestamps = ts.is_some();
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("greencam-compositor-filter-plugin"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.targets[dst].view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: ts,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&plugin.pipeline);
+        pass.set_bind_group(0, bind_group, &[offset]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        state.passes += 1;
+        if has_timestamps {
+            state.query_idx += 2;
+        }
+        *current = dst;
+        state.swaps += 1;
+    }
+
     /// `Interactive` plugin layer (AM-32 skip, AM-27 overrun rejection):
     /// writes the validated uniform into the plugin's ring slot, then its own
     /// fullscreen-triangle pass on the opposite target + swap.
@@ -867,9 +1049,11 @@ impl<'m> LayerCompositor<'m> {
             .iter()
             .find(|entry| entry.plugin_id == layer.plugin_id)
         {
-            Some(plugin) => plugin,
-            // Unregistered plugin: skip (quarantine is Task 9).
-            None => return,
+            Some(plugin) if plugin.kind == PluginShaderKind::Interactive => plugin,
+            // Unregistered plugin: skip (quarantine is Task 9). A `Filter`-kind
+            // plugin reached from an `Interactive` layer skips too — its single
+            // uniform bind group does not exist.
+            _ => return,
         };
         self.queue.write_buffer(
             &plugin.uniform_ring,
@@ -898,7 +1082,10 @@ impl<'m> LayerCompositor<'m> {
         pass.set_pipeline(&plugin.pipeline);
         pass.set_bind_group(
             0,
-            &plugin.bind_group,
+            plugin
+                .bind_group
+                .as_ref()
+                .expect("Interactive plugins always carry a uniform bind group"),
             &[pos as u32 * MAX_UNIFORM_BYTES as u32],
         );
         pass.draw(0..3, 0..1);

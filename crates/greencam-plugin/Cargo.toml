@@ -1,0 +1,27 @@
+[package]
+name = "greencam-plugin"
+description = "GreenCam v2 Tier-1 declarative plugin loader: state, manifest gate, WGSL lint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+greencam-core = { path = "../greencam-core" }
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+# M4 shader lint (plan Task 2). naga reuses the 31.0.1 already locked by wgpu 31
+# via greencam-gpu (zero new transitive crates).
+naga = { version = "31", default-features = false, features = ["wgsl-in"] }
+
+[dev-dependencies]
+greencam-gpu = { path = "../greencam-gpu" }
+countme = { version = "3.0.1", features = ["enable"] }
+# Test-only pixel probes for `fixture_declarative_proof_plugins` (spec §8 constrains
+# runtime deps only): same declaration as greencam-gpu, so wgpu 31 stays as locked.
+wgpu = "31"

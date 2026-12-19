@@ -14,6 +14,14 @@ pub enum FrameFormat {
     Yuyv,
     /// Bi-planar 4:2:0: full luma plane, then a half-height interleaved UV plane (V4L2 `NV12`).
     Nv12,
+    /// Three-planar 4:2:0 (I420): full-height luma, then half-resolution U and V planes.
+    /// Produced by MJPG decode (`tjDecompressToYUV2`); plane geometry is derived from
+    /// `width`/`height`, not `stride_bytes`.
+    PlanarYuv420,
+    /// Three-planar 4:2:2 (I422): full-height luma, then full-height half-resolution U and V planes.
+    PlanarYuv422,
+    /// Three-planar 4:4:4: three full-resolution planes.
+    PlanarYuv444,
 }
 
 /// Geometry of one image in memory.
@@ -102,6 +110,10 @@ impl FrameFormat {
             FrameFormat::Rgba8Unorm | FrameFormat::Bgra8Unorm => width as usize * 4,
             FrameFormat::Yuyv => width as usize * 2,
             FrameFormat::Nv12 => width as usize,
+            // Planar layouts pack each plane at a width-derived stride; the luma row is `width`.
+            FrameFormat::PlanarYuv420 | FrameFormat::PlanarYuv422 | FrameFormat::PlanarYuv444 => {
+                width as usize
+            }
         }
     }
 }
@@ -114,12 +126,21 @@ impl FrameLayout {
 
     /// Total bytes of all planes for one frame at this stride.
     pub fn byte_len(&self) -> usize {
-        let rows = self.height as usize;
-        let stride = self.stride_bytes as usize;
-        if self.format == FrameFormat::Nv12 {
-            rows * stride + rows.div_ceil(2) * stride
-        } else {
-            rows * stride
+        let w = self.width as usize;
+        let h = self.height as usize;
+        match self.format {
+            // Planar planes pack at width-derived strides (matching `UnpackUniforms::for_format`),
+            // so the total is independent of `stride_bytes`.
+            FrameFormat::PlanarYuv420 => w * h + 2 * w.div_ceil(2) * h.div_ceil(2),
+            FrameFormat::PlanarYuv422 => w * h + 2 * w.div_ceil(2) * h,
+            FrameFormat::PlanarYuv444 => w * h * 3,
+            FrameFormat::Nv12 => {
+                let stride = self.stride_bytes as usize;
+                h * stride + h.div_ceil(2) * stride
+            }
+            FrameFormat::Rgba8Unorm | FrameFormat::Bgra8Unorm | FrameFormat::Yuyv => {
+                h * self.stride_bytes as usize
+            }
         }
     }
 

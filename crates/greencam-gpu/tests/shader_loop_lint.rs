@@ -38,6 +38,28 @@ fn main() {
     }
 }"#;
 
+/// `loop_conditional_init.wgsl`: the loop counter `i` is initialized ONLY by
+/// a constant store inside an `if` branch with no `else`. The store walk is
+/// per-path: a branch-local store must not leak into the sibling path, so
+/// `check_loop` sees no prior constant store for `i` and the counter's
+/// `LocalVariable::init` stays `None` — `LOOP_UNBOUNDED` must fire.
+const LOOP_CONDITIONAL_INIT_SHADER: &str = r#"
+@compute @workgroup_size(64)
+fn main() {
+    var acc: u32 = 0u;
+    var i: u32;
+    if (acc == 0u) {
+        i = 8u;
+    }
+    loop {
+        if i >= 16u {
+            break;
+        }
+        acc += 1u;
+        i += 1u;
+    }
+}"#;
+
 /// `uniform_bound.wgsl`: the loop bound is read from a uniform buffer at
 /// runtime — `UNIFORM_BOUND` must fire.
 const UNIFORM_BOUND_SHADER: &str = r#"
@@ -150,6 +172,14 @@ fn rejects_while_keyword() {
 #[test]
 fn rejects_unbounded_loop() {
     assert_rejected_with(UNBOUNDED_SHADER, "LOOP_UNBOUNDED");
+}
+
+#[test]
+fn rejects_loop_counter_initialized_only_in_a_branch() {
+    // Reviewer fixture: `i` is initialized only inside one `if` branch (no
+    // else). The branch store must not leak into the sibling path, so the
+    // loop has no provable constant initialization.
+    assert_rejected_with(LOOP_CONDITIONAL_INIT_SHADER, "LOOP_UNBOUNDED");
 }
 
 #[test]

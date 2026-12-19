@@ -267,8 +267,13 @@ fn check_block(
                 check_loop(
                     module, function, body, continuing, *break_if, limits, stores,
                 )?;
-                check_block(module, function, body, limits, stores)?;
-                check_block(module, function, continuing, limits, stores)?;
+                // Snapshot the store table before descending: stores inside
+                // this loop must not leak into sibling statements or the
+                // enclosing block's later loops.
+                let mut body_stores = stores.clone();
+                check_block(module, function, body, limits, &mut body_stores)?;
+                let mut continuing_stores = stores.clone();
+                check_block(module, function, continuing, limits, &mut continuing_stores)?;
             }
             Statement::Store { pointer, value } => {
                 if let Some(local) = local_counter(module, function, *pointer) {
@@ -279,13 +284,20 @@ fn check_block(
                 }
             }
             Statement::Block(inner) => check_block(module, function, inner, limits, stores)?,
+            // Branch-local stores are per-path: clone the store table per
+            // branch/case and discard the child's mutations, so a store inside
+            // one branch never leaks into the sibling path (a counter only
+            // initialized in one branch is not a proven constant init).
             Statement::If { accept, reject, .. } => {
-                check_block(module, function, accept, limits, stores)?;
-                check_block(module, function, reject, limits, stores)?;
+                let mut accept_stores = stores.clone();
+                check_block(module, function, accept, limits, &mut accept_stores)?;
+                let mut reject_stores = stores.clone();
+                check_block(module, function, reject, limits, &mut reject_stores)?;
             }
             Statement::Switch { cases, .. } => {
                 for case in cases {
-                    check_block(module, function, &case.body, limits, stores)?;
+                    let mut case_stores = stores.clone();
+                    check_block(module, function, &case.body, limits, &mut case_stores)?;
                 }
             }
             _ => {}

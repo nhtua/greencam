@@ -106,6 +106,8 @@ fn frame_format_to_fourcc(format: FrameFormat) -> Option<u32> {
         FrameFormat::Yuyv => Some(V4L2_PIX_FMT_YUYV),
         FrameFormat::Nv12 => Some(V4L2_PIX_FMT_NV12),
         FrameFormat::Rgba8Unorm | FrameFormat::Bgra8Unorm => None,
+        // Planar YUV is a capture-only staging format; the loopback cannot emit it.
+        FrameFormat::PlanarYuv420 | FrameFormat::PlanarYuv422 | FrameFormat::PlanarYuv444 => None,
     }
 }
 

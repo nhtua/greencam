@@ -16,8 +16,10 @@ greencam-core = { path = "../greencam-core" }
 wgpu = "31"
 # M2 render framework (plan Task 1). naga reuses the 31.0.1 already locked by wgpu 31
 # (zero new transitive crates); image/gif decode PNG/GIF overlays off the hot path.
+# M4 Task 4: "jpeg" adds only pure-Rust zune-core/zune-jpeg (MIT OR Apache-2.0 OR Zlib)
+# and jpeg-encoder ((MIT OR Apache-2.0) AND IJG) — no C/nasm build deps.
 naga = { version = "31", default-features = false, features = ["wgsl-in"] }
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 gif = "0.13"
 
 [dev-dependencies]

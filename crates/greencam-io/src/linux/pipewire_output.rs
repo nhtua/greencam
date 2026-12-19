@@ -257,7 +257,10 @@ impl<B: PipeWireBackend> PipeWireOutput<B> {
         // touched (`01` §6).
         match layout.format {
             FrameFormat::Yuyv | FrameFormat::Nv12 | FrameFormat::Rgba8Unorm => {}
-            FrameFormat::Bgra8Unorm => {
+            FrameFormat::Bgra8Unorm
+            | FrameFormat::PlanarYuv420
+            | FrameFormat::PlanarYuv422
+            | FrameFormat::PlanarYuv444 => {
                 let err = HostError::BackendMismatch {
                     remediation: Cow::Borrowed(PIPEWIRE_FORMAT_REMEDIATION),
                 };
@@ -708,6 +711,10 @@ fn negotiate_layout(pod: &Pod) -> Result<FrameLayout, PipeWireError> {
         FrameFormat::Nv12 => size.width,
         FrameFormat::Rgba8Unorm => size.width.saturating_mul(4),
         FrameFormat::Bgra8Unorm => 0,
+        // Unreachable here (negotiation only yields YUY2/NV12/RGBA); luma stride if ever hit.
+        FrameFormat::PlanarYuv420 | FrameFormat::PlanarYuv422 | FrameFormat::PlanarYuv444 => {
+            size.width
+        }
     };
     Ok(FrameLayout {
         width: size.width,

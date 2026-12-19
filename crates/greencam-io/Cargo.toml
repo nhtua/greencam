@@ -32,6 +32,10 @@ pipewire = { version = "0.10", optional = true }
 
 [dev-dependencies]
 greencam-gpu = { path = "../greencam-gpu" }
+# M4 Task 9: the QA example and plugin system-gate test discover the
+# `plugins/*.gcplug` bundles through this crate. Dev-only — the runtime
+# `[dependencies]` above stay plugin-free and wgpu-free (00 §3).
+greencam-plugin = { path = "../greencam-plugin" }
 criterion = "0.7"
 countme = { version = "3.0.1", features = ["enable"] }
 
