@@ -154,6 +154,34 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
     )
 });
 
+/// `loop_conditional_init.wgsl`: the loop counter `i` is initialized ONLY by
+/// a constant store inside an `if` branch with no `else`. The store walk is
+/// per-path: a branch-local store must not leak into the sibling path, so
+/// `check_loop` sees no prior constant store for `i` and the counter's
+/// `LocalVariable::init` stays `None` — `LOOP_UNBOUNDED` must fire.
+static LOOP_CONDITIONAL_INIT_SHADER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"{CONTRACT_PRELUDE}
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
+    var acc: f32 = 0.0;
+    var i: u32;
+    if (params.opacity > 0.5) {{
+        i = 8u;
+    }}
+    loop {{
+        if i >= 16u {{
+            break;
+        }}
+        acc += f32(i);
+        i += 1u;
+    }}
+    let src = textureSampleLevel(src_tex, lin_sampler, uv, 0.0);
+    return src * acc;
+}}"#
+    )
+});
+
 /// `loop_nested_outer_step.wgsl`: a nested `loop` advances the *outer* loop's
 /// counter a variable number of times per outer iteration — ambiguous control
 /// flow. Even though the outer `for` step is a clean `+ 1`, `LOOP_UNBOUNDED`
@@ -617,6 +645,14 @@ fn rejects_conditional_counter_step() {
     // The `+ 1` store only executes when `params.opacity > 0.5`: without the
     // increment on every iteration the guard can never fire.
     assert_rejected_with(&LOOP_CONDITIONAL_STEP_SHADER, "LOOP_UNBOUNDED");
+}
+
+#[test]
+fn rejects_loop_counter_initialized_only_in_a_branch() {
+    // Reviewer fixture: `i` is initialized only inside one `if` branch (no
+    // else). The branch store must not leak into the sibling path, so the
+    // loop has no provable constant initialization.
+    assert_rejected_with(&LOOP_CONDITIONAL_INIT_SHADER, "LOOP_UNBOUNDED");
 }
 
 #[test]

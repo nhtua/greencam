@@ -124,11 +124,13 @@ impl PluginRegistry {
     }
 
     /// The loaded plugin for `plugin_id`, or `None` when the package was
-    /// rejected or never discovered.
+    /// rejected or never discovered. Only entries with `loaded: Some(..)`
+    /// resolve, so a rejected duplicate sharing the id cannot shadow the
+    /// loaded plugin.
     pub fn get(&self, plugin_id: &str) -> Option<&LoadedPlugin> {
         self.entries
             .iter()
-            .find(|entry| entry.plugin_id == plugin_id)
+            .find(|entry| entry.plugin_id == plugin_id && entry.loaded.is_some())
             .and_then(|entry| entry.loaded.as_ref())
     }
 
@@ -141,28 +143,27 @@ impl PluginRegistry {
 
     /// Host/UI override: mark a plugin `Disabled`, `Enabled`, or `Trapped`
     /// (e.g. syncing with `greencam-gpu`'s `ShaderHealth::Quarantined` after
-    /// `GpuDeviceLost`). No-op for unknown ids. Rejected packages (entries
-    /// with `loaded: None`) keep their exact [`PluginState::Rejected`] reason
-    /// forever (spec.md §5.5: rejected entries stay visible with their exact
-    /// rejection state) — `set_state` returns silently without mutating them.
+    /// `GpuDeviceLost`). No-op for unknown ids. Per-entry semantics: rejected
+    /// entries (`loaded: None`) keep their exact [`PluginState::Rejected`]
+    /// reason forever (spec.md §5.5: rejected entries stay visible with their
+    /// exact rejection state) and are skipped, while loaded entries sharing
+    /// the id still update — a rejected duplicate never blocks state changes
+    /// on a same-id loaded plugin.
     pub fn set_state(&mut self, plugin_id: &str, state: PluginState) {
-        // `loaded: None` identifies a rejected entry; ignore any state change
-        // for it so `Rejected(reason)` survives (a rejected package must never
-        // become `Enabled` via this path).
-        if self
-            .entries
-            .iter()
-            .any(|entry| entry.plugin_id == plugin_id && entry.loaded.is_none())
-        {
-            return;
-        }
+        // `loaded: None` identifies a rejected entry; skip ONLY those so
+        // `Rejected(reason)` survives (a rejected package must never become
+        // `Enabled` via this path), and apply to loaded entries with the id.
         for entry in &mut self.entries {
-            if entry.plugin_id == plugin_id {
+            if entry.plugin_id == plugin_id && entry.loaded.is_some() {
                 entry.state = state.clone();
             }
         }
         for diagnostic in &mut self.diagnostics {
-            if diagnostic.plugin_id == plugin_id {
+            // Diagnostics mirror the entries: a `Rejected` diagnostic belongs
+            // to a rejected entry and keeps its exact reason forever.
+            if diagnostic.plugin_id == plugin_id
+                && !matches!(diagnostic.state, PluginState::Rejected(_))
+            {
                 diagnostic.state = state.clone();
             }
         }
@@ -186,10 +187,12 @@ impl PluginRegistry {
         match run_load_pipeline(pkg_dir) {
             Ok(plugin) => {
                 let plugin_id = plugin.manifest.id.clone();
+                // Only loaded entries collide: a rejected duplicate does not
+                // block a valid package with the same id.
                 if self
                     .entries
                     .iter()
-                    .any(|entry| entry.plugin_id == plugin_id)
+                    .any(|entry| entry.plugin_id == plugin_id && entry.loaded.is_some())
                 {
                     let reason = RejectionReason::ManifestInvalid(format!(
                         "duplicate plugin id \"{plugin_id}\""
@@ -1188,6 +1191,64 @@ max = 1.0
             registry.get("bad-api").is_none(),
             "still excluded from active lookup"
         );
+    }
+
+    // Review finding (spec.md §5.5): a rejected duplicate sharing an id with
+    // a LOADED package must not block that package — per-entry semantics for
+    // the duplicate check, get(), and set_state().
+
+    #[test]
+    fn rejected_duplicate_does_not_block_same_id_loaded_plugin() {
+        let env = TestEnv::new("dup-rejected");
+        let scan_a = env.dir("scan-a");
+        let scan_b = env.dir("scan-b");
+
+        // First discovery: shader-lint-rejected package. The entry keeps the
+        // dir name (== manifest id "shadow") with loaded: None.
+        let broken = env.package("scan-a/shadow");
+        env.write(&broken, "manifest.toml", filter_toml("shadow").as_bytes());
+        env.write(&broken, "shaders/tint.wgsl", b"while (true) {}\n");
+
+        // Second discovery: a valid package with the same id. The duplicate
+        // check considers loaded entries only, so it loads cleanly.
+        write_filter_package(&env, "scan-b/shadow", "shadow");
+
+        let mut registry = PluginRegistry::discover_from_dirs(&[&scan_a, &scan_b]);
+
+        // Both entries stay visible with their exact states.
+        assert_eq!(registry.plugins().len(), 2);
+        match &registry.plugins()[0].state {
+            PluginState::Rejected(RejectionReason::ShaderLint(msg)) => {
+                assert!(
+                    msg.contains("WHILE_NOT_ALLOWED"),
+                    "rejected duplicate keeps its exact ShaderLint reason, got: {msg}"
+                );
+            }
+            other => panic!("rejected duplicate must keep ShaderLint reason, got {other:?}"),
+        }
+        assert_eq!(registry.plugins()[1].state, PluginState::Enabled);
+
+        // get() resolves the loaded plugin — the rejected entry cannot shadow it.
+        let plugin = registry.get("shadow").expect("loaded plugin resolves");
+        assert_eq!(plugin.manifest.id, "shadow");
+
+        // set_state applies to the loaded entry (Disabled/Trapped/Enabled);
+        // the rejected duplicate keeps its exact Rejected reason forever.
+        registry.set_state("shadow", PluginState::Disabled);
+        assert_eq!(registry.plugins()[1].state, PluginState::Disabled);
+        assert!(matches!(
+            registry.plugins()[0].state,
+            PluginState::Rejected(_)
+        ));
+        registry.set_state("shadow", PluginState::Trapped);
+        assert_eq!(registry.plugins()[1].state, PluginState::Trapped);
+        registry.set_state("shadow", PluginState::Enabled);
+        assert_eq!(registry.plugins()[1].state, PluginState::Enabled);
+        assert!(registry.is_enabled("shadow"));
+        assert!(matches!(
+            registry.plugins()[0].state,
+            PluginState::Rejected(_)
+        ));
     }
 
     // Review finding 4 (spec.md §5.2 line 287): requires[] is deduplicated,
