@@ -528,6 +528,59 @@ fn simulated_device_lost_runs_seven_step_recovery_with_quarantine() {
     run_seven_step_recovery();
 }
 
+// Review finding (spec §5.8): un-quarantine must never mark a shader Active
+// without a pipeline. Recovery leaves the compositor empty for quarantined
+// shaders; filling it to the registration cap makes the re-registration fail,
+// so health must stay Quarantined and the error surfaces. The absent-compositor
+// path (failed rebuild → `CompositorError::DeviceLost`, health untouched) is
+// the same guarantee by construction — it is not reachable through the public
+// API in headless CI because `rebuild_headless` always succeeds here.
+
+#[test]
+fn unquarantine_failure_keeps_shader_quarantined() {
+    let (mut engine, _capture) = build_engine();
+
+    engine
+        .register_plugin_shader(PluginShaderDesc {
+            plugin_id: PLUGIN_ID,
+            wgsl: PLUGIN_WGSL,
+            vertex_entry: "vs_main",
+            fragment_entry: "fs_main",
+        })
+        .expect("plugin shader registered");
+
+    // Simulated device loss. No frame was ever synced, so recovery treats every
+    // registered shader as referenced and quarantines it; the rebuild
+    // re-registers only Active shaders — none — leaving the compositor empty.
+    engine.ctx().simulate_device_lost();
+    let err = engine.recover_from_device_lost().unwrap_err();
+    assert!(matches!(err, HostError::GpuDeviceLost), "{err}");
+    assert_eq!(engine.shader_health(PLUGIN_ID), ShaderHealth::Quarantined);
+
+    // Fill the compositor to the registration cap (GpuLimits::max_plugin_shaders
+    // = 8) so the re-registration cannot succeed.
+    for i in 0..8 {
+        let id = format!("filler-{i}");
+        engine
+            .register_plugin_shader(PluginShaderDesc {
+                plugin_id: &id,
+                wgsl: PLUGIN_WGSL,
+                vertex_entry: "vs_main",
+                fragment_entry: "fs_main",
+            })
+            .expect("filler plugin registered");
+    }
+
+    // Un-quarantine: registration fails at the cap → the error surfaces and
+    // health stays Quarantined — never Active without a pipeline.
+    assert!(engine.unquarantine_shader(PLUGIN_ID).is_err());
+    assert_eq!(
+        engine.shader_health(PLUGIN_ID),
+        ShaderHealth::Quarantined,
+        "failed re-registration must never mark the shader Active"
+    );
+}
+
 // Setup (real AMDGPU TDR): on a kernel with amdgpu debugfs exposed, trigger a
 // GPU reset from another root shell while this test runs:
 //   sudo cat /sys/kernel/debug/dri/0/amdgpu_gpu_recover   # write 1 to recover

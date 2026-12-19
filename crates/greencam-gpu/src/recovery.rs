@@ -308,8 +308,12 @@ impl RenderEngine {
     }
 
     /// Re-enables a quarantined third-party shader after an explicit user/UI
-    /// action (AM-29: recovery never auto-re-enables). Marks it Active and
-    /// re-registers its pipeline into the current compositor off the hot path.
+    /// action (AM-29: recovery never auto-re-enables). Re-registers its pipeline
+    /// into the current compositor off the hot path and marks it Active ONLY
+    /// after the registration succeeds: an absent compositor (transient failed
+    /// rebuild → [`CompositorError::DeviceLost`]) or a failed registration
+    /// (error propagated per the existing signature) leaves the shader
+    /// Quarantined — never Active without a pipeline.
     pub fn unquarantine_shader(&mut self, plugin_id: &str) -> Result<(), CompositorError> {
         let plugin = self
             .plugins
@@ -318,28 +322,30 @@ impl RenderEngine {
             .ok_or(CompositorError::ShaderRejected(Cow::Borrowed(
                 "unknown plugin shader",
             )))?;
-        plugin.health = ShaderHealth::Active;
         let kind = plugin.kind;
-        if let Some(compositor) = self.compositor.as_mut() {
-            match kind {
-                PluginShaderKind::Interactive => {
-                    compositor.register_plugin_shader(PluginShaderDesc {
-                        plugin_id: &plugin.plugin_id,
-                        wgsl: &plugin.wgsl,
-                        vertex_entry: &plugin.vertex_entry,
-                        fragment_entry: &plugin.fragment_entry,
-                    })?;
-                }
-                PluginShaderKind::Filter => {
-                    compositor.register_filter_plugin_shader(FilterPluginShaderDesc {
-                        plugin_id: &plugin.plugin_id,
-                        wgsl: &plugin.wgsl,
-                        vertex_entry: &plugin.vertex_entry,
-                        fragment_entry: &plugin.fragment_entry,
-                    })?;
-                }
+        let compositor = self
+            .compositor
+            .as_mut()
+            .ok_or(CompositorError::DeviceLost)?;
+        match kind {
+            PluginShaderKind::Interactive => {
+                compositor.register_plugin_shader(PluginShaderDesc {
+                    plugin_id: &plugin.plugin_id,
+                    wgsl: &plugin.wgsl,
+                    vertex_entry: &plugin.vertex_entry,
+                    fragment_entry: &plugin.fragment_entry,
+                })?;
+            }
+            PluginShaderKind::Filter => {
+                compositor.register_filter_plugin_shader(FilterPluginShaderDesc {
+                    plugin_id: &plugin.plugin_id,
+                    wgsl: &plugin.wgsl,
+                    vertex_entry: &plugin.vertex_entry,
+                    fragment_entry: &plugin.fragment_entry,
+                })?;
             }
         }
+        plugin.health = ShaderHealth::Active;
         if kind == PluginShaderKind::Filter {
             // The re-registered filter pipeline still needs its bind-group pair
             // from the next `sync_pipelines`.
