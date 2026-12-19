@@ -2,7 +2,7 @@
 type: process
 summary: How documents live in this repo — the metadata block, the status vocabulary, the layout, and the doc gate
 status: approved
-date: 2026-12-18
+date: 2026-12-19
 ---
 
 # GreenCam docs — process
@@ -65,6 +65,7 @@ do not build label-timestamp matching for it.
 | [`modules/m2-render-framework/README.md`](modules/m2-render-framework/README.md) | `process` / `spec` / `plan` — M2 (Single-submitter render framework: `greencam-gpu` compositor, `MatteEdge`, texture manager, WGSL loop lint, TDR quarantine) module specification and agent implementation plan |
 | [`modules/m3-linux-output-qa/README.md`](modules/m3-linux-output-qa/README.md) | `process` / `spec` / `plan` — M3 (Linux virtual camera output & visual QA: `greencam-gpu` pack/readback + `greencam-io` `v4l2loopback` & PipeWire) module specification and agent implementation plan |
 | [`modules/m4-tier1-plugins/README.md`](modules/m4-tier1-plugins/README.md) | `process` / `spec` / `plan` — M4 (Tier-1 declarative `.gcplug` plugin framework: `greencam-plugin`, `greencam-gpu` Tier-1 filter & JPEG/PNG/GIF assets, `tint-color` & `image-sticker` proof plugins) module specification and agent implementation plan |
+| [`modules/m5-desktop-ui/README.md`](modules/m5-desktop-ui/README.md) | `process` / `ui-ux` / `spec` / `plan` — M5 (Desktop UI & Composable Layer Stack Editor: decoupled `greencam-ui` `app`/`surface`/`frontend/egui`, `wgpu 31` zero-copy preview, Dynamic Inspector, Diagnostics, explicit Save/Revert) UI/UX design, module specification, and parallel implementation plan |
 | `research/`, `decisions/` | reserved for `type: research` notes and `type: process` decision records when they land; same block, same gate |
 
 A subdirectory of `docs/` may carry its own `README.md` index; it is a document like any other and
