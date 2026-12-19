@@ -619,6 +619,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "greencam-plugin"
+version = "2.0.0"
+dependencies = [
+ "countme",
+ "greencam-core",
+ "greencam-gpu",
+ "naga",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
