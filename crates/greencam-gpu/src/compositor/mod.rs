@@ -1396,6 +1396,20 @@ impl<'m> LayerCompositor<'m> {
         &mut self,
         desc: PluginShaderDesc<'_>,
     ) -> Result<(), CompositorError> {
+        // Duplicate registration is rejected before the cap (same scan as
+        // [`Self::register_filter_plugin_shader`]): a second entry under one
+        // id — same or other kind — would make plugin lookup dispatch the
+        // wrong pipeline, and a re-register is a contract error, not a cap
+        // overflow.
+        if self
+            .plugins
+            .iter()
+            .any(|entry| entry.plugin_id == desc.plugin_id)
+        {
+            return Err(CompositorError::ShaderRejected(Cow::Borrowed(
+                "duplicate plugin_id",
+            )));
+        }
         if self.plugins.len() >= self.limits.max_plugin_shaders {
             return Err(CompositorError::ShaderRejected(Cow::Borrowed(
                 "plugin shader registration cap exceeded (GpuLimits::max_plugin_shaders)",

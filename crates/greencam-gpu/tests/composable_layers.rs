@@ -28,7 +28,9 @@
 //!     counted and skipped (AM-27);
 //! (k) a simulated `GpuDeviceLost` quarantines the filter plugin with NO
 //!     `filter_builtin` fallback, and `unquarantine_shader` restores it;
-//! (l) the OPEN-8 verifier accepts the live headless adapter's limits.
+//! (l) the OPEN-8 verifier accepts the live headless adapter's limits;
+//! (m) a duplicate `plugin_id` is rejected before the cap on both kinds,
+//!     including cross-kind collisions (interactive id == filter id).
 //!
 //! All tests run on `GpuContext::new_headless()`; no display, no capture
 //! hardware, no model weights.
@@ -46,8 +48,8 @@ use greencam_core::{
 };
 use greencam_gpu::{
     compositor::{
-        FilterPluginShaderDesc, LayerCompositor, LayerFrameInput, OverlayInstanceInput,
-        PluginShaderDesc,
+        CompositorError, FilterPluginShaderDesc, LayerCompositor, LayerFrameInput,
+        OverlayInstanceInput, PluginShaderDesc,
     },
     ingest::{create_camera_base_texture, GpuContext, IngestPipeline},
     limits::{GpuLimits, ShaderHealth},
@@ -1400,4 +1402,68 @@ fn open8_verifier_accepts_the_live_headless_adapter() {
     assert_eq!(report.active_uniform_ceiling_bytes, 8 * 65_536);
     assert!(report.device_max_uniform_binding_size >= MAX_UNIFORM_BYTES as u64);
     assert!(report.device_min_uniform_offset_align.is_power_of_two());
+}
+
+/// Asserts a registration result is the duplicate-id contract rejection.
+fn assert_duplicate_rejection(result: Result<(), CompositorError>) {
+    match result {
+        Ok(()) => panic!("expected duplicate plugin_id rejection"),
+        Err(CompositorError::ShaderRejected(msg)) => assert_eq!(
+            msg, "duplicate plugin_id",
+            "duplicate registration must report the duplicate id"
+        ),
+        Err(other) => panic!("expected ShaderRejected, got: {other:?}"),
+    }
+}
+
+/// (m) A duplicate `plugin_id` is rejected before the cap on BOTH kinds: a
+/// second interactive registration under a live id, a cross-kind collision
+/// (interactive id == filter id) in both directions, and a filter re-register
+/// of a live interactive id. Lookup dispatch must never see two entries under
+/// one id.
+#[test]
+fn m_duplicate_plugin_ids_rejected_before_cap_on_both_kinds() {
+    let ctx = headless();
+    let matte = MattePipeline::new(ctx.device(), ctx.queue());
+    let mut comp = compositor(&ctx, &matte);
+    comp.register_filter_plugin_shader(FilterPluginShaderDesc {
+        plugin_id: FILTER_PLUGIN_ID,
+        wgsl: FILTER_PLUGIN_WGSL,
+        vertex_entry: "vs_main",
+        fragment_entry: "fs_main",
+    })
+    .expect("register Tier-1 filter plugin");
+
+    // Cross-kind collision: the interactive registration must see the filter
+    // entry and reject the duplicate id (the scan runs before the cap check).
+    assert_duplicate_rejection(comp.register_plugin_shader(PluginShaderDesc {
+        plugin_id: FILTER_PLUGIN_ID,
+        wgsl: PLUGIN_WGSL,
+        vertex_entry: "vs_main",
+        fragment_entry: "fs_main",
+    }));
+
+    // Same-kind duplicate: re-registering a live interactive id is rejected.
+    comp.register_plugin_shader(PluginShaderDesc {
+        plugin_id: "test.magenta",
+        wgsl: PLUGIN_WGSL,
+        vertex_entry: "vs_main",
+        fragment_entry: "fs_main",
+    })
+    .expect("first interactive registration");
+    assert_duplicate_rejection(comp.register_plugin_shader(PluginShaderDesc {
+        plugin_id: "test.magenta",
+        wgsl: PLUGIN_WGSL,
+        vertex_entry: "vs_main",
+        fragment_entry: "fs_main",
+    }));
+
+    // The filter path's own scan rejects a filter id colliding with the now
+    // live interactive id.
+    assert_duplicate_rejection(comp.register_filter_plugin_shader(FilterPluginShaderDesc {
+        plugin_id: "test.magenta",
+        wgsl: FILTER_PLUGIN_WGSL,
+        vertex_entry: "vs_main",
+        fragment_entry: "fs_main",
+    }));
 }
