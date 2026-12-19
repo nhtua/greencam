@@ -220,6 +220,9 @@ impl From<FrameFormat> for UnpackInputFormat {
             FrameFormat::Bgra8Unorm => Self::Bgra8Unorm,
             FrameFormat::Yuyv => Self::Yuyv,
             FrameFormat::Nv12 => Self::Nv12,
+            FrameFormat::PlanarYuv420 => Self::PlanarYuv420,
+            FrameFormat::PlanarYuv422 => Self::PlanarYuv422,
+            FrameFormat::PlanarYuv444 => Self::PlanarYuv444,
         }
     }
 }

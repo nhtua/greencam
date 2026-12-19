@@ -37,7 +37,11 @@ impl RawCaptureFormat {
             FrameFormat::Yuyv => Some(Self::Yuyv),
             FrameFormat::Nv12 => Some(Self::Nv12),
             FrameFormat::Rgba8Unorm => Some(Self::Rgba8),
-            FrameFormat::Bgra8Unorm => None,
+            // Planar YUV is produced by MJPG decode, never requested from the device.
+            FrameFormat::Bgra8Unorm
+            | FrameFormat::PlanarYuv420
+            | FrameFormat::PlanarYuv422
+            | FrameFormat::PlanarYuv444 => None,
         }
     }
 }
@@ -57,6 +61,17 @@ impl MjpgSubsampling {
             Self::Yuv420 => IngestEncoding::PlanarYuv420,
             Self::Yuv422 => IngestEncoding::PlanarYuv422,
             Self::Yuv444 => IngestEncoding::PlanarYuv444,
+        }
+    }
+
+    /// Maps decoded MJPEG subsampling to the planar `FrameFormat` the staging
+    /// buffer actually holds, so `CapturedMeta.layout` describes the real bytes
+    /// (not the negotiate-time YUYV label) and the ingest unpack picks the right shader.
+    pub const fn to_frame_format(self) -> FrameFormat {
+        match self {
+            Self::Yuv420 => FrameFormat::PlanarYuv420,
+            Self::Yuv422 => FrameFormat::PlanarYuv422,
+            Self::Yuv444 => FrameFormat::PlanarYuv444,
         }
     }
 }

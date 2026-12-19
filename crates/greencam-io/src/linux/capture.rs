@@ -839,6 +839,9 @@ impl<B: V4l2Backend> V4l2Capture<B> {
                 .dequeued_slice(frame.index, frame.bytesused)
                 .map_err(errno_to_host_error)?;
 
+            // Copy of the negotiate-time layout; for MJPG the decoded bytes are planar,
+            // so the returned layout is corrected per frame to describe the real bytes.
+            let mut meta_layout = active.layout;
             let outcome = match active.raw_format {
                 RawCaptureFormat::Mjpg => {
                     let Some(decoder) = active.mjpg_decoder.as_mut() else {
@@ -852,6 +855,10 @@ impl<B: V4l2Backend> V4l2Capture<B> {
                     ) {
                         Ok((subsamp, _written)) => {
                             active.ingest_encoding = subsamp.to_ingest_encoding();
+                            // Report the decoded planar layout so `fill_from_capture`
+                            // picks the planar unpack; the negotiate-time label is YUYV.
+                            meta_layout.format = subsamp.to_frame_format();
+                            meta_layout.stride_bytes = active.layout.width;
                             DecodeOutcome::Ok
                         }
                         Err(super::mjpg::MjpgDecodeError::BufferTooSmall { .. }) => {
@@ -873,7 +880,7 @@ impl<B: V4l2Backend> V4l2Capture<B> {
                 }
             };
 
-            (active.layout, active.color, outcome)
+            (meta_layout, active.color, outcome)
         };
 
         self.backend
@@ -1407,6 +1414,14 @@ mod tests {
         assert_eq!(
             cap.active_ingest_encoding(),
             Some(IngestEncoding::PlanarYuv420)
+        );
+        // The polled layout must describe the decoded planar bytes, not the
+        // negotiate-time YUYV label, so fill_from_capture picks the planar unpack.
+        assert_eq!(meta.layout.format, FrameFormat::PlanarYuv420);
+        assert_eq!(meta.layout.stride_bytes, w);
+        assert_eq!(
+            meta.layout.byte_len(),
+            (w as usize) * (h as usize) + 2 * (w as usize).div_ceil(2) * (h as usize).div_ceil(2)
         );
         assert!((145..=155).contains(&dst[0]));
         assert_eq!(cap.backend.requeued_indices, vec![0, 1]);

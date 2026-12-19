@@ -10,7 +10,7 @@ use greencam_core::frame::{
     FrameFormat, FrameLayout, FrameSeq, YuvColorSpace, YuvMatrix, YuvRange,
 };
 use greencam_core::mock::MockCapture;
-use greencam_core::seam::{Capture, CaptureReq, CapturedMeta};
+use greencam_core::seam::{Capture, CaptureReq, CapturedMeta, HostError, PermissionState};
 use greencam_gpu::{
     align_copy_bytes, GpuContext, IngestPipeline, IngestStagingRing, UnpackInputFormat,
 };
@@ -653,4 +653,118 @@ fn render_prepare_slots_unprimed_and_idempotent() {
         })
         .expect("fill after prime");
     assert!(filled.is_some());
+}
+
+/// A capture that delivers planar I420 bytes and reports the planar layout —
+/// the shape the real MJPG decoder produces (`tjDecompressToYUV2` → separate
+/// Y/U/V planes). Reproduces the M4 glitch: `fill_from_capture` must derive the
+/// unpack format from the planar layout, not mislabel it as YUYV.
+struct PlanarI420Capture {
+    layout: FrameLayout,
+    src: Vec<u8>,
+    seq: FrameSeq,
+    color: YuvColorSpace,
+}
+
+impl Capture for PlanarI420Capture {
+    fn open(&mut self, _req: CaptureReq) -> Result<FrameLayout, HostError> {
+        Ok(self.layout)
+    }
+
+    fn poll(&mut self, dst: &mut [u8]) -> Result<Option<CapturedMeta>, HostError> {
+        let n = self.src.len();
+        if dst.len() < n {
+            return Err(HostError::DeviceLost);
+        }
+        dst[..n].copy_from_slice(&self.src[..n]);
+        self.seq = self.seq.next();
+        Ok(Some(CapturedMeta {
+            seq: self.seq,
+            pts_ns: self.seq.raw() * 1_000,
+            layout: self.layout,
+            color: self.color,
+        }))
+    }
+
+    fn permission(&self) -> PermissionState {
+        PermissionState::NotRequired
+    }
+}
+
+#[test]
+fn fill_from_capture_planar_i420_preserves_chroma() {
+    let ctx = GpuContext::new_headless().expect("headless wgpu context");
+    let width = 8u32;
+    let height = 8u32;
+    let color = YuvColorSpace {
+        range: YuvRange::Limited,
+        matrix: YuvMatrix::Bt709,
+    };
+    let layout = FrameLayout {
+        width,
+        height,
+        stride_bytes: width,
+        format: FrameFormat::PlanarYuv420,
+    };
+    let byte_len = layout.byte_len();
+    // 8*8 luma + two 4*4 chroma planes = 96.
+    assert_eq!(byte_len, 96);
+
+    let cw = (width / 2) as usize;
+    let ch = (height / 2) as usize;
+    let u_offset = (width * height) as usize;
+    let v_offset = u_offset + cw * ch;
+
+    let mut src = vec![0u8; byte_len];
+    for y in 0..height {
+        for x in 0..width {
+            src[(y * width + x) as usize] = ((y * 43 + x * 31) % 256) as u8;
+        }
+    }
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let c_idx = cy * cw + cx;
+            src[u_offset + c_idx] = 60 + ((cy * 29 + cx * 19) % 130) as u8;
+            src[v_offset + c_idx] = 70 + ((cy * 37 + cx * 23) % 130) as u8;
+        }
+    }
+
+    let mut expected = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let y8 = src[(y * width + x) as usize];
+            let c_idx = (y / 2) as usize * cw + (x / 2) as usize;
+            expected.push(cpu_yuv_to_rgba(
+                y8,
+                src[u_offset + c_idx],
+                src[v_offset + c_idx],
+                color,
+            ));
+        }
+    }
+
+    let mut capture = PlanarI420Capture {
+        layout,
+        src,
+        seq: FrameSeq(0),
+        color,
+    };
+    let mut pipeline = IngestPipeline::new(&ctx, width, height, byte_len).expect("ingest pipeline");
+    let mut writer = pipeline.writer();
+
+    let meta = writer
+        .fill_from_capture(&mut capture)
+        .expect("fill_from_capture")
+        .expect("planar frame published");
+    assert_eq!(meta.seq, FrameSeq(1));
+
+    let gpu_meta = pipeline
+        .ingest_latest(&ctx)
+        .expect("ingest_latest")
+        .expect("ingested frame");
+    assert_eq!(gpu_meta.seq, FrameSeq(1));
+    let actual = pipeline
+        .readback_camera_base_rgba8(&ctx)
+        .expect("readback camera_base");
+    assert_pixels_within_1_lsb(&actual, &expected);
 }
