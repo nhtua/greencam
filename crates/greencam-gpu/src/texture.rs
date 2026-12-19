@@ -14,7 +14,7 @@ use crate::limits::GpuLimits;
 /// Minimum on-screen time per GIF slice (spec §5.5: delays clamped to `>= 16 ms`).
 const MIN_GIF_SLICE_MS: u32 = 16;
 
-/// Largest accepted decoded asset side (PNG width/height, GIF canvas side), in pixels.
+/// Largest accepted decoded asset side (PNG/JPEG width/height, GIF canvas side), in pixels.
 /// [`GpuLimits`] (limits.rs) carries no dimension fields — only byte budgets — so this
 /// documented module constant bounds *declared* dimensions before any decoder allocates
 /// a pixel buffer (AM-28: bounded render-plane resource growth). 16384 is the largest
@@ -27,7 +27,7 @@ const MAX_ASSET_DIMENSION: u32 = 16_384;
 /// compressed input size — limits.rs ceilings are decoded-VRAM only — so this
 /// documented module constant bounds `read_asset_file` and every decode entry
 /// (AM-28: bounded render-plane resource growth). 64 MiB is far above any realistic
-/// overlay PNG/GIF (typically < 1 MiB compressed) while still bounding the read.
+/// overlay PNG/JPEG/GIF (typically < 1 MiB compressed) while still bounding the read.
 const MAX_ASSET_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Generation-tagged handle to a GPU texture or 2D array texture owned by [`TextureManager`].
@@ -44,10 +44,12 @@ pub struct TextureHandle {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AssetSource {
     PngFile(PathBuf),
+    JpegFile(PathBuf),
     GifFile(PathBuf),
-    /// In-memory encoded PNG/GIF bytes for unit/integration tests (still compressed,
+    /// In-memory encoded PNG/JPEG/GIF bytes for unit/integration tests (still compressed,
     /// not a decoded shadow).
     EncodedPngBytes(Arc<[u8]>),
+    EncodedJpegBytes(Arc<[u8]>),
     EncodedGifBytes(Arc<[u8]>),
 }
 
@@ -84,11 +86,11 @@ impl std::error::Error for AssetError {}
 pub struct DecodedAsset {
     pub width: u32,
     pub height: u32,
-    /// 1 for PNG / still GIF; > 1 for animated GIF (uploaded as a 2D array texture).
+    /// 1 for PNG / JPEG / still GIF; > 1 for animated GIF (uploaded as a 2D array texture).
     pub layers: u32,
     /// `layers * width * height * 4` premultiplied sRGB bytes, row-major then layer-major.
     pub pixels: Vec<u8>,
-    /// Per-slice display delays in ms, each clamped to `>= 16 ms`. Empty for PNG.
+    /// Per-slice display delays in ms, each clamped to `>= 16 ms`. Empty for PNG/JPEG.
     pub delays_ms: Vec<u32>,
 }
 
@@ -98,7 +100,7 @@ pub struct AssetView<'a> {
     pub view: &'a wgpu::TextureView,
     pub width: u32,
     pub height: u32,
-    /// 1 for PNG; > 1 for animated GIF, sampled via [`select_gif_slice`].
+    /// 1 for PNG/JPEG; > 1 for animated GIF, sampled via [`select_gif_slice`].
     pub layers: u32,
     pub delays_ms: &'a [u32],
 }
@@ -147,9 +149,25 @@ fn premultiply_in_place(pixels: &mut [u8]) {
 /// for determinism (spec §5.5).
 pub fn decode_asset(source: &AssetSource, limits: &GpuLimits) -> Result<DecodedAsset, AssetError> {
     match source {
-        AssetSource::PngFile(path) => decode_png(&read_asset_file(path)?, limits),
+        AssetSource::PngFile(path) => decode_static_image(
+            &read_asset_file(path)?,
+            image::ImageFormat::Png,
+            "png",
+            limits,
+        ),
+        AssetSource::JpegFile(path) => decode_static_image(
+            &read_asset_file(path)?,
+            image::ImageFormat::Jpeg,
+            "jpeg",
+            limits,
+        ),
         AssetSource::GifFile(path) => decode_gif(&read_asset_file(path)?, limits),
-        AssetSource::EncodedPngBytes(bytes) => decode_png(bytes, limits),
+        AssetSource::EncodedPngBytes(bytes) => {
+            decode_static_image(bytes, image::ImageFormat::Png, "png", limits)
+        }
+        AssetSource::EncodedJpegBytes(bytes) => {
+            decode_static_image(bytes, image::ImageFormat::Jpeg, "jpeg", limits)
+        }
         AssetSource::EncodedGifBytes(bytes) => decode_gif(bytes, limits),
     }
 }
@@ -174,11 +192,12 @@ fn decoded_byte_budget(limits: &GpuLimits) -> u64 {
 
 /// Maps image decode failures: limit overruns are budget violations (surfaced as
 /// [`PipelineError::AssetBudgetExceeded`] by [`TextureManager::poll_decoded`]);
-/// everything else is corrupt input.
-fn map_image_error(err: image::ImageError) -> AssetError {
+/// everything else is corrupt input. `label` names the source format ("png"/"jpeg")
+/// in every message.
+fn map_image_error(err: image::ImageError, label: &'static str) -> AssetError {
     match err {
-        image::ImageError::Limits(_) => AssetError::BudgetExceeded(format!("png: {err}")),
-        other => AssetError::Decode(format!("png: {other}")),
+        image::ImageError::Limits(_) => AssetError::BudgetExceeded(format!("{label}: {err}")),
+        other => AssetError::Decode(format!("{label}: {other}")),
     }
 }
 
@@ -191,34 +210,40 @@ fn read_asset_file(path: &Path) -> Result<Vec<u8>, AssetError> {
     std::fs::read(path).map_err(|err| AssetError::Decode(format!("{}: {err}", path.display())))
 }
 
-fn decode_png(bytes: &[u8], limits: &GpuLimits) -> Result<DecodedAsset, AssetError> {
+/// Decodes a static PNG or JPEG image into premultiplied sRGB RGBA8 (spec §5.6A).
+/// The format is pinned explicitly via `ImageReader::with_format` (no content
+/// sniffing) and `label` ("png"/"jpeg") names the source in every error message.
+fn decode_static_image(
+    bytes: &[u8],
+    format: image::ImageFormat,
+    label: &'static str,
+    limits: &GpuLimits,
+) -> Result<DecodedAsset, AssetError> {
     ensure_compressed_input_within_cap(bytes.len())?;
     // image 0.25 limits API: `max_image_width`/`max_image_height` are STRICT and are
-    // checked against the declared IHDR dimensions before any pixel buffer exists;
+    // checked against the declared header dimensions before any pixel buffer exists;
     // `max_alloc` is reserved against the decoder's declared output size
     // (width*height*channels) before pixel data is read. Both derive from the
     // module cap and the [`GpuLimits`] per-plugin budget. (`Limits` is
     // `#[non_exhaustive]`, so it is built from Default + field assignment.)
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
     let mut decode_limits = image::Limits::default();
     decode_limits.max_image_width = Some(MAX_ASSET_DIMENSION);
     decode_limits.max_image_height = Some(MAX_ASSET_DIMENSION);
     decode_limits.max_alloc = Some(decoded_byte_budget(limits));
     reader.limits(decode_limits);
-    let image = reader
-        .with_guessed_format()
-        .map_err(|err| AssetError::Decode(format!("png: {err}")))
-        .and_then(|reader| reader.decode().map_err(map_image_error))?;
+    let image = reader.decode().map_err(|err| map_image_error(err, label))?;
     // Explicit RGBA8 ceiling before `to_rgba8` allocates: the decoder's own reserve
-    // bounds the SOURCE channel count, and a 3-byte-per-pixel source expands past it
-    // at 4 bytes/pixel (e.g. 28.8 MiB RGB -> 38.4 MiB RGBA under a 32 MiB budget).
+    // bounds the SOURCE channel count, and a 3-byte-per-pixel source (every baseline
+    // JPEG is 3-channel RGB) expands past it at 4 bytes/pixel (e.g. 28.8 MiB RGB ->
+    // 38.4 MiB RGBA under a 32 MiB budget).
     let pixel_bytes = u64::from(image.width())
         .saturating_mul(u64::from(image.height()))
         .saturating_mul(4);
     let budget = decoded_byte_budget(limits);
     if pixel_bytes > budget {
         return Err(AssetError::BudgetExceeded(format!(
-            "png {}x{} decodes to {pixel_bytes} rgba bytes, max {budget} per plugin",
+            "{label} {}x{} decodes to {pixel_bytes} rgba bytes, max {budget} per plugin",
             image.width(),
             image.height()
         )));
@@ -904,6 +929,18 @@ mod tests {
         buf
     }
 
+    /// Encodes 3-channel RGB pixels as JPEG bytes via the `image` crate (pure-Rust
+    /// `jpeg-encoder` backend, M4 Task 4). JPEG carries no alpha channel.
+    fn jpeg_bytes(width: u32, height: u32, rgb: &[[u8; 3]]) -> Vec<u8> {
+        use image::{codecs::jpeg::JpegEncoder, ExtendedColorType, ImageEncoder};
+        let flat: Vec<u8> = rgb.iter().flat_map(|p| p.iter().copied()).collect();
+        let mut buf = Vec::new();
+        JpegEncoder::new(&mut buf)
+            .write_image(&flat, width, height, ExtendedColorType::Rgb8)
+            .expect("jpeg encode");
+        buf
+    }
+
     /// Builds one fully-opaque GIF frame of a single color (local palette via `color_quant`).
     fn rgba_frame(
         width: u16,
@@ -1162,6 +1199,94 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_decode_yields_opaque_rgba8_from_bytes_and_file() {
+        // Flat 4x3 RGB: JPEG is lossy, so allow a small per-channel tolerance, but
+        // alpha must be exactly 255 everywhere (JPEG has no alpha channel) and the
+        // premultiply step is a no-op on opaque pixels.
+        let rgb = [[120u8, 121, 122]; 4 * 3];
+        let jpeg = jpeg_bytes(4, 3, &rgb);
+        let asset = decode_asset(
+            &AssetSource::EncodedJpegBytes(Arc::from(jpeg.clone())),
+            &GpuLimits::default(),
+        )
+        .expect("jpeg decode");
+
+        assert_eq!((asset.width, asset.height, asset.layers), (4, 3, 1));
+        assert_eq!(asset.pixels.len(), 4 * 3 * 4);
+        assert!(asset.delays_ms.is_empty(), "JPEG has no slice delays");
+        for px in asset.pixels.as_chunks::<4>().0 {
+            assert_eq!(px[3], 255, "JPEG alpha must be opaque");
+            for (actual, expected) in px.iter().zip([120u8, 121, 122]) {
+                assert!(
+                    actual.abs_diff(expected) <= 4,
+                    "lossy rgb {px:?} vs ~{expected}"
+                );
+            }
+        }
+
+        // Same bytes through the disk path (JpegFile): file read + re-decode share
+        // the pinned-format decoder and produce identical output.
+        let path = std::env::temp_dir().join(format!(
+            "greencam-jpeg-file-test-{}-jpg",
+            std::process::id()
+        ));
+        std::fs::write(&path, &jpeg).expect("write jpeg fixture");
+        let from_file = decode_asset(&AssetSource::JpegFile(path.clone()), &GpuLimits::default())
+            .expect("jpeg file decode");
+        std::fs::remove_file(&path).ok();
+        assert_eq!(
+            (from_file.width, from_file.height, from_file.layers),
+            (4, 3, 1)
+        );
+        assert_eq!(from_file.pixels, asset.pixels);
+    }
+
+    #[test]
+    fn jpeg_and_png_decode_errors_name_their_format() {
+        // Corrupt JPEG bytes: decode failure must name "jpeg".
+        let mut corrupt = jpeg_bytes(4, 4, &[[7u8, 8, 9]; 16]);
+        corrupt.truncate(corrupt.len() / 2); // chop the entropy stream
+        let err = decode_asset(
+            &AssetSource::EncodedJpegBytes(Arc::from(corrupt)),
+            &GpuLimits::default(),
+        )
+        .expect_err("truncated jpeg");
+        match err {
+            AssetError::Decode(msg) => {
+                assert!(msg.contains("jpeg"), "message {msg:?} must name jpeg")
+            }
+            other => panic!("expected Decode, got {other:?}"),
+        }
+
+        // Wrong format: PNG bytes through the JPEG path must fail naming "jpeg"...
+        let png = png_bytes(2, 2, &[[1, 2, 3, 255]; 4]);
+        let err = decode_asset(
+            &AssetSource::EncodedJpegBytes(Arc::from(png)),
+            &GpuLimits::default(),
+        )
+        .expect_err("png bytes are not jpeg");
+        match err {
+            AssetError::Decode(msg) => {
+                assert!(msg.contains("jpeg"), "message {msg:?} must name jpeg")
+            }
+            other => panic!("expected Decode, got {other:?}"),
+        }
+        // ...and JPEG bytes through the PNG path must fail naming "png".
+        let jpeg = jpeg_bytes(2, 2, &[[1, 2, 3]; 4]);
+        let err = decode_asset(
+            &AssetSource::EncodedPngBytes(Arc::from(jpeg)),
+            &GpuLimits::default(),
+        )
+        .expect_err("jpeg bytes are not png");
+        match err {
+            AssetError::Decode(msg) => {
+                assert!(msg.contains("png"), "message {msg:?} must name png")
+            }
+            other => panic!("expected Decode, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn gif_decode_composites_disposal_frames_and_clamps_delays() {
         // 4x2 canvas: f0 full red (delay 0 -> clamp 16, Keep);
         // f1 left-half green (delay 0 -> clamp 16, Background -> clears left half before f2);
@@ -1314,6 +1439,28 @@ mod tests {
             matches!(err, AssetError::BudgetExceeded(_)),
             "rgba expansion overrun must be a budget error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn jpeg_decode_rejects_rgba_expansion_over_plugin_budget() {
+        // Every baseline JPEG is 3-channel RGB: 64x64 declares 12,288 source bytes
+        // (under a 14,000-byte ceiling, so the decoder's own reserve passes) but
+        // expands to 16,384 RGBA bytes at to_rgba8 — the explicit RGBA8 check must
+        // reject before to_rgba8 allocates, naming "jpeg".
+        let jpeg = jpeg_bytes(64, 64, &[[10, 20, 30]; 64 * 64]);
+        let limits = GpuLimits {
+            max_texture_bytes_per_plugin: 14_000,
+            ..GpuLimits::default()
+        };
+        let err = decode_asset(&AssetSource::EncodedJpegBytes(Arc::from(jpeg)), &limits)
+            .expect_err("16,384 RGBA bytes exceed the 14,000-byte budget");
+        match err {
+            AssetError::BudgetExceeded(msg) => assert!(
+                msg.contains("jpeg"),
+                "budget message {msg:?} must name jpeg"
+            ),
+            other => panic!("expected BudgetExceeded, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1666,6 +1813,43 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_budget_violation_surfaces_as_asset_budget_exceeded() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        // 14,000-byte per-plugin ceiling: a 64x64 JPEG declares 12,288 RGB source
+        // bytes but expands to 16,384 RGBA, so the decode-time RGBA8 budget check
+        // rejects it inside the AssetWorker and poll_decoded surfaces
+        // PipelineError::AssetBudgetExceeded (never a corrupt-decode diagnostic).
+        let limits = GpuLimits {
+            max_texture_bytes_per_plugin: 14_000,
+            ..GpuLimits::default()
+        };
+        let mut mgr = TextureManager::new(ctx.device(), ctx.queue(), limits);
+        let jpeg = jpeg_bytes(64, 64, &[[10, 20, 30]; 64 * 64]);
+        let handle = mgr.request_asset(1, AssetSource::EncodedJpegBytes(Arc::from(jpeg)));
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match mgr.poll_decoded() {
+                Ok(()) => {}
+                Err(err) => {
+                    assert_budget_exceeded(&err, "jpeg");
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "jpeg decode budget never rejected"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            mgr.resolve(&handle).is_none(),
+            "rejected asset has no live texture"
+        );
+        assert_eq!(mgr.total_vram_bytes(), 0);
+    }
+
+    #[test]
     fn process_budget_evicts_lru_under_pressure() {
         let ctx = GpuContext::new_headless().expect("headless wgpu context");
         // Scaled process ceiling exercises the exact eviction path the default 256 MiB
@@ -1783,5 +1967,54 @@ mod tests {
 
         // Zero retained decoded RAM buffers after restore.
         assert_eq!(mgr.resident_decoded_bytes(), 0);
+    }
+
+    #[test]
+    fn on_device_lost_jpeg_file_rerecodes_from_disk() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let mut mgr = TextureManager::new(ctx.device(), ctx.queue(), GpuLimits::default());
+
+        let jpeg = jpeg_bytes(2, 2, &[[200, 100, 50]; 4]);
+        let path = std::env::temp_dir().join(format!(
+            "greencam-jpeg-device-lost-test-{}-jpg",
+            std::process::id()
+        ));
+        std::fs::write(&path, &jpeg).expect("write jpeg fixture");
+
+        let handle = mgr.request_asset(1, AssetSource::JpegFile(path.clone()));
+        wait_ready(&mut mgr, handle.index);
+        let vram = {
+            let view = mgr.resolve(&handle).expect("jpeg ready");
+            assert_eq!((view.width, view.height, view.layers), (2, 2, 1));
+            assert_eq!(view.texture.format(), wgpu::TextureFormat::Rgba8UnormSrgb);
+            mgr.total_vram_bytes()
+        };
+        assert_eq!(vram, 2 * 2 * 4, "JPEG VRAM accounting matches RGBA8 size");
+
+        // Device loss: textures dropped, generation bumped, stale handle invalid.
+        mgr.on_device_lost();
+        assert!(
+            mgr.resolve(&handle).is_none(),
+            "stale generation must not resolve"
+        );
+        assert_eq!(
+            mgr.total_vram_bytes(),
+            0,
+            "all textures dropped on device loss"
+        );
+
+        // Disk re-decode + re-upload over the compressed source only (AM-29).
+        mgr.redecode_all_from_disk();
+        wait_ready(&mut mgr, handle.index);
+        let refreshed = mgr.current_handle(handle.index).expect("re-uploaded");
+        assert_eq!(refreshed.generation, handle.generation + 1);
+
+        let view = mgr.resolve(&refreshed).expect("restored texture");
+        assert_eq!((view.width, view.height, view.layers), (2, 2, 1));
+        // AM-29: zero retained decoded RAM buffers after restore.
+        assert_eq!(mgr.resident_decoded_bytes(), 0);
+        assert_eq!(mgr.total_vram_bytes(), 2 * 2 * 4);
+
+        std::fs::remove_file(&path).ok();
     }
 }
