@@ -118,6 +118,33 @@ pub struct PluginShaderDesc<'a> {
     pub fragment_entry: &'a str,
 }
 
+/// Tier-1 filter plugin registration request (spec §5.6B). M4 filter
+/// pipelines always composite with `BlendMode::Replace` semantics: a plain
+/// `Rgba8Unorm` target, `blend: None`, `LoadOp::Clear(Color::BLACK)`, and the
+/// AM-33 manual sRGB round-trip inside the shader (matching
+/// `filter_builtin.wgsl`).
+#[derive(Clone, Copy, Debug)]
+pub struct FilterPluginShaderDesc<'a> {
+    /// Plugin identifier matched against `LayerInstance::plugin_id`.
+    pub plugin_id: &'a str,
+    /// WGSL source, validated at registration (never on the hot path).
+    pub wgsl: &'a str,
+    /// Vertex entry point name.
+    pub vertex_entry: &'a str,
+    /// Fragment entry point name.
+    pub fragment_entry: &'a str,
+}
+
+/// Which dispatch a registered plugin shader serves (spec §5.6B):
+/// `Interactive` plugins bind the single M2 uniform (group 0 binding 0 only);
+/// `Filter` plugins bind the full 5-binding Tier-1 filter layout and run
+/// through `encode_filter`'s external-plugin dispatch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PluginShaderKind {
+    Interactive,
+    Filter,
+}
+
 /// One placed overlay quad for the frame (spec §5.7 `OverlayQuadInstance`).
 #[derive(Clone, Copy, Debug)]
 pub struct OverlayInstanceInput {
@@ -140,7 +167,8 @@ pub struct LayerFrameInput<'a> {
     pub instance_id: u64,
     /// `false` skips the GPU pass entirely (AM-32).
     pub active: bool,
-    /// Validated uniform bytes for `Interactive` layers (`<= MAX_UNIFORM_BYTES`, AM-27).
+    /// Validated uniform bytes for `Interactive` and Tier-1 `Filter` plugin
+    /// layers (`<= MAX_UNIFORM_BYTES`, AM-27); ignored by built-in layers.
     pub uniform_bytes: &'a [u8],
     /// Overlay placement override for `Overlay` layers.
     pub overlay: Option<OverlayInstanceInput>,
@@ -178,15 +206,24 @@ struct OverlayAsset {
     bind_group: wgpu::BindGroup,
 }
 
-/// A registered third-party plugin shader (spec §5.2, §5.8).
+/// A registered third-party plugin shader (spec §5.2, §5.6B, §5.8).
 struct PluginEntry {
     plugin_id: String,
     pipeline: wgpu::RenderPipeline,
     /// `max_layers` × `MAX_UNIFORM_BYTES` dynamic-offset uniform ring.
     uniform_ring: wgpu::Buffer,
-    /// Bind group over the ring at offset 0, sized one slot; the pass adds the
-    /// position-based dynamic offset.
-    bind_group: wgpu::BindGroup,
+    /// `Interactive` plugins only: bind group over the ring at offset 0, sized
+    /// one slot; the pass adds the position-based dynamic offset. `None` for
+    /// `Filter` plugins, which bind the 5-entry filter layout instead.
+    bind_group: Option<wgpu::BindGroup>,
+    /// Which dispatch serves this plugin (spec §5.6B).
+    kind: PluginShaderKind,
+    /// `Filter` plugins only: the two ping-pong-state bind groups over the
+    /// plugin's ring and the shared 5-binding filter layout (`src_tex` = the
+    /// active target, `cam_tex`, `mask_tex`, `linear_sampler`). `None` until
+    /// [`Self::sync_pipelines`] builds the pair; the frame loop skips cleanly
+    /// while it is `None` (never a built-in fallback).
+    filter_bind_groups: Option<[wgpu::BindGroup; 2]>,
 }
 
 /// Optional GPU timestamp plumbing (spec §5.7 step 5, gated on
@@ -315,6 +352,12 @@ pub struct LayerCompositor<'m> {
     blit_bgl: wgpu::BindGroupLayout,
     cutout_bgl: wgpu::BindGroupLayout,
     filter_bgl: wgpu::BindGroupLayout,
+    /// Shared Tier-1 filter plugin layout (spec §5.6B): uniform
+    /// (`VERTEX | FRAGMENT`, dynamic offset) + `src_tex` + `cam_tex` +
+    /// `mask_tex` + `linear_sampler`. Created once in `build`; every
+    /// `Filter`-kind plugin binds it (rebuilt per ping-pong state in
+    /// `sync_pipelines`).
+    filter_plugin_bgl: wgpu::BindGroupLayout,
     overlay_bgl: wgpu::BindGroupLayout,
     blit_layout: wgpu::PipelineLayout,
     cutout_layout: wgpu::PipelineLayout,
@@ -439,6 +482,31 @@ impl<'m> LayerCompositor<'m> {
                 sampler_entry(4),
             ],
         });
+        // Tier-1 filter plugin layout (spec §5.6B): the same five bindings as
+        // the built-in filter layout, but the uniform is visible to BOTH stages
+        // (plugin vertex/fragment entry points come from third-party WGSL) and
+        // carries no `min_binding_size` — the plugin declares its own uniform
+        // struct; the frozen `MAX_UNIFORM_BYTES` ceiling is enforced by the
+        // frame-loop overrun check (AM-27).
+        let filter_plugin_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("greencam-compositor-filter-plugin-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                texture_entry(1, wgpu::TextureViewDimension::D2),
+                texture_entry(2, wgpu::TextureViewDimension::D2),
+                texture_entry(3, wgpu::TextureViewDimension::D2),
+                sampler_entry(4),
+            ],
+        });
         let overlay_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("greencam-compositor-overlay-bgl"),
             entries: &[
@@ -546,6 +614,7 @@ impl<'m> LayerCompositor<'m> {
             blit_bgl,
             cutout_bgl,
             filter_bgl,
+            filter_plugin_bgl,
             overlay_bgl,
             blit_layout,
             cutout_layout,
@@ -662,6 +731,55 @@ fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
         count: None,
     }
+}
+
+/// One Tier-1 filter plugin bind group (spec §5.6B): the plugin's own uniform
+/// ring at offset 0 sized one `MAX_UNIFORM_BYTES` slot (the pass adds the
+/// position-based dynamic offset), then `src_tex` (the ping-pong source for
+/// this state), `cam_tex`, `mask_tex`, `linear_sampler` — the binding order of
+/// the shared `filter_plugin_bgl`. A free function (not a `&self` method) so
+/// `sync_pipelines` can build the pairs while mutably walking `self.plugins`.
+#[allow(clippy::too_many_arguments)]
+fn filter_plugin_bg(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    ring: &wgpu::Buffer,
+    src_view: &wgpu::TextureView,
+    cam_view: &wgpu::TextureView,
+    mask_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    label: &str,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: ring,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(MAX_UNIFORM_BYTES as u64),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(src_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(cam_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(mask_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
 }
 
 /// Everything [`LayerCompositor::warm`] needs to compile one cached pipeline.
@@ -858,6 +976,40 @@ impl<'m> LayerCompositor<'m> {
         self.cutout_bind_groups = Some([cutout_a, cutout_b]);
         self.filter_bind_groups = Some([filter_a, filter_b]);
 
+        // Tier-1 filter plugin bind groups (spec §5.6B): one pair per registered
+        // `Filter`-kind plugin over the plugin's own uniform ring and the shared
+        // 5-binding layout (`src_tex` = each ping-pong state's source). Rebuilt
+        // with the targets and mask view on every sync, exactly like the
+        // built-in filter pairs; the frame loop skips a plugin cleanly while a
+        // pair is still `None`.
+        for entry in self.plugins.iter_mut() {
+            if entry.kind != PluginShaderKind::Filter {
+                continue;
+            }
+            entry.filter_bind_groups = Some([
+                filter_plugin_bg(
+                    &self.device,
+                    &self.filter_plugin_bgl,
+                    &entry.uniform_ring,
+                    &self.targets[0].view,
+                    &cam_view,
+                    mask_view,
+                    &self.linear_sampler,
+                    "greencam-compositor-filter-plugin-bg-a",
+                ),
+                filter_plugin_bg(
+                    &self.device,
+                    &self.filter_plugin_bgl,
+                    &entry.uniform_ring,
+                    &self.targets[1].view,
+                    &cam_view,
+                    mask_view,
+                    &self.linear_sampler,
+                    "greencam-compositor-filter-plugin-bg-b",
+                ),
+            ]);
+        }
+
         // Blur-chain / scaled-filter bind groups (AM-28): same binding shape as
         // the built-in passes, but over the dedicated `blur_uniform_ring` and
         // the scratch sources. Rebuilt with the targets on every preset change.
@@ -918,8 +1070,14 @@ impl<'m> LayerCompositor<'m> {
             }
             match layer.kind {
                 LayerKind::Filter => {
-                    self.warm_filter(layer, config);
-                    // Scaled filters add the identity-upsample blur pass.
+                    // External Tier-1 filter plugins (spec §5.6B) build their
+                    // pipeline at registration, never in the cache; only
+                    // built-in filters warm `filter_builtin` here. Scaled
+                    // filters of either kind add the identity-upsample blur
+                    // pass (`fs_blur`, radius 0).
+                    if layer.plugin_id.is_empty() {
+                        self.warm_filter(layer, config);
+                    }
                     if layer.scale != PassScale::Full {
                         self.warm_blur(config);
                     }
@@ -1325,7 +1483,115 @@ impl<'m> LayerCompositor<'m> {
             plugin_id: desc.plugin_id.to_owned(),
             pipeline,
             uniform_ring,
-            bind_group,
+            bind_group: Some(bind_group),
+            kind: PluginShaderKind::Interactive,
+            filter_bind_groups: None,
+        });
+        Ok(())
+    }
+
+    /// Register one Tier-1 filter plugin shader (spec §5.6B): same lint +
+    /// entry-point contract as [`Self::register_plugin_shader`], but the
+    /// pipeline targets the shared 5-binding filter layout and the plugin
+    /// serves `Filter` layers through `encode_filter`'s external dispatch.
+    /// M4 filter pipelines always composite with `BlendMode::Replace`
+    /// semantics: `Rgba8Unorm` target, `blend: None`, and the AM-33 manual
+    /// sRGB round-trip inside the plugin shader. The per-ping-pong-state bind
+    /// groups are built in [`Self::sync_pipelines`], never here.
+    pub fn register_filter_plugin_shader(
+        &mut self,
+        desc: FilterPluginShaderDesc<'_>,
+    ) -> Result<(), CompositorError> {
+        // Duplicate registration is rejected before the cap: a re-register of
+        // an already-present id (e.g. a wrong unquarantine path) is a contract
+        // error, not a cap overflow.
+        if self
+            .plugins
+            .iter()
+            .any(|entry| entry.plugin_id == desc.plugin_id)
+        {
+            return Err(CompositorError::ShaderRejected(Cow::Borrowed(
+                "duplicate plugin_id",
+            )));
+        }
+        if self.plugins.len() >= self.limits.max_plugin_shaders {
+            return Err(CompositorError::ShaderRejected(Cow::Borrowed(
+                "plugin shader registration cap exceeded (GpuLimits::max_plugin_shaders)",
+            )));
+        }
+        let validated = validate_plugin_wgsl(desc.wgsl, &self.limits).map_err(plugin_error)?;
+        let has_vertex = validated
+            .entry_points()
+            .iter()
+            .any(|ep| ep.name == desc.vertex_entry && ep.stage == naga::ShaderStage::Vertex);
+        let has_fragment = validated
+            .entry_points()
+            .iter()
+            .any(|ep| ep.name == desc.fragment_entry && ep.stage == naga::ShaderStage::Fragment);
+        if !has_vertex || !has_fragment {
+            return Err(CompositorError::ShaderRejected(Cow::Borrowed(
+                "plugin WGSL is missing the declared vertex/fragment entry points",
+            )));
+        }
+
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("greencam-compositor-filter-plugin"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(desc.wgsl)),
+            });
+        let layout = pipeline_layout(
+            &self.device,
+            "greencam-compositor-filter-plugin-pl",
+            &self.filter_plugin_bgl,
+        );
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("greencam-compositor-filter-plugin-pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(desc.vertex_entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(desc.fragment_entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        // Per-plugin ring: identical shape to the interactive ring — one full
+        // `MAX_UNIFORM_BYTES` slot per layer position (AM-27).
+        let uniform_ring = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("greencam-compositor-filter-plugin-ring"),
+            size: self.limits.max_layers as u64 * MAX_UNIFORM_BYTES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.plugins.push(PluginEntry {
+            plugin_id: desc.plugin_id.to_owned(),
+            pipeline,
+            uniform_ring,
+            bind_group: None,
+            kind: PluginShaderKind::Filter,
+            // Built in `sync_pipelines` (needs the camera/mask views); the
+            // frame loop skips cleanly while `None`.
+            filter_bind_groups: None,
         });
         Ok(())
     }

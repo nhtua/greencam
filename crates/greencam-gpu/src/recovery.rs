@@ -57,7 +57,8 @@ use std::fmt;
 use greencam_core::{HostError, PipelineConfig, PipelineError, StageTimingRing};
 
 use crate::compositor::{
-    CompositorError, CompositorFrame, LayerCompositor, LayerFrameInput, PluginShaderDesc,
+    CompositorError, CompositorFrame, FilterPluginShaderDesc, LayerCompositor, LayerFrameInput,
+    PluginShaderDesc, PluginShaderKind,
 };
 use crate::ingest::{GpuContext, IngestPipeline};
 use crate::limits::{RenderCounters, ShaderHealth};
@@ -92,14 +93,16 @@ impl fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
-/// One registered third-party plugin shader: its health plus the owned source
-/// kept so the pipeline can be re-registered after a device rebuild. Built-in
-/// shaders are never in this table and never quarantine.
+/// One registered third-party plugin shader: its kind (which dispatch serves
+/// it), health, plus the owned source kept so the pipeline can be re-registered
+/// after a device rebuild. Built-in shaders are never in this table and never
+/// quarantine.
 struct PluginState {
     plugin_id: String,
     wgsl: String,
     vertex_entry: String,
     fragment_entry: String,
+    kind: PluginShaderKind,
     health: ShaderHealth,
 }
 
@@ -272,8 +275,35 @@ impl RenderEngine {
             wgsl: desc.wgsl.to_owned(),
             vertex_entry: desc.vertex_entry.to_owned(),
             fragment_entry: desc.fragment_entry.to_owned(),
+            kind: PluginShaderKind::Interactive,
             health: ShaderHealth::Active,
         });
+        Ok(())
+    }
+
+    /// Registers one Tier-1 filter plugin shader (spec §5.6B) and marks it
+    /// [`ShaderHealth::Active`]. The compositor builds the plugin's pipeline and
+    /// uniform ring here; its per-ping-pong-state bind groups are built by the
+    /// next `sync_pipelines`, so `need_sync` is set to rebuild them before the
+    /// first filtered frame.
+    pub fn register_filter_plugin_shader(
+        &mut self,
+        desc: FilterPluginShaderDesc<'_>,
+    ) -> Result<(), CompositorError> {
+        let compositor = self
+            .compositor
+            .as_mut()
+            .ok_or(CompositorError::DeviceLost)?;
+        compositor.register_filter_plugin_shader(desc)?;
+        self.plugins.push(PluginState {
+            plugin_id: desc.plugin_id.to_owned(),
+            wgsl: desc.wgsl.to_owned(),
+            vertex_entry: desc.vertex_entry.to_owned(),
+            fragment_entry: desc.fragment_entry.to_owned(),
+            kind: PluginShaderKind::Filter,
+            health: ShaderHealth::Active,
+        });
+        self.need_sync = true;
         Ok(())
     }
 
@@ -289,13 +319,31 @@ impl RenderEngine {
                 "unknown plugin shader",
             )))?;
         plugin.health = ShaderHealth::Active;
+        let kind = plugin.kind;
         if let Some(compositor) = self.compositor.as_mut() {
-            compositor.register_plugin_shader(PluginShaderDesc {
-                plugin_id: &plugin.plugin_id,
-                wgsl: &plugin.wgsl,
-                vertex_entry: &plugin.vertex_entry,
-                fragment_entry: &plugin.fragment_entry,
-            })?;
+            match kind {
+                PluginShaderKind::Interactive => {
+                    compositor.register_plugin_shader(PluginShaderDesc {
+                        plugin_id: &plugin.plugin_id,
+                        wgsl: &plugin.wgsl,
+                        vertex_entry: &plugin.vertex_entry,
+                        fragment_entry: &plugin.fragment_entry,
+                    })?;
+                }
+                PluginShaderKind::Filter => {
+                    compositor.register_filter_plugin_shader(FilterPluginShaderDesc {
+                        plugin_id: &plugin.plugin_id,
+                        wgsl: &plugin.wgsl,
+                        vertex_entry: &plugin.vertex_entry,
+                        fragment_entry: &plugin.fragment_entry,
+                    })?;
+                }
+            }
+        }
+        if kind == PluginShaderKind::Filter {
+            // The re-registered filter pipeline still needs its bind-group pair
+            // from the next `sync_pipelines`.
+            self.need_sync = true;
         }
         Ok(())
     }
@@ -499,17 +547,31 @@ impl RenderEngine {
             }
         }
 
-        // Recreate built-in plugin pipelines for still-active shaders only;
-        // quarantined shaders stay out until an explicit unquarantine_shader.
+        // Recreate plugin pipelines for still-active shaders only (each kind
+        // through its own registration path); quarantined shaders stay out
+        // until an explicit unquarantine_shader.
         if let Some(compositor) = self.compositor.as_mut() {
             for plugin in &self.plugins {
-                if plugin.health == ShaderHealth::Active {
-                    let _ = compositor.register_plugin_shader(PluginShaderDesc {
-                        plugin_id: &plugin.plugin_id,
-                        wgsl: &plugin.wgsl,
-                        vertex_entry: &plugin.vertex_entry,
-                        fragment_entry: &plugin.fragment_entry,
-                    });
+                if plugin.health != ShaderHealth::Active {
+                    continue;
+                }
+                match plugin.kind {
+                    PluginShaderKind::Interactive => {
+                        let _ = compositor.register_plugin_shader(PluginShaderDesc {
+                            plugin_id: &plugin.plugin_id,
+                            wgsl: &plugin.wgsl,
+                            vertex_entry: &plugin.vertex_entry,
+                            fragment_entry: &plugin.fragment_entry,
+                        });
+                    }
+                    PluginShaderKind::Filter => {
+                        let _ = compositor.register_filter_plugin_shader(FilterPluginShaderDesc {
+                            plugin_id: &plugin.plugin_id,
+                            wgsl: &plugin.wgsl,
+                            vertex_entry: &plugin.vertex_entry,
+                            fragment_entry: &plugin.fragment_entry,
+                        });
+                    }
                 }
             }
         }

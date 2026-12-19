@@ -21,21 +21,40 @@
 //!     empty on the GPU-timestamp path, one CPU wall-clock sample per frame
 //!     on adapters without `TIMESTAMP_QUERY`.
 //!
+//! M4 Tier-1 additions (plan Task 5, spec §5.6B/§5.6C):
+//!
+//! (j) a Tier-1 `Filter` plugin samples `src_tex` + `mask_tex` + its dynamic
+//!     uniform at Full/Half/Quarter; an over-`MAX_UNIFORM_BYTES` payload is
+//!     counted and skipped (AM-27);
+//! (k) a simulated `GpuDeviceLost` quarantines the filter plugin with NO
+//!     `filter_builtin` fallback, and `unquarantine_shader` restores it;
+//! (l) the OPEN-8 verifier accepts the live headless adapter's limits.
+//!
 //! All tests run on `GpuContext::new_headless()`; no display, no capture
 //! hardware, no model weights.
+
+use std::time::Duration;
 
 use greencam_core::{
     budget::MAX_UNIFORM_BYTES,
     layer::{
-        BlendMode, LayerInstance, LayerKind, LayerScope, OutputPreset, ParamValue, PassScale,
-        PipelineConfig,
+        BlendMode, LayerInstance, LayerKind, LayerScope, MatteEdge, OutputPreset, ParamValue,
+        PassScale, PipelineConfig,
     },
     metrics::{StageHistogram, StageTimingRing},
+    Capture, CaptureReq, FrameFormat, HostError, MockCapture,
 };
 use greencam_gpu::{
-    compositor::{LayerCompositor, LayerFrameInput, OverlayInstanceInput, PluginShaderDesc},
-    ingest::{create_camera_base_texture, GpuContext},
+    compositor::{
+        FilterPluginShaderDesc, LayerCompositor, LayerFrameInput, OverlayInstanceInput,
+        PluginShaderDesc,
+    },
+    ingest::{create_camera_base_texture, GpuContext, IngestPipeline},
+    limits::{GpuLimits, ShaderHealth},
     matte::MattePipeline,
+    recovery::{RenderEngine, RenderError},
+    texture::TextureManager,
+    verify_uniform_limits,
 };
 
 /// P360 output: 640x360 keeps headless readback buffers small.
@@ -1015,4 +1034,370 @@ fn i_timing_ring_is_reused_and_gated_on_timestamp_support() {
             "the CPU fallback must record one sample per frame"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// M4 Tier-1 filter plugins (plan Task 5, spec §5.6B/§5.6C)
+// ---------------------------------------------------------------------------
+
+const FILTER_PLUGIN_ID: &str = "test.tier1.filter";
+
+/// A Tier-1 filter plugin (spec §5.6B): fullscreen triangle sampling `src_tex`
+/// and `mask_tex` through the linear sampler; where the mask marks the person
+/// region (r >= 0.5) it outputs the dynamic uniform `tint`, otherwise the source
+/// pixel. Same `1.0 - uv.y` v-flip as `filter_builtin.wgsl` so the scaled
+/// down/up pair stays row-preserving (DEFECT 1). No loops, small const array —
+/// passes the house WGSL lint (`lint.rs`, AM-21). `cam_tex` is bound per the
+/// layout contract but unused by this minimal proof shader.
+const FILTER_PLUGIN_WGSL: &str = r#"
+@group(0) @binding(0) var<uniform> tint: vec4<f32>;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var cam_tex: texture_2d<f32>;
+@group(0) @binding(3) var mask_tex: texture_2d<f32>;
+@group(0) @binding(4) var lin_sampler: sampler;
+
+const TRIANGLE_XY: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
+    vec2<f32>(0.0, 0.0),
+    vec2<f32>(2.0, 0.0),
+    vec2<f32>(0.0, 2.0),
+);
+
+struct VOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> VOut {
+    let xy = TRIANGLE_XY[index];
+    var out: VOut;
+    out.position = vec4<f32>(xy * 2.0 - 1.0, 0.0, 1.0);
+    out.uv = xy;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+    let uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
+    let src = textureSample(src_tex, lin_sampler, uv);
+    let person = textureSample(mask_tex, lin_sampler, uv).r;
+    return select(src, tint, person >= 0.5);
+}
+"#;
+
+/// A `Filter` layer routed to the Tier-1 plugin (non-empty `plugin_id`).
+fn tier1_filter_layer(id: u64, scale: PassScale) -> LayerInstance {
+    let mut f = layer(id, LayerKind::Filter);
+    f.plugin_id = FILTER_PLUGIN_ID.to_owned();
+    f.scale = scale;
+    f
+}
+
+fn tier1_input<'a>(id: u64, uniform: &'a [u8]) -> LayerFrameInput<'a> {
+    LayerFrameInput {
+        instance_id: id,
+        active: true,
+        uniform_bytes: uniform,
+        overlay: None,
+    }
+}
+
+/// (j) Full/Half/Quarter: the plugin pass replaces the mask region with its
+/// dynamic uniform tint and keeps the source elsewhere; scaled passes run the
+/// scratch down + `fs_blur` upsample pair (3 passes, 1 swap), Full runs one
+/// full-res pass (2 passes, 1 swap).
+#[test]
+fn tier1_filter_plugin_samples_src_mask_uniform_at_every_scale() {
+    let ctx = headless();
+    let matte = MattePipeline::new(ctx.device(), ctx.queue());
+    matte.upload_mask_r8(ctx.queue(), &half_mask(255));
+    let mut comp = compositor(&ctx, &matte);
+    comp.register_filter_plugin_shader(FilterPluginShaderDesc {
+        plugin_id: FILTER_PLUGIN_ID,
+        wgsl: FILTER_PLUGIN_WGSL,
+        vertex_entry: "vs_main",
+        fragment_entry: "fs_main",
+    })
+    .expect("register Tier-1 filter plugin");
+
+    let cam = create_camera_base_texture(ctx.device(), W, H);
+    fill_texture(ctx.device(), ctx.queue(), &cam, |_, _| [255, 0, 0, 255]);
+
+    let magenta = plugin_magenta_uniform();
+    let person_px = (160u32, 180u32); // mask = 255 → tint region
+    let bg_px = (480, 180); // mask = 0   → source region
+
+    for scale in [PassScale::Full, PassScale::Half, PassScale::Quarter] {
+        let mut cfg = config(vec![tier1_filter_layer(1, scale)]);
+        // Band-None matte edge: the plugin binds the RAW mask view (populated
+        // by `upload_mask_r8`). A Plugin-only stack with scope `All` never
+        // triggers the demand-driven matte (`matte.apply`), so the feathered
+        // view would stay unpopulated.
+        cfg.matte_edge = MatteEdge {
+            feather_px: 0,
+            threshold: 0.5,
+        };
+        comp.sync_pipelines(&cam, &cfg);
+        let mut enc = encoder(ctx.device(), "test-tier1-scale");
+        let frame = comp.encode_frame(&mut enc, &cam, &cfg, &[tier1_input(1, &magenta)]);
+        ctx.queue().submit([enc.finish()]);
+        let expected = if scale == PassScale::Full { 2 } else { 3 };
+        assert_eq!(
+            frame.render_passes_executed, expected,
+            "{scale:?}: base blit + {scale:?} plugin pass(es)"
+        );
+        assert_eq!(frame.ping_pong_swaps, 1, "{scale:?}: one full-frame swap");
+        assert_solid(
+            pixel(
+                ctx.device(),
+                ctx.queue(),
+                frame.texture,
+                person_px.0,
+                person_px.1,
+            ),
+            [255, 0, 255, 255],
+            2,
+            "{scale:?}: mask region must render the uniform tint",
+        );
+        assert_solid(
+            pixel(ctx.device(), ctx.queue(), frame.texture, bg_px.0, bg_px.1),
+            [255, 0, 0, 255],
+            2,
+            "{scale:?}: outside the mask the source passes through",
+        );
+    }
+}
+
+/// (j) AM-27: a filter-plugin payload over `MAX_UNIFORM_BYTES` is counted and
+/// the layer is skipped — base blit only, camera pixels untouched.
+#[test]
+fn tier1_filter_plugin_overuniform_payload_is_counted_and_skipped() {
+    let ctx = headless();
+    let matte = MattePipeline::new(ctx.device(), ctx.queue());
+    let mut comp = compositor(&ctx, &matte);
+    comp.register_filter_plugin_shader(FilterPluginShaderDesc {
+        plugin_id: FILTER_PLUGIN_ID,
+        wgsl: FILTER_PLUGIN_WGSL,
+        vertex_entry: "vs_main",
+        fragment_entry: "fs_main",
+    })
+    .expect("register Tier-1 filter plugin");
+
+    let cam = create_camera_base_texture(ctx.device(), W, H);
+    fill_texture(ctx.device(), ctx.queue(), &cam, |_, _| [255, 0, 0, 255]);
+
+    let cfg = config(vec![tier1_filter_layer(1, PassScale::Full)]);
+    comp.sync_pipelines(&cam, &cfg);
+
+    let oversized = [7u8; MAX_UNIFORM_BYTES + 1];
+    let mut enc = encoder(ctx.device(), "test-tier1-overrun");
+    let frame = comp.encode_frame(
+        &mut enc,
+        &cam,
+        &cfg,
+        &[LayerFrameInput {
+            instance_id: 1,
+            active: true,
+            uniform_bytes: &oversized,
+            overlay: None,
+        }],
+    );
+    ctx.queue().submit([enc.finish()]);
+    // Copy the frame's facts and probe its pixels first: `frame` holds the
+    // mutable borrow of `comp` until its last use, so the counter probe comes
+    // after (the same ordering the AM-32 test uses).
+    let passes = frame.render_passes_executed;
+    let swaps = frame.ping_pong_swaps;
+    let px = pixel(ctx.device(), ctx.queue(), frame.texture, 320, 180);
+    assert_eq!(
+        passes, 1,
+        "the overrunning plugin layer must be skipped (base blit only)"
+    );
+    assert_eq!(swaps, 0);
+    assert_eq!(
+        comp.counters().uniform_overruns,
+        1,
+        "an over-ceiling payload must increment uniform_overruns (AM-27)"
+    );
+    assert_solid(
+        px,
+        [255, 0, 0, 255],
+        2,
+        "a skipped plugin layer must leave camera pixels untouched",
+    );
+}
+
+/// Builds a `RenderEngine` over a 640x360 `MockCapture` — the same harness as
+/// the device-lost quarantine gate, reused for the Tier-1 quarantine clause.
+fn build_engine() -> (RenderEngine, MockCapture) {
+    let ctx = headless();
+    let mut capture = MockCapture::fixed();
+    let layout = capture
+        .open(CaptureReq {
+            device_id: None,
+            width: W,
+            height: H,
+            fps: 60,
+            preferred_formats: vec![FrameFormat::Rgba8Unorm],
+        })
+        .expect("MockCapture::open");
+    let ingest = IngestPipeline::new(&ctx, layout.width, layout.height, layout.byte_len())
+        .expect("IngestPipeline::new");
+    let textures = TextureManager::new(ctx.device(), ctx.queue(), GpuLimits::default());
+    let engine = RenderEngine::new(ctx, ingest, textures).expect("RenderEngine::new");
+    (engine, capture)
+}
+
+/// Feeds one capture frame through the engine's (possibly rebuilt) ingest ring.
+fn feed(engine: &mut RenderEngine, capture: &mut MockCapture) {
+    let mut writer = engine.ingest_mut().writer();
+    for _ in 0..1000 {
+        if writer
+            .fill_from_capture(capture)
+            .expect("fill_from_capture")
+            .is_some()
+        {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    panic!("no writable ingest slot (ring stall)");
+}
+
+/// (k) A simulated `GpuDeviceLost` quarantines the referenced Tier-1 filter
+/// plugin; the layer is then skipped with NO `filter_builtin` fallback (the
+/// layer declares a strong exposure param that a silent fallback would grade),
+/// and an explicit `unquarantine_shader` restores it.
+#[test]
+fn tier1_filter_plugin_quarantines_on_device_lost_without_builtin_fallback() {
+    let (mut engine, mut capture) = build_engine();
+    engine.upload_matte_mask(&half_mask(255));
+    engine
+        .register_filter_plugin_shader(FilterPluginShaderDesc {
+            plugin_id: FILTER_PLUGIN_ID,
+            wgsl: FILTER_PLUGIN_WGSL,
+            vertex_entry: "vs_main",
+            fragment_entry: "fs_main",
+        })
+        .expect("register Tier-1 filter plugin");
+    feed(&mut engine, &mut capture);
+
+    let magenta = plugin_magenta_uniform();
+    let mut f = tier1_filter_layer(1, PassScale::Full);
+    // Strong built-in params: a silent `filter_builtin` fallback would visibly
+    // grade the frame, so the post-recovery skip assertions below are sharp.
+    f.params = vec![("exposure".to_owned(), ParamValue::Slider(2.0))];
+    let mut cfg = config(vec![f]);
+    // Band-None matte edge: the plugin binds the RAW mask view (populated by
+    // `upload_matte_mask`); a Plugin-only stack never triggers the
+    // demand-driven matte, so the feathered view would stay unpopulated.
+    cfg.matte_edge = MatteEdge {
+        feather_px: 0,
+        threshold: 0.5,
+    };
+    let inputs = [tier1_input(1, &magenta)];
+
+    // Pre-loss: blit + plugin pass; the mask region renders the tint.
+    let device = engine.ctx().device().clone();
+    let queue = engine.ctx().queue().clone();
+    {
+        let frame = engine.render_frame(&cfg, &inputs).expect("pre-loss frame");
+        assert_eq!(
+            frame.render_passes_executed, 2,
+            "pre-loss: blit + plugin pass"
+        );
+        assert_eq!(frame.ping_pong_swaps, 1);
+        assert_solid(
+            pixel(&device, &queue, frame.texture, 160, 180),
+            [255, 0, 255, 255],
+            2,
+            "pre-loss plugin paints the mask region",
+        );
+    }
+
+    // (a) Simulate device loss; recovery quarantines the referenced plugin.
+    engine.ctx().simulate_device_lost();
+    let err = engine.render_frame(&cfg, &inputs).unwrap_err();
+    assert!(
+        matches!(err, RenderError::DeviceLost(HostError::GpuDeviceLost)),
+        "expected DeviceLost(GpuDeviceLost), got {err:?}"
+    );
+    assert_eq!(
+        engine.shader_health(FILTER_PLUGIN_ID),
+        ShaderHealth::Quarantined,
+        "Tier-1 filter plugin must quarantine on device loss"
+    );
+    assert_eq!(engine.counters().device_lost_count, 1);
+    assert_eq!(engine.counters().quarantined_shader_count, 1);
+
+    // Pixel probes after recovery target the REBUILT device.
+    let device = engine.ctx().device().clone();
+    let queue = engine.ctx().queue().clone();
+    engine.upload_matte_mask(&half_mask(255));
+    feed(&mut engine, &mut capture);
+
+    // (b) The plugin stays out (quarantined, not re-registered): the layer is
+    // skipped entirely — passes stay at the base blit and the raw capture shows
+    // through, proving there is no `filter_builtin` fallback.
+    {
+        let frame = engine
+            .render_frame(&cfg, &inputs)
+            .expect("post-recovery frame renders built-ins");
+        assert_eq!(
+            frame.render_passes_executed, 1,
+            "a quarantined filter plugin must skip the layer, never fall back to filter_builtin"
+        );
+        assert_eq!(frame.ping_pong_swaps, 0);
+        let px = pixel(&device, &queue, frame.texture, 160, 180);
+        assert!(
+            px[0].abs_diff(255) > 2 || px[2].abs_diff(255) > 2,
+            "quarantined plugin must NOT paint magenta, got {px:?}"
+        );
+    }
+
+    // (c) Explicit un-quarantine re-enables the filter plugin (kind-aware path).
+    engine
+        .unquarantine_shader(FILTER_PLUGIN_ID)
+        .expect("unquarantine_shader");
+    assert_eq!(
+        engine.shader_health(FILTER_PLUGIN_ID),
+        ShaderHealth::Active,
+        "unquarantine re-enables the shader"
+    );
+    {
+        let frame = engine
+            .render_frame(&cfg, &inputs)
+            .expect("post-unquarantine frame renders");
+        assert_eq!(
+            frame.render_passes_executed, 2,
+            "blit + restored plugin pass"
+        );
+        assert_solid(
+            pixel(&device, &queue, frame.texture, 160, 180),
+            [255, 0, 255, 255],
+            2,
+            "un-quarantined filter plugin paints the mask region again",
+        );
+    }
+    assert_eq!(
+        engine.counters().device_lost_count,
+        1,
+        "recovery must not double-count"
+    );
+}
+
+/// (l) OPEN-8 (spec §5.6C): the verifier accepts the live headless adapter's
+/// limits with the frozen ceilings and derived ring/ceiling sizes.
+#[test]
+fn open8_verifier_accepts_the_live_headless_adapter() {
+    let ctx = headless();
+    let report = verify_uniform_limits(&ctx.device().limits(), &GpuLimits::default())
+        .expect("live adapter must back the frozen uniform ceilings");
+    assert_eq!(report.max_uniform_bytes, MAX_UNIFORM_BYTES);
+    assert_eq!(report.max_plugin_shaders, 8);
+    assert_eq!(report.max_layers, 32);
+    assert_eq!(report.per_plugin_ring_bytes, 32 * 65_536);
+    assert_eq!(report.active_uniform_ceiling_bytes, 8 * 65_536);
+    assert!(report.device_max_uniform_binding_size >= MAX_UNIFORM_BYTES as u64);
+    assert!(report.device_min_uniform_offset_align.is_power_of_two());
 }
