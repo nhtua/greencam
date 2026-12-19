@@ -78,6 +78,22 @@ Two toolchain gotchas up front: `nokhwa`'s default `decoding` feature pulls in m
 needs `nasm` on x86 (Xcode's copy is too old — use Homebrew), and macOS virtual cameras need a
 signed, notarized system extension, so unsigned dev builds use the in-app preview.
 
+### Getting started: OS dependencies
+
+Don't hand-install OS packages one by one. Each distro has a bootstrap script that installs and
+verifies the full developer dependency set (nasm, build chain, v4l2loopback virtual camera,
+optionally PipeWire):
+
+```sh
+scripts/bootstrap/ArchLinux.sh              # Arch / Manjaro — implemented; add --persist, --with-pipewire
+scripts/bootstrap/Ubuntu.sh                 # placeholder — to be filled in by an Ubuntu dev
+scripts/bootstrap/MacOS.sh                  # placeholder — to be filled in by a macOS dev
+```
+
+The Arch script is the verified reference shape; its header cites the decision record
+([`docs/decisions/2026-12-18-virtual-camera-setup-helper.md`](docs/decisions/2026-12-18-virtual-camera-setup-helper.md))
+as the source of truth for the distro matrix — keep both in sync.
+
 | Read next | |
 | :--- | :--- |
 | Architecture, decisions, and what research verified | [`docs/greencam_architecture_design_document.md`](docs/greencam_architecture_design_document.md) |
