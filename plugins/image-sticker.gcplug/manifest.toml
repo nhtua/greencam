@@ -1,0 +1,59 @@
+# Tier-1 declarative proof plugin 2 (spec.md §5.7): PNG/JPEG/GIF sticker overlay.
+# Field names mirror the frozen `PluginManifest` schema in manifest.rs exactly.
+id = "image-sticker"
+version = "1.0.0"
+api_version = 1
+kind = "overlay"
+requires = []
+
+[[assets]]
+name = "badge"
+kind = "png"
+path = "assets/badge.png"
+
+[[assets]]
+name = "frame"
+kind = "jpeg"
+path = "assets/frame.jpg"
+
+[[assets]]
+name = "pulse"
+kind = "gif"
+path = "assets/pulse.gif"
+
+[[params]]
+name = "asset"
+kind = "choice"
+index = 0
+default = 0
+options = ["badge", "frame", "pulse"]
+
+[[params]]
+name = "position"
+kind = "vec2"
+index = 1
+default = [0.75, 0.05]
+min = [0.0, 0.0]
+max = [1.0, 1.0]
+
+[[params]]
+name = "size"
+kind = "vec2"
+index = 2
+default = [0.20, 0.20]
+min = [0.01, 0.01]
+max = [1.0, 1.0]
+
+[[params]]
+name = "opacity"
+kind = "slider"
+index = 3
+default = 1.0
+min = 0.0
+max = 1.0
+
+[[params]]
+name = "visible"
+kind = "toggle"
+index = 4
+default = true
