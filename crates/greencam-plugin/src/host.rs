@@ -16,8 +16,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use greencam_core::{
-    BlendMode, FrameContext, LayerInstance, LayerKind, LayerScope, ParamValue, PassScale,
-    PipelineConfig, PipelineError, MAX_UNIFORM_BYTES,
+    BlendMode, CapabilityId, FrameContext, LayerInstance, LayerKind, LayerScope, ParamValue,
+    PassScale, PipelineConfig, PipelineError, MAX_UNIFORM_BYTES,
 };
 
 use crate::lint::{self, LintLimits, LintedShader};
@@ -141,9 +141,21 @@ impl PluginRegistry {
 
     /// Host/UI override: mark a plugin `Disabled`, `Enabled`, or `Trapped`
     /// (e.g. syncing with `greencam-gpu`'s `ShaderHealth::Quarantined` after
-    /// `GpuDeviceLost`). No-op for unknown ids; rejected packages stay
-    /// unloaded regardless of state.
+    /// `GpuDeviceLost`). No-op for unknown ids. Rejected packages (entries
+    /// with `loaded: None`) keep their exact [`PluginState::Rejected`] reason
+    /// forever (spec.md §5.5: rejected entries stay visible with their exact
+    /// rejection state) — `set_state` returns silently without mutating them.
     pub fn set_state(&mut self, plugin_id: &str, state: PluginState) {
+        // `loaded: None` identifies a rejected entry; ignore any state change
+        // for it so `Rejected(reason)` survives (a rejected package must never
+        // become `Enabled` via this path).
+        if self
+            .entries
+            .iter()
+            .any(|entry| entry.plugin_id == plugin_id && entry.loaded.is_none())
+        {
+            return;
+        }
         for entry in &mut self.entries {
             if entry.plugin_id == plugin_id {
                 entry.state = state.clone();
@@ -240,19 +252,19 @@ fn is_package_candidate(path: &Path) -> bool {
 }
 
 /// Full load pipeline (spec.md §5.5, plan Task 6): canonicalized `is_file()`
-/// manifest parse → `api_version` check → wasm Tier-2 gate → `requires[]`
-/// capability resolution → trust ceilings → schema rules (id/version/kind/
-/// shader & param bounds, shader path containment) → [`ParamLayout`] →
-/// Tier-1 WGSL lint → asset file presence/size checks (host + manifest
-/// ceilings).
+/// manifest parse → `api_version` check → id/dir/version schema → wasm Tier-2
+/// gate → `requires[]` capability resolution → trust ceilings → kind/shader &
+/// param schema rules (shader path containment) → [`ParamLayout`] → Tier-1
+/// WGSL lint → asset file presence/size checks (host + manifest ceilings).
 ///
 /// [`manifest::load_plugin_manifest`] performs everything up to the schema
 /// rules in one call, in exactly that order: it canonicalizes the package
 /// root, requires `manifest.toml` to be a regular file, parses strict TOML,
-/// and validates id/dir-name, version, `api_version` (verbatim, no
-/// conversion), the wasm Tier-2 gate, `requires[]` resolution, trust-tier
-/// ceilings, shader path containment, and param bounds — so a rejected
-/// package surfaces the FIRST violated reason in the §5.5 sequence. Asset
+/// and validates `api_version` (verbatim, no conversion) FIRST, then
+/// id/dir-name and version, the wasm Tier-2 gate, `requires[]` resolution,
+/// trust-tier ceilings, shader path containment, and param bounds — so a
+/// rejected package surfaces the FIRST violated reason in the §5.5 sequence.
+/// Asset
 /// presence/size is deliberately NOT checked there: it is this pipeline's
 /// final stage (below), after lint. Every failure is a [`RejectionReason`];
 /// the lint stage's [`PipelineError`] collapses into
@@ -381,11 +393,16 @@ fn default_layer(plugin: &LoadedPlugin, instance_id: u64) -> LayerInstance {
         }
         _ => (LayerScope::All, BlendMode::SrcOver, PassScale::Full),
     };
-    let requires = manifest
-        .requires
-        .iter()
-        .filter_map(|name| capability_from_name(name))
-        .collect();
+    // spec.md §5.2 line 287: `requires[]` is deduplicated — resolve in manifest
+    // order and keep the first occurrence of each capability.
+    let mut requires: Vec<CapabilityId> = Vec::with_capacity(manifest.requires.len());
+    for name in &manifest.requires {
+        if let Some(cap) = capability_from_name(name) {
+            if !requires.contains(&cap) {
+                requires.push(cap);
+            }
+        }
+    }
     let params = manifest
         .params
         .iter()
@@ -464,7 +481,9 @@ impl PluginHost {
     ///
     /// * Built-in layers (`plugin_id.is_empty()`) pass through `active =
     ///   layer.enabled` untouched.
-    /// * Plugin layers that are missing, rejected, or not
+    /// * Plugin layers that are disabled at the layer level (`layer.enabled ==
+    ///   false` — gated FIRST, before any plugin lookup or uniform packing, so
+    ///   they never consume a slot), missing, rejected, or not
     ///   [`PluginState::Enabled`] emit `active = false`.
     /// * Tier-1 `Filter` plugin layers pack uniforms into
     ///   `self.uniform_pool[pos * MAX_UNIFORM_BYTES .. (pos + 1) * MAX_UNIFORM_BYTES]`
@@ -492,7 +511,10 @@ impl PluginHost {
             if layer.plugin_id.is_empty() {
                 // Built-in layer: pass through untouched.
                 prepared.active = layer.enabled;
-            } else if !registry.is_enabled(&layer.plugin_id) {
+            } else if !layer.enabled || !registry.is_enabled(&layer.plugin_id) {
+                // spec.md §5.5: a disabled layer OR a plugin whose PluginState
+                // != Enabled emits active = false — gated before any lookup or
+                // packing, so a disabled layer never consumes a uniform slot.
                 prepared.active = false;
             } else {
                 let Some(plugin) = registry.get(&layer.plugin_id) else {
@@ -1096,5 +1118,105 @@ max = 1.0
         assert_eq!(written, config.layers.len());
         assert!(!out[1].active, "disabled plugin layer is inactive");
         assert!(out[2].active, "other plugin layers unaffected");
+    }
+
+    // Review finding 1 (spec.md §5.5): a disabled LAYER of an enabled plugin
+    // emits active = false and never consumes a uniform slot.
+
+    #[test]
+    fn disabled_filter_layer_emits_inactive_with_no_uniform_slot() {
+        let env = TestEnv::new("disabled-layer");
+        let scan = env.dir("scan");
+        write_filter_package(&env, "scan/tint-color", "tint-color");
+        let registry = PluginRegistry::discover_from_dirs(&[&scan]);
+
+        let mut layer = default_layer(registry.get("tint-color").unwrap(), 1);
+        layer.enabled = false;
+        let config = PipelineConfig {
+            layers: vec![layer],
+            ..Default::default()
+        };
+
+        let mut host = PluginHost::new(4);
+        let mut out = [PreparedLayer::default(); 1];
+        let written = host.prepare_frame(&registry, &FrameContext::default(), &config, &mut out);
+        assert_eq!(written, 1);
+        assert!(
+            !out[0].active,
+            "disabled layer is inactive even for an enabled plugin"
+        );
+        assert_eq!(
+            out[0].uniform_slot, None,
+            "disabled layer consumes no uniform slot"
+        );
+        assert_eq!(out[0].uniform_len, 0);
+    }
+
+    // Review finding 2 (spec.md §5.5): rejected entries keep their exact
+    // Rejected(reason) forever — set_state must not overwrite it.
+
+    #[test]
+    fn set_state_keeps_rejected_entries_rejected() {
+        let env = TestEnv::new("rejected-state");
+        let scan = env.dir("scan");
+        let bad_api = env.package("scan/bad-api");
+        env.write(
+            &bad_api,
+            "manifest.toml",
+            overlay_toml("bad-api")
+                .replace("api_version = 1", "api_version = 2")
+                .as_bytes(),
+        );
+        env.write(&bad_api, "assets/orb.png", b"\x89PNG\r\n\x1a\n");
+
+        let mut registry = PluginRegistry::discover_from_dirs(&[&scan]);
+        let expected = PluginState::Rejected(RejectionReason::ApiVersion {
+            found: 2,
+            expected: HOST_API_VERSION,
+        });
+
+        registry.set_state("bad-api", PluginState::Enabled);
+        assert_eq!(registry.plugins()[0].state, expected);
+        assert!(
+            !registry.is_enabled("bad-api"),
+            "a rejected plugin is never enabled"
+        );
+        registry.set_state("bad-api", PluginState::Disabled);
+        registry.set_state("bad-api", PluginState::Trapped);
+        assert_eq!(registry.plugins()[0].state, expected);
+        assert!(
+            registry.get("bad-api").is_none(),
+            "still excluded from active lookup"
+        );
+    }
+
+    // Review finding 4 (spec.md §5.2 line 287): requires[] is deduplicated,
+    // preserving deterministic first-occurrence order.
+
+    #[test]
+    fn duplicate_requires_resolve_to_one_capability_id() {
+        let env = TestEnv::new("dedup-requires");
+        let scan = env.dir("scan");
+        let needs = env.package("scan/needs-matting");
+        env.write(
+            &needs,
+            "manifest.toml",
+            add_root_key(
+                &filter_toml("needs-matting"),
+                "requires = [\"matting\", \"matting\"]",
+            )
+            .as_bytes(),
+        );
+        env.write(&needs, "shaders/tint.wgsl", VALID_FILTER_WGSL.as_bytes());
+
+        let registry = PluginRegistry::discover_from_dirs(&[&scan]);
+        let layer = registry
+            .instantiate_layer("needs-matting", 1)
+            .expect("requires layer instantiates");
+        assert_eq!(
+            layer.requires,
+            vec![CapabilityId::Matting],
+            "duplicate \"matting\" entries deduplicate to exactly one CapabilityId::Matting"
+        );
     }
 }
