@@ -349,18 +349,41 @@ fn check_block(
 /// A bounded-loop guard: the counter local compared against a bound
 /// expression. `inclusive` marks a trip count of `bound - init + 1` (`<=`
 /// continue-while or `>` break-when) versus `bound - init` (`<` continue-while
-/// or `>=` break-when).
+/// or `>=` break-when). `shape` records when the guard is evaluated relative
+/// to the counter step.
 struct LoopGuard {
     counter: Handle<LocalVariable>,
     bound: Handle<Expression>,
     inclusive: bool,
+    shape: LoopGuardShape,
+}
+
+/// When a loop guard is evaluated relative to the counter step — this decides
+/// whether a zero trip estimate still executes the increment.
+#[derive(Clone, Copy)]
+enum LoopGuardShape {
+    /// Guard `If` at the top of the loop body (`for`/`while` shape): the guard
+    /// runs before the first iteration, so a loop whose trip estimate is 0
+    /// never executes the counter step.
+    Top,
+    /// `break if` in `continuing` that fires when the ascending counter
+    /// *reaches* the bound (`i >= B` / `i > B`, or the swapped `B < i` /
+    /// `B <= i`).
+    BreakIfReach,
+    /// `break if` in `continuing` that fires when the counter is *below* the
+    /// bound (`i < B` / `i <= B`, or the swapped `B > i` / `B >= i`). An
+    /// ascending counter can only fire this before it wraps if the first
+    /// post-step value is already below the bound.
+    BreakIfBelow,
 }
 
 /// Enforces the bounded-loop contract on one `Statement::Loop` (spec.md §5.3):
 /// a constant-initialized `i32`/`u32` counter, a constant-bounded guard at the
 /// loop top or a `break if`, a single literal `+ 1` step that executes
 /// unconditionally, and a trip count within `limits.max_loop_trip_bound` whose
-/// counter arithmetic never wraps the counter type.
+/// counter arithmetic never wraps the counter type. A `break if` guard is
+/// evaluated only after the first `continuing` step, so its first increment
+/// must be representable even when the estimated trip is 0.
 fn check_loop(
     module: &Module,
     function: &Function,
@@ -433,29 +456,55 @@ fn check_loop(
             limits.max_loop_trip_bound
         )));
     }
-    if trip > 0 {
-        let (min, max) = counter_range(module, function, guard.counter).ok_or_else(|| {
-            rejected("LOOP_UNBOUNDED: loop counter type is not an i32/u32 scalar".to_owned())
+    // The range checks run for every trip estimate, including 0: a `break if`
+    // loop evaluates its guard only after the first `continuing` step, so a
+    // zero trip estimate does not prove the increment never executes.
+    let (min, max) = counter_range(module, function, guard.counter).ok_or_else(|| {
+        rejected("LOOP_UNBOUNDED: loop counter type is not an i32/u32 scalar".to_owned())
+    })?;
+    if init < min || init > max {
+        return Err(rejected(
+            "LOOP_UNBOUNDED: loop counter initial value overflows the counter type".to_owned(),
+        ));
+    }
+    // The counter takes values `init..=guard_end`, where `guard_end` is
+    // the last value it can hold before the guard fires: `bound + 1` for
+    // an inclusive guard (`<=` / `>`), `bound` otherwise.
+    let guard_end = bound
+        .checked_add(i64::from(guard.inclusive))
+        .ok_or_else(|| {
+            rejected("LOOP_UNBOUNDED: loop guard value overflows the counter arithmetic".to_owned())
         })?;
-        if init < min || init > max {
-            return Err(rejected(
-                "LOOP_UNBOUNDED: loop counter initial value overflows the counter type".to_owned(),
-            ));
+    if guard_end > max {
+        return Err(rejected(format!(
+            "LOOP_UNBOUNDED: loop counter arithmetic overflows the counter type (trip {trip} wraps past the counter maximum)"
+        )));
+    }
+    // `break if` shape: the body and the counter step run before the guard is
+    // evaluated for the first time, so boundedness needs the step to be
+    // representable out of `init` and the guard to fire on the unwrapped
+    // ascending path — a zero trip estimate proves nothing here.
+    match guard.shape {
+        LoopGuardShape::Top => {}
+        LoopGuardShape::BreakIfReach => {
+            // The first step out of `max` wraps before the guard can fire.
+            if init >= max {
+                return Err(rejected(
+                    "LOOP_UNBOUNDED: loop counter increment wraps before the break-if guard can fire"
+                        .to_owned(),
+                ));
+            }
         }
-        // The counter takes values `init..=guard_end`, where `guard_end` is
-        // the last value it can hold before the guard fires: `bound + 1` for
-        // an inclusive guard (`<=` / `>`), `bound` otherwise.
-        let guard_end = bound
-            .checked_add(i64::from(guard.inclusive))
-            .ok_or_else(|| {
-                rejected(
-                    "LOOP_UNBOUNDED: loop guard value overflows the counter arithmetic".to_owned(),
-                )
-            })?;
-        if guard_end > max {
-            return Err(rejected(format!(
-                "LOOP_UNBOUNDED: loop counter arithmetic overflows the counter type (trip {trip} wraps past the counter maximum)"
-            )));
+        LoopGuardShape::BreakIfBelow => {
+            // An ascending counter fires this guard only if the first
+            // post-step value is already below the fire point; otherwise the
+            // counter wraps at the type maximum before the guard can fire.
+            if init + 1 >= guard_end {
+                return Err(rejected(
+                    "LOOP_UNBOUNDED: loop counter increment wraps before the break-if guard can fire"
+                        .to_owned(),
+                ));
+            }
         }
     }
 
@@ -523,7 +572,7 @@ fn classify_reject_guard(
         BinaryOperator::LessEqual => true,
         _ => return None,
     };
-    split_guard(module, function, left, right, inclusive)
+    split_guard(module, function, op, left, right, inclusive, false)
 }
 
 /// `loop { if (counter >= bound) { break; } }` shape: `Break` in `accept`,
@@ -546,7 +595,7 @@ fn classify_accept_guard(
         BinaryOperator::Greater => true,
         _ => return None,
     };
-    split_guard(module, function, left, right, inclusive)
+    split_guard(module, function, op, left, right, inclusive, false)
 }
 
 /// `break if (counter <op> bound)` at the end of a `continuing` block.
@@ -563,34 +612,51 @@ fn classify_break_if_guard(
         BinaryOperator::Greater => true,
         _ => return None,
     };
-    split_guard(module, function, left, right, inclusive)
+    split_guard(module, function, op, left, right, inclusive, true)
 }
 
 /// One side of the comparison must be the `i32`/`u32` counter local; the
-/// other side is the bound expression.
+/// other side is the bound expression. A guard written with the counter on
+/// the right (`8 >= i`) compares in the opposite direction, so its
+/// `inclusive` flag flips; for a `break if`, the shape follows the operator
+/// and the counter's side.
 fn split_guard(
     module: &Module,
     function: &Function,
+    op: BinaryOperator,
     left: Handle<Expression>,
     right: Handle<Expression>,
     inclusive: bool,
+    from_break_if: bool,
 ) -> Option<LoopGuard> {
-    match (
+    let (counter, bound, counter_left) = match (
         local_counter(module, function, left),
         local_counter(module, function, right),
     ) {
-        (Some(counter), None) => Some(LoopGuard {
-            counter,
-            bound: right,
-            inclusive,
-        }),
-        (None, Some(counter)) => Some(LoopGuard {
-            counter,
-            bound: left,
-            inclusive,
-        }),
-        _ => None,
-    }
+        (Some(counter), None) => (counter, right, true),
+        (None, Some(counter)) => (counter, left, false),
+        _ => return None,
+    };
+    let inclusive = if counter_left { inclusive } else { !inclusive };
+    let shape = if !from_break_if {
+        LoopGuardShape::Top
+    } else if matches!(
+        (op, counter_left),
+        (BinaryOperator::Less, true)
+            | (BinaryOperator::LessEqual, true)
+            | (BinaryOperator::Greater, false)
+            | (BinaryOperator::GreaterEqual, false)
+    ) {
+        LoopGuardShape::BreakIfBelow
+    } else {
+        LoopGuardShape::BreakIfReach
+    };
+    Some(LoopGuard {
+        counter,
+        bound,
+        inclusive,
+        shape,
+    })
 }
 
 fn comparison(

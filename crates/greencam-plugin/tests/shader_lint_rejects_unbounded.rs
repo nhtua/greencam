@@ -217,6 +217,98 @@ fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
     )
 });
 
+/// `loop_breakif_wrap_u32.wgsl`: a `break if` loop whose counter starts at
+/// `u32::MAX`. The `break if` guard is evaluated only after the first
+/// `continuing` step, which wraps the counter to 0; the loop then spins until
+/// the counter climbs back to `u32::MAX` — billions of iterations. The trip
+/// estimate is 0, so this is exactly the case the old zero-trip gate skipped:
+/// `LOOP_UNBOUNDED` must fire.
+static LOOP_BREAKIF_WRAP_U32_SHADER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"{CONTRACT_PRELUDE}
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
+    var i: u32 = 4294967295u;
+    var acc: f32 = 0.0;
+    loop {{
+        acc += f32(i);
+        continuing {{
+            i += 1u;
+            break if i >= 4294967295u;
+        }}
+    }}
+    let src = textureSampleLevel(src_tex, lin_sampler, uv, 0.0);
+    return src * acc;
+}}"#
+    )
+});
+
+/// `loop_breakif_wrap_i32.wgsl`: the signed variant — an i32 counter at
+/// `i32::MAX` with `break if i >= i32::MAX`: the first step wraps to
+/// `i32::MIN` and the guard cannot fire until the counter climbs back to
+/// `i32::MAX`. `LOOP_UNBOUNDED` must fire.
+static LOOP_BREAKIF_WRAP_I32_SHADER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"{CONTRACT_PRELUDE}
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
+    var i: i32 = 2147483647;
+    var acc: f32 = 0.0;
+    loop {{
+        acc += f32(i);
+        continuing {{
+            i += 1;
+            break if i >= 2147483647;
+        }}
+    }}
+    let src = textureSampleLevel(src_tex, lin_sampler, uv, 0.0);
+    return src * acc;
+}}"#
+    )
+});
+
+/// `loop_breakif_ok.wgsl`: a well-formed `break if` loop — counter from 0 with
+/// `break if i >= 8`, so the guard fires on the unwrapped ascending path
+/// after 8 steps. Must pass cleanly.
+static LOOP_BREAKIF_OK_SHADER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"{CONTRACT_PRELUDE}
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
+    var i: u32 = 0u;
+    var acc: f32 = 0.0;
+    loop {{
+        acc += params.opacity * f32(i);
+        continuing {{
+            i += 1u;
+            break if i >= 8u;
+        }}
+    }}
+    let src = textureSampleLevel(src_tex, lin_sampler, uv, 0.0);
+    return src + vec4<f32>(acc);
+}}"#
+    )
+});
+
+/// `zero_trip_for_ok.wgsl`: a genuinely zero-trip `for` loop — the loop-top
+/// guard `i < 8` is false at `i = 8`, so the body and the `+ 1` step never
+/// execute. The trip estimate is 0 and the increment is representable, so the
+/// loop must still be accepted.
+static ZERO_TRIP_FOR_OK_SHADER: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"{CONTRACT_PRELUDE}
+@fragment
+fn fs_main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {{
+    var acc: f32 = 0.0;
+    for (var i: u32 = 8u; i < 8u; i += 1u) {{
+        acc += params.opacity * f32(i);
+    }}
+    let src = textureSampleLevel(src_tex, lin_sampler, uv, 0.0);
+    return src + vec4<f32>(acc);
+}}"#
+    )
+});
+
 /// `uniform_bound.wgsl`: the loop bound is read from the uniform buffer at
 /// runtime — `UNIFORM_BOUND` must fire (array lint and loop walk run before
 /// the binding contract, so this is not a binding violation).
@@ -545,6 +637,52 @@ fn rejects_u32_counter_overflow_at_max() {
 fn rejects_i32_counter_overflow_at_max() {
     // Signed variant: i32::MAX + 1 wraps to i32::MIN, guard stays true.
     assert_rejected_with(&LOOP_I32_OVERFLOW_SHADER, "LOOP_UNBOUNDED");
+}
+
+#[test]
+fn rejects_breakif_loop_wrapping_at_u32_max() {
+    // Reviewer fixture: init = u32::MAX with `break if i >= u32::MAX`. The
+    // guard is evaluated only after the first step, which wraps the counter
+    // to 0 — the trip estimate of 0 must not skip the overflow validation.
+    assert_rejected_with(&LOOP_BREAKIF_WRAP_U32_SHADER, "LOOP_UNBOUNDED");
+}
+
+#[test]
+fn rejects_breakif_loop_wrapping_at_i32_max() {
+    // Signed variant: i32::MAX + 1 wraps to i32::MIN before the guard fires.
+    assert_rejected_with(&LOOP_BREAKIF_WRAP_I32_SHADER, "LOOP_UNBOUNDED");
+}
+
+#[test]
+fn accepts_wellformed_breakif_loop() {
+    // Counter from 0, `break if i >= 8`: the guard fires on the unwrapped
+    // ascending path after 8 steps.
+    match validate_tier1_filter_wgsl(
+        &LOOP_BREAKIF_OK_SHADER,
+        VERTEX_ENTRY,
+        FRAGMENT_ENTRY,
+        MAX_UNIFORM_BYTES_TEST,
+        &LintLimits::default(),
+    ) {
+        Ok(_) => {}
+        Err(err) => panic!("well-formed `break if` loop must be accepted, got: {err:?}"),
+    }
+}
+
+#[test]
+fn accepts_genuine_zero_trip_for_loop() {
+    // `for (var i = 8; i < 8)`: the loop-top guard fires before any step, so
+    // the zero trip is real and the loop must stay accepted.
+    match validate_tier1_filter_wgsl(
+        &ZERO_TRIP_FOR_OK_SHADER,
+        VERTEX_ENTRY,
+        FRAGMENT_ENTRY,
+        MAX_UNIFORM_BYTES_TEST,
+        &LintLimits::default(),
+    ) {
+        Ok(_) => {}
+        Err(err) => panic!("zero-trip bounded `for` loop must be accepted, got: {err:?}"),
+    }
 }
 
 #[test]
