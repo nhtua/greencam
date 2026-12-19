@@ -23,7 +23,9 @@
 //! (e) a simulated device loss quarantines `tint-color` while the sticker
 //!     assets re-decode from disk, and `unquarantine_shader` restores it;
 //! (f) a 300-frame steady-state loop over `PluginHost::prepare_frame` +
-//!     `RenderEngine::render_frame` with zero `countme` allocation growth.
+//!     `RenderEngine::render_frame`, measured by a per-frame `countme` probe
+//!     protocol: growth is exactly one token per frame, so the measured path
+//!     mints zero tracked allocations beyond the probe's own recording.
 //!
 //! Pixel-probe helpers are minimal local adaptations of the `greencam-gpu`
 //! test-suite patterns (they are not exported); `wgpu` is a test-only
@@ -455,19 +457,20 @@ fn half_mask(left: u8) -> [u8; (MASK_SIZE * MASK_SIZE) as usize] {
     mask
 }
 
-/// One tracked CPU-side record for the steady-state loop: `countme` only
-/// tracks types carrying a `Count<Self>`, so zero growth here proves the
-/// `prepare_frame` → `render_frame` loop allocates nothing per frame.
+/// One tracked probe token per measured frame for the steady-state loop (the
+/// `PackProbe` shape in `abi_size_assertions.rs`): `countme` 3.0.1 counts
+/// `Count<Self>` token instances per TypeId — NOT arbitrary heap allocations.
+/// The (f) loop mints exactly one token per frame and drops it at iteration
+/// end, so `total` growth equals the frame count; any per-frame tracked
+/// allocation inside the measured region inflates it and reddens the test.
 struct LoopRecord {
     _count: countme::Count<Self>,
-    frames_rendered: u64,
 }
 
 impl LoopRecord {
     fn new() -> Self {
         Self {
             _count: countme::Count::default(),
-            frames_rendered: 0,
         }
     }
 }
@@ -871,11 +874,12 @@ fn c_sticker_assets_render_png_jpeg_gif_pixels() {
     }
 }
 
-/// (c) AM-30: a sticker layer declared after `PersonCutout` renders in front
-/// of the cutout (layer order = draw order); the person region shows the
-/// sticker, not the cut-out camera. (c) AM-28: two consecutive SrcOver sticker
-/// instances batch into ONE overlay pass with zero ping-pong swaps, and both
-/// assets land (badge top-left, frame bottom-right quadrant).
+/// (c) AM-30: sticker layer ordering against `PersonCutout` — declared after
+/// it, it renders in front of the cutout (the person region shows the sticker,
+/// not the cut-out camera); declared before it, it renders behind (the person
+/// region shows the raw camera over the sticker). (c) AM-28: two consecutive
+/// SrcOver sticker instances batch into ONE overlay pass with zero ping-pong
+/// swaps, and both assets land (badge top-left, frame bottom-right quadrant).
 #[test]
 fn c_sticker_depth_ordering_and_batching() {
     let (mut engine, mut capture) = build_engine();
@@ -927,6 +931,34 @@ fn c_sticker_depth_ordering_and_batching() {
             BADGE_OPAQUE_EXPECTED,
             4,
             "a sticker declared after PersonCutout must render in front (AM-30)",
+        );
+    }
+
+    // AM-30 reverse: a sticker declared BEFORE the cutout renders behind it.
+    // The cutout walks last, and its shader mixes the raw camera into the
+    // person region (mask = 255 → alpha 1), so the same probe must show the
+    // raw bar0 white — not the badge — proving the sticker lost the ordering.
+    {
+        let cfg = config(vec![fullscreen_sticker(2, 0), person_cutout_layer(1)]);
+        let frame = engine
+            .render_frame(&cfg, &[rt_overlay(2, badge_slot, 0), rt(1, &[])])
+            .expect("sticker + cutout frame");
+        assert_eq!(
+            frame.render_passes_executed,
+            passes_without + 1,
+            "the sticker adds exactly one batched overlay pass regardless of position (AM-30)"
+        );
+        assert_solid(
+            pixel(
+                &device,
+                &queue,
+                frame.texture,
+                BADGE_OPAQUE_PX.0,
+                BADGE_OPAQUE_PX.1,
+            ),
+            [255, 255, 255, 255], // raw bar0 white: the cutout overwrote the badge
+            4,
+            "a sticker declared before PersonCutout must render behind it (AM-30)",
         );
     }
 
@@ -1428,14 +1460,16 @@ fn e_device_lost_quarantines_tint_and_sticker_assets_redecode() {
 }
 
 // ---------------------------------------------------------------------------
-// (f) 300-frame steady-state loop: zero countme allocation growth
+// (f) 300-frame steady-state loop: per-frame countme probe, zero extra growth
 // ---------------------------------------------------------------------------
 
 /// (f) A 300-frame steady-state loop over the full declarative chain —
 /// `PluginHost::prepare_frame` (registry → packed uniforms → overlay eval) +
-/// `RenderEngine::render_frame` (tint filter + badge overlay) — with zero
-/// `countme` allocation growth, zero pipeline-cache misses, and stable
-/// per-frame pass/swap counts.
+/// `RenderEngine::render_frame` (tint filter + badge overlay) — measured by a
+/// per-frame tracked probe: `total` growth is exactly one token per frame (the
+/// probe's own recording), so the measured path mints zero tracked allocations
+/// beyond it; plus zero pipeline-cache misses and stable per-frame
+/// pass/swap counts.
 #[test]
 fn f_steady_300_frame_loop_is_zero_alloc() {
     countme::enable(true);
@@ -1478,12 +1512,14 @@ fn f_steady_300_frame_loop_is_zero_alloc() {
     // target and must never reallocate.
     let mut writer = engine.ingest_mut().writer();
     let mut prepared = vec![PreparedLayer::default(); 8];
-    let mut record = LoopRecord::new();
 
     // One full declarative iteration: feed → host.prepare_frame (registry →
-    // packed uniforms → overlay eval) → render_frame.
+    // packed uniforms → overlay eval) → render_frame. Each iteration mints
+    // exactly one LoopRecord probe token and drops it at iteration end — the
+    // per-frame recording the steady loop is measured against below.
     macro_rules! run_frame {
         ($seq:expr) => {{
+            let _probe = LoopRecord::new();
             feed_with(&mut engine, &mut writer, &mut capture);
             let fctx = frame_context($seq);
             let written = host.prepare_frame(&reg, &fctx, &cfg, &mut prepared);
@@ -1514,7 +1550,6 @@ fn f_steady_300_frame_loop_is_zero_alloc() {
                 "one full-frame swap (the filter pass)"
             );
             assert!(!frame.passthrough, "active plugins must not pass through");
-            record.frames_rendered += 1;
         }};
     }
 
@@ -1529,7 +1564,10 @@ fn f_steady_300_frame_loop_is_zero_alloc() {
         baseline.total > 0,
         "countme must be active (`features = [\"enable\"]`)"
     );
-    assert_eq!(baseline.live, 1, "exactly one pre-allocated LoopRecord");
+    assert_eq!(
+        baseline.live, 0,
+        "all warmup probe tokens dropped before the steady window"
+    );
     let misses_before = engine.counters().pipeline_cache_misses;
     let frames_before = engine.counters().frames_rendered;
 
@@ -1540,11 +1578,15 @@ fn f_steady_300_frame_loop_is_zero_alloc() {
     let after = countme::get::<LoopRecord>();
     assert_eq!(
         after.total - baseline.total,
-        0,
-        "300-frame declarative loop must allocate zero LoopRecords"
+        STEADY_FRAMES as usize,
+        "exactly one probe token per steady frame: the probe records every frame, \
+         and the measured prepare_frame + render_frame path minted zero tracked \
+         tokens beyond it (any per-frame tracked allocation would inflate this)"
     );
-    assert_eq!(after.live, baseline.live, "no live LoopRecord growth");
-    assert_eq!(record.frames_rendered, WARMUP_FRAMES + STEADY_FRAMES);
+    assert_eq!(
+        after.live, baseline.live,
+        "no live probe token accumulation"
+    );
     assert_eq!(
         engine.counters().frames_rendered - frames_before,
         STEADY_FRAMES,
