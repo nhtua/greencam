@@ -608,9 +608,10 @@ fn validate_param_bounds(
             options,
             ..
         } => {
-            if options.is_empty() || options.len() > 64 {
+            // spec.md §5.2: `1..=64` non-empty options.
+            if options.is_empty() || options.len() > 64 || options.iter().any(|o| o.is_empty()) {
                 return Err(RejectionReason::ManifestInvalid(format!(
-                    "choice \"{name}\" needs 1..=64 options, found {}",
+                    "choice \"{name}\" needs 1..=64 non-empty options, found {}",
                     options.len()
                 )));
             }
@@ -683,9 +684,30 @@ fn validate_limits(manifest: &PluginManifest) -> Result<(), RejectionReason> {
                 )));
             }
         }
-        // Remaining per-field ceilings against the `03` §6 trusted table are enforced
-        // by the host loader (M4 packages are all untrusted; ceilings there are the
-        // trust-tier constants above).
+        // Untrusted trust-tier ceilings (`03` §6): every v2.0 package is untrusted.
+        // `wasmi_fuel` / `linear_memory_bytes` are Tier-2 fields, intentionally not
+        // checked here (any `wasm` manifest already rejects with `Tier2Unavailable`).
+        if let Some(max_shader_passes) = limits.max_shader_passes {
+            if max_shader_passes > UNTRUSTED_SHADER_LIMIT as u64 {
+                return Err(RejectionReason::AssetBudget(format!(
+                    "limits.max_shader_passes {max_shader_passes} exceeds host ceiling {UNTRUSTED_SHADER_LIMIT}"
+                )));
+            }
+        }
+        if let Some(max_assets) = limits.max_assets {
+            if max_assets > UNTRUSTED_ASSET_LIMIT as u64 {
+                return Err(RejectionReason::AssetBudget(format!(
+                    "limits.max_assets {max_assets} exceeds host ceiling {UNTRUSTED_ASSET_LIMIT}"
+                )));
+            }
+        }
+        if let Some(max_asset_bytes) = limits.max_asset_bytes {
+            if max_asset_bytes > MAX_ASSET_BYTES {
+                return Err(RejectionReason::AssetBudget(format!(
+                    "limits.max_asset_bytes {max_asset_bytes} exceeds host ceiling {MAX_ASSET_BYTES}"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -1146,6 +1168,16 @@ path = "assets/big.png"
             validate_manifest(&manifest, pkg.path()).unwrap_err(),
             RejectionReason::ManifestInvalid(_)
         ));
+        // Empty option string (spec.md §5.2: options must be non-empty).
+        let raw = format!(
+            "{}\n[[params]]\nname = \"pick\"\nkind = \"choice\"\nindex = 1\ndefault = 0\noptions = [\"\", \"b\"]\n",
+            filter_toml("p")
+        );
+        let manifest = parse_manifest_toml(&raw).unwrap();
+        assert!(matches!(
+            validate_manifest(&manifest, pkg.path()).unwrap_err(),
+            RejectionReason::ManifestInvalid(_)
+        ));
     }
 
     #[test]
@@ -1184,6 +1216,19 @@ path = "assets/big.png"
         let manifest = parse_manifest_toml(&raw).unwrap();
         assert!(matches!(
             validate_manifest(&manifest, pkg.path()).unwrap_err(),
+            RejectionReason::ManifestInvalid(_)
+        ));
+        // NaN cannot be expressed in TOML: construct the descriptor directly.
+        let mut nan_manifest = manifest;
+        nan_manifest.params[1] = ParamDescriptor::Vec2 {
+            name: "offset".into(),
+            index: 1,
+            default: [f32::NAN, 0.5],
+            min: [0.0, 0.0],
+            max: [1.0, 1.0],
+        };
+        assert!(matches!(
+            validate_manifest(&nan_manifest, pkg.path()).unwrap_err(),
             RejectionReason::ManifestInvalid(_)
         ));
     }
@@ -1329,5 +1374,27 @@ path = "assets/big.png"
             validate_manifest(&manifest, pkg.path()).unwrap_err(),
             RejectionReason::AssetBudget(_)
         ));
+    }
+
+    #[test]
+    fn remaining_limits_fields_over_host_ceiling_are_rejected() {
+        let pkg = TempPackage::new("p");
+        pkg.write("shaders/tint.wgsl", b"// tint");
+        let cases = [
+            ("max_shader_passes", UNTRUSTED_SHADER_LIMIT as u64 + 1),
+            ("max_assets", UNTRUSTED_ASSET_LIMIT as u64 + 1),
+            ("max_asset_bytes", MAX_ASSET_BYTES + 1),
+        ];
+        for (field, value) in cases {
+            let raw = format!("{}\n[limits]\n{field} = {value}\n", filter_toml("p"));
+            let manifest = parse_manifest_toml(&raw).unwrap();
+            assert!(
+                matches!(
+                    validate_manifest(&manifest, pkg.path()).unwrap_err(),
+                    RejectionReason::AssetBudget(_)
+                ),
+                "limits.{field} = {value} must exceed its host ceiling"
+            );
+        }
     }
 }
