@@ -37,7 +37,8 @@ pub const UNTRUSTED_ASSET_LIMIT: usize = 16;
 pub struct PluginManifest {
     /// `1..=64` ASCII bytes in `[a-z0-9_.-]`; no leading/trailing `.`; no `..`; unique per loaded set.
     pub id: String,
-    /// Non-empty SemVer display string, `1..=64` chars.
+    /// Non-empty minimal SemVer display string (`digits.digits.digits`,
+    /// optional `-prerelease`/`+build`), `1..=64` chars.
     pub version: String,
     /// Must equal `greencam_core::HOST_API_VERSION` (`1`) verbatim — no conversion (AM-4).
     pub api_version: u32,
@@ -107,7 +108,9 @@ pub enum AssetKind {
     Lut,
 }
 
-/// Optional per-plugin host ceilings (spec.md §5.2 line 288). Absent = host default.
+/// Optional per-plugin host ceilings (spec.md §5.2 line 288). Absent = host
+/// default. Declared `max_shader_passes` / `max_assets` also cap the ACTUAL
+/// counts at validation (effective ceiling = min(declared, host ceiling)).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginLimits {
@@ -251,25 +254,29 @@ pub fn parse_manifest_toml(raw: &str) -> Result<PluginManifest, RejectionReason>
 /// `.gcplug` directory (basename must equal `id` or `"{id}.gcplug"`).
 ///
 /// Ordered per spec.md §5.5 so the first violated reason is the first in the
-/// mandated sequence: id/dir-name/version schema → `api_version` → wasm
-/// Tier-2 gate → `requires[]` capability resolution → trust ceilings →
-/// kind/shader/asset/param schema rules (with shader path containment). Asset
-/// file presence/size is deliberately NOT checked here: the host load pipeline
-/// (`host::run_load_pipeline`) checks it as its final stage, after
-/// `ParamLayout` and lint.
+/// mandated sequence: `api_version` (checked immediately after the path-safe
+/// manifest read, BEFORE the id/dir/version schema rules) → id/dir-name/version
+/// schema → wasm Tier-2 gate → `requires[]` capability resolution → trust
+/// ceilings → kind/shader/asset/param schema rules (with shader path
+/// containment). Asset file presence/size is deliberately NOT checked here: the
+/// host load pipeline (`host::run_load_pipeline`) checks it as its final stage,
+/// after `ParamLayout` and lint.
 pub fn validate_manifest(
     manifest: &PluginManifest,
     package_root: &Path,
 ) -> Result<(), RejectionReason> {
-    validate_id(&manifest.id)?;
-    validate_directory_name(package_root, &manifest.id)?;
-    validate_version(&manifest.version)?;
+    // spec.md §5.5: `api_version` is checked immediately after the path-safe
+    // manifest read — before id/dir/version/schema rules — so a package with
+    // both a bad id and a wrong `api_version` reports ApiVersion first.
     if manifest.api_version != HOST_API_VERSION {
         return Err(RejectionReason::ApiVersion {
             found: manifest.api_version,
             expected: HOST_API_VERSION,
         });
     }
+    validate_id(&manifest.id)?;
+    validate_directory_name(package_root, &manifest.id)?;
+    validate_version(&manifest.version)?;
     // Path-checked first; then any `wasm = "..."` rejects Tier 2 in M4 (line 282).
     if let Some(wasm) = &manifest.wasm {
         resolve_package_path(package_root, wasm)?;
@@ -314,7 +321,8 @@ pub fn reject_duplicate_ids(ids: &[&str]) -> Result<(), RejectionReason> {
 
 /// Path-containment helper (spec.md §5.2 lines 300-304): applied to `manifest.toml`,
 /// every `shaders[].path`, `assets[].path`, and `wasm` path before any `std::fs::read`.
-/// Rejects empty, absolute, `..`, NUL-containing paths; canonicalizes and requires the
+/// Rejects empty, absolute, `..`, NUL-containing, and Windows drive/UNC/backslash
+/// path forms (OS-blind, on every host); canonicalizes and requires the
 /// result to live inside `pkg_root` and be a regular file, so symlinks pointing outside
 /// the package and special files are unconditionally rejected.
 pub fn resolve_package_path(pkg_root: &Path, rel_path: &str) -> Result<PathBuf, RejectionReason> {
@@ -325,6 +333,24 @@ pub fn resolve_package_path(pkg_root: &Path, rel_path: &str) -> Result<PathBuf, 
         return Err(RejectionReason::ManifestInvalid(
             "path contains NUL byte".into(),
         ));
+    }
+    // spec.md §5.2: reject Windows drive/prefix path components explicitly —
+    // on non-Windows hosts `Path::is_absolute()` is false for "C:\\evil.png"
+    // and "\\\\server\\share", so the component walk below never sees them.
+    // OS-blind (no host-OS conditional compilation): backslash-separated and
+    // drive-letter forms are rejected on every host.
+    if rel_path.contains('\\') {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "path \"{rel_path}\" contains a backslash (Windows-style path); package paths are '/'-separated"
+        )));
+    }
+    if rel_path.len() >= 2
+        && rel_path.as_bytes()[0].is_ascii_alphabetic()
+        && rel_path.as_bytes()[1] == b':'
+    {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "path \"{rel_path}\" starts with a Windows drive prefix; not allowed inside package"
+        )));
     }
     let candidate = Path::new(rel_path);
     if candidate.is_absolute() {
@@ -400,7 +426,50 @@ fn validate_version(version: &str) -> Result<(), RejectionReason> {
             "invalid version \"{version}\": non-empty, 1..=64 chars"
         )));
     }
+    if !is_minimal_semver(version) {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "invalid version \"{version}\": minimal SemVer form is digits.digits.digits with optional \
+             \"-prerelease\" and/or \"+build\""
+        )));
+    }
     Ok(())
+}
+
+/// Minimal hand-rolled SemVer syntax check (spec.md §5.2: "Non-empty SemVer
+/// display string"): `digits.digits.digits` with optional `-prerelease` and/or
+/// `+build`; prerelease/build identifiers are dot-separated alphanumerics and
+/// hyphens. No semver crate — deliberately small.
+fn is_minimal_semver(version: &str) -> bool {
+    // Strip optional "+build" first, then optional "-prerelease" (SemVer order).
+    let (core, build) = match version.split_once('+') {
+        Some((core, build)) => (core, Some(build)),
+        None => (version, None),
+    };
+    let (core, prerelease) = match core.split_once('-') {
+        Some((core, pre)) => (core, Some(pre)),
+        None => (core, None),
+    };
+    for suffix in [prerelease, build].into_iter().flatten() {
+        if !dot_separated_identifiers(suffix) {
+            return false;
+        }
+    }
+    let mut parts = core.split('.');
+    parts.next().is_some_and(is_digit_run)
+        && parts.next().is_some_and(is_digit_run)
+        && parts.next().is_some_and(is_digit_run)
+        && parts.next().is_none()
+}
+
+fn is_digit_run(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn dot_separated_identifiers(identifiers: &str) -> bool {
+    !identifiers.is_empty()
+        && identifiers
+            .split('.')
+            .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
 fn validate_shader_count(manifest: &PluginManifest) -> Result<(), RejectionReason> {
@@ -414,6 +483,16 @@ fn validate_shader_count(manifest: &PluginManifest) -> Result<(), RejectionReaso
         return Err(RejectionReason::AssetBudget(format!(
             "untrusted shader ceiling is {UNTRUSTED_SHADER_LIMIT}, found {count}"
         )));
+    }
+    // spec.md §5.2 line 288: a declared `limits.max_shader_passes` caps the
+    // ACTUAL shader count too (effective ceiling = min(declared, host ceiling);
+    // `validate_limits` already guarantees declared <= host ceiling).
+    if let Some(declared) = manifest.limits.and_then(|limits| limits.max_shader_passes) {
+        if count > declared as usize {
+            return Err(RejectionReason::AssetBudget(format!(
+                "shader count {count} exceeds declared limits.max_shader_passes {declared}"
+            )));
+        }
     }
     Ok(())
 }
@@ -511,6 +590,16 @@ fn validate_assets(manifest: &PluginManifest) -> Result<HashSet<String>, Rejecti
         return Err(RejectionReason::AssetBudget(format!(
             "untrusted asset ceiling is {UNTRUSTED_ASSET_LIMIT}, found {count}"
         )));
+    }
+    // spec.md §5.2 line 288: a declared `limits.max_assets` caps the ACTUAL
+    // asset count too (effective ceiling = min(declared, host ceiling);
+    // `validate_limits` already guarantees declared <= host ceiling).
+    if let Some(declared) = manifest.limits.and_then(|limits| limits.max_assets) {
+        if count > declared as usize {
+            return Err(RejectionReason::AssetBudget(format!(
+                "asset count {count} exceeds declared limits.max_assets {declared}"
+            )));
+        }
     }
     let mut names = HashSet::with_capacity(count);
     for asset in &manifest.assets {
@@ -1400,6 +1489,120 @@ path = "assets/big.png"
                     RejectionReason::AssetBudget(_)
                 ),
                 "limits.{field} = {value} must exceed its host ceiling"
+            );
+        }
+    }
+
+    // Review finding 3 (spec.md §5.2 line 288): declared count ceilings apply
+    // to the ACTUAL counts, not just the host-ceiling check.
+
+    #[test]
+    fn declared_max_assets_ceiling_caps_actual_count() {
+        let pkg = TempPackage::new("two-orbs");
+        let mut raw = String::from(
+            "id = \"two-orbs\"\nversion = \"1.0.0\"\napi_version = 1\n\n[limits]\nmax_assets = 1\n",
+        );
+        for i in 0..2 {
+            pkg.write(&format!("assets/a{i}.png"), b"\x89PNG");
+            raw.push_str(&format!(
+                "\n[[assets]]\nname = \"a{i}\"\nkind = \"png\"\npath = \"assets/a{i}.png\"\n"
+            ));
+        }
+        let manifest = parse_manifest_toml(&raw).unwrap();
+        assert_eq!(
+            validate_manifest(&manifest, pkg.path()).unwrap_err(),
+            RejectionReason::AssetBudget(
+                "asset count 2 exceeds declared limits.max_assets 1".into()
+            ),
+            "2 assets against declared max_assets = 1 must reject as AssetBudget"
+        );
+    }
+
+    #[test]
+    fn declared_max_shader_passes_ceiling_caps_actual_count() {
+        let pkg = TempPackage::new("two-shaders");
+        for i in 0..2 {
+            pkg.write(&format!("shaders/s{i}.wgsl"), b"// s");
+        }
+        let raw = "\nid = \"two-shaders\"\nversion = \"1.0.0\"\napi_version = 1\n\n[limits]\nmax_shader_passes = 1\n\n[[shaders]]\nname = \"s0\"\npath = \"shaders/s0.wgsl\"\nentry = \"fs_main\"\n\n[[shaders]]\nname = \"s1\"\npath = \"shaders/s1.wgsl\"\nentry = \"fs_main\"\n";
+        let manifest = parse_manifest_toml(raw).unwrap();
+        assert_eq!(
+            validate_manifest(&manifest, pkg.path()).unwrap_err(),
+            RejectionReason::AssetBudget(
+                "shader count 2 exceeds declared limits.max_shader_passes 1".into()
+            ),
+            "2 shaders against declared max_shader_passes = 1 must reject as AssetBudget"
+        );
+    }
+
+    // Review finding 5 (spec.md §5.5): the api_version gate runs immediately
+    // after the path-safe manifest read — before id/dir/version schema rules —
+    // so a package with both a bad id and a wrong api_version reports
+    // ApiVersion first.
+
+    #[test]
+    fn api_version_is_reported_before_id_and_dir_rules() {
+        // Bad id (uppercase) AND mismatching directory AND wrong api_version:
+        // ApiVersion must be the first reported rejection.
+        let pkg = TempPackage::with_suffix("other", "");
+        let raw = filter_toml("UPPER").replace("api_version = 1", "api_version = 2");
+        let manifest = parse_manifest_toml(&raw).unwrap();
+        assert_eq!(
+            validate_manifest(&manifest, pkg.path()).unwrap_err(),
+            RejectionReason::ApiVersion {
+                found: 2,
+                expected: HOST_API_VERSION
+            }
+        );
+    }
+
+    // Review finding 6 (spec.md §5.2): version is a minimal SemVer display
+    // string — digits.digits.digits with optional -prerelease / +build.
+
+    #[test]
+    fn version_requires_minimal_semver_syntax() {
+        for good in ["1.0.0", "1.0.0-beta.1", "10.20.30", "1.0.0-alpha+build.5"] {
+            validate_version(good).unwrap_or_else(|e| panic!("version {good:?} must pass: {e}"));
+        }
+        for bad in [
+            "not-a-version",
+            "",
+            "1",
+            "1.0",
+            "1.0.0.0",
+            "v1.0.0",
+            "1.0.0-",
+            "1.0.0+",
+        ] {
+            assert!(
+                matches!(
+                    validate_version(bad).unwrap_err(),
+                    RejectionReason::ManifestInvalid(_)
+                ),
+                "version {bad:?} must reject as ManifestInvalid"
+            );
+        }
+    }
+
+    // Review finding 7 (spec.md §5.2 line 303): Windows drive/prefix path forms
+    // are rejected on non-Windows hosts too — OS-blind, no host-OS conditional
+    // compilation.
+
+    #[test]
+    fn windows_drive_and_unc_paths_are_rejected() {
+        let pkg = TempPackage::new("p");
+        pkg.write("shaders/tint.wgsl", b"// tint");
+        for bad in [
+            "C:\\evil.png",
+            "\\\\server\\share",
+            "D:/x.png",
+            "C:/evil.png",
+            "shaders\\tint.wgsl",
+        ] {
+            let err = resolve_package_path(pkg.path(), bad).unwrap_err();
+            assert!(
+                matches!(err, RejectionReason::ManifestInvalid(_)),
+                "path {bad:?} must reject: {err}"
             );
         }
     }
