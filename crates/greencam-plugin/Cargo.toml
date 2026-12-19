@@ -22,3 +22,6 @@ naga = { version = "31", default-features = false, features = ["wgsl-in"] }
 [dev-dependencies]
 greencam-gpu = { path = "../greencam-gpu" }
 countme = { version = "3.0.1", features = ["enable"] }
+# Test-only pixel probes for `fixture_declarative_proof_plugins` (spec §8 constrains
+# runtime deps only): same declaration as greencam-gpu, so wgpu 31 stays as locked.
+wgpu = "31"

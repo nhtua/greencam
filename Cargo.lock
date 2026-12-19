@@ -628,6 +628,7 @@ dependencies = [
  "naga",
  "serde",
  "toml",
+ "wgpu",
 ]
 
 [[package]]
