@@ -249,6 +249,14 @@ pub fn parse_manifest_toml(raw: &str) -> Result<PluginManifest, RejectionReason>
 
 /// Validate a parsed manifest against its package directory. `package_root` is the
 /// `.gcplug` directory (basename must equal `id` or `"{id}.gcplug"`).
+///
+/// Ordered per spec.md §5.5 so the first violated reason is the first in the
+/// mandated sequence: id/dir-name/version schema → `api_version` → wasm
+/// Tier-2 gate → `requires[]` capability resolution → trust ceilings →
+/// kind/shader/asset/param schema rules (with shader path containment). Asset
+/// file presence/size is deliberately NOT checked here: the host load pipeline
+/// (`host::run_load_pipeline`) checks it as its final stage, after
+/// `ParamLayout` and lint.
 pub fn validate_manifest(
     manifest: &PluginManifest,
     package_root: &Path,
@@ -267,14 +275,17 @@ pub fn validate_manifest(
         resolve_package_path(package_root, wasm)?;
         return Err(RejectionReason::Tier2Unavailable);
     }
+    // spec.md §5.5: `requires[]` resolution and the trust ceilings run before
+    // any schema-presence/layout/lint/asset-presence stage — a manifest that
+    // violates both a ceiling and a later stage rejects with the ceiling.
+    validate_requires(manifest)?;
+    validate_limits(manifest)?;
     // Shader count ceilings before kind rules so over-cap manifests reject as AssetBudget.
     validate_shader_count(manifest)?;
     let kind = resolve_kind(manifest)?;
     validate_shaders(manifest, package_root, kind)?;
-    let asset_names = validate_assets(manifest, package_root)?;
+    let asset_names = validate_assets(manifest)?;
     validate_params(manifest, kind, &asset_names)?;
-    validate_requires(manifest)?;
-    validate_limits(manifest)?;
     Ok(())
 }
 
@@ -486,10 +497,10 @@ fn validate_shaders(
 }
 
 /// Returns the declared asset names (needed by the overlay `choice` param rule).
-fn validate_assets(
-    manifest: &PluginManifest,
-    package_root: &Path,
-) -> Result<HashSet<String>, RejectionReason> {
+/// Schema-only: count ceilings, kind rejection, and name uniqueness. File
+/// presence and size are checked by the host load pipeline AFTER lint
+/// (spec.md §5.5 mandated order), not here.
+fn validate_assets(manifest: &PluginManifest) -> Result<HashSet<String>, RejectionReason> {
     let count = manifest.assets.len();
     if count > ASSET_SCHEMA_LIMIT {
         return Err(RejectionReason::AssetBudget(format!(
@@ -511,18 +522,6 @@ fn validate_assets(
         if !names.insert(asset.name.clone()) {
             return Err(RejectionReason::ManifestInvalid(format!(
                 "duplicate asset name \"{}\"",
-                asset.name
-            )));
-        }
-        let path = resolve_package_path(package_root, &asset.path)?;
-        let size = fs::metadata(&path)
-            .map_err(|e| {
-                RejectionReason::ManifestInvalid(format!("asset \"{}\": {e}", asset.name))
-            })?
-            .len();
-        if size > MAX_ASSET_BYTES {
-            return Err(RejectionReason::AssetBudget(format!(
-                "asset \"{}\" is {size} B, ceiling is {MAX_ASSET_BYTES} B (32 MiB)",
                 asset.name
             )));
         }
@@ -715,6 +714,7 @@ fn validate_limits(manifest: &PluginManifest) -> Result<(), RejectionReason> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use greencam_core::PipelineError;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1092,11 +1092,17 @@ name = "big"
 kind = "png"
 path = "assets/big.png"
 "#;
-        let manifest = parse_manifest_toml(raw).unwrap();
-        assert!(matches!(
-            validate_manifest(&manifest, pkg.path()).unwrap_err(),
-            RejectionReason::AssetBudget(_)
-        ));
+        // Order adjustment (spec.md §5.5): asset presence/size moved OUT of
+        // `validate_manifest` into the host load pipeline's final stage (after
+        // lint), so this test now pins the size ceiling via `load_package`
+        // instead of `validate_manifest` — the old assertion called
+        // `validate_manifest` and expected `AssetBudget` from it directly.
+        pkg.write("manifest.toml", raw.as_bytes());
+        let err = crate::host::PluginRegistry::load_package(pkg.path()).unwrap_err();
+        assert!(
+            matches!(err, PipelineError::AssetBudgetExceeded(_)),
+            "{err}"
+        );
     }
 
     #[test]

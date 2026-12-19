@@ -239,18 +239,24 @@ fn is_package_candidate(path: &Path) -> bool {
         .is_some_and(|name| name.ends_with(".gcplug"))
 }
 
-/// Full load pipeline (plan Task 6): canonicalized `is_file()` manifest parse
-/// → `api_version` check → wasm Tier-2 gate → `requires[]` capability
-/// resolution → trust ceilings → [`ParamLayout`] → Tier-1 WGSL lint → asset
-/// file presence/size checks.
+/// Full load pipeline (spec.md §5.5, plan Task 6): canonicalized `is_file()`
+/// manifest parse → `api_version` check → wasm Tier-2 gate → `requires[]`
+/// capability resolution → trust ceilings → schema rules (id/version/kind/
+/// shader & param bounds, shader path containment) → [`ParamLayout`] →
+/// Tier-1 WGSL lint → asset file presence/size checks (host + manifest
+/// ceilings).
 ///
-/// [`manifest::load_plugin_manifest`] performs the first stages in one call:
-/// it canonicalizes the package root, requires `manifest.toml` to be a regular
-/// file, parses strict TOML, and validates id/dir-name, version, `api_version`
-/// (verbatim, no conversion), the wasm Tier-2 gate, `requires[]` resolution,
-/// trust-tier ceilings, path containment, asset presence, and param bounds.
-/// Every failure is a [`RejectionReason`]; the lint stage's [`PipelineError`]
-/// collapses into [`RejectionReason::ShaderLint`].
+/// [`manifest::load_plugin_manifest`] performs everything up to the schema
+/// rules in one call, in exactly that order: it canonicalizes the package
+/// root, requires `manifest.toml` to be a regular file, parses strict TOML,
+/// and validates id/dir-name, version, `api_version` (verbatim, no
+/// conversion), the wasm Tier-2 gate, `requires[]` resolution, trust-tier
+/// ceilings, shader path containment, and param bounds — so a rejected
+/// package surfaces the FIRST violated reason in the §5.5 sequence. Asset
+/// presence/size is deliberately NOT checked there: it is this pipeline's
+/// final stage (below), after lint. Every failure is a [`RejectionReason`];
+/// the lint stage's [`PipelineError`] collapses into
+/// [`RejectionReason::ShaderLint`].
 fn run_load_pipeline(pkg_dir: &Path) -> Result<LoadedPlugin, RejectionReason> {
     let manifest = manifest::load_plugin_manifest(pkg_dir)?;
     let kind = resolved_kind(&manifest)?;
@@ -281,15 +287,24 @@ fn run_load_pipeline(pkg_dir: &Path) -> Result<LoadedPlugin, RejectionReason> {
         shaders.push(linted);
     }
 
-    // Asset presence/size checks with canonicalized paths; enforce the
-    // manifest-declared `limits.max_asset_bytes` on top of the manifest stage's
-    // host ceiling (`MAX_ASSET_BYTES`).
+    // Asset presence/size checks with canonicalized paths — the §5.5 final
+    // stage, after lint. The manifest stage no longer checks presence/size,
+    // so the host ceiling (`MAX_ASSET_BYTES`, spec.md §5.2 line 286) is
+    // enforced here with the same reason text it always had, then the
+    // manifest-declared `limits.max_asset_bytes` on top of it.
     let mut asset_paths = Vec::with_capacity(manifest.assets.len());
     for asset in &manifest.assets {
         let path = manifest::resolve_package_path(pkg_dir, &asset.path)?;
         let size = fs::metadata(&path)
             .map_err(|e| RejectionReason::AssetBudget(format!("asset \"{}\": {e}", asset.name)))?
             .len();
+        if size > manifest::MAX_ASSET_BYTES {
+            return Err(RejectionReason::AssetBudget(format!(
+                "asset \"{}\" is {size} B, ceiling is {} B (32 MiB)",
+                asset.name,
+                manifest::MAX_ASSET_BYTES
+            )));
+        }
         if let Some(ceiling) = manifest.limits.and_then(|limits| limits.max_asset_bytes) {
             if size > ceiling {
                 return Err(RejectionReason::AssetBudget(format!(
