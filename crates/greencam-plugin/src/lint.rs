@@ -1,2 +1,982 @@
-//! Load-time WGSL lint & binding gate (M4 Task 2, spec.md §5.3).
-//! Intentionally empty stub in Task 1 so Wave A tasks touch zero shared files.
+//! Load-time WGSL lint & binding gate for Tier-1 filter plugins
+//! (M4 Task 2, spec.md §5.3, AM-21).
+//!
+//! Every plugin WGSL passes [`validate_tier1_filter_wgsl`] at `.gcplug` load
+//! time — never on the render thread. The two-stage validator matches
+//! `greencam-gpu::lint::validate_plugin_wgsl` (render-plane defense in
+//! depth), and additionally enforces the Tier-1 5-binding filter contract:
+//!
+//! 1. **Lexical pre-pass (`WHILE_NOT_ALLOWED`):** a comment/string-aware token
+//!    scan rejects any standalone `while` identifier. Required because
+//!    `naga::front::wgsl::parse_str` lowers WGSL `while` into
+//!    `naga::Statement::Loop`, hiding `while` from an IR-only pass.
+//! 2. **`naga` parse + validate + IR walk:**
+//!    * `ARRAY_OVER_LIMIT` / `UNIFORM_BOUND` for oversized or runtime-sized
+//!      arrays (`N <= limits.max_array_len`).
+//!    * `LOOP_UNBOUNDED` / `UNIFORM_BOUND` for every `Statement::Loop`,
+//!      including nested loops (each must individually satisfy the bound):
+//!      a constant-initialized `i32`/`u32` counter, a constant-bounded guard
+//!      at the loop top (or `break if`) with trip count
+//!      `<= limits.max_loop_trip_bound`, and a single literal `+ 1` step.
+//! 3. **Tier-1 filter contract on the validated module:**
+//!    * `vertex_entry` (`ShaderStage::Vertex`) and `fragment_entry`
+//!      (`ShaderStage::Fragment`) must exist (`ENTRY_POINT_MISSING`).
+//!    * No `AddressSpace::Storage` global, no storage texture
+//!      (`STORAGE_FORBIDDEN`), no binding outside `@group(0)`
+//!      (`BINDING_OUTSIDE_GROUP_0`).
+//!    * `@group(0) @binding(0)` is the single `AddressSpace::Uniform` global;
+//!      its byte span — `module.types[ty].inner.size(module.to_ctx())` — is
+//!      `<= MAX_UNIFORM_BYTES` and `<= max_uniform_bytes`
+//!      (`UNIFORM_SPAN_OVER_LIMIT`).
+//!    * `@group(0) @binding(1..=3)` only as `texture_2d<f32>`;
+//!      `@group(0) @binding(4)` only as a non-comparison sampler
+//!      (`COMPARISON_SAMPLER_FORBIDDEN`); anything else
+//!      (`UNEXPECTED_BINDING`).
+//!
+//! Every violation is a `PipelineError::ShaderRejected` whose message names
+//! the exact lint ID; the host transitions the package to
+//! `PluginState::Rejected(RejectionReason::ShaderLint(_))`.
+
+use std::borrow::Cow;
+
+use greencam_core::{PipelineError, MAX_UNIFORM_BYTES};
+use naga::{
+    AddressSpace, ArraySize, BinaryOperator, Block, Expression, Function, Handle, ImageClass,
+    ImageDimension, Literal, LocalVariable, Module, ScalarKind, Statement, TypeInner,
+};
+
+/// AM-21 load-time ceilings (spec.md §5.3). Defaults are the frozen values:
+/// constant arrays `<= 1024` elements, loop trip bounds `<= 1024`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LintLimits {
+    /// Maximum constant array length in elements.
+    pub max_array_len: usize,
+    /// Maximum provable loop trip count.
+    pub max_loop_trip_bound: usize,
+}
+
+impl Default for LintLimits {
+    fn default() -> Self {
+        Self {
+            max_array_len: 1024,
+            max_loop_trip_bound: 1024,
+        }
+    }
+}
+
+/// A verified Tier-1 filter shader: the checked WGSL source plus entry-point
+/// metadata, so the host can call `device.create_shader_module` exactly once
+/// at load time (spec.md §5.3).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LintedShader {
+    source: String,
+    entry_points: Vec<LintedEntryPoint>,
+}
+
+/// One entry point of a [`LintedShader`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LintedEntryPoint {
+    /// Entry-point function name as written in the WGSL.
+    pub name: String,
+    /// Pipeline stage the entry point targets.
+    pub stage: naga::ShaderStage,
+}
+
+impl LintedShader {
+    /// The verified WGSL source, unchanged.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Entry points found in the module, in declaration order.
+    pub fn entry_points(&self) -> &[LintedEntryPoint] {
+        &self.entry_points
+    }
+}
+
+/// Validates one Tier-1 filter WGSL shader at load time (spec.md §5.3).
+///
+/// `max_uniform_bytes` is the packed-payload ceiling the host derives from
+/// `layout.total_bytes.min(effective_max_uniform_bytes)`; the binding(0)
+/// uniform span must fit both it and [`MAX_UNIFORM_BYTES`]. The signature is
+/// deliberately decoupled from `uniform::ParamLayout` so lint never depends on
+/// the packing module.
+pub fn validate_tier1_filter_wgsl(
+    source: &str,
+    vertex_entry: &str,
+    fragment_entry: &str,
+    max_uniform_bytes: usize,
+    limits: &LintLimits,
+) -> Result<LintedShader, PipelineError> {
+    // Stage A — lexical pre-pass. naga 31 lowers `while` into
+    // `Statement::Loop`, so the keyword must be caught before parsing.
+    if contains_bare_while(source) {
+        return Err(PipelineError::ShaderRejected(Cow::Borrowed(
+            "WHILE_NOT_ALLOWED: while loops are disallowed; use a constant-bounded loop",
+        )));
+    }
+
+    // Stage B — parse + validate.
+    let module = naga::front::wgsl::parse_str(source)
+        .map_err(|e| rejected(format!("naga parse error: {e}")))?;
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    );
+    validator
+        .validate(&module)
+        .map_err(|e| rejected(format!("naga validation error: {e}")))?;
+
+    // Array ceilings first (before the binding contract, so a runtime-sized
+    // storage array reports UNIFORM_BOUND rather than a binding violation),
+    // then loop bounds across every function.
+    check_arrays(&module, limits)?;
+    for entry in &module.entry_points {
+        check_function(&module, &entry.function, limits)?;
+    }
+    for (_, function) in module.functions.iter() {
+        check_function(&module, function, limits)?;
+    }
+
+    // Stage C — Tier-1 filter binding & entry-point contract.
+    check_tier1_filter_contract(&module, vertex_entry, fragment_entry, max_uniform_bytes)?;
+
+    Ok(LintedShader {
+        source: source.to_owned(),
+        entry_points: module
+            .entry_points
+            .iter()
+            .map(|entry| LintedEntryPoint {
+                name: entry.name.clone(),
+                stage: entry.stage,
+            })
+            .collect(),
+    })
+}
+
+fn rejected(msg: String) -> PipelineError {
+    PipelineError::ShaderRejected(Cow::Owned(msg))
+}
+
+// ---------------------------------------------------------------------------
+// Stage A — comment/string-aware lexical pre-pass
+// ---------------------------------------------------------------------------
+
+/// Scans for a standalone `while` identifier token, skipping `//` line
+/// comments, nested `/* */` block comments, and string/char literals — so
+/// `while` inside prose is fine but a real loop is rejected before naga can
+/// lower it away (spec.md §5.3 Stage A).
+fn contains_bare_while(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    let mut block_depth = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if block_depth > 0 {
+            match (b, bytes.get(i + 1)) {
+                (b'*', Some(b'/')) => {
+                    block_depth -= 1;
+                    i += 2;
+                }
+                (b'/', Some(b'*')) => {
+                    block_depth += 1;
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        match (b, bytes.get(i + 1)) {
+            (b'/', Some(b'/')) => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            (b'/', Some(b'*')) => {
+                block_depth = 1;
+                i += 2;
+            }
+            (b'"', _) => i = skip_string(bytes, i + 1),
+            (b'\'', _) => i = skip_char(bytes, i + 1),
+            _ if is_ident_start(b) => {
+                let start = i;
+                while i < bytes.len() && is_ident_continue(bytes[i]) {
+                    i += 1;
+                }
+                if &source[start..i] == "while" {
+                    return true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Skips a `"..."` string body starting after the opening quote.
+fn skip_string(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+/// Skips a `'...'` char literal body starting after the opening quote.
+fn skip_char(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'\'' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+// ---------------------------------------------------------------------------
+// Stage B — array ceilings
+// ---------------------------------------------------------------------------
+
+/// Rejects runtime-/override-sized arrays (`UNIFORM_BOUND`) and constant
+/// arrays longer than `limits.max_array_len` (`ARRAY_OVER_LIMIT`) in every
+/// `TypeInner::Array` of the module (spec.md §5.3).
+fn check_arrays(module: &Module, limits: &LintLimits) -> Result<(), PipelineError> {
+    for (_, ty) in module.types.iter() {
+        let TypeInner::Array { size, .. } = ty.inner else {
+            continue;
+        };
+        match size {
+            ArraySize::Constant(len)
+                if usize::try_from(len.get()).unwrap_or(usize::MAX) <= limits.max_array_len => {}
+            ArraySize::Constant(len) => {
+                return Err(rejected(format!(
+                    "ARRAY_OVER_LIMIT: array length {} exceeds max_array_len {}",
+                    len.get(),
+                    limits.max_array_len
+                )));
+            }
+            ArraySize::Dynamic | ArraySize::Pending(_) => {
+                return Err(rejected(
+                    "UNIFORM_BOUND: runtime-sized or override-sized arrays are disallowed in plugin shaders"
+                        .to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stage B — recursive loop walk
+// ---------------------------------------------------------------------------
+
+fn check_function(
+    module: &Module,
+    function: &Function,
+    limits: &LintLimits,
+) -> Result<(), PipelineError> {
+    check_block(module, function, &function.body, limits, &mut Vec::new())
+}
+
+/// Recursively walks every statement, enforcing the bounded-loop contract on
+/// each `Statement::Loop` — including nested loops, each of which must
+/// individually satisfy the bound (spec.md §5.3). `stores` tracks the most
+/// recent `Store` to each scalar local in statement order: naga lowers a
+/// nested `for (var i = C; ...)` counter's initialization as a `Store`
+/// statement *before* the loop (its `LocalVariable::init` stays `None`), so
+/// the walk must remember those to prove the counter constant.
+fn check_block(
+    module: &Module,
+    function: &Function,
+    block: &Block,
+    limits: &LintLimits,
+    stores: &mut Vec<(Handle<LocalVariable>, Handle<Expression>)>,
+) -> Result<(), PipelineError> {
+    for stmt in block.iter() {
+        match stmt {
+            Statement::Loop {
+                body,
+                continuing,
+                break_if,
+            } => {
+                check_loop(
+                    module, function, body, continuing, *break_if, limits, stores,
+                )?;
+                // Snapshot the store table before descending: stores inside
+                // this loop must not leak into sibling statements or the
+                // enclosing block's later loops.
+                let mut body_stores = stores.clone();
+                check_block(module, function, body, limits, &mut body_stores)?;
+                let mut continuing_stores = stores.clone();
+                check_block(module, function, continuing, limits, &mut continuing_stores)?;
+            }
+            Statement::Store { pointer, value } => {
+                if let Some(local) = local_counter(module, function, *pointer) {
+                    match stores.iter_mut().find(|(l, _)| *l == local) {
+                        Some(slot) => slot.1 = *value,
+                        None => stores.push((local, *value)),
+                    }
+                }
+            }
+            Statement::Block(inner) => check_block(module, function, inner, limits, stores)?,
+            Statement::If { accept, reject, .. } => {
+                check_block(module, function, accept, limits, stores)?;
+                check_block(module, function, reject, limits, stores)?;
+            }
+            Statement::Switch { cases, .. } => {
+                for case in cases {
+                    check_block(module, function, &case.body, limits, stores)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A bounded-loop guard: the counter local compared against a bound
+/// expression. `inclusive` marks a trip count of `bound - init + 1` (`<=`
+/// continue-while or `>` break-when) versus `bound - init` (`<` continue-while
+/// or `>=` break-when).
+struct LoopGuard {
+    counter: Handle<LocalVariable>,
+    bound: Handle<Expression>,
+    inclusive: bool,
+}
+
+/// Enforces the bounded-loop contract on one `Statement::Loop` (spec.md §5.3):
+/// a constant-initialized `i32`/`u32` counter, a constant-bounded guard at the
+/// loop top or a `break if`, a single literal `+ 1` step, and a trip count
+/// within `limits.max_loop_trip_bound`.
+fn check_loop(
+    module: &Module,
+    function: &Function,
+    body: &Block,
+    continuing: &Block,
+    break_if: Option<Handle<Expression>>,
+    limits: &LintLimits,
+    prior_stores: &[(Handle<LocalVariable>, Handle<Expression>)],
+) -> Result<(), PipelineError> {
+    // 1. Guard: loop-top `If` (for-shape or loop-break shape), else `break if`.
+    let guard = top_of_body_guard(module, function, body)
+        .or_else(|| break_if.and_then(|expr| classify_break_if_guard(module, function, expr)));
+    let Some(guard) = guard else {
+        return Err(rejected(
+            "LOOP_UNBOUNDED: loop needs a constant-bounded guard at the top (for-loop) or a `break if` with a constant bound"
+                .to_owned(),
+        ));
+    };
+
+    // 2. The counter must be initialized to a constant before the loop. Two
+    //    naga shapes: `LocalVariable::init` (top-level `var i = C` and
+    //    top-level `for` init) or a `Store` statement preceding the loop in
+    //    the enclosing block (nested `for (var i = C; ...)`).
+    let init = function.local_variables[guard.counter]
+        .init
+        .or_else(|| {
+            prior_stores
+                .iter()
+                .rev()
+                .find(|(local, _)| *local == guard.counter)
+                .map(|(_, value)| *value)
+        })
+        .and_then(|handle| resolve_const_i64(module, ExprSrc::Func(&function.expressions), handle))
+        .ok_or_else(|| {
+            rejected(
+                "LOOP_UNBOUNDED: loop counter must be initialized to a constant before the loop"
+                    .to_owned(),
+            )
+        })?;
+
+    // 3. The bound must be a compile-time constant. A uniform/storage/function
+    //    reference is UNIFORM_BOUND; any other non-constant bound is unbounded.
+    let bound = match resolve_const_i64(module, ExprSrc::Func(&function.expressions), guard.bound) {
+        Some(value) => value,
+        None if references_runtime(module, function, guard.bound, 64) => {
+            return Err(rejected(
+                    "UNIFORM_BOUND: loop bound must be a module constant, not a uniform/storage/function value"
+                        .to_owned(),
+                ));
+        }
+        None => {
+            return Err(rejected(
+                "LOOP_UNBOUNDED: loop bound is not a compile-time constant".to_owned(),
+            ));
+        }
+    };
+
+    // 4. Trip count within the limit.
+    let trip = bound
+        .saturating_sub(init)
+        .saturating_add(i64::from(guard.inclusive))
+        .max(0);
+    if u64::try_from(trip).unwrap_or(u64::MAX) > limits.max_loop_trip_bound as u64 {
+        return Err(rejected(format!(
+            "LOOP_UNBOUNDED: loop trip bound {trip} exceeds max_loop_trip_bound {}",
+            limits.max_loop_trip_bound
+        )));
+    }
+
+    // 5. Exactly one counter mutation per iteration, and it is `counter += 1`.
+    check_counter_step(function, body, continuing, guard.counter)
+}
+
+/// The loop-top guard `If`, if the first meaningful (non-`Emit`) statement of
+/// the body is one. naga 31 lowers `for (var i = C; i <op> B; ...)` with
+/// `Break` in `reject`; `loop { if (...) { break; } }` keeps `Break` in
+/// `accept`.
+fn top_of_body_guard(module: &Module, function: &Function, body: &Block) -> Option<LoopGuard> {
+    for stmt in body.iter() {
+        return match stmt {
+            Statement::Emit(_) => continue,
+            Statement::If {
+                condition,
+                accept,
+                reject,
+                ..
+            } => classify_reject_guard(module, function, *condition, accept, reject)
+                .or_else(|| classify_accept_guard(module, function, *condition, accept, reject)),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// `for`/`while` shape: `Break` in `reject`, condition `counter < bound` or
+/// `counter <= bound`.
+fn classify_reject_guard(
+    module: &Module,
+    function: &Function,
+    condition: Handle<Expression>,
+    accept: &Block,
+    reject: &Block,
+) -> Option<LoopGuard> {
+    let breaks_reject = reject.iter().any(|s| matches!(s, Statement::Break));
+    let breaks_accept = accept.iter().any(|s| matches!(s, Statement::Break));
+    if !breaks_reject || breaks_accept {
+        return None;
+    }
+    let (op, left, right) = comparison(function, condition)?;
+    let inclusive = match op {
+        BinaryOperator::Less => false,
+        BinaryOperator::LessEqual => true,
+        _ => return None,
+    };
+    split_guard(module, function, left, right, inclusive)
+}
+
+/// `loop { if (counter >= bound) { break; } }` shape: `Break` in `accept`,
+/// condition `counter >= bound` or `counter > bound`.
+fn classify_accept_guard(
+    module: &Module,
+    function: &Function,
+    condition: Handle<Expression>,
+    accept: &Block,
+    reject: &Block,
+) -> Option<LoopGuard> {
+    let breaks_accept = accept.iter().any(|s| matches!(s, Statement::Break));
+    let breaks_reject = reject.iter().any(|s| matches!(s, Statement::Break));
+    if !breaks_accept || breaks_reject {
+        return None;
+    }
+    let (op, left, right) = comparison(function, condition)?;
+    let inclusive = match op {
+        BinaryOperator::GreaterEqual => false,
+        BinaryOperator::Greater => true,
+        _ => return None,
+    };
+    split_guard(module, function, left, right, inclusive)
+}
+
+/// `break if (counter <op> bound)` at the end of a `continuing` block.
+fn classify_break_if_guard(
+    module: &Module,
+    function: &Function,
+    condition: Handle<Expression>,
+) -> Option<LoopGuard> {
+    let (op, left, right) = comparison(function, condition)?;
+    let inclusive = match op {
+        BinaryOperator::Less => false,
+        BinaryOperator::LessEqual => true,
+        BinaryOperator::GreaterEqual => false,
+        BinaryOperator::Greater => true,
+        _ => return None,
+    };
+    split_guard(module, function, left, right, inclusive)
+}
+
+/// One side of the comparison must be the `i32`/`u32` counter local; the
+/// other side is the bound expression.
+fn split_guard(
+    module: &Module,
+    function: &Function,
+    left: Handle<Expression>,
+    right: Handle<Expression>,
+    inclusive: bool,
+) -> Option<LoopGuard> {
+    match (
+        local_counter(module, function, left),
+        local_counter(module, function, right),
+    ) {
+        (Some(counter), None) => Some(LoopGuard {
+            counter,
+            bound: right,
+            inclusive,
+        }),
+        (None, Some(counter)) => Some(LoopGuard {
+            counter,
+            bound: left,
+            inclusive,
+        }),
+        _ => None,
+    }
+}
+
+fn comparison(
+    function: &Function,
+    handle: Handle<Expression>,
+) -> Option<(BinaryOperator, Handle<Expression>, Handle<Expression>)> {
+    match function.expressions[handle] {
+        Expression::Binary {
+            op, left, right, ..
+        } => Some((op, left, right)),
+        _ => None,
+    }
+}
+
+/// If `handle` is a load of (or a pointer to) a scalar `i32`/`u32` local
+/// variable, returns that variable — the loop-counter candidate.
+fn local_counter(
+    module: &Module,
+    function: &Function,
+    handle: Handle<Expression>,
+) -> Option<Handle<LocalVariable>> {
+    let local = match function.expressions[handle] {
+        Expression::Load { pointer } => match function.expressions[pointer] {
+            Expression::LocalVariable(h) => h,
+            _ => return None,
+        },
+        Expression::LocalVariable(h) => h,
+        _ => return None,
+    };
+    match module.types[function.local_variables[local].ty].inner {
+        TypeInner::Scalar(s)
+            if matches!(s.kind, ScalarKind::Sint | ScalarKind::Uint) && s.width == 4 =>
+        {
+            Some(local)
+        }
+        _ => None,
+    }
+}
+
+/// Verifies the counter step: exactly one store to the counter across `body`
+/// and `continuing` (recursively, nested loops included), and that store must
+/// be a literal `+ 1` (`counter = counter + 1`). Any other mutation —
+/// backwards, duplicated, or from a runtime value — leaves the bound
+/// unproven (spec.md §5.3).
+fn check_counter_step(
+    function: &Function,
+    body: &Block,
+    continuing: &Block,
+    counter: Handle<LocalVariable>,
+) -> Result<(), PipelineError> {
+    let mut stores = Vec::new();
+    collect_counter_stores(function, body, counter, &mut stores);
+    collect_counter_stores(function, continuing, counter, &mut stores);
+
+    if stores.len() != 1 {
+        let detail = if stores.is_empty() {
+            "loop counter is never incremented"
+        } else {
+            "loop counter is mutated more than once per iteration"
+        };
+        return Err(rejected(format!("LOOP_UNBOUNDED: {detail}")));
+    }
+
+    match function.expressions[stores[0]] {
+        Expression::Binary {
+            op: BinaryOperator::Add,
+            left,
+            right,
+            ..
+        } => {
+            let left_is_counter = is_counter_load(function, left, counter);
+            let right_is_counter = is_counter_load(function, right, counter);
+            let is_one = |handle: Handle<Expression>| {
+                matches!(
+                    function.expressions[handle],
+                    Expression::Literal(
+                        Literal::U32(1) | Literal::I32(1) | Literal::AbstractInt(1)
+                    )
+                )
+            };
+            if (left_is_counter && is_one(right)) || (right_is_counter && is_one(left)) {
+                Ok(())
+            } else {
+                Err(rejected(
+                    "LOOP_UNBOUNDED: loop counter step must be a literal + 1".to_owned(),
+                ))
+            }
+        }
+        _ => Err(rejected(
+            "LOOP_UNBOUNDED: loop counter step must be a literal + 1".to_owned(),
+        )),
+    }
+}
+
+fn collect_counter_stores(
+    function: &Function,
+    block: &Block,
+    counter: Handle<LocalVariable>,
+    out: &mut Vec<Handle<Expression>>,
+) {
+    for stmt in block.iter() {
+        match stmt {
+            Statement::Store { pointer, value } => {
+                if points_at_local(function, *pointer, counter) {
+                    out.push(*value);
+                }
+            }
+            Statement::Block(inner) => collect_counter_stores(function, inner, counter, out),
+            Statement::If { accept, reject, .. } => {
+                collect_counter_stores(function, accept, counter, out);
+                collect_counter_stores(function, reject, counter, out);
+            }
+            Statement::Loop {
+                body, continuing, ..
+            } => {
+                collect_counter_stores(function, body, counter, out);
+                collect_counter_stores(function, continuing, counter, out);
+            }
+            Statement::Switch { cases, .. } => {
+                for case in cases {
+                    collect_counter_stores(function, &case.body, counter, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn points_at_local(
+    function: &Function,
+    pointer: Handle<Expression>,
+    counter: Handle<LocalVariable>,
+) -> bool {
+    match function.expressions[pointer] {
+        Expression::LocalVariable(h) => h == counter,
+        Expression::AccessIndex { base, .. } => {
+            matches!(function.expressions[base], Expression::LocalVariable(h) if h == counter)
+        }
+        _ => false,
+    }
+}
+
+fn is_counter_load(
+    function: &Function,
+    handle: Handle<Expression>,
+    counter: Handle<LocalVariable>,
+) -> bool {
+    match function.expressions[handle] {
+        Expression::Load { pointer } => points_at_local(function, pointer, counter),
+        Expression::LocalVariable(h) => h == counter,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage B — constant folding & runtime references
+// ---------------------------------------------------------------------------
+
+/// Which expression arena a handle belongs to. Handles are per-arena indices,
+/// so callers must pick the right one: function-body expressions vs
+/// module-level constant expressions.
+#[derive(Clone, Copy)]
+enum ExprSrc<'a> {
+    Func(&'a naga::Arena<Expression>),
+    Global(&'a naga::Arena<Expression>),
+}
+
+impl ExprSrc<'_> {
+    fn get(&self, handle: Handle<Expression>) -> Option<&Expression> {
+        match self {
+            Self::Func(arena) => arena.try_get(handle).ok(),
+            Self::Global(arena) => arena.try_get(handle).ok(),
+        }
+    }
+}
+
+/// Folds an expression to a constant integer, following module constants and
+/// constant arithmetic (`MAX_STEPS`, `MAX_STEPS + 1`, ...). `None` when the
+/// expression is not compile-time constant.
+fn resolve_const_i64(module: &Module, src: ExprSrc<'_>, handle: Handle<Expression>) -> Option<i64> {
+    match src.get(handle)? {
+        Expression::Literal(lit) => literal_i64(*lit),
+        Expression::Constant(ch) => {
+            let init = module.constants[*ch].init;
+            resolve_const_i64(module, ExprSrc::Global(&module.global_expressions), init)
+        }
+        Expression::Binary {
+            op, left, right, ..
+        } => {
+            let lhs = resolve_const_i64(module, src, *left)?;
+            let rhs = resolve_const_i64(module, src, *right)?;
+            match op {
+                BinaryOperator::Add => lhs.checked_add(rhs),
+                BinaryOperator::Subtract => lhs.checked_sub(rhs),
+                BinaryOperator::Multiply => lhs.checked_mul(rhs),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn literal_i64(lit: Literal) -> Option<i64> {
+    match lit {
+        Literal::U16(v) => Some(i64::from(v)),
+        Literal::I16(v) => Some(i64::from(v)),
+        Literal::U32(v) => Some(i64::from(v)),
+        Literal::I32(v) => Some(i64::from(v)),
+        Literal::U64(v) => i64::try_from(v).ok(),
+        Literal::I64(v) => Some(v),
+        Literal::AbstractInt(v) => Some(v),
+        Literal::AbstractFloat(_)
+        | Literal::Bool(_)
+        | Literal::F16(_)
+        | Literal::F32(_)
+        | Literal::F64(_) => None,
+    }
+}
+
+/// True when the expression reads a runtime-addressable source: a `Uniform`
+/// or `Storage` global, an override, or a function argument (spec.md §5.3 —
+/// loop bounds must be module constants). Module constants fold to `false`.
+fn references_runtime(
+    module: &Module,
+    function: &Function,
+    handle: Handle<Expression>,
+    budget: u8,
+) -> bool {
+    if budget == 0 {
+        return true;
+    }
+    match function.expressions[handle] {
+        Expression::Literal(_)
+        | Expression::ZeroValue(_)
+        | Expression::Constant(_)
+        | Expression::LocalVariable(_) => false,
+        Expression::FunctionArgument(_) | Expression::Override(_) => true,
+        Expression::GlobalVariable(gh) => matches!(
+            module.global_variables[gh].space,
+            AddressSpace::Uniform | AddressSpace::Storage { .. }
+        ),
+        Expression::Load { pointer } => references_runtime(module, function, pointer, budget - 1),
+        Expression::Access { base, index } => {
+            references_runtime(module, function, base, budget - 1)
+                || references_runtime(module, function, index, budget - 1)
+        }
+        Expression::AccessIndex { base, .. } => {
+            references_runtime(module, function, base, budget - 1)
+        }
+        Expression::Binary { left, right, .. } => {
+            references_runtime(module, function, left, budget - 1)
+                || references_runtime(module, function, right, budget - 1)
+        }
+        Expression::As { expr, .. } | Expression::Unary { expr, .. } => {
+            references_runtime(module, function, expr, budget - 1)
+        }
+        Expression::Splat { value, .. } => references_runtime(module, function, value, budget - 1),
+        Expression::Swizzle { vector, .. } => {
+            references_runtime(module, function, vector, budget - 1)
+        }
+        Expression::Compose { ref components, .. } => components
+            .iter()
+            .any(|c| references_runtime(module, function, *c, budget - 1)),
+        _ => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage C — Tier-1 filter binding & entry-point contract
+// ---------------------------------------------------------------------------
+
+/// Enforces the Tier-1 5-binding filter contract on the validated module
+/// (spec.md §5.3): both entry points present, no storage globals/textures,
+/// everything bound in `@group(0)`, binding(0) the single uniform whose byte
+/// span fits `max_uniform_bytes` and [`MAX_UNIFORM_BYTES`], bindings 1..=3
+/// `texture_2d<f32>`, binding 4 a non-comparison sampler.
+fn check_tier1_filter_contract(
+    module: &Module,
+    vertex_entry: &str,
+    fragment_entry: &str,
+    max_uniform_bytes: usize,
+) -> Result<(), PipelineError> {
+    // Entry points: exact name + stage match.
+    if !module
+        .entry_points
+        .iter()
+        .any(|entry| entry.name == vertex_entry && entry.stage == naga::ShaderStage::Vertex)
+    {
+        return Err(rejected(format!(
+            "ENTRY_POINT_MISSING: no vertex entry point named \"{vertex_entry}\""
+        )));
+    }
+    if !module
+        .entry_points
+        .iter()
+        .any(|entry| entry.name == fragment_entry && entry.stage == naga::ShaderStage::Fragment)
+    {
+        return Err(rejected(format!(
+            "ENTRY_POINT_MISSING: no fragment entry point named \"{fragment_entry}\""
+        )));
+    }
+
+    let mut uniform_seen = false;
+    for (_, global) in module.global_variables.iter() {
+        // Storage buffers and storage textures are never allowed in Tier-1.
+        if matches!(global.space, AddressSpace::Storage { .. }) {
+            return Err(rejected(
+                "STORAGE_FORBIDDEN: storage buffers are disallowed in Tier-1 filter shaders"
+                    .to_owned(),
+            ));
+        }
+        if matches!(
+            module.types[global.ty].inner,
+            TypeInner::Image {
+                class: ImageClass::Storage { .. },
+                ..
+            }
+        ) {
+            return Err(rejected(
+                "STORAGE_FORBIDDEN: storage textures are disallowed in Tier-1 filter shaders"
+                    .to_owned(),
+            ));
+        }
+
+        let Some(binding) = global.binding else {
+            // Unbound module-scope resource: uniforms/storage require bindings;
+            // anything else bound-optional is not a resource binding.
+            if matches!(global.space, AddressSpace::Uniform) {
+                return Err(rejected(
+                    "UNEXPECTED_BINDING: uniform global must carry @group(0) @binding(0)"
+                        .to_owned(),
+                ));
+            }
+            continue;
+        };
+        if binding.group != 0 {
+            return Err(rejected(format!(
+                "BINDING_OUTSIDE_GROUP_0: resource bound to group {} (Tier-1 allows @group(0) only)",
+                binding.group
+            )));
+        }
+
+        match global.space {
+            AddressSpace::Uniform => {
+                if uniform_seen || binding.binding != 0 {
+                    return Err(rejected(format!(
+                        "UNEXPECTED_BINDING: uniform bound to @group(0) @binding({}); exactly one uniform at binding 0 is allowed",
+                        binding.binding
+                    )));
+                }
+                uniform_seen = true;
+                let span = u64::from(module.types[global.ty].inner.size(module.to_ctx()));
+                if span > MAX_UNIFORM_BYTES as u64 || span > max_uniform_bytes as u64 {
+                    return Err(rejected(format!(
+                        "UNIFORM_SPAN_OVER_LIMIT: uniform byte span {span} exceeds max {} (host ceiling {MAX_UNIFORM_BYTES})",
+                        max_uniform_bytes.min(MAX_UNIFORM_BYTES)
+                    )));
+                }
+            }
+            AddressSpace::Handle => match module.types[global.ty].inner {
+                TypeInner::Image {
+                    dim,
+                    arrayed,
+                    class,
+                } => {
+                    let is_texture_2d_f32 = dim == ImageDimension::D2
+                        && !arrayed
+                        && matches!(
+                            class,
+                            ImageClass::Sampled {
+                                kind: ScalarKind::Float,
+                                multi: false
+                            }
+                        );
+                    if !is_texture_2d_f32 || !(1..=3).contains(&binding.binding) {
+                        return Err(rejected(format!(
+                            "UNEXPECTED_BINDING: texture bound to @group(0) @binding({}); bindings 1..=3 must be texture_2d<f32>",
+                            binding.binding
+                        )));
+                    }
+                }
+                TypeInner::Sampler { comparison } => {
+                    if comparison {
+                        return Err(rejected(
+                            "COMPARISON_SAMPLER_FORBIDDEN: sampler_comparison fails against SamplerBindingType::Filtering"
+                                .to_owned(),
+                        ));
+                    }
+                    if binding.binding != 4 {
+                        return Err(rejected(format!(
+                            "UNEXPECTED_BINDING: sampler bound to @group(0) @binding({}); the sampler must be at binding 4",
+                            binding.binding
+                        )));
+                    }
+                }
+                _ => {
+                    return Err(rejected(format!(
+                        "UNEXPECTED_BINDING: resource of unsupported type bound to @group(0) @binding({})",
+                        binding.binding
+                    )));
+                }
+            },
+            // Function/Private/WorkGroup/Immediate spaces carry no resource
+            // bindings; nothing else to check here.
+            _ => {}
+        }
+    }
+
+    if !uniform_seen {
+        return Err(rejected(
+            "UNEXPECTED_BINDING: Tier-1 filter requires @group(0) @binding(0) uniform".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepass_skips_comments_and_strings() {
+        // `while` only inside comments/strings must not trip the pre-pass.
+        assert!(!contains_bare_while("// while\nfn main() {}\n"));
+        assert!(!contains_bare_while("/* while */ fn main() {}\n"));
+        assert!(!contains_bare_while(
+            "/* outer /* nested while */ still */ fn main() {}\n"
+        ));
+        assert!(!contains_bare_while("let s = \"while\";\n"));
+        assert!(!contains_bare_while("let c = 'w'; // while\n"));
+        // Standalone `while` in code must trip it.
+        assert!(contains_bare_while("while x < 4 {\n}"));
+        // Identifier prefixes/suffixes are fine.
+        assert!(!contains_bare_while(
+            "let whilex = 1u; let y = meanwhile();\n"
+        ));
+    }
+}
