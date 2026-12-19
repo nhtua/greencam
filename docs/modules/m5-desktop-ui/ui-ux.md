@@ -1,7 +1,7 @@
 ---
 type: ui-ux
 summary: Visual design system, studio layout, interaction patterns, host-state UX, and WCAG 2.1 AA accessibility specification for M5 (greencam-ui)
-status: drafting
+status: approved
 date: 2026-12-19
 ---
 

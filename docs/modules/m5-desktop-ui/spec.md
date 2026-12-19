@@ -1,7 +1,7 @@
 ---
 type: spec
 summary: Implementation specification for M5 (decoupled greencam-ui app/surface/egui architecture, wgpu 31 renderer, PreviewSlot, AppRuntime, Undo/Look split, Diagnostics, and OPEN-UI-2/5/10 closures)
-status: drafting
+status: approved
 date: 2026-12-19
 ---
 

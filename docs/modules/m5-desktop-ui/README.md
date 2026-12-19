@@ -1,7 +1,7 @@
 ---
 type: process
 summary: Index and agent handoff guide for the M5 (Desktop UI & Composable Layer Stack Editor) UI/UX design, technical spec, and parallel implementation plan
-status: drafting
+status: approved
 date: 2026-12-19
 ---
 

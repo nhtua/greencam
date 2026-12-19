@@ -1,7 +1,7 @@
 ---
 type: plan
 summary: Dependency-ordered TDD implementation plan, 15 atomic tasks across 4 parallel waves, checkpoints, and exit gates for M5 (greencam-ui desktop studio)
-status: drafting
+status: approved
 date: 2026-12-19
 ---
 
