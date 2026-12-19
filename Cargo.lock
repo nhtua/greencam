@@ -612,6 +612,7 @@ dependencies = [
  "criterion",
  "greencam-core",
  "greencam-gpu",
+ "greencam-plugin",
  "libc",
  "nix",
  "pipewire",
