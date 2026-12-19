@@ -190,6 +190,7 @@ struct Args {
     capture_hint: Option<String>,
     tint_strength: f32,
     sticker: Sticker,
+    no_plugins: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -201,12 +202,14 @@ fn parse_args() -> Result<Args, String> {
         capture_hint: None,
         tint_strength: 0.5,
         sticker: Sticker::Png,
+        no_plugins: false,
     };
     let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--mock" => args.mock = true,
             "--pipewire" => args.pipewire = true,
+            "--no-plugins" => args.no_plugins = true,
             "--frames" => {
                 let value = iter.next().ok_or("--frames requires a number")?;
                 args.frames = value
@@ -235,7 +238,7 @@ fn parse_args() -> Result<Args, String> {
             }
             other => {
                 return Err(format!(
-                    "unknown argument {other:?} (try --mock, --pipewire, --frames N, --output PATH, --capture BUS_INFO, --tint-strength F, --sticker png|jpeg|gif)"
+                    "unknown argument {other:?} (try --mock, --pipewire, --no-plugins, --frames N, --output PATH, --capture BUS_INFO, --tint-strength F, --sticker png|jpeg|gif)"
                 ));
             }
         }
@@ -707,12 +710,14 @@ fn run(args: &Args) -> Result<(), String> {
     // 2 — plugin discovery (off the hot path): both proof bundles must load.
     let registry = PluginRegistry::discover_from_dirs(&[plugins_dir()]);
     report_plugin_states(&registry);
-    for required in [TINT_PLUGIN_ID, STICKER_PLUGIN_ID] {
-        if registry.get(required).is_none() {
-            return Err(format!(
-                "plugin \"{required}\" failed to load from {} (see the state table above)",
-                plugins_dir().display()
-            ));
+    if !args.no_plugins {
+        for required in [TINT_PLUGIN_ID, STICKER_PLUGIN_ID] {
+            if registry.get(required).is_none() {
+                return Err(format!(
+                    "plugin \"{required}\" failed to load from {} (see the state table above)",
+                    plugins_dir().display()
+                ));
+            }
         }
     }
 
@@ -734,8 +739,9 @@ fn run(args: &Args) -> Result<(), String> {
 
     // 4 — register the tint-color filter shader from the LOADED plugin's
     // lint-passed WGSL (never a retyped copy), and the selected sticker asset
-    // from the package's own assets/ dir (png | jpeg | animated gif).
-    {
+    // from the package's own assets/ dir (png | jpeg | animated gif). Skipped
+    // under --no-plugins (AM-28 zero-pass passthrough probe).
+    if !args.no_plugins {
         let tint = registry
             .get(TINT_PLUGIN_ID)
             .expect("checked above — tint-color loaded");
@@ -750,7 +756,9 @@ fn run(args: &Args) -> Result<(), String> {
             .map_err(|err| format!("tint-color shader registration failed: {err}"))?;
     }
     let sticker_asset_idx = args.sticker.index();
-    let (sticker_slot, gif_delays, sticker_animated) = {
+    let (sticker_slot, gif_delays, sticker_animated) = if args.no_plugins {
+        (0, Vec::new(), false)
+    } else {
         let sticker = registry
             .get(STICKER_PLUGIN_ID)
             .expect("checked above — image-sticker loaded");
@@ -826,26 +834,37 @@ fn run(args: &Args) -> Result<(), String> {
     // 6 — config + host built once, outside the measured loop (zero per-frame
     // allocation): PersonCutout + tint-color filter + image-sticker overlay,
     // each plugin layer carrying its manifest defaults with the CLI overrides.
-    let mut tint_layer = registry
-        .instantiate_layer(TINT_PLUGIN_ID, 2)
-        .ok_or("tint-color layer instantiation failed")?;
-    set_param(
-        &mut tint_layer,
-        "strength",
-        ParamValue::Slider(args.tint_strength),
-    );
-    let mut sticker_layer = registry
-        .instantiate_layer(STICKER_PLUGIN_ID, 3)
-        .ok_or("image-sticker layer instantiation failed")?;
-    set_param(
-        &mut sticker_layer,
-        "asset",
-        ParamValue::Choice(sticker_asset_idx as i32),
-    );
-    let config = PipelineConfig {
-        layers: vec![builtin_cutout(1), tint_layer, sticker_layer],
-        output_preset: preset,
-        ..Default::default()
+    let config = if args.no_plugins {
+        // AM-28 zero-pass passthrough: no enabled layers, so the camera base
+        // flows straight to the output ring — a pure source→output probe that
+        // never touches a plugin shader or overlay (the ingest unpack still runs).
+        PipelineConfig {
+            layers: vec![],
+            output_preset: preset,
+            ..Default::default()
+        }
+    } else {
+        let mut tint_layer = registry
+            .instantiate_layer(TINT_PLUGIN_ID, 2)
+            .ok_or("tint-color layer instantiation failed")?;
+        set_param(
+            &mut tint_layer,
+            "strength",
+            ParamValue::Slider(args.tint_strength),
+        );
+        let mut sticker_layer = registry
+            .instantiate_layer(STICKER_PLUGIN_ID, 3)
+            .ok_or("image-sticker layer instantiation failed")?;
+        set_param(
+            &mut sticker_layer,
+            "asset",
+            ParamValue::Choice(sticker_asset_idx as i32),
+        );
+        PipelineConfig {
+            layers: vec![builtin_cutout(1), tint_layer, sticker_layer],
+            output_preset: preset,
+            ..Default::default()
+        }
     };
     assert!(
         config.layers.len() <= MAX_LAYERS,
