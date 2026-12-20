@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use greencam_core::{CaptureReq, FrameFormat, FrameLayout, SinkState};
+use greencam_core::{CaptureReq, FrameFormat, FrameLayout, SinkKind, SinkState};
 use greencam_io::host::{enumerate_output_sinks, MOCK_DEVICE_ID, V4L2LOOPBACK_SINK_ID};
 use greencam_ui::app::pipeline::PipelineSession;
 use greencam_ui::app::port::OutputCmd;
@@ -85,6 +85,13 @@ fn vcam_start_attaches_ring_only_after_primary_ready() {
     assert!(session.output_active());
     assert_eq!(session.poll_status().sink_state, SinkState::Ready);
 
+    // Finding 12: the live sink identity is published — id, kind, and a
+    // nonzero generation (every (re)start bumps it).
+    let active = session.active_sink().expect("live virtual-camera sink");
+    assert_eq!(active.id, V4L2LOOPBACK_SINK_ID);
+    assert_eq!(active.kind, SinkKind::VirtualCamera);
+    assert!(active.generation >= 1);
+
     // Stop detaches again — Preview-only rung, zero readback.
     session.send_output_cmd(OutputCmd::Stop);
     std::thread::sleep(Duration::from_millis(20));
@@ -94,4 +101,6 @@ fn vcam_start_attaches_ring_only_after_primary_ready() {
     }
     assert!(!session.has_output_ring());
     assert!(!session.output_active());
+    // Finding 12: Stop clears the live identity.
+    assert!(session.active_sink().is_none());
 }

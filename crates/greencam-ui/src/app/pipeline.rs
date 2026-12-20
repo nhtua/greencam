@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 
 use greencam_core::{
     Capture, CaptureReq, FrameContext, FrameLayout, HostError, LayerKind, ParamValue,
-    PermissionState, PipelineConfig, PipelineError, SinkState, YuvColorSpace,
+    PermissionState, PipelineConfig, PipelineError, SinkKind, SinkState, YuvColorSpace,
 };
 use greencam_gpu::compositor::{CompositorError, LayerFrameInput, OverlayInstanceInput};
 use greencam_gpu::limits::GpuLimits;
@@ -78,7 +78,8 @@ use greencam_plugin::manifest::PluginManifest;
 use greencam_plugin::uniform::{eval_overlay_layer, OverlayAssetRef, OverlayEval};
 
 use crate::app::port::{
-    LayerAssetWarning, OutputCmd, PipelinePort, RenderError, RenderTickOutcome, StatusSnapshot,
+    ActiveSink, LayerAssetWarning, OutputCmd, PipelinePort, RenderError, RenderTickOutcome,
+    StatusSnapshot,
 };
 
 /// Stack-local layer stack capacity — [`GpuLimits::max_layers`] (spec §6.5).
@@ -252,6 +253,11 @@ pub struct PipelineSession {
     /// `true` between a successful `OutputCmd::Start` and `Stop` (test
     /// observability for the attach/detach transition).
     output_active: Arc<AtomicBool>,
+    /// Finding 12: the sink identity actually live right now, maintained by
+    /// the Output Thread (id + kind + generation). Published through
+    /// [`PipelinePort::active_sink`] — liveness is never inferred from a
+    /// preference plus a `Ready` state.
+    output_sink: Arc<std::sync::Mutex<Option<ActiveSink>>>,
 
     // --- Render <-> Output Thread channels (no mutex, spec §6.5) ---
     /// Output Thread → UI thread: ring attach/detach requests at the
@@ -389,6 +395,7 @@ impl PipelineSession {
         )?;
         let output_alive = Arc::new(AtomicBool::new(true));
         let output_active = Arc::new(AtomicBool::new(false));
+        let output_sink = Arc::new(std::sync::Mutex::new(None));
         let output_thread = match spawn_output(
             output_cmd_rx,
             output_ctl_tx,
@@ -396,6 +403,7 @@ impl PipelineSession {
             status_tx.clone(),
             Arc::clone(&output_alive),
             Arc::clone(&output_active),
+            Arc::clone(&output_sink),
         ) {
             Ok(handle) => handle,
             Err(err) => {
@@ -424,6 +432,7 @@ impl PipelineSession {
             output_thread: Some(output_thread),
             output_alive,
             output_active,
+            output_sink,
             output_ctl_rx,
             reader_tx,
             status_rx,
@@ -540,6 +549,7 @@ fn spawn_output(
     status_tx: Sender<StatusSnapshot>,
     alive: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
+    output_sink: Arc<std::sync::Mutex<Option<ActiveSink>>>,
 ) -> Result<JoinHandle<()>, SessionError> {
     thread::Builder::new()
         .name("greencam-output".to_owned())
@@ -548,6 +558,9 @@ fn spawn_output(
             let mut reader: Option<OutputReadbackReader> = None;
             let mut last_start: Option<(String, FrameLayout)> = None;
             let mut last_published: Option<SinkState> = None;
+            // Finding 12: bumps on every (re)start so a stale liveness can
+            // never masquerade as the current sink instance.
+            let mut generation = 0u64;
 
             loop {
                 // Pick up fresh readers produced by UI-thread attaches.
@@ -573,6 +586,18 @@ fn spawn_output(
                                 let primary_ready = sink_id != PREVIEW_SINK_ID
                                     && fresh.primary_state() == Some(SinkState::Ready);
                                 router = Some(fresh);
+                                // Finding 12: record the live sink identity on
+                                // every successful start (the published liveness
+                                // is still gated on `active`, i.e. a Ready
+                                // virtual-camera primary).
+                                generation += 1;
+                                if let Ok(mut slot) = output_sink.lock() {
+                                    *slot = Some(ActiveSink {
+                                        id: sink_id.clone(),
+                                        kind: sink_kind_of(&sink_id),
+                                        generation,
+                                    });
+                                }
                                 last_start = Some((sink_id.clone(), layout));
                                 reader = None;
                                 if primary_ready {
@@ -599,6 +624,10 @@ fn spawn_output(
                         last_start = None;
                         let _ = ctl_tx.send(OutputCtl::Detach);
                         active.store(false, Ordering::Relaxed);
+                        // Finding 12: the sink is no longer live.
+                        if let Ok(mut slot) = output_sink.lock() {
+                            *slot = None;
+                        }
                         publish_status(&status_tx, SinkState::Ready);
                         last_published = Some(SinkState::Ready);
                     }
@@ -618,6 +647,16 @@ fn spawn_output(
                                     let primary_ready = sink_id != PREVIEW_SINK_ID
                                         && fresh.primary_state() == Some(SinkState::Ready);
                                     router = Some(fresh);
+                                    // Finding 12: a rebuilt sink is a NEW
+                                    // generation of the same identity.
+                                    generation += 1;
+                                    if let Ok(mut slot) = output_sink.lock() {
+                                        *slot = Some(ActiveSink {
+                                            id: sink_id.clone(),
+                                            kind: sink_kind_of(&sink_id),
+                                            generation,
+                                        });
+                                    }
                                     if primary_ready {
                                         let _ = ctl_tx.send(OutputCtl::Attach(RingConfig::new(
                                             layout,
@@ -651,9 +690,23 @@ fn spawn_output(
                 }
             }
             active.store(false, Ordering::Relaxed);
+            // Finding 12: thread teardown clears the live identity.
+            if let Ok(mut slot) = output_sink.lock() {
+                *slot = None;
+            }
             alive.store(false, Ordering::Relaxed);
         })
         .map_err(SessionError::Spawn)
+}
+
+/// Finding 12: classify a started sink id into its [`SinkKind`]. The preview
+/// sink id is the only non-virtual-camera identity the output thread starts.
+fn sink_kind_of(sink_id: &str) -> SinkKind {
+    if sink_id == PREVIEW_SINK_ID {
+        SinkKind::Preview
+    } else {
+        SinkKind::VirtualCamera
+    }
 }
 
 impl PipelinePort for PipelineSession {
@@ -764,6 +817,17 @@ impl PipelinePort for PipelineSession {
             // projected. Stale warnings are invalidated on `publish_config`.
             asset_warnings: self.pending_warnings.clone(),
         }
+    }
+
+    /// Finding 12: publish the Output Thread's real sink identity. Only a
+    /// live (active) sink reports — a fresh session, Preview, or a degraded
+    /// primary all return `None`, so liveness is never inferred from a
+    /// preference plus a `Ready` state.
+    fn active_sink(&self) -> Option<ActiveSink> {
+        if !self.output_active.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.output_sink.lock().ok()?.clone()
     }
 
     fn tick_render(&mut self) -> Result<RenderTickOutcome, RenderError> {
@@ -1474,6 +1538,23 @@ mod tests {
         assert!(!session.has_output_ring());
         assert!(!session.output_active());
         assert!(session.engine().counters().frames_rendered >= 5);
+        // Finding 12: no sink live → no published identity.
+        assert!(session.active_sink().is_none());
+    }
+
+    /// Finding 12 (hermetic half): Preview never publishes a live identity —
+    /// it stays detached, so the CTA/tally must keep showing Start. The
+    /// virtual-camera `Some` path needs a real node and lives in the ignored
+    /// hardware test `tests/vcam_attach_after_ready.rs`.
+    #[test]
+    fn preview_start_never_publishes_an_active_sink() {
+        let mut session = mock_session();
+        session.publish_config(layered_config(None));
+        tick_n(&mut session, 3);
+        start_output(&mut session);
+        tick_n(&mut session, 20);
+        assert!(!session.output_active());
+        assert!(session.active_sink().is_none());
     }
 
     /// Finding 6: the injection seam — a caller-built [`GpuContext`] (the
