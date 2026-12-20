@@ -920,6 +920,7 @@ fn build_output_engine() -> (RenderEngine, MockCapture) {
             height: OUT_H,
             fps: 60,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         })
         .expect("MockCapture::open");
     let ingest = greencam_gpu::ingest::IngestPipeline::new(

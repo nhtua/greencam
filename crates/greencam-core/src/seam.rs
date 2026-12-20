@@ -19,6 +19,11 @@ pub struct CaptureReq {
     pub fps: u32,
     /// Ordered preference list for deterministic fallback ranking (AM-33).
     pub preferred_formats: Vec<FrameFormat>,
+    /// Finding 17 (AM-33): the codec preference the capture-mode control
+    /// expresses. `true` ranks MJPG ahead of the raw YUV formats during
+    /// negotiation (many cameras only expose MJPG at high resolution/fps);
+    /// `false` keeps MJPG as the last-resort fallback.
+    pub prefer_mjpg: bool,
 }
 
 /// Metadata returned with each captured frame (FROZEN, AM-29, AM-33).
@@ -368,6 +373,7 @@ mod tests {
                     height: 2,
                     fps: 30,
                     preferred_formats: vec![FrameFormat::Rgba8Unorm],
+                    prefer_mjpg: false,
                 })
                 .expect("mock capture open");
 

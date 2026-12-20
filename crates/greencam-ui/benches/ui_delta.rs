@@ -147,6 +147,7 @@ fn ui_cpu_delta(c: &mut Criterion) {
         preview: None,
         camera_selected: true,
         capture_dims: (1920, 1080),
+        negotiated_codec: None,
         cadence: CadencePill::Idle,
         now_ms: 0,
         diag_data: Default::default(),
@@ -254,6 +255,7 @@ fn slider_drag_render_sync(c: &mut Criterion) {
             height: H,
             fps: 60,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         })
         .expect("MockCapture::open");
     let ingest = IngestPipeline::new(&ctx, layout.width, layout.height, layout.byte_len())

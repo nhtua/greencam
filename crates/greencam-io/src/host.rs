@@ -23,7 +23,7 @@ use greencam_core::{
     SinkState,
 };
 
-use crate::LinuxCaptureDevice;
+use crate::{LinuxCaptureDevice, RawCaptureFormat};
 
 /// Stable `device_id` selecting the built-in mock capture backend (opens on
 /// every OS, no permission step).
@@ -288,6 +288,22 @@ fn platform_probe_capture_permission() -> PermissionState {
     PermissionState::Unknown
 }
 
+/// Result of a successful [`open_capture`]: the capture device, already
+/// open, plus the negotiated frame layout and the wire codec the device
+/// actually negotiated (finding 17 / ui-ux §4.1 "negotiated/requested format
+/// & rate"). `wire_format` is `None` on mock captures and on backends that do
+/// not report one — the display layer must treat `None` as "unknown", never
+/// as a raw-codec claim.
+pub struct OpenedCapture {
+    /// The capture device, already open.
+    pub capture: Box<dyn Capture>,
+    /// The frame layout negotiated at open time (decoded pipeline format).
+    pub layout: FrameLayout,
+    /// The wire codec the device negotiated (`Mjpg` survives decoding only
+    /// here; the layout always reports the decoded format).
+    pub wire_format: Option<RawCaptureFormat>,
+}
+
 /// Opens a capture device and returns it already open with the negotiated
 /// frame layout.
 ///
@@ -295,21 +311,25 @@ fn platform_probe_capture_permission() -> PermissionState {
 /// **every** OS (hardware-free, no permission step). On Linux any other id
 /// opens the V4L2 backend; other platforms report
 /// [`HostError::NeedsSystemInstall`] until their backend lands.
-pub fn open_capture(req: CaptureReq) -> Result<(Box<dyn Capture>, FrameLayout), HostError> {
+pub fn open_capture(req: CaptureReq) -> Result<OpenedCapture, HostError> {
     if req.device_id.as_deref() == Some(MOCK_DEVICE_ID) {
         return open_mock_capture(req);
     }
     platform_open_capture(req)
 }
 
-fn open_mock_capture(req: CaptureReq) -> Result<(Box<dyn Capture>, FrameLayout), HostError> {
+fn open_mock_capture(req: CaptureReq) -> Result<OpenedCapture, HostError> {
     let mut capture = crate::mock::MockCapture::new();
     let layout = capture.open(req)?;
-    Ok((Box::new(capture), layout))
+    Ok(OpenedCapture {
+        capture: Box::new(capture),
+        layout,
+        wire_format: None,
+    })
 }
 
 #[cfg(all(target_os = "linux", feature = "backend-linux"))]
-fn platform_open_capture(req: CaptureReq) -> Result<(Box<dyn Capture>, FrameLayout), HostError> {
+fn platform_open_capture(req: CaptureReq) -> Result<OpenedCapture, HostError> {
     // Finding 10 (spec §6.1B): the self-capture loopback filter applies at
     // OPEN, not just enumeration. Resolve the target through the same filter;
     // a loopback/own-output id is rejected and `None` picks the first
@@ -328,11 +348,18 @@ fn platform_open_capture(req: CaptureReq) -> Result<(Box<dyn Capture>, FrameLayo
     req.device_id = Some(selected.bus_info);
     let mut capture = crate::linux::V4l2Capture::new();
     let layout = capture.open(req)?;
-    Ok((Box::new(capture), layout))
+    // Finding 17: the wire codec the device actually negotiated (Mjpg vs raw)
+    // is carried out of the open for the negotiated-mode display.
+    let wire_format = capture.diagnostics().map(|diag| diag.raw_format);
+    Ok(OpenedCapture {
+        capture: Box::new(capture),
+        layout,
+        wire_format,
+    })
 }
 
 #[cfg(not(all(target_os = "linux", feature = "backend-linux")))]
-fn platform_open_capture(_req: CaptureReq) -> Result<(Box<dyn Capture>, FrameLayout), HostError> {
+fn platform_open_capture(_req: CaptureReq) -> Result<OpenedCapture, HostError> {
     Err(HostError::NeedsSystemInstall {
         remediation: Cow::Borrowed(
             "The GreenCam camera backend for this platform is not available in this build.",
@@ -622,14 +649,21 @@ mod tests {
 
     #[test]
     fn mock_capture_opens_on_all_platforms() {
-        let (mut capture, layout) = open_capture(CaptureReq {
+        let opened = open_capture(CaptureReq {
             device_id: Some(MOCK_DEVICE_ID.to_owned()),
             width: 640,
             height: 480,
             fps: 30,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         })
         .expect("mock capture opens on every OS");
+        let mut capture = opened.capture;
+        let layout = opened.layout;
+        assert!(
+            opened.wire_format.is_none(),
+            "mock capture reports no wire codec — display must not invent one"
+        );
         assert_eq!(layout.width, 640);
         assert_eq!(layout.height, 480);
         assert_eq!(capture.permission(), PermissionState::NotRequired);
@@ -664,6 +698,7 @@ mod tests {
             height: 480,
             fps: 30,
             preferred_formats: vec![FrameFormat::Yuyv],
+            prefer_mjpg: false,
         }) {
             Ok(_) => panic!("opening the virtual-camera node as a capture source must be rejected"),
             Err(err) => err,

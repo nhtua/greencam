@@ -269,6 +269,7 @@ fn bench_render_loop_alloc(c: &mut Criterion) {
             height: HEIGHT,
             fps: 60,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         })
         .expect("MockCapture::open");
     let ingest = IngestPipeline::new(&ctx, layout.width, layout.height, layout.byte_len())

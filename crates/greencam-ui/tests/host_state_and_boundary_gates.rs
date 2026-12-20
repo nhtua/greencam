@@ -727,14 +727,21 @@ fn enumerate_never_exposes_a_self_capture_loopback_node() {
 
     // The mock capture opens on every OS with no permission step, and the
     // M5 vcam setup helper stays unavailable (plan Task 2 contract).
-    let (mut capture, layout) = open_capture(CaptureReq {
+    let opened = open_capture(CaptureReq {
         device_id: Some(MOCK_DEVICE_ID.to_owned()),
         width: 160,
         height: 120,
         fps: 60,
         preferred_formats: vec![FrameFormat::Rgba8Unorm],
+        prefer_mjpg: false,
     })
     .expect("mock capture opens on every OS");
+    let mut capture = opened.capture;
+    let layout = opened.layout;
+    assert!(
+        opened.wire_format.is_none(),
+        "mock capture reports no wire codec — display must not invent one"
+    );
     assert_eq!(layout.width, 160);
     assert_eq!(layout.height, 120);
     assert_eq!(capture.permission(), PermissionState::NotRequired);

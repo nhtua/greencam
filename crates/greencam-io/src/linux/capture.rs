@@ -1178,6 +1178,7 @@ mod tests {
             height: 480,
             fps: 30,
             preferred_formats: vec![FrameFormat::Yuyv],
+            prefer_mjpg: false,
         }
     }
 
@@ -1372,6 +1373,7 @@ mod tests {
                 height: h,
                 fps: 30,
                 preferred_formats: vec![FrameFormat::Yuyv],
+                prefer_mjpg: false,
             })
             .expect("MJPG open should succeed");
 

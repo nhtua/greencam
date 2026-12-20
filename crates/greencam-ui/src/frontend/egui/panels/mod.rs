@@ -313,6 +313,7 @@ use egui::{Rect, UiBuilder, Vec2};
 use greencam_core::{
     CaptureReq, FrameFormat, FrameLayout, HostPlatform, MatteEdge, OutputPreset, SinkState,
 };
+use greencam_io::RawCaptureFormat;
 use greencam_plugin::manifest::PluginManifest;
 
 /// The five navigable studio regions (ui-ux §2 region navigation), in F6
@@ -414,6 +415,11 @@ pub struct ShellData {
     /// Negotiated capture dimensions (the capture-request builder reads
     /// these; `CtaStart` carries OutputPreset geometry instead).
     pub capture_dims: (u32, u32),
+    /// Finding 17 (ui-ux §4.1 "negotiated/requested format & rate"): the wire
+    /// codec the device ACTUALLY negotiated — the io_bar negotiated-mode row.
+    /// `None` when the backend reports none (mock); the row is then hidden,
+    /// never showing an invented codec.
+    pub negotiated_codec: Option<RawCaptureFormat>,
     /// Cadence pill state for the viewport toolbar.
     pub cadence: viewport::CadencePill,
     /// Monotonic milliseconds since shell start.
@@ -510,6 +516,10 @@ pub struct StudioShell {
     /// Negotiated capture dims from the last render pass (the
     /// capture-request builder reads them).
     capture_dims: (u32, u32),
+    /// Finding 17: `true` while a virtual-camera sink is actually live (the
+    /// last render pass's `ShellData::virtual_camera_live`). Sink/resolution
+    /// changes reconfigure the REAL output only while this is set.
+    output_live: bool,
     /// Sink ids from the last render pass (dispatch picks the first
     /// virtual-camera sink for `CtaStart`).
     sink_ids: Vec<String>,
@@ -555,6 +565,7 @@ impl StudioShell {
             close_requested: false,
             want_reprobe: false,
             capture_dims: (1920, 1080),
+            output_live: false,
             sink_ids: Vec::new(),
             aggregator: DiagnosticsAggregator::new(),
             last_gate: None,
@@ -616,6 +627,9 @@ impl StudioShell {
         pass: &mut ShellPass,
     ) {
         self.capture_dims = data.capture_dims;
+        // Finding 17: sink/resolution changes reconfigure the REAL output
+        // only while a virtual camera is actually live.
+        self.output_live = data.virtual_camera_live;
         self.sink_ids = data.sinks.iter().map(|s| s.id.clone()).collect();
 
         let ctx = ui.ctx().clone();
@@ -664,6 +678,8 @@ impl StudioShell {
                 virtual_camera_live: data.virtual_camera_live,
                 mirror_output: ctrl.mirror_output(),
                 now_ms: data.now_ms,
+                capture_dims: data.capture_dims,
+                negotiated_codec: data.negotiated_codec,
             };
             io_bar::io_bar(&mut io_ui, ctrl, strings, &io_ctx, &mut pass.out);
         }
@@ -1367,8 +1383,23 @@ impl StudioShell {
             }
             PanelIntent::SelectSink(id) => {
                 let mut prefs = ctrl.prefs().clone();
-                prefs.sink_id = id;
+                prefs.sink_id = id.clone();
                 let _ = ctrl.apply_device_prefs(prefs);
+                // Finding 17: a sink change while a virtual camera is live
+                // reconfigures the REAL output — never just the preference.
+                // Preview (or no sink) tears down; a virtual camera re-Starts
+                // on its OutputPreset geometry.
+                if self.output_live {
+                    match id.as_deref() {
+                        Some(sink_id) if sink_id != greencam_io::host::PREVIEW_SINK_ID => {
+                            effects.push(AppEffect::SendOutputCmd(OutputCmd::Start {
+                                sink_id: sink_id.to_owned(),
+                                layout: Self::output_preset_layout(ctrl.prefs().output_resolution),
+                            }));
+                        }
+                        _ => effects.push(AppEffect::SendOutputCmd(OutputCmd::Stop)),
+                    }
+                }
             }
             PanelIntent::SetCaptureMode { fps, mjpg } => {
                 let mut prefs = ctrl.prefs().clone();
@@ -1385,6 +1416,22 @@ impl StudioShell {
                 let mut prefs = ctrl.prefs().clone();
                 prefs.output_resolution = height;
                 let _ = ctrl.apply_device_prefs(prefs);
+                // Finding 17: a resolution change while live re-Starts the
+                // sink on the new OutputPreset geometry — the active
+                // router/ring follows the selection, never the stale one.
+                if self.output_live {
+                    let sink_id = ctrl.prefs().sink_id.clone().unwrap_or_else(|| {
+                        self.sink_ids
+                            .iter()
+                            .find(|id| id.as_str() != greencam_io::host::PREVIEW_SINK_ID)
+                            .cloned()
+                            .unwrap_or_else(|| greencam_io::host::PREVIEW_SINK_ID.to_owned())
+                    });
+                    effects.push(AppEffect::SendOutputCmd(OutputCmd::Start {
+                        sink_id,
+                        layout: Self::output_preset_layout(height),
+                    }));
+                }
             }
             PanelIntent::SetAspectFill(fill) => {
                 let mut prefs = ctrl.prefs().clone();
@@ -1422,20 +1469,11 @@ impl StudioShell {
                 // Final-review finding 3: the output Start carries the
                 // OutputPreset geometry in a packable format (V4L2 has no
                 // Bgra8Unorm FourCC; the packer only packs YUYV/NV12) — never
-                // capture-sized RGBA.
-                let (width, height) = match resolution {
-                    360 => OutputPreset::P360.dimensions(),
-                    720 => OutputPreset::P720.dimensions(),
-                    _ => OutputPreset::P1080.dimensions(),
-                };
+                // capture-sized RGBA. Same geometry as the live
+                // sink/resolution reconfiguration (finding 17).
                 effects.push(AppEffect::SendOutputCmd(OutputCmd::Start {
                     sink_id,
-                    layout: FrameLayout {
-                        width,
-                        height,
-                        stride_bytes: width.saturating_mul(2), // YUYV: 2 bytes/px
-                        format: FrameFormat::Yuyv,
-                    },
+                    layout: Self::output_preset_layout(resolution),
                 }));
             }
             PanelIntent::CtaStop => {
@@ -1608,6 +1646,25 @@ impl StudioShell {
             .or_else(|| ctrl.selected_layer())
     }
 
+    /// The OutputPreset geometry for an output-resolution height (finding 3 /
+    /// 17): packable YUYV (V4L2 has no Bgra8Unorm FourCC; the packer only
+    /// packs YUYV/NV12), never capture-sized RGBA. Shared by `CtaStart` and
+    /// the live sink/resolution reconfiguration so every Start carries the
+    /// same preset geometry.
+    fn output_preset_layout(height: u32) -> FrameLayout {
+        let (width, out_height) = match height {
+            360 => OutputPreset::P360.dimensions(),
+            720 => OutputPreset::P720.dimensions(),
+            _ => OutputPreset::P1080.dimensions(),
+        };
+        FrameLayout {
+            width,
+            height: out_height,
+            stride_bytes: width.saturating_mul(2), // YUYV: 2 bytes/px
+            format: FrameFormat::Yuyv,
+        }
+    }
+
     /// Build the capture request for the current prefs + device.
     fn capture_req(&self, ctrl: &AppController, device_id: String) -> CaptureReq {
         let prefs = ctrl.prefs();
@@ -1617,6 +1674,9 @@ impl StudioShell {
             height: self.capture_dims.1.max(1),
             fps: prefs.capture_fps.max(1),
             preferred_formats: vec![FrameFormat::Yuyv, FrameFormat::Nv12],
+            // Finding 17: the capture-mode control's codec preference drives
+            // negotiation — MJPG ranks ahead when the user picked MJPG.
+            prefer_mjpg: prefs.capture_mjpg,
         }
     }
 }
@@ -1642,6 +1702,7 @@ mod shell_tests {
             preview: None,
             camera_selected: false,
             capture_dims: (1920, 1080),
+            negotiated_codec: None,
             cadence: viewport::CadencePill::Idle,
             now_ms: 0,
             diag_data: diagnostics::DiagnosticsBarData::default(),
@@ -1682,6 +1743,90 @@ mod shell_tests {
                 assert!(effects.is_empty(), "empty controller must emit no effects");
             }
         }
+    }
+
+    /// Finding 17 (MAJOR): sink/resolution changes while a virtual camera is
+    /// live reconfigure the REAL output — a sink switch re-Starts (or Stops
+    /// for Preview) on the OutputPreset geometry, a resolution change
+    /// re-Starts on the new preset — never just the persisted preference.
+    #[test]
+    fn sink_and_resolution_changes_reconfigure_live_output() {
+        let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+        let mut shell = StudioShell::new();
+        shell.output_live = true;
+
+        // Switch to a virtual-camera sink: re-Start on the preset geometry.
+        let mut effects = Vec::new();
+        shell.dispatch_intent(
+            &mut ctrl,
+            PanelIntent::SelectSink(Some("vcam-0".to_owned())),
+            &mut effects,
+        );
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [AppEffect::SendOutputCmd(OutputCmd::Start { sink_id, .. })]
+                    if sink_id == "vcam-0"
+            ),
+            "SelectSink(vcam) while live must re-Start the real output: {effects:?}"
+        );
+
+        // Switch to Preview: Stop — Preview stays detached (zero readback).
+        let mut effects = Vec::new();
+        shell.dispatch_intent(
+            &mut ctrl,
+            PanelIntent::SelectSink(Some(greencam_io::host::PREVIEW_SINK_ID.to_owned())),
+            &mut effects,
+        );
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [AppEffect::SendOutputCmd(OutputCmd::Stop)]
+            ),
+            "SelectSink(Preview) while live must Stop the real output: {effects:?}"
+        );
+
+        // Resolution change while live: re-Start with the new preset geometry.
+        let mut effects = Vec::new();
+        shell.dispatch_intent(
+            &mut ctrl,
+            PanelIntent::SetOutputResolution(720),
+            &mut effects,
+        );
+        match effects.as_slice() {
+            [AppEffect::SendOutputCmd(OutputCmd::Start { layout, .. })] => {
+                assert_eq!(layout.width, 1280, "720p re-Start width");
+                assert_eq!(layout.height, 720, "720p re-Start height");
+            }
+            other => panic!(
+                "SetOutputResolution while live must re-Start with the preset geometry: {other:?}"
+            ),
+        }
+    }
+
+    /// Finding 17: with NO live output, sink/resolution changes persist the
+    /// preference only — no output command (the next Start applies it).
+    #[test]
+    fn sink_and_resolution_changes_stay_preferential_when_idle() {
+        let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+        let mut shell = StudioShell::new();
+        shell.output_live = false;
+
+        let mut effects = Vec::new();
+        shell.dispatch_intent(
+            &mut ctrl,
+            PanelIntent::SelectSink(Some("vcam-0".to_owned())),
+            &mut effects,
+        );
+        shell.dispatch_intent(
+            &mut ctrl,
+            PanelIntent::SetOutputResolution(720),
+            &mut effects,
+        );
+        assert!(
+            effects.is_empty(),
+            "idle sink/resolution changes must not touch the output thread: {effects:?}"
+        );
     }
 
     /// F6 cycles the region focus forward and backward through all five.

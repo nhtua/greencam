@@ -128,6 +128,7 @@ fn mock_req(width: u32, height: u32, fps: u32) -> CaptureReq {
         height,
         fps,
         preferred_formats: vec![FrameFormat::Rgba8Unorm],
+        prefer_mjpg: false,
     }
 }
 

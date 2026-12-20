@@ -14,6 +14,7 @@
 //! pipeline / `std::fs` calls.
 
 use greencam_core::{DeniedBy, SinkState};
+use greencam_io::RawCaptureFormat;
 
 use crate::app::command::UiCommand;
 use crate::app::controller::{AppController, Cta, GpuBannerPhase};
@@ -79,6 +80,13 @@ pub struct IoBarCtx<'a> {
     pub mirror_output: bool,
     /// Monotonic clock for the retry countdown.
     pub now_ms: u64,
+    /// Finding 17 (ui-ux §4.1): negotiated capture dimensions — the dims
+    /// half of the negotiated-mode row.
+    pub capture_dims: (u32, u32),
+    /// Finding 17 (ui-ux §4.1): the wire codec the device ACTUALLY
+    /// negotiated — the codec half of the negotiated-mode row. `None` when
+    /// the backend reports none (mock); the row is hidden, never invented.
+    pub negotiated_codec: Option<RawCaptureFormat>,
 }
 
 /// The frozen-command mapping for the unified CTA (ui-ux §4.1 matrix):
@@ -153,6 +161,29 @@ fn camera_selector(
         });
 }
 
+/// Finding 17 (ui-ux §4.1 "negotiated/requested format & rate"): the
+/// negotiated-mode row text — `"{label}: {w}×{h} · {codec}"` using the codec
+/// the device ACTUALLY negotiated. `None` codec yields `None`: the row is
+/// hidden, never showing an invented codec (mock / codec-blind backend).
+fn negotiated_row(
+    strings: &StringTable,
+    dims: (u32, u32),
+    codec: Option<RawCaptureFormat>,
+) -> Option<String> {
+    let codec = codec?;
+    let codec_label = match codec {
+        RawCaptureFormat::Mjpg => strings.get(StrKey::CaptureCodecMjpg),
+        _ => strings.get(StrKey::CaptureCodecRaw),
+    };
+    Some(format!(
+        "{}: {}×{} · {}",
+        strings.get(StrKey::CaptureNegotiatedLabel),
+        dims.0,
+        dims.1,
+        codec_label
+    ))
+}
+
 fn camera_output_popover(
     ui: &mut egui::Ui,
     controller: &AppController,
@@ -186,6 +217,14 @@ fn camera_output_popover(
                     mjpg: mode.mjpg,
                 });
             }
+        }
+
+        // Finding 17 (ui-ux §4.1 "negotiated/requested format & rate"): the
+        // mode the device ACTUALLY negotiated — dims + wire codec, never the
+        // requested one. Hidden when the backend reports no codec (mock), so
+        // no invented codec is ever displayed.
+        if let Some(row) = negotiated_row(strings, ctx.capture_dims, ctx.negotiated_codec) {
+            ui.small(egui::RichText::new(row).weak());
         }
 
         ui.separator();
@@ -511,7 +550,26 @@ mod tests {
             virtual_camera_live: false,
             mirror_output: false,
             now_ms: 1_000,
+            capture_dims: (1920, 1080),
+            negotiated_codec: None,
         }
+    }
+
+    /// Finding 17: the negotiated-mode row reports the codec the device
+    /// ACTUALLY negotiated; an unknown codec hides the row instead of
+    /// inventing one.
+    #[test]
+    fn negotiated_row_reports_the_actual_codec() {
+        let strings = StringTable::new();
+        assert_eq!(
+            negotiated_row(&strings, (1920, 1080), Some(RawCaptureFormat::Mjpg)).as_deref(),
+            Some("Negotiated: 1920×1080 · MJPG")
+        );
+        assert_eq!(
+            negotiated_row(&strings, (640, 360), Some(RawCaptureFormat::Nv12)).as_deref(),
+            Some("Negotiated: 640×360 · Raw YUYV")
+        );
+        assert_eq!(negotiated_row(&strings, (1920, 1080), None), None);
     }
 
     /// Acceptance: the bar renders across the full size × scale matrix for

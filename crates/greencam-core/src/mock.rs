@@ -445,6 +445,7 @@ mod tests {
             height,
             fps,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         }
     }
 

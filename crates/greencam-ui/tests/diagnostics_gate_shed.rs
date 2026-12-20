@@ -102,6 +102,7 @@ fn shell_data() -> ShellData {
         preview: None,
         camera_selected: true,
         capture_dims: (1920, 1080),
+        negotiated_codec: None,
         cadence: CadencePill::Idle,
         now_ms: 0,
         diag_data: Default::default(),

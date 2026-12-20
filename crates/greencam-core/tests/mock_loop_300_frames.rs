@@ -64,6 +64,7 @@ fn open_mock_pair(
             height,
             fps: 60,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         })
         .expect("MockCapture::open");
 

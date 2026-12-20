@@ -29,6 +29,7 @@ fn mock_req() -> greencam_core::CaptureReq {
         height: 120,
         fps: 60,
         preferred_formats: vec![greencam_core::FrameFormat::Rgba8Unorm],
+        prefer_mjpg: false,
     }
 }
 

@@ -71,7 +71,8 @@ use greencam_gpu::{
 };
 use greencam_io::preview::OutputRouter;
 use greencam_io::{
-    create_output_sink, open_capture, probe_capture_permission, MOCK_DEVICE_ID, PREVIEW_SINK_ID,
+    create_output_sink, open_capture, probe_capture_permission, RawCaptureFormat, MOCK_DEVICE_ID,
+    PREVIEW_SINK_ID,
 };
 use greencam_plugin::host::{PluginHost, PluginRegistry, PreparedLayer};
 use greencam_plugin::manifest::PluginManifest;
@@ -134,8 +135,14 @@ enum CaptureThreadCmd {
 /// named failure state, keyed by the request `epoch`.
 #[derive(Debug)]
 enum CaptureStatus {
-    /// The reopen succeeded; `layout` is the newly negotiated geometry.
-    Reopened { epoch: u64, layout: FrameLayout },
+    /// The reopen succeeded; `layout` is the newly negotiated geometry and
+    /// `wire_format` the codec the device actually negotiated (finding 17 —
+    /// the negotiated-mode display source; `None` = backend reports none).
+    Reopened {
+        epoch: u64,
+        layout: FrameLayout,
+        wire_format: Option<RawCaptureFormat>,
+    },
     /// The reopen's `open_capture` failed; the old device keeps running.
     OpenFailed { epoch: u64, err: HostError },
     /// Finding 18: the capture device disconnected/gone mid-stream. Polling
@@ -232,6 +239,10 @@ pub struct PipelineSession {
     /// so the UI can show what the device negotiated rather than what was
     /// requested; refreshed from the reopened capture's negotiation on reopen.
     negotiated_layout: FrameLayout,
+    /// Finding 17: the wire codec the device actually negotiated (`Mjpg` vs
+    /// raw) — the negotiated-mode display source. `None` when the backend or
+    /// mock does not report one; the display must never invent a codec.
+    negotiated_wire_format: Option<RawCaptureFormat>,
 
     // --- Capture Thread ---
     capture_cmd_tx: Sender<CaptureThreadCmd>,
@@ -349,7 +360,8 @@ impl PipelineSession {
         if let Some(err) = permission_block(&req) {
             return Err(SessionError::Capture(err));
         }
-        let (capture, layout) = open_capture(req).map_err(SessionError::Capture)?;
+        let opened = open_capture(req).map_err(SessionError::Capture)?;
+        let layout = opened.layout;
         let ingest = IngestPipeline::new(&ctx, layout.width, layout.height, layout.byte_len())
             .map_err(SessionError::Ingest)?;
         let limits = GpuLimits::default();
@@ -389,7 +401,7 @@ impl PipelineSession {
             capture_cmd_rx,
             capture_status_tx,
             writer,
-            capture,
+            opened.capture,
             wake,
             Arc::clone(&capture_alive),
         )?;
@@ -423,6 +435,7 @@ impl PipelineSession {
             config: Arc::new(PipelineConfig::default()),
             capture_dims,
             negotiated_layout: layout,
+            negotiated_wire_format: opened.wire_format,
             capture_cmd_tx,
             capture_thread: Some(capture_thread),
             capture_alive,
@@ -513,13 +526,14 @@ fn spawn_capture(
                         // reports the named error for the UI's backoff ladder.
                         reopen_pending = true;
                         match open_capture(req) {
-                            Ok((fresh, negotiated)) => {
-                                capture = fresh;
+                            Ok(fresh) => {
+                                capture = fresh.capture;
                                 // A fresh device resumes polling (finding 18).
                                 polling = true;
                                 let _ = status_tx.send(CaptureStatus::Reopened {
                                     epoch,
-                                    layout: negotiated,
+                                    layout: fresh.layout,
+                                    wire_format: fresh.wire_format,
                                 });
                             }
                             Err(err) => {
@@ -830,6 +844,13 @@ impl PipelinePort for PipelineSession {
         self.output_sink.lock().ok()?.clone()
     }
 
+    /// Finding 17: the wire codec the capture device actually negotiated —
+    /// the negotiated-mode display source; `None` when the backend reports
+    /// none (mock or a backend without codec visibility).
+    fn negotiated_wire_format(&self) -> Option<RawCaptureFormat> {
+        self.negotiated_wire_format
+    }
+
     fn tick_render(&mut self) -> Result<RenderTickOutcome, RenderError> {
         // 1 — apply Output Thread attach/detach requests at the tick boundary
         // (the engine is UI-thread owned; single GPU submitter, AM-29).
@@ -856,12 +877,19 @@ impl PipelinePort for PipelineSession {
         // writer for it, or surface the open failure as a named state.
         while let Ok(status) = self.capture_status_rx.try_recv() {
             match status {
-                CaptureStatus::Reopened { epoch, layout } => {
+                CaptureStatus::Reopened {
+                    epoch,
+                    layout,
+                    wire_format,
+                } => {
                     if epoch != self.reopen_epoch {
                         // Superseded by a newer reopen request — discard.
                         continue;
                     }
                     self.negotiated_layout = layout;
+                    // Finding 17: the negotiated-mode display follows the
+                    // fresh codec, not the requested one.
+                    self.negotiated_wire_format = wire_format;
                     self.capture_dims = (layout.width, layout.height);
                     // RGBA worst case (4 B/px) bounds any YUYV/NV12 frame at the
                     // negotiated geometry.
@@ -1452,6 +1480,7 @@ mod tests {
             height,
             fps,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         }
     }
 
@@ -1671,6 +1700,7 @@ mod tests {
             height: 120,
             fps: 60,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         });
 
         // Tick until the failed reopen reports a named (non-Ready) state.

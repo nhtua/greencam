@@ -52,6 +52,7 @@ fn vcam_start_attaches_ring_only_after_primary_ready() {
         height: 120,
         fps: 60,
         preferred_formats: vec![FrameFormat::Rgba8Unorm],
+        prefer_mjpg: false,
     };
     let mut session =
         PipelineSession::new_headless_mock(&[dir.as_path()], req).expect("session builds");

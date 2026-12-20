@@ -366,6 +366,10 @@ pub enum StrKey {
     CaptureCodecRaw,
     /// Capture codec label: `"MJPG"` (ui-ux §4.1 mode examples).
     CaptureCodecMjpg,
+    /// Popover section: `"Negotiated"` — the mode the device ACTUALLY
+    /// negotiated (finding 17 / ui-ux §4.1 "negotiated/requested format &
+    /// rate"); the dims and codec are numeric/codec masks, not literals.
+    CaptureNegotiatedLabel,
     /// Linux troubleshooting disclosure header: `"Command failed?"`
     /// (`▸` drawn by the panel, ui-ux §4.2).
     CommandFailedHeader,

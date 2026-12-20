@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use greencam_core::{CaptureReq, FrameLayout, PipelineConfig, SinkKind, SinkState};
+use greencam_io::RawCaptureFormat;
 
 /// Output-sink commands handled by the Output Thread off the UI thread
 /// (spec §6.5).
@@ -132,6 +133,13 @@ pub trait PipelinePort {
     fn active_sink(&self) -> Option<ActiveSink> {
         None
     }
+    /// The wire codec the capture device ACTUALLY negotiated (finding 17:
+    /// the "negotiated/requested format & rate" display source). Default
+    /// `None` keeps every existing implementer source-compatible; the live
+    /// `PipelineSession` overrides it from the open/reopen negotiation.
+    fn negotiated_wire_format(&self) -> Option<RawCaptureFormat> {
+        None
+    }
 }
 
 /// Deterministic headless [`PipelinePort`] (spec §6.3): records every call
@@ -158,6 +166,9 @@ pub struct MockPipeline {
     /// The [`ActiveSink`] returned by [`PipelinePort::active_sink`] (finding
     /// 12); set it to drive the Stop CTA / tally in headless tests.
     pub active_sink: Option<ActiveSink>,
+    /// The [`PipelinePort::negotiated_wire_format`] value (finding 17); set
+    /// it to drive the negotiated-mode display in headless tests.
+    pub negotiated_codec: Option<RawCaptureFormat>,
 }
 
 impl Default for MockPipeline {
@@ -180,6 +191,7 @@ impl Default for MockPipeline {
             unquarantine_calls: Vec::new(),
             ticks: 0,
             active_sink: None,
+            negotiated_codec: None,
         }
     }
 }
@@ -212,5 +224,9 @@ impl PipelinePort for MockPipeline {
 
     fn active_sink(&self) -> Option<ActiveSink> {
         self.active_sink.clone()
+    }
+
+    fn negotiated_wire_format(&self) -> Option<RawCaptureFormat> {
+        self.negotiated_codec
     }
 }

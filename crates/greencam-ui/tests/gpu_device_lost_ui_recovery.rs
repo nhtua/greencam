@@ -116,6 +116,7 @@ fn build_engine() -> (RenderEngine, MockCapture) {
             height: H,
             fps: 60,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         })
         .expect("MockCapture::open");
     let ingest = IngestPipeline::new(&ctx, layout.width, layout.height, layout.byte_len())
@@ -864,6 +865,7 @@ mod windowed {
                     height: super::H,
                     fps: 60,
                     preferred_formats: vec![FrameFormat::Rgba8Unorm],
+                    prefer_mjpg: false,
                 };
                 Plane::Session(Box::new(
                     PipelineSession::with_context(&[dir.as_path()], req, None, ctx)

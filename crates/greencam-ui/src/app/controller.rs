@@ -40,6 +40,7 @@ use greencam_core::{
     LayerScope, MatteEdge, ModelInputPreset, OutputPreset, ParamValue, PassScale, PermissionState,
     PipelineConfig, SinkState,
 };
+use greencam_io::RawCaptureFormat;
 use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
 use greencam_plugin::state::capability_from_name;
 
@@ -191,6 +192,10 @@ pub struct AppController {
     /// [`PipelinePort::active_sink`] on every status poll — the Stop CTA
     /// derives from this, never from prefs + `Ready`.
     active_sink: Option<ActiveSink>,
+    /// Finding 17: the wire codec the capture device ACTUALLY negotiated,
+    /// cached from [`PipelinePort::negotiated_wire_format`] on every status
+    /// poll — the negotiated-mode display source, never the requested codec.
+    negotiated_codec: Option<RawCaptureFormat>,
     /// Finding 19: the asset warnings seen on the last status poll. The
     /// pipeline retains warnings (no destructive drain) and the window no
     /// longer steals them, so the controller must notice when a poll brings
@@ -275,6 +280,7 @@ impl AppController {
             retry: SinkRetryTimer::new(),
             last_sink: None,
             active_sink: None,
+            negotiated_codec: None,
             last_warnings: None,
             permission: PermissionState::Unknown,
             gpu_phase: GpuBannerPhase::Hidden,
@@ -600,6 +606,15 @@ impl AppController {
     #[must_use]
     pub fn active_sink(&self) -> Option<&ActiveSink> {
         self.active_sink.as_ref()
+    }
+
+    /// The wire codec the capture device ACTUALLY negotiated (finding 17),
+    /// cached from the pipeline on the last status poll. `None` when the
+    /// backend reports none (mock or codec-blind backend) — the display must
+    /// treat `None` as "unknown", never as a raw-codec claim.
+    #[must_use]
+    pub const fn negotiated_codec(&self) -> Option<RawCaptureFormat> {
+        self.negotiated_codec
     }
 
     /// Whole seconds until the armed sink retry fires (ceil), for the
@@ -1372,6 +1387,13 @@ impl AppController {
         let active = self.pipeline.active_sink();
         if active != self.active_sink {
             self.active_sink = active;
+            self.bump_revision();
+        }
+        // Finding 17: cache the wire codec the device ACTUALLY negotiated —
+        // the negotiated-mode display follows it, never the requested codec.
+        let codec = self.pipeline.negotiated_wire_format();
+        if codec != self.negotiated_codec {
+            self.negotiated_codec = codec;
             self.bump_revision();
         }
         // Finding 12: dispatch due retries through the one cancelable path —

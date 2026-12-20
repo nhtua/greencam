@@ -97,6 +97,7 @@ use greencam_io::host::{
     current_platform, enumerate_capture_devices, enumerate_output_sinks,
     vcam_setup_helper_available, MOCK_DEVICE_ID,
 };
+use greencam_io::RawCaptureFormat;
 use greencam_plugin::manifest::PluginManifest;
 
 /// Window title for a clean Look draft.
@@ -436,6 +437,7 @@ impl EguiFrontend {
                 preview: None,
                 camera_selected: false,
                 capture_dims: TickContext::default().capture_dims,
+                negotiated_codec: None,
                 cadence: CadencePill::Idle,
                 now_ms: 0,
                 diag_data: DiagnosticsBarData::default(),
@@ -599,10 +601,15 @@ fn enumeration_changed(
     !(cameras_same && sinks_same)
 }
 
+// The shell-data refresh carries the per-pass state bundle (enumeration,
+// liveness, negotiated codec, cadence, diagnostics cells) — same shape as
+// `StudioShell::run`, which also carries the allow.
+#[allow(clippy::too_many_arguments)]
 fn refresh_shell_data(
     data: &mut ShellData,
     camera_selected: bool,
     active_sink: Option<&ActiveSink>,
+    negotiated_codec: Option<RawCaptureFormat>,
     compare_hold: bool,
     tick: &TickContext,
     cells: &DiagCells,
@@ -613,6 +620,9 @@ fn refresh_shell_data(
     // a virtual-camera primary that is actually started and Ready — never a
     // preference plus a bare `Ready` state.
     data.virtual_camera_live = active_sink.is_some_and(|sink| sink.kind == SinkKind::VirtualCamera);
+    // Finding 17: the negotiated-mode row follows the codec the device
+    // ACTUALLY negotiated — never the requested one.
+    data.negotiated_codec = negotiated_codec;
     // Finding 35: Compare holds the well on the CameraBase slot (the raw
     // capture before compositing); otherwise the well follows the engine's
     // reported composite target (ping-pong A/B).
@@ -683,6 +693,7 @@ impl UiFrontend for EguiFrontend {
             &mut self.shell_data,
             camera_selected,
             self.controller.active_sink(),
+            self.controller.negotiated_codec(),
             self.shell.compare_hold,
             &self.tick,
             &self.diag_cells,
@@ -1488,11 +1499,23 @@ impl Studio {
         });
         diag.asset_budget_exceeded = port.with(|p| p.asset_budget_exceeded());
 
-        // Capture summary cell — rebuilt only when dims/fps/format change.
-        let (fps, mjpg) = frontend.with_controller(|ctrl| {
+        // Capture summary cell — rebuilt only when dims/fps/codec change.
+        // Finding 17: the codec half follows the device's ACTUAL negotiated
+        // wire format when the backend reports one; the requested codec is
+        // only the fallback (mock / codec-blind backend).
+        let (fps, requested_mjpg, negotiated_codec) = frontend.with_controller(|ctrl| {
             let prefs = ctrl.prefs();
-            (prefs.capture_fps, prefs.capture_mjpg)
+            (
+                prefs.capture_fps,
+                prefs.capture_mjpg,
+                ctrl.negotiated_codec(),
+            )
         });
+        let mjpg = match negotiated_codec {
+            Some(RawCaptureFormat::Mjpg) => true,
+            Some(_) => false,
+            None => requested_mjpg,
+        };
         let key = (capture_dims.0, capture_dims.1, fps, mjpg);
         diag.capture_key = key;
         if key != *capture_summary_key {
@@ -1678,6 +1701,9 @@ fn initial_capture_req(prefs: &DeviceViewPrefs, mock: bool) -> CaptureReq {
         height,
         fps: prefs.capture_fps.max(1),
         preferred_formats: vec![FrameFormat::Yuyv, FrameFormat::Nv12],
+        // Finding 17: the capture-mode control's codec preference drives
+        // negotiation — MJPG ranks ahead when the user picked MJPG.
+        prefer_mjpg: prefs.capture_mjpg,
     }
 }
 
@@ -2024,6 +2050,7 @@ mod tests {
             preview: None,
             camera_selected: false,
             capture_dims: (1920, 1080),
+            negotiated_codec: None,
             cadence: CadencePill::Idle,
             now_ms: 0,
             diag_data: DiagnosticsBarData::default(),
@@ -2036,6 +2063,7 @@ mod tests {
         refresh_shell_data(
             &mut data,
             true,
+            None,
             None,
             false,
             &tick,
@@ -2074,6 +2102,7 @@ mod tests {
             &mut data,
             true,
             Some(&vcam),
+            Some(RawCaptureFormat::Mjpg),
             false,
             &tick,
             &DiagCells::default(),
@@ -2084,6 +2113,11 @@ mod tests {
             },
         );
         assert!(data.virtual_camera_live);
+        assert_eq!(
+            data.negotiated_codec,
+            Some(RawCaptureFormat::Mjpg),
+            "finding 17: the shell data carries the negotiated codec, not the requested one"
+        );
         let preview = ActiveSink {
             id: "preview".to_owned(),
             kind: SinkKind::Preview,
@@ -2093,6 +2127,7 @@ mod tests {
             &mut data,
             true,
             Some(&preview),
+            None,
             false,
             &tick,
             &DiagCells::default(),
@@ -2121,6 +2156,7 @@ mod tests {
             preview: None,
             camera_selected: false,
             capture_dims: (1920, 1080),
+            negotiated_codec: None,
             cadence: CadencePill::Idle,
             now_ms: 0,
             diag_data: DiagnosticsBarData::default(),
@@ -2142,6 +2178,7 @@ mod tests {
             &mut data,
             false,
             None,
+            None,
             false,
             &tick,
             &DiagCells::default(),
@@ -2156,6 +2193,7 @@ mod tests {
         refresh_shell_data(
             &mut data,
             false,
+            None,
             None,
             true,
             &tick,
@@ -2186,6 +2224,7 @@ mod tests {
             preview: None,
             camera_selected: false,
             capture_dims: (1920, 1080),
+            negotiated_codec: None,
             cadence: CadencePill::Idle,
             now_ms: 0,
             diag_data: DiagnosticsBarData::default(),
@@ -2204,6 +2243,7 @@ mod tests {
         refresh_shell_data(
             &mut data,
             false,
+            None,
             None,
             false,
             &tick,
