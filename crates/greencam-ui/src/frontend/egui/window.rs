@@ -495,6 +495,10 @@ impl EguiFrontend {
             layers: &diag.layers,
             timing_source: source,
         });
+        // Finding 15: the running Measure Δ measurement consumes this
+        // frame's REAL total-active time — BaselineComplete re-enables the
+        // layer, Complete restores the pre-measurement state.
+        self.controller.measure_delta_record(diag.total_active_ns);
         // Capture summary: rebuilt only when the capture signature changes
         // (no per-tick String allocation in steady state).
         if diag.capture_key != self.diag_cells.capture_key {

@@ -207,6 +207,10 @@ pub struct AppController {
     /// `Measure Δ` A/B tracker (ui-ux §4.3): the T6 `MeasureDeltaTracker`
     /// logic reused, not duplicated (M5 Task 11 residual).
     measure_tracker: crate::app::diagnostics::MeasureDeltaTracker,
+    /// Finding 15: the measured layer's enabled state at measurement start —
+    /// restored on Complete/Cancel so the flow never permanently changes the
+    /// user's layer state. `None` when no measurement is running.
+    measure_delta_pre_enabled: Option<bool>,
     /// Why the last `Save & Quit` refused to quit (finding 5); the quit
     /// modal shows it and stays open. Cleared by `Cancel` / a successful
     /// save / a clean `SaveAndQuit`.
@@ -268,6 +272,7 @@ impl AppController {
             gpu_paused: Vec::new(),
             layer_labels: HashMap::new(),
             measure_tracker: crate::app::diagnostics::MeasureDeltaTracker::new(),
+            measure_delta_pre_enabled: None,
             quit_save_failure: None,
             look_truncated_count: 0,
             pending_load_issue: None,
@@ -1781,6 +1786,9 @@ impl AppController {
             return false;
         };
         self.measure_tracker.start(instance_id);
+        // Finding 15: remember the pre-measurement state so Complete/Cancel
+        // can restore it.
+        self.measure_delta_pre_enabled = Some(self.layers[pos].enabled);
         if self.layers[pos].enabled {
             self.push_undo();
             self.layers[pos].enabled = false;
@@ -1795,6 +1803,76 @@ impl AppController {
     #[must_use]
     pub fn measure_delta_state(&self) -> crate::app::diagnostics::MeasureDeltaState {
         *self.measure_tracker.state()
+    }
+
+    /// Finding 15: feed one rendered frame's REAL total-active time to the
+    /// running `Measure Δ` measurement and apply the flow's state
+    /// transitions: `BaselineComplete` re-enables the layer (the on phase
+    /// needs it), and `Complete` restores the layer's pre-measurement
+    /// enabled state. Idle (no measurement) is a no-op; a layer removed
+    /// mid-measurement cancels it. Flow-driven transitions are not undo
+    /// steps — the start's disable is the measurement's single undo entry.
+    pub fn measure_delta_record(&mut self, total_active_ns: u32) {
+        use crate::app::diagnostics::MeasureDeltaEvent;
+        let Some(instance_id) = self.measure_tracker.state().instance_id else {
+            return;
+        };
+        let Some(pos) = self
+            .layers
+            .iter()
+            .position(|l| l.instance_id == instance_id)
+        else {
+            self.measure_tracker.cancel();
+            self.measure_delta_pre_enabled = None;
+            return;
+        };
+        match self
+            .measure_tracker
+            .record(total_active_ns, self.layers[pos].enabled)
+        {
+            MeasureDeltaEvent::BaselineComplete => {
+                if !self.layers[pos].enabled {
+                    self.layers[pos].enabled = true;
+                    self.mark_dirty();
+                    self.bump_revision();
+                }
+            }
+            MeasureDeltaEvent::Complete { .. } => {
+                if let Some(pre) = self.measure_delta_pre_enabled {
+                    if self.layers[pos].enabled != pre {
+                        self.layers[pos].enabled = pre;
+                        self.mark_dirty();
+                        self.bump_revision();
+                    }
+                }
+                self.measure_delta_pre_enabled = None;
+            }
+            MeasureDeltaEvent::Idle
+            | MeasureDeltaEvent::NeedBaseline
+            | MeasureDeltaEvent::NeedActive => {}
+        }
+    }
+
+    /// Finding 15: abandon the running measurement and restore the layer's
+    /// pre-measurement enabled state.
+    pub fn measure_delta_cancel(&mut self) {
+        if let Some(instance_id) = self.measure_tracker.state().instance_id {
+            if let Some(pre) = self.measure_delta_pre_enabled {
+                if let Some(pos) = self
+                    .layers
+                    .iter()
+                    .position(|l| l.instance_id == instance_id)
+                {
+                    if self.layers[pos].enabled != pre {
+                        self.layers[pos].enabled = pre;
+                        self.mark_dirty();
+                        self.bump_revision();
+                    }
+                }
+            }
+        }
+        self.measure_tracker.cancel();
+        self.measure_delta_pre_enabled = None;
     }
 
     /// Set a layer's Advanced render scale (ui-ux §4.5: `1.0× | 0.5× |
@@ -3443,6 +3521,100 @@ mod tests {
 
         // Unknown layers are rejected.
         assert!(!c.measure_delta_start(u64::MAX));
+    }
+
+    /// Finding 15: the full 30-off/30-on flow through the controller — 30
+    /// layer-off frames fill the baseline, the 30th re-enables the layer, 30
+    /// layer-on frames complete the measurement with the mean delta, and the
+    /// layer ends in its pre-measurement state.
+    #[test]
+    fn measure_delta_record_drives_the_full_flow() {
+        use crate::app::diagnostics::MeasureDeltaPhase;
+        let (mut c, _tmp) = controller("measure-flow");
+        let a = c.instantiate_layer("tint-color").expect("a");
+
+        assert!(c.measure_delta_start(a));
+        assert!(!c.layers[0].enabled);
+
+        // 29 layer-off frames: the baseline accumulates, no transition.
+        for _ in 0..29 {
+            c.measure_delta_record(1_000_000);
+        }
+        assert_eq!(c.measure_delta_state().phase, MeasureDeltaPhase::Baseline);
+        assert!(!c.layers[0].enabled);
+
+        // The 30th layer-off frame is BaselineComplete → the layer is
+        // re-enabled for the on phase.
+        c.measure_delta_record(1_000_000);
+        assert_eq!(c.measure_delta_state().baseline_frames, 30);
+        assert!(c.layers[0].enabled, "BaselineComplete re-enables the layer");
+
+        // 30 layer-on frames complete the measurement; the first on-frame
+        // flips Baseline → Active. delta = mean(on) − mean(off).
+        for _ in 0..30 {
+            c.measure_delta_record(2_000_000);
+        }
+        let state = c.measure_delta_state();
+        assert_eq!(state.phase, MeasureDeltaPhase::Complete);
+        assert_eq!(state.active_frames, 30);
+        assert_eq!(state.delta_ns, Some(1_000_000));
+        assert!(c.layers[0].enabled, "pre-measurement state was enabled");
+    }
+
+    /// Finding 15: Complete restores a DISABLED pre-measurement state — the
+    /// flow must not leave the layer on when the user had it off.
+    #[test]
+    fn measure_delta_complete_restores_a_disabled_pre_state() {
+        use crate::app::diagnostics::MeasureDeltaPhase;
+        let (mut c, _tmp) = controller("measure-restore");
+        let a = c.instantiate_layer("tint-color").expect("a");
+        c.set_layer_enabled(a, false);
+        assert!(!c.layers[0].enabled);
+
+        assert!(c.measure_delta_start(a));
+        assert!(!c.layers[0].enabled, "already off: no extra undo entry");
+        for _ in 0..30 {
+            c.measure_delta_record(1_000_000);
+        }
+        assert!(
+            c.layers[0].enabled,
+            "the baseline re-enables for the on phase"
+        );
+        for _ in 0..30 {
+            c.measure_delta_record(2_000_000);
+        }
+        assert_eq!(c.measure_delta_state().phase, MeasureDeltaPhase::Complete);
+        assert!(
+            !c.layers[0].enabled,
+            "Complete restores the pre-measurement off state"
+        );
+    }
+
+    /// Finding 15: cancel abandons the measurement and restores the
+    /// pre-measurement state; a layer removed mid-measurement cancels the
+    /// tracker instead of panicking.
+    #[test]
+    fn measure_delta_cancel_restores_and_a_removed_layer_cancels() {
+        use crate::app::diagnostics::MeasureDeltaPhase;
+        let (mut c, _tmp) = controller("measure-cancel");
+        let a = c.instantiate_layer("tint-color").expect("a");
+
+        assert!(c.measure_delta_start(a));
+        assert!(!c.layers[0].enabled);
+        c.measure_delta_record(1_000_000);
+        c.measure_delta_cancel();
+        assert_eq!(c.measure_delta_state().phase, MeasureDeltaPhase::Idle);
+        assert!(
+            c.layers[0].enabled,
+            "cancel restores the pre-measurement state"
+        );
+
+        // A removed layer cancels rather than panicking.
+        let b = c.instantiate_layer("image-sticker").expect("b");
+        assert!(c.measure_delta_start(b));
+        assert!(c.remove_layer(b));
+        c.measure_delta_record(500_000);
+        assert_eq!(c.measure_delta_state().phase, MeasureDeltaPhase::Idle);
     }
 
     #[test]
