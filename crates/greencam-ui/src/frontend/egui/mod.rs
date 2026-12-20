@@ -1,8 +1,12 @@
-//! egui frontend wiring (M5 plan Tasks 9/10): `EguiAppRunner` (winit event
-//! loop, Task 11), `EguiWgpu31Renderer` (in-house egui 0.35 ↔ wgpu 31.0.1
-//! renderer — no egui-wgpu, M5 spec §2), theme, and window state.
+//! egui frontend wiring (M5 plan Tasks 8b/9/10/11):
+//! [`renderer`] (`EguiWgpu31Renderer` — the in-house egui 0.35 ↔ wgpu 31.0.1
+//! renderer, no egui-wgpu, M5 spec §2), [`theme`] (WCAG-verified Studio Dark
+//! tokens), [`window`] state, and — from Task 11 — `EguiAppRunner` (the winit
+//! event loop).
 //!
-//! Task 1 stubs: intentionally empty (YAGNI).
+//! The renderer's WGSL lives in `shaders/egui_ui.wgsl` and is compiled into
+//! the binary by `include_str!` inside [`renderer`] — it is deliberately not
+//! a module of its own.
 
 pub mod renderer;
 pub mod theme;
