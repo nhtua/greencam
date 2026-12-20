@@ -1,0 +1,574 @@
+---
+type: plan
+summary: Dependency-ordered remediation plan for the 11 screenshot-led M5 UX findings (UX-01…UX-11) plus carryovers A1/I5, with frozen copy surface, per-task ui-ux.md amendments, and a runtime-matrix exit gate
+status: drafting
+date: 2026-12-20
+---
+
+# Implementation Plan: M5 UX Remediation — screenshot-confirmed findings (`greencam-ui`)
+
+> **For agentic workers:** REQUIRED SUB-SKILL: use subagent-driven-development (recommended) or
+> executing-plans to implement this plan task-by-task. Acceptance/verification items use checkbox
+> (`- [ ]`) syntax for tracking.
+
+**Goal:** close every finding in [`ui-ux-review.md`](ui-ux-review.md) (UX-01…UX-11 plus carryovers
+A1/I5) so the M5 studio is ready for visual sign-off, keeping `greencam-ui` decoupled and the
+frame-time budgets intact.
+
+**Architecture:** work lands on `feat/m5-desktop-ui` (PR #33) — the review verdict is "not ready for
+visual sign-off", so the P0/P1 findings block that merge. Each task is one Conventional Commit with
+its own TDD cycle; every task that changes behavior `ui-ux.md` specifies amends that document **in
+the same commit** (the review's Status rule). New user-facing copy is frozen up front (Task 1) so
+parallel agents never edit `keys.rs`/`i18n.rs` together.
+
+**Tech Stack:** Rust · `greencam-ui` (egui 0.35, winit 0.30, wgpu 31.0.1) · `greencam-gpu` ·
+`greencam-plugin` · `greencam-io` (`desktop` feature).
+
+**Specs:** [`ui-ux-review.md`](ui-ux-review.md) (findings, evidence, Acceptance blocks — each
+Acceptance block is its task's exit test) · [`ui-ux.md`](ui-ux.md) (design authority, `status:
+approved`, amended per task) · [`spec.md`](spec.md) (contracts) · [`plan.md`](plan.md) (M5 build
+plan, completed).
+
+## Global Constraints
+
+* MSRV `1.92`; workspace `wgpu 31.0.1`; zero GPL/AGPL in the Apache-2.0 core; no new dependency
+  without a PR note (license, MSRV, build-time cost, why the workspace cannot do it).
+* Zero inline user-facing string literals in `panels/*.rs` — every string via `app::i18n::StringTable`
+  (`string_table_lint` gate). New copy is frozen in Task 1; tasks add entries only there.
+* TDD red → green → refactor per task, under `ponytail` (smallest change that fully solves the
+  task). One Conventional Commit per task, buildable and formatted.
+* Nothing allocates in the UI render loop; the UI CPU delta budget must not regress (baseline
+  median `0.894` / p95 `0.916` ms — Task 15 re-measures).
+* A task that changes behavior `ui-ux.md` specifies amends that document **in the same commit**.
+  The review names four mandatory amendment sites: the CTA matrix (`ui-ux.md:148-161`), the global
+  AI view (`ui-ux.md:229`), the live-region mechanism (`ui-ux.md:249`), and empty-state/toast
+  behavior (`ui-ux.md:175-176`); any other drifted section is amended the same way.
+* Hardware/windowed tests stay `#[ignore]` with the exact setup command in the test comment
+  (`AGENTS.md`); keyboard and screen-reader checks need a real runtime, not source-only review.
+* Finding 32 (`final-review.md`) — the frozen `UiFrontend::run` seam — is an accepted deviation;
+  do not re-flag or "fix" it.
+* Gates run locally before every commit: `cargo fmt --all -- --check` · `cargo clippy --locked
+  --all-targets --all-features -- -D warnings` · `cargo test --workspace -- --test-threads=1`
+  (radv OOMs in parallel) · `python3 scripts/check-docs.py` · `rayloc scan --staged`.
+* Do not extend `boneyard/`; commit no generated artifacts, weights, or `.env`.
+
+## Review Focus
+
+The five most likely ways a reasonable user still gets bitten after all tasks pass their own tests.
+Each line's pin lives in the named task's acceptance list:
+
+1. **200% UI scale at minimum rail width (240/260 px)** — headings clip or controls fall off. Pin:
+   headless render tests at scale `2.0` in Tasks 5, 7, 9.
+2. **A transient toast appearing or dismissing** — viewport must not resize (layout shift). Pin:
+   Task 11 banner-height-zero + overlay-out-of-flow test.
+3. **Save fails mid-quit** (unwritable presets dir) — draft AND dialog must survive. Pin: Task 4
+   failed-save test (preserves both, keeps dialog open).
+4. **Auto-fit request clamped or denied by the window manager** — no resize retry loop, centered
+   stage stays usable. Pin: Task 12 geometry-clamp test + single-shot request test.
+5. **Custom asset file missing/oversized mid-session** (incl. device-lost re-decode) — bundled
+   fallback with inline warning, never a black box. Pin: Task 3 custom-file regression test.
+
+## Dependency Graph & Parallelization Map
+
+```text
+Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
+   │
+   ├──► Task 2  (UX-01 CTA liveness + dead-end CTA + CTA-matrix amendment)   [Wave A]
+   ├──► Task 3  (UX-02 transparent-PNG composite correctness)               [Wave A, parallel with 2]
+   └──► Task 4  (UX-08 quit dialog safety)          — after Task 2           (controller.rs conflict)
+          │
+          ├──► Task 5  (UX-03 glyph inventory + ≥28×28 targets)              [Wave B, after 2]
+          │      └──► Task 6  (UX-06 narrow-mode overlap)                    [after 5, viewport.rs]
+          │             └──► Task 7  (UX-07 compact split/scroll/focus)      [after 6, mod.rs]
+          │                    │
+          │                    ├──► Task 8  (UX-04 logo slot + blank selectors)   [Wave C, after 2+5]
+          │                    ├──► Task 9  (UX-05 rail spacing/alignment)        [after 5, 6, 7]
+          │                    ├──► Task 10 (UX-09 P1 center-fit + fit exposure)  [after 5, 6]
+          │                    └──► Task 11 (UX-10 banner zero-height + toast overlay)  [after 7, 9]
+          │                           │
+          │                           ├──► Task 12 (UX-09 P2 auto-fit window)      [Wave D, after 7, 10]
+          │                           ├──► Task 13 (UX-11 start-screen AI view)    [after 5, 9]
+          │                           └──► Task 14 (carryovers A1 live-region + I5 slider keys)
+          │                                                     [after 11, 13]
+          │                                  └──► Task 15 (runtime matrix + gates + bench + PR #33 update)
+```
+
+### Multi-Agent Parallel Execution Guide
+
+* **Wave A:** Tasks 2 and 3 are parallel (Task 2 owns `app/controller.rs` + `app/pipeline.rs` +
+  `panels/io_bar.rs`; Task 3 owns `greencam-gpu`/`greencam-plugin` asset paths — if Task 3 needs the
+  `app/pipeline.rs` asset cache, sequence it after Task 2 to avoid the overlap). Task 4 waits for
+  Task 2: both touch `app/controller.rs` (CTA path vs save-validation path) — separate hunks in
+  separate worktrees are acceptable only with clean rebase, sequential is the default.
+* **Wave B is a chain** (`panels/viewport.rs` then `panels/mod.rs`): Task 5 → 6 → 7 run sequentially;
+  one agent may hold all three in a single worktree.
+* **Wave C:** Task 8 (`panels/io_bar.rs`) can run parallel with Task 10 (`panels/viewport.rs` stage)
+  once Wave B lands, but Task 10 relabels the Camera & Output popover in `io_bar.rs` — keep Task 8
+  first, or split the hunks. Task 9 and Task 11 both touch `panels/mod.rs`: run 9 → 11 sequentially.
+* **Wave D:** Task 12 (`window.rs` + `app/controller.rs` geometry) and Task 13 (`panels/inspector.rs`)
+  are parallel; Task 14 closes the phase after 11 and 13.
+* **Task 15** is the lead's closure task (verification + PR update), not a feature agent's.
+
+---
+
+## Ordered Task Breakdown
+
+### Phase 0: Reproduction & Frozen Copy Surface (sequential, single agent)
+
+#### Task 1: Reproduce the P0 findings on HEAD and freeze every new `StrKey`/StringTable entry
+
+* **Finding:** prerequisite for UX-01/UX-02 (review: capture build ID unknown; current source may
+  already contain a fix — reproduce before changing code)
+* **Commit prefix:** `chore(ui):`
+* **Dependencies:** none
+* **Description:**
+  1. Build `cargo build -p greencam-ui` and reproduce **UX-01** on a real sink:
+     `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`, start the app, select the v4l2 sink,
+     click Start, and record what the CTA and tally show while streaming (healthy path, the
+     post-activation gap before the sink goes live, and the `PermissionDenied`/`GpuDeviceLost`
+     blank-button state at `app/controller.rs:595-600` + `panels/io_bar.rs:331-344`).
+  2. Reproduce **UX-02** with a custom-file sticker: the reviewer's `cherry.png` is not committed —
+     construct an RGBA PNG with alpha-0, alpha-128, and alpha-255 regions (or ask the user for
+     `cherry.png`), add it via the Image Sticker `Choose File…` path, and record whether the
+     transparent area hides the camera inside the sticker bounds.
+  3. Record both results as checkbox outcomes in this plan (Task 1 section) and in the commit
+     message. If a P0 finding does not reproduce on HEAD, its task narrows to the residual items the
+     review still marks **Code** (UX-01 keeps the dead-end CTA + `Starting…` state; UX-02 keeps the
+     custom-file regression coverage the built-in test misses).
+  4. Freeze the copy surface for Tasks 2–14 in one commit: add every new `StrKey` variant in
+     `app/keys.rs` and its `StringTable` entry in `app/i18n.rs` — the exact strings the review pins:
+     `Starting…` · `Virtual camera on — <sink>` tally variant · `Select camera` · `Select output` ·
+     `Studio panels` · `Unsaved changes to '<Look>'` (replaces the undo-depth prompt) ·
+     `Default is read-only. Enter a name to save a copy.` · `AI matting arrives in M6` ·
+     `Output fit` / `Fit (whole frame)` / `Fill (center-crop)` · `Fit window to preview` · icon-only
+     control AccessKit names (`Drag`, `Layer menu`, `Expand`, `Collapse`, `Close`). Update
+     `string_table_lint` and the i18n unit tests for the new keys. No panel file changes in this task.
+* **Acceptance criteria:**
+  - [ ] UX-01 reproduction recorded: healthy-path CTA/tally behavior on a real sink, plus the exact
+        post-activation gap and dead-end states.
+  - [ ] UX-02 reproduction recorded: custom-file transparent regions vs camera visibility.
+  - [ ] `cargo test -p greencam-ui --no-default-features` passes with the new frozen keys;
+        `string_table_lint` green.
+* **Verification:** `cargo build -p greencam-ui` · reproduction runs (setup command above) ·
+  `cargo test -p greencam-ui --no-default-features`
+* **Files touched:** `crates/greencam-ui/src/app/{keys.rs,i18n.rs}` + i18n tests
+* **Estimated scope:** S (2 files + reproduction runs)
+
+### Phase 1: P0 Correctness (Wave A)
+
+#### Task 2: Virtual-camera liveness CTA, dead-end removal, CTA-matrix amendment (UX-01)
+
+* **Finding:** UX-01 (P0, including carryovers S1/S2)
+* **Commit prefix:** `fix(ui):`
+* **Dependencies:** Task 1 *(parallel with Task 3; Task 4 follows it)*
+* **Description:** Make the CTA reflect real liveness, never a preference plus `Ready`:
+  1. `app/controller.rs` `cta()` (`:595-600`): remove the `Cta::None` dead end for
+     `PermissionDenied`/`GpuDeviceLost` — either an enabled, labelled retry/remediation action or no
+     CTA with the action moved to the remediation row (`panels/host_banner.rs`); the review allows
+     either, the commit picks one and records why.
+  2. Add a `Starting` presentation: CTA shows `Starting…` immediately after activation until the
+     sink is confirmed live; `■ Stop` + `● Virtual camera on — <sink>` only while `active_sink()`
+     (`app/pipeline.rs:836-845`) reports the sink live; Stop reverses both. Identity must survive a
+     repaint with no new frame. Failure, permission, and retry states never keep the healthy green
+     Start presentation.
+  3. `panels/io_bar.rs` `cta_button` (`:331-344`): never render the blank disabled button; render the
+     frozen `Starting…` label and the live tally.
+  4. Amend `ui-ux.md:148-161` in the same commit so the matrix and the "always enabled — never a
+     dead-end disabled button" rule (`ui-ux.md:149`) match the shipped behavior.
+* **Acceptance criteria:**
+  - [ ] Headless controller tests: Preview → `Start`; activation → `Starting…`; sink live → `Stop` +
+        live tally; Stop → `Start`/preview tally; identity survives repaint; every denied/install/
+        retry state exposes a labelled next action and never the green Start.
+  - [ ] `#[ignore]` hardware test (setup command in comment) proves Start → Starting → Stop/live
+        tally → Start/preview tally on a real `v4l2loopback` sink.
+  - [ ] `ui-ux.md` CTA matrix amended in the same commit; `check-docs.py` green.
+* **Verification:** `cargo test -p greencam-ui --no-default-features` · `cargo test -p greencam-ui
+  --all-features io_bar` · hardware test run on real sink or reported as an unrun gap (`AGENTS.md`)
+* **Files touched:** `crates/greencam-ui/src/app/{controller.rs,pipeline.rs}`,
+  `crates/greencam-ui/src/frontend/egui/panels/{io_bar.rs,host_banner.rs}`,
+  `docs/modules/m5-desktop-ui/ui-ux.md`
+* **Estimated scope:** M (5 files incl. doc amendment)
+
+#### Task 3: Transparent-PNG composite correctness (UX-02)
+
+* **Finding:** UX-02 (P0)
+* **Commit prefix:** `fix(gpu):` *(or `fix(ui):` if the defect lands in the UI asset path)*
+* **Dependencies:** Task 1 *(parallel with Task 2; sequence after Task 2 if `app/pipeline.rs` is touched)*
+* **Description:** Investigation-first (Task 1's reproduction decides the root cause; do not assume
+  the built-in transparent-border test covers the custom-file path). Verify the chain end to end for
+  a **custom-file** sticker: premultiplied-alpha decode (`greencam-gpu/src/texture.rs:124-145`) →
+  asset generation/binding (`app/pipeline.rs` `(instance_id, PathBuf) → overlay_slot` cache +
+  `TextureManager::request_asset(PngFile)`) → premultiplied `SrcOver` output
+  (`overlay_batch.wgsl:82-89`) → hardware `OVER` blending (`compositor/mod.rs:1680-1697`) → preview
+  presentation. Do not conflate with intentional output-side **Fit** black bars
+  (`blit_aspect.wgsl:53-65`) — the defect is black *inside the sticker bounds*.
+* **Acceptance criteria:**
+  - [ ] Regression test: alpha-0 pixels preserve the camera exactly, partial alpha blends without
+        dark fringes, alpha 255 stays opaque — on a custom-file PNG, headless wgpu readback.
+  - [ ] Preview and virtual-camera output match for the same asset.
+  - [ ] Missing/oversized custom file still falls back to bundled with the inline warning (Review
+        Focus #5), never a black box.
+  - [ ] If a checkerboard appears anywhere: only in asset thumbnails/pickers, never as a substitute
+        for the live composite.
+* **Verification:** `cargo test -p greencam-gpu --test fixture_declarative_proof_plugins` ·
+  `cargo test -p greencam-ui --all-features` · `#[ignore]` real-sink readback comparison if the
+  output path was touched
+* **Files touched:** `crates/greencam-gpu/src/texture.rs`, `crates/greencam-gpu/src/compositor/mod.rs`,
+  `crates/greencam-plugin/` (if manifest/asset binding), `crates/greencam-ui/src/app/pipeline.rs`
+  (if the cache is implicated) + new regression test
+* **Estimated scope:** M–L (investigation-gated)
+
+#### Task 4: Safe, understandable unsaved-Look quit dialog (UX-08)
+
+* **Finding:** UX-08 (P1, consolidates D2)
+* **Commit prefix:** `fix(ui):`
+* **Dependencies:** Task 1, Task 2 *(controller.rs conflict — sequential)*
+* **Description:** `panels/modals.rs` (`:34-39`, `:110-118`, `:130-146`, `:148-163`):
+  1. Copy: **"Unsaved changes to '<Look>'."** — drop the undo-depth count (resolves D2); use the
+     frozen key. Keep the read-only explanation **"Default is read-only. Enter a name to save a
+     copy."** and suggest a valid name in the empty field.
+  2. **Save & Quit disabled** until the trimmed name is nonempty; the name field takes initial focus
+     when a name is required (read-only Look), otherwise Cancel; **Discard & Quit** is visually
+     de-promoted (secondary style) and never focused by default.
+  3. Enter saves only from a valid name field; Escape always cancels; Tab stays inside; focus
+     returns to the trigger on close; backdrop separation strengthened.
+  4. Preserve: failed save keeps the dialog open and never discards the draft.
+  5. Amend `ui-ux.md:250` (quit-modal copy) in the same commit.
+* **Acceptance criteria:**
+  - [ ] Headless `egui::Context::run` tests: empty/whitespace names cannot submit (Save disabled);
+        failed save preserves draft + dialog; Tab/Escape stay inside; focus return on close; dialog
+        usable at 200% scale (Review Focus #1 for this panel).
+  - [ ] `ui-ux.md` amended in the same commit; `check-docs.py` green.
+* **Verification:** `cargo test -p greencam-ui --all-features modals`
+* **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/modals.rs`,
+  `crates/greencam-ui/src/app/controller.rs` (save-validation hook),
+  `docs/modules/m5-desktop-ui/ui-ux.md`
+* **Estimated scope:** M (3 files incl. doc amendment)
+
+### Phase 2: Responsive Blockers (Wave B — chain, one agent or sequential worktrees)
+
+#### Task 5: Glyph inventory, painted icons, ≥28×28 targets (UX-03, consolidates A2)
+
+* **Finding:** UX-03 (P1)
+* **Commit prefix:** `fix(ui):`
+* **Dependencies:** Task 1, Task 2 *(io_bar.rs settled)*
+* **Description:**
+  1. Inventory every user-facing glyph in `panels/*.rs` (known: `⠿`, `⋯`, `▲`, `▼`, `▾` at
+     `panels/layer_stack.rs:105-112`; `●`/`▾`/`▴` at `panels/diagnostics.rs:96-101`; plus io_bar
+     `⚙`/`▾`, start-screen and Look-action controls). Record the inventory in the commit message.
+  2. Replace hollow-square glyphs with egui-painted vector icons or plain text; the start play
+     triangle, preview circle, and gear already render, so this is per-glyph coverage — do not ship
+     fallback boxes. If a font is bundled instead, verify coverage and record its license in the PR.
+  3. Every icon-only control gets a visible tooltip and an AccessKit name (frozen keys from Task 1);
+     enlarge the **interactive rectangle** — not necessarily the visible glyph — to the design's
+     `28×28` minimum (`ui-ux.md:74`). Include layer drag handles and gizmo corner handles
+     (`panels/viewport.rs`) in the hit-target audit.
+  4. Text anchors stay understandable if an icon fails (keep `▲ Foreground` / `▼ Background`
+     labels readable as text).
+* **Acceptance criteria:**
+  - [ ] Headless render tests: no glyph-fallback boxes at UI scales `1.0/1.25/1.5/2.0`; every
+        icon-only action has an accessible name, tooltip, and ≥28×28 response rect (assert the
+        `egui::Response` rect, including drag/gizmo handles).
+  - [ ] `string_table_lint` green; no new inline literals.
+* **Verification:** `cargo test -p greencam-ui --all-features panels`
+* **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/{layer_stack.rs,diagnostics.rs,
+  io_bar.rs,viewport.rs}`, `crates/greencam-ui/src/frontend/egui/theme.rs` (icon painting helpers)
+* **Estimated scope:** M (5 files)
+
+#### Task 6: Narrow-mode drawer toggle no longer covers toolbar content (UX-06, replaces R1)
+
+* **Finding:** UX-06 (P1, observed at 932×618)
+* **Commit prefix:** `fix(ui):`
+* **Dependencies:** Task 5 *(viewport.rs settled)*
+* **Description:** Narrow tier (`panels/mod.rs:923-950`) renders the viewport into all of `mid` and
+  paints the 28 px toggle at `mid.min`, covering the cadence readout laid out at the leading edge of
+  the viewport toolbar (`panels/viewport.rs:162-181`). Reserve a real leading gutter for the toggle
+  (or move it into a dedicated chrome row) — never paint it over toolbar content. Give the toggle the
+  label **Studio panels** (frozen key). Reflow/hide secondary badges by priority, but never clip the
+  primary Start/Stop action, output state, or all access to Layers/Inspector.
+* **Acceptance criteria:**
+  - [ ] Headless render tests at 932 px and around the 1024 px breakpoint, at every UI scale: no
+        control or readout is obscured (assert toggle rect does not intersect toolbar content rects);
+        every panel remains reachable.
+* **Verification:** `cargo test -p greencam-ui --all-features panels`
+* **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/{mod.rs,viewport.rs}`
+* **Estimated scope:** S–M (2 files)
+
+#### Task 7: Compact-rail allocation, scrolling, and focus geometry (UX-07, consolidates L1/L2/L3)
+
+* **Finding:** UX-07 (P1, observed at 1230×618 and tall captures)
+* **Commit prefix:** `fix(ui):`
+* **Dependencies:** Task 6 *(mod.rs settled)*
+* **Description:** `panels/mod.rs` compact tier (`:876-921`) hardcodes a 50/50 split and leaves one
+  layer a large blank area; wide/compact rails never scroll (`:923-1042`); focus rectangles hardcode
+  280/300 widths and the same split (`:1137-1178`).
+  1. Make the compact splitter **resizable and persist its ratio** (add to `DeviceViewPrefs` in
+     `app/persistence.rs` — a preference, never dirty); choose a content-aware default instead of
+     50/50.
+  2. Give Layers and Inspector **independent vertical scrolling in every tier** so 1 layer and 32
+     layers are both usable.
+  3. Derive layout and focus rectangles from the same persisted rail widths and split ratio
+     (`:846-848` widths, `:1137-1178` focus); the F6 ring must land where the panel actually is.
+  4. Collapsible rails return space to the preview without making panels unreachable.
+* **Acceptance criteria:**
+  - [ ] Tests at 1 and 32 layers, a long Inspector, custom rail widths, and the captured wide/
+        compact/narrow sizes: no unreachable rows, no clipped controls, F6 focus rect matches the
+        rendered panel rect at every tier and scale (incl. 2.0 — Review Focus #1).
+  - [ ] Split ratio round-trips through `settings.toml` and never marks the Look dirty.
+* **Verification:** `cargo test -p greencam-ui --no-default-features` (persistence) ·
+  `cargo test -p greencam-ui --all-features panels` (layout/focus)
+* **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/mod.rs`,
+  `crates/greencam-ui/src/app/{persistence.rs,controller.rs}` (split-ratio preference)
+* **Estimated scope:** M (3 files)
+
+### Phase 3: Visual System (Wave C)
+
+#### Task 8: Reserved logo slot and explicit blank selectors (UX-04)
+
+* **Finding:** UX-04 (P1)
+* **Commit prefix:** `fix(ui):`
+* **Dependencies:** Task 2, Task 5 *(io_bar.rs settled)* — run before Task 10's popover relabel
+* **Description:** `panels/io_bar.rs`:
+  1. Reserve a square **32×32 logo slot at the far left** of the 48 px I/O bar, vertically aligned
+     with the bar; neutral placeholder until the real asset lands; not a button unless it has a real
+     action. It must not be filled by the camera selector.
+  2. Render explicit **Select camera** / **Select output** placeholders (frozen keys) when no
+     selection matches — the combos currently convert a missing match to `String::new()`
+     (`:140-149`, `:307-316`).
+  3. Keep the selected name visible with truncation + full tooltip. Stable-ID suffixes for name
+     collisions (previous C3) stay **deferred**.
+  4. Amend `ui-ux.md` §4.1 (`:140`) in the same commit (logo slot + placeholder behavior).
+* **Acceptance criteria:**
+  - [ ] Tests: blank-selection renders the placeholder, selected name truncates with full tooltip;
+        logo slot occupies a fixed 32×32 rect at the bar's leading edge at every tier/scale.
+* **Verification:** `cargo test -p greencam-ui --all-features io_bar`
+* **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/io_bar.rs`,
+  `docs/modules/m5-desktop-ui/ui-ux.md`
+* **Estimated scope:** S–M (2 files incl. doc amendment)
+
+#### Task 9: Apply the spacing and alignment system to the rails (UX-05)
+
+* **Finding:** UX-05 (P1)
+* **Commit prefix:** `fix(ui):`
+* **Dependencies:** Tasks 5, 6, 7 *(panels + shell settled)*
+* **Description:** The 4 px scale exists (`theme.rs:184-198`) but rails are bare child UIs
+  (`panels/mod.rs:973-1042`) and the layer panel starts directly with content
+  (`panels/layer_stack.rs:146-159`). Apply **8 px outer rail padding, 8 px section gaps, 4 px
+  row/control gaps** on the existing base; align section titles, field labels, values, and action
+  buttons to consistent left/right edges; use `border.subtle` hairlines to separate header, stack,
+  and inspector sections. Do not wrap controls in cards or add uniform large padding that starves
+  the preview at 1024×768 (`ui-ux.md:32` rejected pattern).
+* **Acceptance criteria:**
+  - [ ] Tests: no clipped headings at minimum rail widths 240/260 px or 200% scale (Review Focus
+        #1); related labels/fields share edges (assert aligned rect edges in headless layout);
+        viewport remains dominant at 1024×768.
+* **Verification:** `cargo test -p greencam-ui --all-features panels`
+* **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/{mod.rs,layer_stack.rs,inspector.rs}`
+* **Estimated scope:** M (3 files)
+
+#### Task 10: Center-fit the stage; expose output-side Fit/Fill (UX-09, P1 half)
+
+* **Finding:** UX-09 item 1 (P1)
+* **Commit prefix:** `fix(ui):`
+* **Dependencies:** Tasks 5, 6 *(viewport settled)*; after Task 8 (io_bar popover relabel)
+* **Description:** `panels/viewport.rs:313-335` allocates only the fitted rect and paints
+  `BG_VIEWPORT` inside it only.
+  1. Paint the **whole available stage** with the neutral viewport token; center the fitted output
+     rect horizontally and vertically; keep a hairline around the actual output.
+  2. Expose **Output fit: Fit (whole frame) / Fill (center-crop)** beside Guides/Compare in the
+     viewport toolbar, with a labelled overflow menu in narrow tiers. The preference is output-side
+     (`app/controller.rs:1336-1340`) — label it as such; never present it as preview-only zoom.
+     Fill crops, never stretches (research: Android Media3 Fit-by-default ruling in the review).
+  3. Relabel the Camera & Output popover's Aspect Fit control as output-side in `io_bar.rs:245-258`.
+  4. Amend `ui-ux.md` §4.4 (`:200-204`) in the same commit.
+  Rejected by the review, do not implement: stretch-to-fill, crop-by-default, blurred background
+  artwork, letterbox decoration.
+* **Acceptance criteria:**
+  - [ ] Tests: opposing UI letterbox areas balanced within 1 physical px; output-side Fit preserves
+        the whole source and the stage shows the whole output; Fill is explicit center-crop; gizmo
+        projection stays aligned after centering (hit-test coords updated).
+* **Verification:** `cargo test -p greencam-ui --all-features viewport`
+* **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/{viewport.rs,io_bar.rs,mod.rs}`,
+  `docs/modules/m5-desktop-ui/ui-ux.md`
+* **Estimated scope:** M (4 files incl. doc amendment)
+
+#### Task 11: Zero-height banner child; toast overlay; GPU banner auto-dismiss (UX-10, consolidates C1/I3/S3/E1/E2)
+
+* **Finding:** UX-10 (P2)
+* **Commit prefix:** `fix(ui):`
+* **Dependencies:** Tasks 7, 9 *(mod.rs settled)*
+* **Description:** The shell always creates and measures a remediation/banner child
+  (`panels/mod.rs:687-764`); toasts render inside that flow (`panels/host_banner.rs:68-99`,
+  `:295-350`).
+  1. Return **exactly zero height** when there is no persistent remediation or GPU banner.
+  2. Keep persistent remediation inline; move transient notices/advisories (undo toasts, browser
+     advisory) to a **dismissible bottom-right overlay** that does not resize the viewport; support
+     Escape and focus restoration.
+  3. Add the missing **10-second auto-dismiss** for the recovered-GPU banner (previous S3;
+     `ui-ux.md:176` already specifies it).
+  4. Amend `ui-ux.md:175-176` (empty-state/toast behavior — one of the review's four mandatory
+     amendment sites) in the same commit.
+* **Acceptance criteria:**
+  - [ ] Tests: no empty band when no banner (banner child rect height == 0); toast appearance and
+        dismissal leave the viewport rect unchanged (Review Focus #2); GPU banner auto-dismisses at
+        10 s (timer test, no wall-clock sleep); Escape dismisses with focus restored.
+* **Verification:** `cargo test -p greencam-ui --all-features host_banner`
+* **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/{mod.rs,host_banner.rs}`,
+  `crates/greencam-ui/src/app/controller.rs` (dismiss timer),
+  `docs/modules/m5-desktop-ui/ui-ux.md`
+* **Estimated scope:** M (4 files incl. doc amendment)
+
+### Phase 4: P2 Simplification & Accessibility (Wave D)
+
+#### Task 12: "Fit window to preview" auto-fit action (UX-09, P2 half)
+
+* **Finding:** UX-09 items 2–3 (P2 convenience)
+* **Commit prefix:** `feat(ui):`
+* **Dependencies:** Tasks 7, 10 *(persisted rail widths + center-fit fallback)* — parallel with Task 13
+* **Description:**
+  1. Add **Fit window to preview** to the viewport toolbar/overflow menu (frozen key). On click,
+     compute the nearest target inner size to the current window from: actual output aspect ratio,
+     current visible rail widths (`panels/mod.rs:846-848`), OS/UI scale, and stable chrome heights
+     (I/O bar, viewport toolbar, diagnostics, persistent banners). Wide/standard layouts include
+     left rail → viewport → right rail; compact/narrow use their currently visible rails and never
+     switch tiers unexpectedly. Clamp to the current monitor's usable work area.
+  2. Never change camera/output resolution, aspect mode, layers, or Look dirty state.
+  3. Window-manager fallback: request once via `window.rs` (winit); apply the **actual resulting
+     size**, never retry in a loop; show a non-blocking explanation if exact fit is impossible.
+     Center-fit (Task 10) remains the fallback. Geometry computation lives in `app/controller.rs`
+     (headless-testable), the request in `frontend/egui/window.rs`.
+* **Acceptance criteria:**
+  - [ ] Unit tests: target-size math across UI scales, custom rail widths, and all layout tiers;
+        work-area clamping; dirty state and output config untouched by the action.
+  - [ ] Single-shot request semantics: a clamped/denied result produces no retry loop and leaves a
+        usable centered stage (Review Focus #4). `#[ignore]` hardware check on the real WM or
+        reported as an unrun gap.
+* **Verification:** `cargo test -p greencam-ui --no-default-features` (geometry) ·
+  `cargo test -p greencam-ui --all-features` (action wiring)
+* **Files touched:** `crates/greencam-ui/src/app/controller.rs`,
+  `crates/greencam-ui/src/frontend/egui/{window.rs,panels/viewport.rs}`
+* **Estimated scope:** M (3 files)
+
+#### Task 13: Simplify the start screen's future-AI controls (UX-11)
+
+* **Finding:** UX-11 (P2; requires the `ui-ux.md:229` amendment — mandatory site)
+* **Commit prefix:** `fix(ui):`
+* **Dependencies:** Tasks 5, 9 *(inspector settled)* — parallel with Task 12
+* **Description:** `panels/inspector.rs:658-725` shows the full AI Model/Mask Quality inspector
+  while inference is M6-only; the RVM radio label clips at narrow rails; `Choose Weights Folder…`
+  shows even with MODNet selected. For M5: one collapsed disclosure labelled **"AI matting arrives
+  in M6"** (frozen key) with its controls disabled until then; keep camera, Start, and layer starter
+  actions as the primary onboarding path. If the full controls remain visible, wrap radio choices
+  vertically in narrow rails and show the weights picker only when RVM is selected. Amend
+  `ui-ux.md:229` (global view) in the same commit — a deliberate simplification, not new controls.
+* **Acceptance criteria:**
+  - [ ] Tests: collapsed disclosure renders disabled controls; weights picker appears only for RVM;
+        radio labels do not clip at 240/260 px rails or 2.0 scale; `ui-ux.md` amended.
+* **Verification:** `cargo test -p greencam-ui --all-features inspector`
+* **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/inspector.rs`,
+  `docs/modules/m5-desktop-ui/ui-ux.md`
+* **Estimated scope:** S–M (2 files incl. doc amendment)
+
+#### Task 14: Carryovers — A1 live-region announcements, I5 slider numeric editing
+
+* **Finding:** code-only carryovers A1 + I5 (P2)
+* **Commit prefix:** `fix(ui):`
+* **Dependencies:** Tasks 11, 13 *(shell + inspector settled)*
+* **Description:**
+  1. **A1:** `last_announcement` is produced in the layer panel but no shell consumer was found.
+     Specify a portable AccessKit live-region mechanism in `ui-ux.md:249` (one of the review's four
+     mandatory amendment sites) or revise the design to match what egui/AccessKit 0.35 actually
+     supports; wire the shell consumer; announcements fire on transitions only (no per-second retry
+     countdown spam). Verify with a real screen reader — `#[ignore]` manual test with the exact
+     steps in the comment; source-only review is not evidence.
+  2. **I5:** plugin sliders (`panels/inspector.rs:316-359`) gain the tabular numeric edit box with
+     `←`/`→` ±1 step, `PageUp`/`PageDown` ±10 steps, `Home`/`End` min/max, per `ui-ux.md:222`.
+* **Acceptance criteria:**
+  - [ ] Tests: announcement emitted once per transition (assert count over simulated state churn);
+        slider keyboard edits clamp on commit with the inline hint; `ui-ux.md:249` amended.
+* **Verification:** `cargo test -p greencam-ui --all-features` · screen-reader check run or reported
+  as an unrun gap
+* **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/{inspector.rs,mod.rs}`,
+  `crates/greencam-ui/src/app/controller.rs`, `docs/modules/m5-desktop-ui/ui-ux.md`
+* **Estimated scope:** M (4 files incl. doc amendment)
+
+### Phase 5: Closure (lead)
+
+#### Task 15: Runtime matrix validation, full gates, bench numbers, PR #33 update
+
+* **Finding:** the review's "Recommended order and minimum runtime matrix" section
+* **Commit prefix:** `test(ui):` (verification only; no feature code expected)
+* **Dependencies:** Tasks 2–14
+* **Description:**
+  1. Run the **minimum runtime matrix** (below) against the real binary at the captured sizes and
+     tiers; record pass/fail per finding in this plan and in the PR. The two tall captures' exact
+     dimensions were not supplied — reproduce with any tall window ≥ 1024×1200, or ask the user for
+     the capture sizes.
+  2. Re-measure: `cargo bench -p greencam-ui --bench ui_delta` and
+     `cargo bench -p greencam-gpu --bench composite_5layers_1080p` (+ `composite_10layers_1080p`),
+     median **and** p95, against the PR #33 baseline: UI CPU delta `0.894`/`0.916` ms,
+     `composite_5layers_1080p` `0.350`/`0.350` ms, `composite_10layers_1080p` `0.400`/`0.450` ms,
+     system gate p95 ≤ `11.5` ms. No hot-path merge without these numbers (`AGENTS.md`).
+  3. Run every gate in Global Constraints; update the PR #33 body with a remediation section
+     (findings → commits, matrix results, bench numbers, unrun gaps).
+* **Acceptance criteria:**
+  - [ ] Every UX finding's Acceptance block verified on the runtime matrix (hardware items run on
+        real hardware or reported as explicit unrun gaps).
+  - [ ] Bench numbers recorded before/after; no regression past the system gate.
+  - [ ] All gates exit 0; PR #33 body updated.
+* **Verification:** the full gate list in Global Constraints + both benches
+* **Files touched:** `docs/modules/m5-desktop-ui/ui-ux-remediation-plan.md` (recorded results),
+  PR #33 body
+* **Estimated scope:** S (verification + docs)
+
+## Out of Scope (review triage — do not re-flag)
+
+| Item | Disposition |
+| :--- | :--- |
+| C2/I1/I2/I4/I6 (M6 scope pill, insertion/shortcut tweaks, GIF/thumbnail polish, latent standalone `vec2` UI) | Deferred until a workflow needs them |
+| C3 stable-ID collision suffixes | Deferred until after the UX-04 blank-state fix |
+| T1/T2/X1 (contrast-table arithmetic, radius tiers, literal-lint cleanup) | Documentation/engineering chores, removed from the UX action list |
+| Finding 32 (`final-review.md`, frozen `UiFrontend::run` seam) | Accepted deviation — never re-flag |
+| Checkerboard transparency hints in live composite | Never a substitute for fixing the composite (UX-02) |
+
+## Minimum Runtime Matrix (Task 15)
+
+* Window sizes: `932×618`, `1230×618`, `1475×588`, both tall captures (dimensions unrecorded —
+  use ≥ 1024×1200 or ask the user), `1024×768`.
+* UI scales: 100 / 125 / 150 / 200 % at every size above.
+* Layer counts: 1 and 32 layers; long Inspector; custom rail widths; compact splitter ratio
+  persisted across restart.
+* Real `v4l2loopback` start/stop (`sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`):
+  Start → Starting → Stop/live tally → Start/preview tally.
+* Transparent (alpha 0) and semi-transparent (alpha 128) PNG stickers; preview vs virtual-camera
+  output match; mismatched aspect ratios (output-side Fit bars vs UI letterbox vs PNG transparency
+  remain visually distinct).
+* Auto-fit with the WM honoring / clamping / denying the request.
+* Dirty-`Default` quit with an empty name and with a forced save failure (draft + dialog survive).
+* Keyboard and screen-reader checks on a real runtime (`#[ignore]` tests carry exact setup steps).
+
+## Risks & Mitigations
+
+| Risk | Impact | Mitigation |
+| :--- | :--- | :--- |
+| Capture build ID unknown — a finding may already be fixed at HEAD | Medium | Task 1 reproduces both P0 findings on HEAD first; tasks narrow to residual **Code** items |
+| `panels/mod.rs` touched by Tasks 6, 7, 9, 11, 14 | High | Wave B/C chained sequentially; one agent holds the shell file per phase; rebase per task |
+| UX-02 root cause spans gpu/plugin/ui asset paths | Medium | Investigation-first task gated by Task 1 reproduction; do not assume the built-in test covers custom files |
+| Glyph replacement changes layout metrics (icon vs glyph widths) | Medium | Task 5 lands before spacing tasks (9); hit-target tests assert response rects, not glyph pixels |
+| Auto-fit fights tiling WMs | Medium | Single-shot request, apply actual size, clamp to work area, center-fit fallback (Task 12; Review Focus #4) |
+| New copy bypasses `StringTable` | High | Task 1 freezes all keys; `string_table_lint` runs on every task's commit |
+| Bench regression from layout changes | Medium | Task 15 measures before/after median + p95; system gate p95 ≤ 11.5 ms blocks merge |
+
+## Final Exit-Gate Checklist
+
+* [ ] `cargo fmt --all -- --check` — exit 0
+* [ ] `cargo clippy --locked --all-targets --all-features -- -D warnings` — exit 0
+* [ ] `cargo test -p greencam-ui --no-default-features` — exit 0 (decoupling proof)
+* [ ] `cargo test --workspace -- --test-threads=1` — exit 0 (all-features suite)
+* [ ] `cargo bench -p greencam-ui --bench ui_delta` + `cargo bench -p greencam-gpu` composite
+      benches — median & p95 recorded vs baseline, no regression past the 11.5 ms system gate
+* [ ] Runtime matrix (above) executed; hardware items run or reported as unrun gaps
+* [ ] Every `ui-ux.md` amendment landed in its task's commit; `python3 scripts/check-docs.py
+      --strict` — exit 0
+* [ ] `rayloc scan --staged` — exit 0
+* [ ] PR #33 body updated with the remediation section; findings → commit attribution recorded
