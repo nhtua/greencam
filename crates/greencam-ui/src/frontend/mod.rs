@@ -6,4 +6,3 @@
 //! `winit`/`rfd` types (enforced by `tests/ui_boundary_scan.rs`).
 
 pub mod egui;
-pub mod panels;

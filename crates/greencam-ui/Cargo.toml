@@ -18,15 +18,7 @@ unsafe_code = "forbid"
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 
-# M5 Task 1 scaffold note: `greencam-ui`'s dependency set is frozen by the
-# Task 1 contract (M5 spec §2) but consumed by later tasks in this milestone —
-# greencam-gpu/-io/-plugin by Tasks 3/7, serde+toml+directories by Task 4
-# (persistence), rfd+egui-winit by Task 9 (frontend). Until those land,
-# cargo::unused_dependencies would warn about genuinely-planned deps, so the
-# lint is allowed here. REMOVE this table when the last Task 13 dependency
-# is referenced in code.
-[lints.cargo]
-unused_dependencies = "allow"
+
 
 # M5 spec §2/§3: `app/` and `surface/` import ZERO egui/egui_winit/winit/rfd
 # types. The `frontend-egui` feature gates the replaceable egui frontend; the

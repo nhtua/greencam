@@ -35,9 +35,10 @@
 //! boundary — `RenderEngine::detach_output()` clears the ring, so Preview-only
 //! mode literally pays zero GPU pack + PCIe readback cost.
 //!
-//! `RenderEngine::detach_output()` (additive follow-up, commit 2544378) retains
-//! `output_config`, so a later `OutputCmd::Start` re-attach or a device-loss
-//! rebuild still works. Stale reader handles consume gracefully (`None`).
+//! `RenderEngine::detach_output()` clears the ring, reader, and output config
+//! (greencam-gpu `recovery.rs`), so a later `OutputCmd::Start` re-attach
+//! rebuilds from the current preset; a device-loss rebuild re-attaches on the
+//! next explicit Start. Stale reader handles consume gracefully (`None`).
 //!
 //! # Status mailbox
 //!
