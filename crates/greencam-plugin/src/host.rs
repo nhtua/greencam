@@ -442,6 +442,9 @@ fn default_param_value(param: &ParamDescriptor) -> ParamValue {
         ParamDescriptor::Choice { default, .. } => ParamValue::Choice(*default),
         ParamDescriptor::Color { default, .. } => ParamValue::Color(*default),
         ParamDescriptor::Vec2 { default, .. } => ParamValue::Vec2(*default),
+        // No custom file until the user picks one (M5 spec §6.1A): the overlay
+        // evaluation falls back to the bundled asset.
+        ParamDescriptor::File { .. } => ParamValue::File(None),
     }
 }
 
@@ -493,7 +496,7 @@ impl PluginHost {
     ///   (`0.0 ms` Wasm — pure byte packing) and record `uniform_slot = Some(pos)`,
     ///   `uniform_len`.
     /// * Tier-1 `Overlay` plugin layers evaluate [`OverlayEval`] (`asset_index`,
-    ///   `rect`, `uv_rect`, `opacity`, `active`).
+    ///   `asset_source`, `rect`, `uv_rect`, `opacity`, `active`).
     pub fn prepare_frame(
         &mut self,
         registry: &PluginRegistry,
@@ -586,6 +589,7 @@ impl PluginHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uniform::OverlayAssetRef;
     use greencam_core::{CapabilityId, HOST_API_VERSION};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1097,6 +1101,7 @@ max = 1.0
             out[3].overlay,
             Some(OverlayEval {
                 asset_index: 0,
+                asset_source: OverlayAssetRef::Bundled(0),
                 rect: [0.0, 0.0, 1.0, 1.0],
                 uv_rect: [0.0, 0.0, 1.0, 1.0],
                 opacity: 1.0,

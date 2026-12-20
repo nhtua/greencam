@@ -165,6 +165,24 @@ pub enum ParamDescriptor {
         min: [f32; 2],
         max: [f32; 2],
     },
+    /// User-selectable overlay asset file (M5 `file` kind): 0 WGSL uniform bytes
+    /// — shaders never see OS paths (M5 spec §6.1A). `extensions` lists the
+    /// accepted lowercase ASCII suffixes (no dots), validated at load.
+    File {
+        name: String,
+        index: u32,
+        #[serde(default = "default_image_extensions")]
+        extensions: Vec<String>,
+    },
+}
+
+/// Default accepted extensions for a `file` param (M5 spec §6.1A):
+/// `["png", "jpg", "jpeg", "gif"]`.
+fn default_image_extensions() -> Vec<String> {
+    ["png", "jpg", "jpeg", "gif"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
 }
 
 impl ParamDescriptor {
@@ -175,6 +193,7 @@ impl ParamDescriptor {
             Self::Choice { name, .. } => name,
             Self::Color { name, .. } => name,
             Self::Vec2 { name, .. } => name,
+            Self::File { name, .. } => name,
         }
     }
 
@@ -184,7 +203,8 @@ impl ParamDescriptor {
             | Self::Toggle { index, .. }
             | Self::Choice { index, .. }
             | Self::Color { index, .. }
-            | Self::Vec2 { index, .. } => *index,
+            | Self::Vec2 { index, .. }
+            | Self::File { index, .. } => *index,
         }
     }
 }
@@ -746,6 +766,30 @@ fn validate_param_bounds(
                 if min[i] > default[i] || default[i] > max[i] {
                     return Err(RejectionReason::ManifestInvalid(format!(
                         "vec2 \"{name}\" component {i} violates min <= default <= max"
+                    )));
+                }
+            }
+        }
+        ParamDescriptor::File {
+            name, extensions, ..
+        } => {
+            // M5 spec §6.1A: `1..=16` extensions, each `1..=8` lowercase ASCII
+            // alphanumeric chars (no dots — suffixes only, e.g. "png").
+            if extensions.is_empty() || extensions.len() > 16 {
+                return Err(RejectionReason::ManifestInvalid(format!(
+                    "file \"{name}\" needs 1..=16 extensions, found {}",
+                    extensions.len()
+                )));
+            }
+            for extension in extensions {
+                if extension.is_empty()
+                    || extension.len() > 8
+                    || !extension
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                {
+                    return Err(RejectionReason::ManifestInvalid(format!(
+                        "file \"{name}\" extension \"{extension}\" invalid: 1..=8 lowercase ASCII alphanumeric chars"
                     )));
                 }
             }

@@ -140,6 +140,17 @@ impl fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
+/// OS-blind platform discriminator returned by `greencam-io::current_platform()` so
+/// downstream crates (`greencam-ui`) select OS-specific remediation keys without
+/// carrying any `target_os` cfg (`9.7-4`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum HostPlatform {
+    Linux,
+    MacOs,
+    Windows,
+    Unknown,
+}
+
 /// Camera permission state queryable before `Capture::open` (OPEN item settled at M0, 06 §6).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum PermissionState {

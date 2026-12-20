@@ -18,6 +18,11 @@ all = { level = "warn", priority = -1 }
 default = ["backend-mock"]
 backend-mock = []
 backend-linux = ["dep:nix", "dep:libc", "dep:turbojpeg", "sink-v4l2loopback"]
+# M5 (spec §6.1B): forwarding feature so `greencam-ui` can request the desktop
+# capture/output stack with zero OS-specific Cargo stanzas of its own. The
+# Linux backend deps above are `cfg(target_os = "linux")`-gated, so enabling
+# `desktop` on non-Linux targets activates no platform dependencies.
+desktop = ["backend-linux"]
 sink-v4l2loopback = []
 sink-pipewire = ["dep:pipewire"]
 

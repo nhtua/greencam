@@ -33,6 +33,6 @@ pub use mailbox::{
 pub use metrics::{StageHistogram, StageId, StageSummary, StageTimingRing, STAGE_RING_CAPACITY};
 pub use mock::{MockCapture, MockCaptureMode, MockOutput};
 pub use seam::{
-    Capture, CaptureReq, CapturedMeta, DeniedBy, HostError, Output, OutputFrame, PermissionState,
-    SinkKind, SinkState,
+    Capture, CaptureReq, CapturedMeta, DeniedBy, HostError, HostPlatform, Output, OutputFrame,
+    PermissionState, SinkKind, SinkState,
 };

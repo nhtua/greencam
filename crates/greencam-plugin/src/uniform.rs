@@ -98,13 +98,17 @@ impl ParamKind {
         }
     }
 
-    fn of(descriptor: &ParamDescriptor) -> Self {
+    /// Uniform payload kind for a descriptor, or `None` for `file` params —
+    /// those occupy **0 WGSL uniform bytes** (shaders never see OS paths,
+    /// M5 spec §6.1A) and are skipped by [`compile_param_layout`].
+    fn of(descriptor: &ParamDescriptor) -> Option<Self> {
         match descriptor {
-            ParamDescriptor::Slider { .. } => Self::Slider,
-            ParamDescriptor::Toggle { .. } => Self::Toggle,
-            ParamDescriptor::Choice { .. } => Self::Choice,
-            ParamDescriptor::Color { .. } => Self::Color,
-            ParamDescriptor::Vec2 { .. } => Self::Vec2,
+            ParamDescriptor::Slider { .. } => Some(Self::Slider),
+            ParamDescriptor::Toggle { .. } => Some(Self::Toggle),
+            ParamDescriptor::Choice { .. } => Some(Self::Choice),
+            ParamDescriptor::Color { .. } => Some(Self::Color),
+            ParamDescriptor::Vec2 { .. } => Some(Self::Vec2),
+            ParamDescriptor::File { .. } => None,
         }
     }
 }
@@ -180,7 +184,11 @@ pub fn compile_param_layout(manifest: &PluginManifest) -> Result<ParamLayout, Re
     let mut offset = core::mem::size_of::<Tier1UniformHeader>();
     let mut slots = Vec::with_capacity(ordered.len());
     for param in ordered {
-        let kind = ParamKind::of(param);
+        // `file` params occupy 0 WGSL uniform bytes (M5 spec §6.1A): skip
+        // them entirely — no slot, no payload, shaders never see OS paths.
+        let Some(kind) = ParamKind::of(param) else {
+            continue;
+        };
         offset = offset.next_multiple_of(kind.alignment());
         slots.push(ParamSlot {
             index: param.index(),
@@ -361,7 +369,23 @@ fn write_param(
                 write_f32(dst, slot.offset + component * 4, *value);
             }
         }
+        // `file` params never get a slot (`ParamKind::of` returns `None`), so
+        // this arm is unreachable — present only to keep the match total.
+        (ParamDescriptor::File { .. }, _) => {}
     }
+}
+
+/// Zero-allocation overlay asset source discriminator (M5 spec §6.1A):
+/// keeps [`eval_overlay_layer`] `Copy` and allocation-free while letting the
+/// host resolve a user-picked `file` param off the hot path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OverlayAssetRef {
+    /// Bundled manifest asset — index into `PluginManifest::assets`
+    /// (mirrors [`OverlayEval::asset_index`]).
+    Bundled(usize),
+    /// The manifest `file` param at this `index` holds a `ParamValue::File(Some(_))`
+    /// custom path; the host resolves it via its off-hot-path asset cache.
+    CustomFileParam(u32),
 }
 
 /// Zero-allocation evaluation of the standard Tier-1 overlay params
@@ -372,6 +396,9 @@ fn write_param(
 pub struct OverlayEval {
     /// Index into `PluginManifest::assets`.
     pub asset_index: usize,
+    /// Asset source for this evaluation (M5 spec §6.1A): bundled asset index
+    /// or the `file` param index holding a custom path.
+    pub asset_source: OverlayAssetRef,
     /// Normalized `[x, y, w, h]` in target space, y-down (matches
     /// `overlay_batch.wgsl`).
     pub rect: [f32; 4],
@@ -393,12 +420,17 @@ pub struct OverlayEval {
 /// `manifest.assets` (guaranteed valid by load-time manifest validation).
 /// Without an `asset` param, `asset_index` defaults to `0` when
 /// `!manifest.assets.is_empty()`; an overlay with no assets at all traps.
+///
+/// `asset_source` (M5 spec §6.1A) resolves to `CustomFileParam(index)` when a
+/// manifest `file` param holds `ParamValue::File(Some(_))`, falling back to
+/// `Bundled(asset_index)` when the param is absent or holds `File(None)`.
 /// Zero heap allocation on every path.
 pub fn eval_overlay_layer(
     manifest: &PluginManifest,
     layer: &LayerInstance,
 ) -> Result<OverlayEval, PipelineError> {
     let asset_index = resolve_asset_index(manifest, layer)?;
+    let asset_source = resolve_asset_source(manifest, layer, asset_index);
 
     let position = resolve_vec2_param(manifest, layer, "position", [0.0, 0.0]);
     let size = resolve_vec2_param(manifest, layer, "size", [1.0, 1.0]);
@@ -436,11 +468,35 @@ pub fn eval_overlay_layer(
 
     Ok(OverlayEval {
         asset_index,
+        asset_source,
         rect: [position[0], position[1], size[0], size[1]],
         uv_rect: [0.0, 0.0, 1.0, 1.0],
         opacity,
         active: visible && opacity > 0.0,
     })
+}
+
+/// Resolves the [`OverlayAssetRef`] for one overlay layer (M5 spec §6.1A):
+/// the first manifest `file` param whose layer value is `ParamValue::File(Some(_))`
+/// wins as `CustomFileParam(index)`; otherwise the bundled `asset_index`.
+/// Zero heap allocation.
+fn resolve_asset_source(
+    manifest: &PluginManifest,
+    layer: &LayerInstance,
+    asset_index: usize,
+) -> OverlayAssetRef {
+    for param in &manifest.params {
+        let ParamDescriptor::File { index, .. } = param else {
+            continue;
+        };
+        if matches!(
+            find_value(layer, param.name()),
+            Some(ParamValue::File(Some(_)))
+        ) {
+            return OverlayAssetRef::CustomFileParam(*index);
+        }
+    }
+    OverlayAssetRef::Bundled(asset_index)
 }
 
 /// Resolves the overlay `asset` choice to a `manifest.assets` index.
