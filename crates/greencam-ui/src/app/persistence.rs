@@ -17,6 +17,7 @@
 //!
 //! Framework-blind: zero egui imports (`tests/ui_boundary_scan.rs`).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -373,6 +374,12 @@ impl LookFile {
 #[derive(Clone, Debug)]
 pub struct SettingsStore {
     root: PathBuf,
+    /// Finding 38: cached Look display-name listing. The UI thread lists
+    /// Looks every pass; uncached that reads the presets dir and parses
+    /// every file each pass. The three mutators below invalidate; edits made
+    /// OUTSIDE the store are not tracked (the cache dies with the store, so
+    /// a restart picks them up). UI-thread only — no `Arc` crosses threads.
+    looks_cache: RefCell<Option<Vec<String>>>,
 }
 
 impl SettingsStore {
@@ -388,7 +395,10 @@ impl SettingsStore {
     /// Store over an explicit root (tests, `--config-dir`).
     #[must_use]
     pub fn with_root(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            looks_cache: RefCell::new(None),
+        }
     }
 
     /// The store root.
@@ -452,7 +462,13 @@ impl SettingsStore {
     /// All Look display names: `"Default"` first, then every parseable preset
     /// file sorted by display name (a corrupt preset still lists, by slug, so
     /// the user can Delete it).
+    ///
+    /// Finding 38: served from [`Self::looks_cache`] when present — a repeat
+    /// call allocates only the small name vector, never re-reads the dir.
     pub fn list_looks(&self) -> Result<Vec<String>, SettingsError> {
+        if let Some(cached) = self.looks_cache.borrow().clone() {
+            return Ok(cached);
+        }
         let dir = self.presets_dir();
         let mut names = vec![DEFAULT_LOOK.to_owned()];
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -478,7 +494,14 @@ impl SettingsStore {
         }
         looks.sort();
         names.extend(looks);
+        *self.looks_cache.borrow_mut() = Some(names.clone());
         Ok(names)
+    }
+
+    /// Finding 38: drop the cached listing — every Look mutator calls this
+    /// after its filesystem change succeeds.
+    fn invalidate_looks(&self) {
+        *self.looks_cache.borrow_mut() = None;
     }
 
     /// Load one Look. `"Default"` always yields the read-only default Look.
@@ -560,7 +583,9 @@ impl SettingsStore {
         stored.schema_version = SCHEMA_VERSION;
         let raw = toml::to_string(&stored).map_err(ser_error)?;
         fs::create_dir_all(self.presets_dir())?;
-        write_atomic(&path, &raw)
+        write_atomic(&path, &raw)?;
+        self.invalidate_looks();
+        Ok(())
     }
 
     /// Rename a saved Look (file move + `name` rewrite, preserving every
@@ -589,6 +614,7 @@ impl SettingsStore {
         fs::create_dir_all(self.presets_dir())?;
         write_atomic(&target, &raw)?;
         fs::remove_file(&source)?;
+        self.invalidate_looks();
         Ok(look)
     }
 
@@ -603,6 +629,7 @@ impl SettingsStore {
             return Err(SettingsError::NotFound);
         }
         fs::remove_file(&path)?;
+        self.invalidate_looks();
         Ok(())
     }
 
@@ -812,6 +839,41 @@ mod tests {
             store.list_looks().unwrap(),
             ["Default", "Studio", "Warm"].map(str::to_owned)
         );
+    }
+
+    /// Finding 38: the listing cache is invalidated by every Look mutator —
+    /// save, rename, and delete all refresh what the next `list_looks` sees,
+    /// so the per-pass UI listing never goes stale through store operations.
+    #[test]
+    fn list_looks_cache_invalidates_on_every_mutator() {
+        let tmp = TempDir::new("look-cache");
+        let store = SettingsStore::with_root(tmp.path());
+
+        // First call populates the cache.
+        assert_eq!(store.list_looks().unwrap(), ["Default".to_owned()]);
+
+        // Save invalidates → the new name appears.
+        store.save_look(&sample_look("Studio")).unwrap();
+        assert_eq!(
+            store.list_looks().unwrap(),
+            ["Default", "Studio"].map(str::to_owned)
+        );
+        // A repeat call serves the cache with identical content.
+        assert_eq!(
+            store.list_looks().unwrap(),
+            ["Default", "Studio"].map(str::to_owned)
+        );
+
+        // Rename invalidates → the old name is gone, the new one present.
+        store.rename_look("Studio", "Warm").unwrap();
+        assert_eq!(
+            store.list_looks().unwrap(),
+            ["Default", "Warm"].map(str::to_owned)
+        );
+
+        // Delete invalidates → back to Default only.
+        store.delete_look("Warm").unwrap();
+        assert_eq!(store.list_looks().unwrap(), ["Default".to_owned()]);
     }
 
     #[test]

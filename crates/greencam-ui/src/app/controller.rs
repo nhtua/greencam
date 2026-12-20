@@ -179,7 +179,10 @@ pub struct AppController {
     prefs_pending: bool,
     // ---- View-model gating ----
     vm_revision: u64,
-    built: Option<UiViewModel>,
+    /// The last built view model (finding 38): shared via `Arc` so the
+    /// cached reuse path is an O(1) handle clone, never a deep clone of
+    /// layers/gizmos/strings inside the render loop.
+    built: Option<Arc<UiViewModel>>,
     next_telemetry_ms: u64,
     // ---- Sink status reaction (spec §6.4–§6.6, `01` #7) ----
     retry: SinkRetryTimer,
@@ -1364,7 +1367,11 @@ impl AppController {
     /// advanced since the last build **or** the ≤ 4 Hz telemetry timer
     /// fires; telemetry-only rebuilds keep the revision (nothing stateful
     /// changed — countdowns and the like are recomputed, consumers skip).
-    pub fn build_view_model(&mut self, now_ms: u64) -> UiViewModel {
+    ///
+    /// Finding 38: the result is an [`Arc`] handle — the cached reuse path
+    /// clones the handle (O(1)), so a pass with no state change allocates no
+    /// view-model data in the render loop.
+    pub fn build_view_model(&mut self, now_ms: u64) -> Arc<UiViewModel> {
         let snap = self.poll_status(now_ms);
         let telemetry_due = now_ms >= self.next_telemetry_ms;
         let revision_advanced = self
@@ -1392,7 +1399,7 @@ impl AppController {
             .collect();
         let gizmos = self.build_gizmos();
         let inspector = self.build_inspector(&snap);
-        let vm = UiViewModel {
+        let vm = Arc::new(UiViewModel {
             vm_revision: self.vm_revision,
             layers,
             viewport: ViewportView { gizmos },
@@ -1400,7 +1407,7 @@ impl AppController {
             diagnostics: Default::default(),
             host_banner: Default::default(),
             load_issue: self.pending_load_issue.clone(),
-        };
+        });
         self.built = Some(vm.clone());
         vm
     }

@@ -352,7 +352,6 @@ mod measured {
 
     use egui::{epaint::ClippedPrimitive, pos2, vec2, Context, RawInput, Rect};
     use greencam_ui::app::i18n::StringTable;
-    use greencam_ui::app::view_model::UiViewModel;
     use greencam_ui::frontend::egui::panels::io_bar::{
         CameraOption, CaptureModeOption, SinkOption,
     };
@@ -376,7 +375,9 @@ mod measured {
         now_ms: u64,
     ) -> (f64, usize) {
         let t0 = Instant::now();
-        let vm: UiViewModel = ctrl.build_view_model(now_ms);
+        // Finding 38: the handle is an `Arc` — the cached reuse path clones
+        // the handle only (mirrors the windowed handler exactly).
+        let vm = ctrl.build_view_model(now_ms);
         let strings = StringTable::new();
         let mut pass = ShellPass::default();
         let input = RawInput {
