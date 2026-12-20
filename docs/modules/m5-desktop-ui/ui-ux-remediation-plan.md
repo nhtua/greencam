@@ -464,12 +464,52 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
   label **Studio panels** (frozen key). Reflow/hide secondary badges by priority, but never clip the
   primary Start/Stop action, output state, or all access to Layers/Inspector.
 * **Acceptance criteria:**
-  - [ ] Headless render tests at 932 px and around the 1024 px breakpoint, at every UI scale: no
+  - [x] Headless render tests at 932 px and around the 1024 px breakpoint, at every UI scale: no
         control or readout is obscured (assert toggle rect does not intersect toolbar content rects);
         every panel remains reachable.
 * **Verification:** `cargo test -p greencam-ui --all-features panels`
 * **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/{mod.rs,viewport.rs}`
 * **Estimated scope:** S–M (2 files)
+
+**Task 6 results (2026-12-20, merged `e1bbd4d`, worktree base `4b15f06`):**
+
+* **Fix (`panels/mod.rs` only):** `NARROW_GUTTER_WIDTH = 28.0` + `StudioShell::narrow_rects(mid)` —
+  the narrow tier renders the viewport into `mid` minus the gutter (`.max(0.0)` guarded), the toggle
+  button into the gutter (child UI with `max_rect(gutter)`, min 28×28), and the drawer overlay starts
+  at the viewport's leading edge. `viewport.rs` needed zero source edits (the plan's file list was a
+  superset; deviation recorded).
+* **Label:** the frozen `StrKey::StudioPanels` ("Studio panels") is delivered as hover tooltip +
+  AccessKit name (`WidgetInfo::labeled`) — the 28 px vertical toggle is icon-only by design (ui-ux
+  §2), so visible text is impossible without a design change; lead-approved interpretation, recorded
+  in the commit message. No `ui-ux.md` amendment needed for this task.
+* **Tests (TDD, red first):** RED reproduced the exact bug — the toggle response rect
+  `[[0,48]-[28,76]]` overlapping the viewport `[[0,48]-[932,590]]` at 932×618 @1.0. GREEN:
+  `narrow_drawer_toggle_never_covers_toolbar_content` (932×618 + 1023/1024/1025 × scales
+  1.0/1.25/1.5/2.0; point space = physical/scale per production zoom semantics; asserts the toggle
+  rect intersects neither the viewport rect nor the toolbar cadence band, viewport width > 0, toggle
+  on screen, no toggle above the narrow tier) + `narrow_drawer_toggle_opens_and_closes_reachable_panels`
+  (headless `pointer_click` cycle; the drawer has real interior area and never covers the toggle).
+  `ShellPass` exposes `narrow_toggle_rect`/`narrow_viewport_rect`/`narrow_drawer_rect` as the test
+  seam. Panels suite 62/0.
+* **Badge-priority reflow: adjudicated OUT of scope.** The acceptance criteria are exactly the two
+  geometry/reachability checkboxes (satisfied); review `ui-ux-review.md` explicitly replaces the
+  abstract R1 badge-hiding finding with the observed blocker; the gutter fix removes the overlap
+  outright. Reflow is reserved as a fallback if the Task 15 runtime matrix shows toolbar overflow at
+  932 px.
+* **T5 carry-over verified by the implementer:** `GlyphCross` is now `"×"` (runtime-covered) — the
+  toggle renders covered `×`/`⚙` text with no fallback box; the earlier ✕-painting extension is
+  formally withdrawn (T6 stayed UX-06-only).
+* **Recorded flags / honest gaps:** (1) verification is headless geometry + click-driven reachability
+  — no on-screen pixel check (headless env); final painted output unverified visually. (2) The drawer
+  still overlays the viewport leading edge when OPEN — pre-existing, user-initiated, deliberately kept
+  (the finding was about the always-on closed-state toggle). (3) `rail_rect(Narrow)` still returns
+  `Some(mid)`, so the F6 focus ring includes the gutter — left as-is since Task 7 reworks focus
+  geometry. (4) Layout-only change: no hot-path/frame-time impact, no bench numbers applicable.
+* **Gates (merged tree `e1bbd4d`):** `cargo fmt --all -- --check` 0; `cargo clippy --locked
+  --all-targets --all-features -- -D warnings` 0; `cargo test --workspace -- --test-threads=1` 0
+  failures (greencam-ui lib 228 passed incl. both new tests — run serial on the byte-identical
+  rebased tree); `python3 scripts/check-docs.py` 34 docs, 0 fail, 0 warn; `rayloc scan --staged`
+  clean (pre-commit hook).
 
 #### Task 7: Compact-rail allocation, scrolling, and focus geometry (UX-07, consolidates L1/L2/L3)
 
