@@ -22,9 +22,9 @@
 use std::fmt;
 
 use wgpu::{
-    CommandEncoderDescriptor, CompositeAlphaMode, CurrentSurfaceTexture, Device, PresentMode,
-    Queue, SurfaceCapabilities, SurfaceColorSpace, SurfaceConfiguration, TextureFormat,
-    TextureUsages, TextureViewDescriptor,
+    CommandEncoderDescriptor, CompositeAlphaMode, CurrentSurfaceTexture, Device, PollType,
+    PresentMode, Queue, SurfaceCapabilities, SurfaceColorSpace, SurfaceConfiguration,
+    TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 
 use crate::surface::{PresenterPort, PresenterSync, SurfaceFrameOutcome, UiRendererBackend};
@@ -311,6 +311,28 @@ impl PreviewPresenter {
         }
     }
 
+    /// Resize reconfigure (F33): follow the window's new physical size —
+    /// update the retained config's dimensions and reconfigure BEFORE the next
+    /// acquisition (winit delivers `Resized` between ticks, so the next
+    /// present always sees the new config; `Outdated` alone would reapply the
+    /// stale one). Zero-sized (minimized) windows are skipped: the last valid
+    /// config stays until the window is restored. No-op before the first
+    /// `select_and_configure`.
+    pub fn reconfigure_for_size(&mut self, size: (u32, u32)) {
+        if size.0 == 0 || size.1 == 0 {
+            return;
+        }
+        let Some(config) = self.config.as_mut() else {
+            return;
+        };
+        if config.width == size.0.max(1) && config.height == size.1.max(1) {
+            return;
+        }
+        config.width = size.0.max(1);
+        config.height = size.1.max(1);
+        self.configure_surface();
+    }
+
     /// The `Lost` branch: recreate via the injected factory, reconfigure on
     /// the current device. `Err` when no factory is attached (headless).
     fn recreate_surface(&mut self) -> Result<(), PresenterError> {
@@ -362,6 +384,10 @@ impl PreviewPresenter {
             });
         backend.prepare_and_encode(&mut encoder, &view);
         self.queue.submit(std::iter::once(encoder.finish()));
+        // Drive completed map_async callbacks — the egui renderer's staging
+        // ring (F13) recycles its mapped slots here. Non-blocking: fires
+        // callbacks whose GPU work has finished, costs nothing when none has.
+        let _ = self.device.poll(PollType::Poll);
         self.queue.present(surface_texture);
         SurfaceFrameOutcome::Presented
     }
@@ -690,6 +716,35 @@ mod tests {
             SurfaceFrameOutcome::Reconfigured
         );
         assert_eq!(surface.configures.lock().expect("mock").len(), 2); // select + present
+    }
+
+    /// F33: a physical-size change reconfigures the swapchain immediately
+    /// (before the next acquisition); minimized (zero-sized) windows and
+    /// no-op sizes do not reconfigure.
+    #[test]
+    fn resize_reconfigures_the_swapchain() {
+        let (mut presenter, surface) = presenter_with(|| CurrentSurfaceTexture::Timeout);
+        presenter
+            .select_and_configure(&capabilities(vec![TextureFormat::Bgra8Unorm]), (1280, 720))
+            .expect("config");
+        let configures = surface.configures.lock().expect("mock").len();
+        assert_eq!(configures, 1);
+
+        // New physical size: the retained config follows and the surface is
+        // reconfigured at once.
+        presenter.reconfigure_for_size((800, 600));
+        let recorded = surface.configures.lock().expect("mock");
+        assert_eq!(recorded.len(), 2);
+        assert_eq!((recorded[1].width, recorded[1].height), (800, 600));
+        drop(recorded);
+
+        // Minimized (zero-sized): skipped — the last valid config stays.
+        presenter.reconfigure_for_size((0, 0));
+        assert_eq!(surface.configures.lock().expect("mock").len(), 2);
+
+        // Same size: no redundant reconfigure.
+        presenter.reconfigure_for_size((800, 600));
+        assert_eq!(surface.configures.lock().expect("mock").len(), 2);
     }
 
     #[test]

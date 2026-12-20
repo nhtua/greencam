@@ -34,8 +34,12 @@
 //!    pixels, clamps strictly to the surface, and skips zero-area rects.
 //!
 //! Allocation discipline: the present path (`prepare` + `encode`) performs no
-//! heap allocation beyond egui's own tessellation output and the wgpu staging
-//! transfers that carry it (grown-once scratch buffers; bind groups only on
+//! heap allocation beyond egui's own tessellation output. The tessellated
+//! geometry rides an in-house mapped staging ring ([`StagingRing`]): slots
+//! are created on demand, recycled once the GPU has read them, and the ring
+//! stabilizes at a couple of slots in steady state — F13 replaced
+//! `Queue::write_buffer_with`, which allocated a fresh staging buffer on
+//! every call (grown-once scratch buffers; bind groups only on
 //! bind/rebind).
 
 use std::borrow::Cow;
@@ -43,6 +47,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::num::NonZeroU64;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use egui::epaint::{
     emath::Rect,
@@ -78,8 +84,8 @@ const INITIAL_INDEX_CAPACITY: u64 = 3072 * std::mem::size_of::<u32>() as u64;
 /// Errors surfaced by [`EguiWgpu31Renderer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RendererError {
-    /// `queue.write_buffer_with` rejected the staging size — a capacity
-    /// bookkeeping bug; never expected in production.
+    /// A mapped staging slot refused the geometry write (mapping unavailable)
+    /// — a capacity/mapping bookkeeping bug; never expected in production.
     StagingWriteFailed(&'static str),
     /// A partial `ImageDelta` arrived for a texture id never fully allocated
     /// (egui always allocates before patching; this means a dropped delta).
@@ -399,6 +405,91 @@ impl GpuState {
     }
 }
 
+/// One mapped staging slot of a [`StagingRing`]: created on demand and mapped
+/// at creation (`MAP_WRITE | COPY_SRC`), written on CPU, copied into the
+/// destination buffer, then re-mapped asynchronously — the slot re-enters the
+/// free pool only once the GPU has finished every operation recorded against
+/// it (F13).
+struct StagingSlot {
+    buffer: wgpu::Buffer,
+    /// Allocated size, a multiple of [`wgpu::COPY_BUFFER_ALIGNMENT`]; a slot
+    /// serves any request `<= size`.
+    size: u64,
+    /// Flipped to `true` by the re-map callback once the GPU is done.
+    available: Arc<AtomicBool>,
+}
+
+/// Pool of staging slots for one destination buffer (vertex or index).
+///
+/// Slots recycle across frames: in steady state the pool stabilizes at a
+/// couple of slots (bounded by frames in flight), so the present path
+/// allocates no staging buffer per frame — the F13 regression test watches
+/// [`Self::allocations`] stop growing.
+struct StagingRing {
+    slots: Vec<StagingSlot>,
+    /// Lifetime total of buffers created — steady-state frames must not grow
+    /// this (F13 regression seam). Survives device loss: after a rebuild the
+    /// ring is empty and new slots count again.
+    allocations: u64,
+}
+
+impl StagingRing {
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            allocations: 0,
+        }
+    }
+
+    /// Acquire a slot able to carry `size` bytes, marked busy, with its
+    /// buffer mapped for writing. Reuses the first free slot big enough,
+    /// else creates one (counted in [`Self::allocations`]). Returns a clone
+    /// of the slot handle — `wgpu::Buffer` is a reference-counted handle, so
+    /// this does not allocate.
+    fn acquire(&mut self, device: &wgpu::Device, size: u64) -> (wgpu::Buffer, Arc<AtomicBool>) {
+        let size = size.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+        if let Some(slot) = self
+            .slots
+            .iter()
+            .find(|slot| slot.available.load(Ordering::Relaxed) && slot.size >= size)
+        {
+            slot.available.store(false, Ordering::Relaxed);
+            return (slot.buffer.clone(), Arc::clone(&slot.available));
+        }
+        self.allocations += 1;
+        self.slots.push(StagingSlot {
+            buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("egui_geometry_staging"),
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                size,
+                mapped_at_creation: true,
+            }),
+            size,
+            available: Arc::new(AtomicBool::new(false)),
+        });
+        let slot = self.slots.last().expect("slot just pushed");
+        (slot.buffer.clone(), Arc::clone(&slot.available))
+    }
+
+    /// Schedule the slot's return to the free pool: unmap it (the buffer must
+    /// be Idle at submit time — wgpu rejects mapped/waiting buffers in
+    /// submitted commands) and record a deferred re-map on `encoder`, which
+    /// runs once this encoder's submission completes; the `available` flag
+    /// flips then. The deferred action needs a `device.poll` to run —
+    /// [`crate::surface::presenter::PreviewPresenter`] polls after each
+    /// submit. A failed re-map (buffer destroyed mid-flight, e.g. device
+    /// loss) leaves the slot out of the pool: bounded, and the rings are
+    /// cleared on device loss anyway.
+    fn release(encoder: &wgpu::CommandEncoder, buffer: &wgpu::Buffer, available: Arc<AtomicBool>) {
+        buffer.unmap();
+        encoder.map_buffer_on_submit(buffer, wgpu::MapMode::Write, .., move |res| {
+            if res.is_ok() {
+                available.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+}
+
 /// In-house egui 0.35 → wgpu 31.0.1 renderer for the GreenCam studio shell.
 ///
 /// Lifecycle: [`Self::new`] on the shared `greencam-gpu` device/queue, then
@@ -424,6 +515,10 @@ pub struct EguiWgpu31Renderer {
     index_scratch: Vec<u8>,
     vertex_capacity: u64,
     index_capacity: u64,
+    /// Mapped staging rings carrying the tessellated geometry (F13): slots
+    /// recycle across frames instead of a fresh staging buffer per call.
+    vertex_staging: StagingRing,
+    index_staging: StagingRing,
     /// Managed egui textures, GPU side (cleared on device loss; the shadow
     /// below is the source of truth and is re-uploaded).
     textures: HashMap<TextureId, GpuTexture>,
@@ -477,6 +572,8 @@ impl EguiWgpu31Renderer {
             index_scratch: Vec::new(),
             vertex_capacity: INITIAL_VERTEX_CAPACITY,
             index_capacity: INITIAL_INDEX_CAPACITY,
+            vertex_staging: StagingRing::new(),
+            index_staging: StagingRing::new(),
             textures: HashMap::new(),
             shadow: HashMap::new(),
             samplers: HashMap::new(),
@@ -573,6 +670,11 @@ impl EguiWgpu31Renderer {
                 );
                 if let Some(shadow) = self.shadow.get_mut(&id) {
                     patch_shadow(shadow, pos, &bytes, width);
+                    // F34: the shadow must carry the delta's options too —
+                    // `rebuild_on_device_lost` builds its sampler from
+                    // `shadowed.options`, so a stale shadow would silently
+                    // revert the options change across a TDR rebuild.
+                    shadow.options = delta.options;
                 }
             }
             None => {
@@ -803,6 +905,10 @@ impl EguiWgpu31Renderer {
         self.samplers.clear();
         self.vertex_slices.clear();
         self.index_slices.clear();
+        // Staging slots belonged to the lost device too; the rings refill on
+        // the new device (the allocation counter keeps counting).
+        self.vertex_staging.slots.clear();
+        self.index_staging.slots.clear();
         self.state = GpuState::create(
             &self.device,
             &self.previous_uniforms,
@@ -877,9 +983,9 @@ impl EguiWgpu31Renderer {
     /// `paint_jobs` are the [`ClippedPrimitive`]s from
     /// `egui::Context::tessellate`. Per primitive the scissor is clamped via
     /// [`clamp_scissor`] (OPEN-UI-5) and zero-area rects are skipped; the
-    /// pipeline/bind groups are the pre-created ones — no GPU resource is
-    /// created here beyond wgpu's own staging transfers for the tessellated
-    /// geometry.
+    /// pipeline/bind groups are the pre-created ones — the only GPU resources
+    /// created here are first-time [`StagingRing`] slots (F13: recycled
+    /// across frames, none per frame in steady state).
     pub fn encode(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -889,7 +995,7 @@ impl EguiWgpu31Renderer {
         clear_color: wgpu::Color,
     ) -> Result<(), RendererError> {
         self.update_uniforms(screen);
-        self.upload_geometry(paint_jobs)?;
+        self.upload_geometry(encoder, paint_jobs)?;
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("egui_ui_pass"),
@@ -985,8 +1091,14 @@ impl EguiWgpu31Renderer {
     }
 
     /// Packs the tessellated geometry into the (grown-once) vertex/index
-    /// buffers via wgpu staging, recording per-mesh slices for `encode`.
-    fn upload_geometry(&mut self, paint_jobs: &[ClippedPrimitive]) -> Result<(), RendererError> {
+    /// buffers through the mapped staging rings ([`StagingRing`]), recording
+    /// per-mesh slices for `encode`. No staging buffer is allocated per call:
+    /// slots recycle once the GPU has read them (F13).
+    fn upload_geometry(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        paint_jobs: &[ClippedPrimitive],
+    ) -> Result<(), RendererError> {
         self.vertex_slices.clear();
         self.index_slices.clear();
 
@@ -1021,6 +1133,7 @@ impl EguiWgpu31Renderer {
                 }
             }
             let required = self.vertex_scratch.len() as u64;
+            debug_assert!(required.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT));
             if self.vertex_capacity < required {
                 self.vertex_capacity = (self.vertex_capacity * 2).max(required);
                 self.state.vertex_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1030,16 +1143,15 @@ impl EguiWgpu31Renderer {
                     mapped_at_creation: false,
                 });
             }
-            let mut staging = self
-                .queue
-                .write_buffer_with(
-                    &self.state.vertex_buffer,
-                    0,
-                    NonZeroU64::new(required)
-                        .ok_or(RendererError::StagingWriteFailed("vertices"))?,
-                )
-                .ok_or(RendererError::StagingWriteFailed("vertices"))?;
-            staging.copy_from_slice(&self.vertex_scratch);
+            let (staging, available) = self.vertex_staging.acquire(&self.device, required);
+            {
+                let mut dst = staging
+                    .get_mapped_range_mut(..)
+                    .map_err(|_| RendererError::StagingWriteFailed("vertices"))?;
+                dst.copy_from_slice(&self.vertex_scratch);
+            }
+            encoder.copy_buffer_to_buffer(&staging, 0, &self.state.vertex_buffer, 0, required);
+            StagingRing::release(encoder, &staging, available);
         }
 
         if index_count > 0 {
@@ -1061,6 +1173,7 @@ impl EguiWgpu31Renderer {
                 }
             }
             let required = self.index_scratch.len() as u64;
+            debug_assert!(required.is_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT));
             if self.index_capacity < required {
                 self.index_capacity = (self.index_capacity * 2).max(required);
                 self.state.index_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -1070,16 +1183,15 @@ impl EguiWgpu31Renderer {
                     mapped_at_creation: false,
                 });
             }
-            let mut staging = self
-                .queue
-                .write_buffer_with(
-                    &self.state.index_buffer,
-                    0,
-                    NonZeroU64::new(required)
-                        .ok_or(RendererError::StagingWriteFailed("indices"))?,
-                )
-                .ok_or(RendererError::StagingWriteFailed("indices"))?;
-            staging.copy_from_slice(&self.index_scratch);
+            let (staging, available) = self.index_staging.acquire(&self.device, required);
+            {
+                let mut dst = staging
+                    .get_mapped_range_mut(..)
+                    .map_err(|_| RendererError::StagingWriteFailed("indices"))?;
+                dst.copy_from_slice(&self.index_scratch);
+            }
+            encoder.copy_buffer_to_buffer(&staging, 0, &self.state.index_buffer, 0, required);
+            StagingRing::release(encoder, &staging, available);
         }
         Ok(())
     }
@@ -1115,6 +1227,12 @@ impl EguiWgpu31Renderer {
         self.shadow.get(&id).map(|s| s.pixels.as_slice())
     }
 
+    /// Test seam (F34): the CPU shadow's `TextureOptions` for a managed id —
+    /// the source [`Self::rebuild_on_device_lost`] re-uploads with.
+    pub fn shadowed_texture_options(&self, id: TextureId) -> Option<TextureOptions> {
+        self.shadow.get(&id).map(|s| s.options)
+    }
+
     /// GPU texture of a managed id on the *current* device (test seam for
     /// the TDR re-upload assertion).
     pub fn gpu_texture(&self, id: TextureId) -> Option<&wgpu::Texture> {
@@ -1124,6 +1242,12 @@ impl EguiWgpu31Renderer {
     /// `[width, height]` of a managed GPU texture on the current device.
     pub fn gpu_texture_size(&self, id: TextureId) -> Option<[u32; 2]> {
         self.textures.get(&id).map(|entry| entry.size)
+    }
+
+    /// Lifetime total of staging buffers created for the geometry rings (F13
+    /// regression seam: steady-state frames must not grow this).
+    pub fn staging_allocations(&self) -> u64 {
+        self.vertex_staging.allocations + self.index_staging.allocations
     }
 }
 
@@ -1482,6 +1606,194 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // (b2) F13: the staging ring recycles slots — steady-state frames
+    //      allocate no staging buffers. The pre-F13 path called
+    //      `Queue::write_buffer_with` twice per frame, which allocated a
+    //      fresh staging buffer on EVERY call.
+    // ------------------------------------------------------------------
+
+    /// One frame through the renderer: encode → submit → poll. The poll is
+    /// what fires the ring's re-map callbacks, exactly like
+    /// `PreviewPresenter::present_payload` does in production.
+    fn present_frame(
+        renderer: &mut EguiWgpu31Renderer,
+        ctx: &GpuContext,
+        target: &wgpu::Texture,
+        jobs: &[ClippedPrimitive],
+        screen: &ScreenDescriptor,
+    ) {
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("f13-frame"),
+            });
+        renderer
+            .encode(
+                &mut encoder,
+                &target.create_view(&wgpu::TextureViewDescriptor::default()),
+                jobs,
+                screen,
+                wgpu::Color::BLACK,
+            )
+            .expect("encode");
+        ctx.queue().submit([encoder.finish()]);
+        let _ = ctx.device().poll(wgpu::PollType::Poll);
+    }
+
+    /// `count` identical full-target quads (overdraw) — grows the
+    /// tessellated vertex/index payload without needing distinct textures.
+    fn repeated_quad_jobs(
+        texture_id: TextureId,
+        count: usize,
+        size_px: [u32; 2],
+    ) -> Vec<ClippedPrimitive> {
+        let one = preview_quad_jobs(texture_id, size_px);
+        one.iter()
+            .cycle()
+            .take(count)
+            .map(|cp| ClippedPrimitive {
+                clip_rect: cp.clip_rect,
+                primitive: match &cp.primitive {
+                    Primitive::Mesh(mesh) => Primitive::Mesh(mesh.clone()),
+                    Primitive::Callback(_) => unreachable!("preview_quad_jobs emits meshes"),
+                },
+            })
+            .collect()
+    }
+
+    /// Solid-green 4×4 preview: every covered pixel must read back exactly
+    /// the green texel (opaque premultiplied blend keeps overdraw exact).
+    fn solid_preview(ctx: &GpuContext, label: &'static str) -> wgpu::Texture {
+        let green = Color32::from_rgb(0x16, 0xA3, 0x66);
+        let mut pixels = Vec::new();
+        for _ in 0..16 {
+            pixels.extend_from_slice(&[green; 4]);
+        }
+        ctx.device().create_texture_with_data(
+            ctx.queue(),
+            &wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 4,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                texture_binding_view_dimension: None,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &rgba8_of(&pixels),
+        )
+    }
+
+    #[test]
+    fn staging_ring_recycles_slots_in_steady_state() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let mut renderer =
+            EguiWgpu31Renderer::new(ctx.device(), ctx.queue(), wgpu::TextureFormat::Rgba8Unorm);
+        let preview = solid_preview(&ctx, "f13-preview");
+        renderer.bind_external_texture(
+            PreviewSlot::CameraBase,
+            &preview.create_view(&wgpu::TextureViewDescriptor::default()),
+        );
+        let target = offscreen_target(&ctx, [4, 4]);
+        let screen = ScreenDescriptor {
+            size_in_pixels: [4, 4],
+            pixels_per_point: 1.0,
+        };
+        let jobs = preview_quad_jobs(preview_texture_id(PreviewSlot::CameraBase), [4, 4]);
+
+        // Warm-up: the first frame allocates one slot per ring (vertex +
+        // index); a few frames let both rings reach steady state.
+        for _ in 0..8 {
+            present_frame(&mut renderer, &ctx, &target, &jobs, &screen);
+        }
+        // Drain: block until every in-flight copy finished, so every slot is
+        // back in the free pool before the steady-state measurement.
+        let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
+        let settled = renderer.staging_allocations();
+        assert!(
+            settled >= 2,
+            "vertex+index rings each allocate at least one slot, got {settled}"
+        );
+
+        // Steady state: 30 identical frames must not grow the counter.
+        // Tolerance +4 absorbs a re-map callback whose GPU work has not
+        // finished by the next frame's poll; the F13 defect grew the counter
+        // by 2 PER FRAME (+60 here), so the bound still catches it.
+        for _ in 0..30 {
+            present_frame(&mut renderer, &ctx, &target, &jobs, &screen);
+        }
+        assert!(
+            renderer.staging_allocations() <= settled + 4,
+            "steady-state frames grew staging allocations: {settled} -> {}",
+            renderer.staging_allocations()
+        );
+
+        // Correctness: the ring path lands real geometry — every target
+        // pixel is the solid green texel, bit-exact (golden-test pattern).
+        let got = readback_rgba8(&ctx, &target, [4, 4]);
+        let green_bytes = [0x16u8, 0xA3, 0x66, 0xFF];
+        for i in 0..16 {
+            assert_eq!(&got[i * 4..i * 4 + 4], &green_bytes, "pixel {i}");
+        }
+    }
+
+    #[test]
+    fn staging_ring_grows_with_geometry_then_stabilizes() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let mut renderer =
+            EguiWgpu31Renderer::new(ctx.device(), ctx.queue(), wgpu::TextureFormat::Rgba8Unorm);
+        let preview = solid_preview(&ctx, "f13-growth-preview");
+        renderer.bind_external_texture(
+            PreviewSlot::CameraBase,
+            &preview.create_view(&wgpu::TextureViewDescriptor::default()),
+        );
+        let target = offscreen_target(&ctx, [4, 4]);
+        let screen = ScreenDescriptor {
+            size_in_pixels: [4, 4],
+            pixels_per_point: 1.0,
+        };
+
+        // Growing geometry: quad counts double each frame, so every frame's
+        // required staging size exceeds every older slot — the rings must
+        // allocate new slots while growing.
+        let mut quads = 1;
+        let mut jobs = Vec::new();
+        for _ in 0..8 {
+            jobs = repeated_quad_jobs(preview_texture_id(PreviewSlot::CameraBase), quads, [4, 4]);
+            present_frame(&mut renderer, &ctx, &target, &jobs, &screen);
+            quads *= 2;
+        }
+        let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
+        let grown = renderer.staging_allocations();
+        assert!(
+            grown >= 4,
+            "doubling geometry must allocate new slots, got {grown}"
+        );
+
+        // Steady state at the largest payload: reuse, no per-frame growth.
+        for _ in 0..30 {
+            present_frame(&mut renderer, &ctx, &target, &jobs, &screen);
+        }
+        assert!(
+            renderer.staging_allocations() <= grown + 4,
+            "steady-state frames grew staging allocations: {grown} -> {}",
+            renderer.staging_allocations()
+        );
+
+        // Geometry landed: the quad covers the whole target, so pixel 0 is
+        // the green texel exactly (opaque blend keeps overdraw exact).
+        let got = readback_rgba8(&ctx, &target, [4, 4]);
+        assert_eq!(&got[0..4], &[0x16u8, 0xA3, 0x66, 0xFF], "pixel 0");
+    }
+
+    // ------------------------------------------------------------------
     // (c) TDR: device rebuild re-uploads ALL CPU-shadowed textures
     // ------------------------------------------------------------------
 
@@ -1553,6 +1865,80 @@ mod tests {
             let got = readback_rgba8(&ctx, texture, size);
             assert_eq!(got, expected, "TDR re-upload mismatch for {id:?}");
         }
+    }
+
+    // ------------------------------------------------------------------
+    // (b3) F34: a partial delta's options change must land in the shadow,
+    //      and the shadow is what the TDR rebuild re-uploads from.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn partial_options_change_survives_tdr_rebuild() {
+        let mut ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = EguiWgpu31Renderer::new(ctx.device(), ctx.queue(), format);
+
+        // Full allocation with the default (LINEAR) options.
+        renderer
+            .prepare(&TexturesDelta {
+                set: vec![(
+                    TextureId::Managed(0),
+                    ImageDelta::full(
+                        make_image_data(8, 8, Color32::from_gray(0x33)),
+                        TextureOptions::default(),
+                    ),
+                )],
+                free: vec![],
+            })
+            .expect("full delta");
+        assert_eq!(
+            renderer.shadowed_texture_options(TextureId::Managed(0)),
+            Some(TextureOptions::default())
+        );
+
+        // Partial patch carrying NEW options (NEAREST): the shadow must take
+        // the new options too (F34: it patched only pixels before).
+        renderer
+            .prepare(&TexturesDelta {
+                set: vec![(
+                    TextureId::Managed(0),
+                    ImageDelta::partial(
+                        [1, 1],
+                        make_image_data(4, 4, Color32::from_gray(0xEE)),
+                        TextureOptions::NEAREST,
+                    ),
+                )],
+                free: vec![],
+            })
+            .expect("partial delta with new options");
+        assert_eq!(
+            renderer.shadowed_texture_options(TextureId::Managed(0)),
+            Some(TextureOptions::NEAREST),
+            "partial options change must update the shadow"
+        );
+
+        // TDR rebuild re-uploads FROM the shadow: the new options must
+        // survive — rebuild builds its sampler from `shadowed.options`.
+        ctx.rebuild_headless().expect("rebuild_headless");
+        renderer.rebuild_on_device_lost(ctx.device(), ctx.queue(), format);
+        assert_eq!(
+            renderer.shadowed_texture_options(TextureId::Managed(0)),
+            Some(TextureOptions::NEAREST),
+            "options must survive the TDR rebuild"
+        );
+        // And the patched pixels are byte-exact on the new device.
+        let expected = renderer
+            .shadow_pixels(TextureId::Managed(0))
+            .expect("shadow")
+            .to_vec();
+        let size = renderer
+            .gpu_texture_size(TextureId::Managed(0))
+            .expect("gpu texture size");
+        let texture = renderer
+            .gpu_texture(TextureId::Managed(0))
+            .expect("gpu texture");
+        let got = readback_rgba8(&ctx, texture, size);
+        assert_eq!(got, expected, "TDR re-upload mismatch after options change");
     }
 
     /// Incremental delta semantics without GPU readback: full alloc, partial

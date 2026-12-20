@@ -191,7 +191,12 @@ impl Error for RunError {
 pub struct PassState {
     paint_jobs: Vec<ClippedPrimitive>,
     screen: Option<ScreenDescriptor>,
-    textures_delta: Option<TexturesDelta>,
+    /// Texture deltas awaiting application (F34): the frontend APPENDS every
+    /// tick's delta and the backend applies them in order at the next
+    /// successful prepare. Deltas survive acquisition failures (Timeout /
+    /// Outdated / Occluded / Lost / Validation skip `prepare_and_encode`)
+    /// instead of being overwritten by the next frontend pass.
+    pending_deltas: Vec<TexturesDelta>,
 }
 
 /// The [`UiRendererBackend`] over [`EguiWgpu31Renderer`]: drains the shared
@@ -237,23 +242,27 @@ impl UiRendererBackend for EguiBackend {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
     ) {
-        let (paint_jobs, screen, textures_delta) = {
+        let (paint_jobs, screen, pending_deltas) = {
             let mut st = self.pass.lock().expect("pass state mutex poisoned");
             (
                 std::mem::take(&mut st.paint_jobs),
                 st.screen,
-                std::mem::take(&mut st.textures_delta),
+                std::mem::take(&mut st.pending_deltas),
             )
         };
         let Some(screen) = screen else {
             // No UI pass ran this tick (frontend declined) — encode nothing.
             return;
         };
-        if let Some(delta) = textures_delta {
-            // Infallible contract: a zero-sized texture is a skipped draw,
-            // never a panic across the presenter.
-            let prepared = self.renderer.prepare(&delta);
-            self.log_render_error(prepared);
+        // F34: apply every queued delta in order (they survived ticks whose
+        // acquisition failed). Stop encoding after a failed prepare: the GPU
+        // texture state is out of sync, and encoding against it would tear.
+        for delta in &pending_deltas {
+            let result = self.renderer.prepare(delta);
+            if result.is_err() {
+                self.log_render_error(result);
+                return;
+            }
         }
         let encoded = self
             .renderer
@@ -322,11 +331,12 @@ pub struct EguiFrontend {
     /// Platform output (AccessKit/clipboard/cursor) the studio finishes.
     pending_platform_output: Option<egui::PlatformOutput>,
     tick: TickContext,
-    // Startup enumeration (re-probed every REPROBE_INTERVAL while visible).
-    cameras: Vec<CameraOption>,
-    sinks: Vec<SinkOption>,
-    platform: HostPlatform,
-    vcam_helper: bool,
+    /// Persistent shell data (F38): the enumeration-backed fields
+    /// (cameras/sinks/vcam helper) are rewritten ONLY when the re-probe
+    /// invalidates them ([`Self::set_enumeration`]); [`refresh_shell_data`]
+    /// updates the per-pass fields in place — no enumeration clone and no
+    /// capture-ladder rebuild per pass.
+    shell_data: ShellData,
 }
 
 impl EguiFrontend {
@@ -353,10 +363,22 @@ impl EguiFrontend {
             pending_effects: Vec::new(),
             pending_platform_output: None,
             tick: TickContext::default(),
-            cameras: Vec::new(),
-            sinks: Vec::new(),
-            platform,
-            vcam_helper,
+            shell_data: ShellData {
+                cameras: Vec::new(),
+                capture_modes: capture_mode_ladder(),
+                sinks: Vec::new(),
+                platform,
+                vcam_helper_available: vcam_helper,
+                camera_state: None,
+                sink_state: SinkState::Ready,
+                virtual_camera_live: false,
+                preview: None,
+                camera_selected: false,
+                capture_dims: TickContext::default().capture_dims,
+                cadence: CadencePill::Idle,
+                now_ms: 0,
+                diag_data: DiagnosticsBarData::default(),
+            },
         }
     }
 
@@ -398,16 +420,30 @@ impl EguiFrontend {
         self.tick = tick;
     }
 
-    /// Refresh the device/sink enumeration (studio re-probe path).
+    /// Refresh the device/sink enumeration (studio re-probe path). F38: this
+    /// is the ONLY write path for the enumeration fields — the per-pass
+    /// refresh never clones them. Returns whether anything actually changed
+    /// (F39): the re-probe path requests a repaint only on a real change, so
+    /// an idle window does not repaint every [`REPROBE_INTERVAL`] but a
+    /// hot-plugged device still reaches the screen.
     pub fn set_enumeration(
         &mut self,
         cameras: Vec<CameraOption>,
         sinks: Vec<SinkOption>,
         vcam_helper: bool,
-    ) {
-        self.cameras = cameras;
-        self.sinks = sinks;
-        self.vcam_helper = vcam_helper;
+    ) -> bool {
+        let changed = enumeration_changed(
+            &self.shell_data.cameras,
+            &self.shell_data.sinks,
+            self.shell_data.vcam_helper_available,
+            &cameras,
+            &sinks,
+            vcam_helper,
+        );
+        self.shell_data.cameras = cameras;
+        self.shell_data.sinks = sinks;
+        self.shell_data.vcam_helper_available = vcam_helper;
+        changed
     }
 
     /// Apply the platform output (AccessKit tree, clipboard, cursor icon) —
@@ -418,54 +454,76 @@ impl EguiFrontend {
                 .handle_platform_output_with_event_loop(window, event_loop, output);
         }
     }
+}
 
-    /// Build this tick's [`ShellData`] from controller prefs and the studio's
-    /// tick context.
-    fn build_shell_data(&self, ctrl: &AppController, input: FrameInput) -> ShellData {
-        let prefs = ctrl.prefs();
-        let camera_selected = prefs.camera_id.is_some();
-        let sink_selected_vcam = prefs
-            .sink_id
-            .as_deref()
-            .is_some_and(|id| id != PREVIEW_SINK_ID);
-        let virtual_camera_live = self.tick.sink_state == SinkState::Ready && sink_selected_vcam;
-        // Finding 8: preview visibility follows ACTUAL capture state — a frame
-        // has rendered — not whether a camera id is persisted. Default and
-        // `--mock` open capture with `camera_id = None`, so gating on
-        // `camera_selected` hid a live preview.
-        let preview = self.tick.first_frame.then(|| ViewportPreview {
-            texture_id: preview_texture_id(self.tick.preview_slot),
-            width: self.tick.capture_dims.0,
-            height: self.tick.capture_dims.1,
-        });
-        ShellData {
-            cameras: self.cameras.clone(),
-            capture_modes: capture_mode_ladder(),
-            sinks: self.sinks.clone(),
-            platform: self.platform,
-            vcam_helper_available: self.vcam_helper,
-            // `StatusSnapshot` carries no capture-side state (Task 11).
-            camera_state: None,
-            sink_state: self.tick.sink_state.clone(),
-            virtual_camera_live,
-            preview,
-            camera_selected,
-            capture_dims: self.tick.capture_dims,
-            cadence: cadence_pill(&self.tick),
-            now_ms: input.now_ms,
-            diag_data: DiagnosticsBarData {
-                capture_summary: None,
-                vram_used_mib: None,
-                vram_total_mib: None,
-                timestamp_source_gpu: false,
-                pipeline_cache_used: None,
-                pipeline_cache_total: None,
-                preview_drops: Some(self.tick.preview_drops),
-                fps_sheds: Some(self.tick.fps_sheds),
-                asset_budget_exceeded: false,
-            },
-        }
+/// Refresh the per-pass fields of the persistent [`ShellData`] (F38). The
+/// enumeration-backed fields (cameras/sinks/vcam helper) are NOT touched
+/// here — they change only on re-probe invalidation
+/// ([`EguiFrontend::set_enumeration`]) — and the capture-mode ladder is
+/// built once at construction, so a pass clones nothing and rebuilds no
+/// enumeration. `camera_selected`/`sink_selected_vcam` are the two prefs the
+/// shell derives per pass; the caller reads them off the controller.
+/// F39: compare two enumerations by identity (device/sink id) and display
+/// label — a re-probe that produced the same list changed nothing, so no
+/// repaint is needed. `CameraOption`/`SinkOption` live in `panels/**`
+/// (frozen, no `PartialEq`), hence the field-wise compare here.
+fn enumeration_changed(
+    old_cameras: &[CameraOption],
+    old_sinks: &[SinkOption],
+    old_vcam: bool,
+    new_cameras: &[CameraOption],
+    new_sinks: &[SinkOption],
+    new_vcam: bool,
+) -> bool {
+    if old_vcam != new_vcam {
+        return true;
     }
+    let cameras_same = old_cameras.len() == new_cameras.len()
+        && old_cameras
+            .iter()
+            .zip(new_cameras)
+            .all(|(x, y)| x.id == y.id && x.name == y.name);
+    let sinks_same = old_sinks.len() == new_sinks.len()
+        && old_sinks
+            .iter()
+            .zip(new_sinks)
+            .all(|(x, y)| x.id == y.id && x.name == y.name);
+    !(cameras_same && sinks_same)
+}
+
+fn refresh_shell_data(
+    data: &mut ShellData,
+    camera_selected: bool,
+    sink_selected_vcam: bool,
+    tick: &TickContext,
+    input: FrameInput,
+) {
+    data.sink_state = tick.sink_state.clone();
+    data.virtual_camera_live = tick.sink_state == SinkState::Ready && sink_selected_vcam;
+    // Finding 8: preview visibility follows ACTUAL capture state — a frame
+    // has rendered — not whether a camera id is persisted. Default and
+    // `--mock` open capture with `camera_id = None`, so gating on
+    // `camera_selected` hid a live preview.
+    data.preview = tick.first_frame.then(|| ViewportPreview {
+        texture_id: preview_texture_id(tick.preview_slot),
+        width: tick.capture_dims.0,
+        height: tick.capture_dims.1,
+    });
+    data.camera_selected = camera_selected;
+    data.capture_dims = tick.capture_dims;
+    data.cadence = cadence_pill(tick);
+    data.now_ms = input.now_ms;
+    data.diag_data = DiagnosticsBarData {
+        capture_summary: None,
+        vram_used_mib: None,
+        vram_total_mib: None,
+        timestamp_source_gpu: false,
+        pipeline_cache_used: None,
+        pipeline_cache_total: None,
+        preview_drops: Some(tick.preview_drops),
+        fps_sheds: Some(tick.fps_sheds),
+        asset_budget_exceeded: false,
+    };
 }
 
 impl Default for TickContext {
@@ -492,7 +550,23 @@ impl UiFrontend for EguiFrontend {
         input: FrameInput,
     ) -> (Vec<UiCommand>, PaintOutput) {
         let raw_input = self.winit.take_egui_input(&self.window);
-        let data = self.build_shell_data(&self.controller, input);
+        // F38: refresh the persistent shell data in place (disjoint field
+        // borrows); the enumeration fields are rewritten only on re-probe
+        // invalidation, never cloned per pass.
+        let camera_selected = self.controller.prefs().camera_id.is_some();
+        let sink_selected_vcam = self
+            .controller
+            .prefs()
+            .sink_id
+            .as_deref()
+            .is_some_and(|id| id != PREVIEW_SINK_ID);
+        refresh_shell_data(
+            &mut self.shell_data,
+            camera_selected,
+            sink_selected_vcam,
+            &self.tick,
+            input,
+        );
         let mut pass = ShellPass::default();
 
         // Render phase: the shell paints the whole studio into the root
@@ -504,7 +578,7 @@ impl UiFrontend for EguiFrontend {
                 &self.controller,
                 vm,
                 strings,
-                &data,
+                &self.shell_data,
                 &self.manifests,
                 &mut pass,
             );
@@ -540,7 +614,9 @@ impl UiFrontend for EguiFrontend {
         let mut st = self.pass.lock().expect("pass state mutex poisoned");
         st.paint_jobs = paint_jobs;
         st.screen = Some(screen);
-        st.textures_delta = Some(output.textures_delta);
+        // F34: append, never overwrite — an unapplied delta from a tick whose
+        // acquisition failed must survive until the next successful prepare.
+        st.pending_deltas.push(output.textures_delta);
 
         // Commands were applied inside `dispatch`; nothing flows back.
         (Vec::new(), PaintOutput { painted: true })
@@ -878,8 +954,15 @@ impl Studio {
                 name: sink_name(sink.kind).to_owned(),
             })
             .collect();
-        self.frontend
+        let changed = self
+            .frontend
             .set_enumeration(cameras, sinks, vcam_setup_helper_available());
+        // F39: a changed enumeration must reach the screen even when idle —
+        // request a repaint so `about_to_wait` schedules a UI pass that
+        // publishes the new devices (an unchanged probe repaints nothing).
+        if changed {
+            self.ctx.request_repaint();
+        }
     }
 
     fn window_event(
@@ -915,6 +998,19 @@ impl Studio {
                 self.occluded = occluded;
                 self.update_attention();
             }
+            WindowEvent::Resized(size) => {
+                // F33: the swapchain must follow the window's physical size —
+                // reconfigure before the next acquisition (zero-sized
+                // minimized windows are skipped inside). egui-winit already
+                // requested the repaint that re-tessellates at the new size.
+                self.presenter
+                    .reconfigure_for_size((size.width, size.height));
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                // F33: physical size is unchanged, so no surface reconfigure;
+                // scale-dependent state is read per pass by the frontend and
+                // egui-winit requested the repaint for the new scale.
+            }
             _ => {}
         }
         if repaint {
@@ -945,6 +1041,10 @@ impl Studio {
                         }
                         egui_winit::accesskit_winit::WindowEvent::ActionRequested(request) => {
                             self.frontend.on_accesskit_action(request);
+                            // F39: the action mutates UI state — schedule the
+                            // pass that renders it (idle windows get none from
+                            // capture wakeups).
+                            self.ctx.request_repaint();
                         }
                         egui_winit::accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
                     }
@@ -960,6 +1060,9 @@ impl Studio {
                 if let Err(err) = result {
                     eprintln!("greencam: failed to persist RVM weights dir: {err}");
                 }
+                // F39: the picked directory changed device prefs — schedule
+                // the pass that shows the new state.
+                self.ctx.request_repaint();
             }
             AppEvent::RvmDirPicked(None) => {}
             AppEvent::PluginFilePicked {
@@ -975,6 +1078,9 @@ impl Studio {
                     }],
                     event_loop,
                 );
+                // F39: the applied param changed layer state — schedule the
+                // pass that shows it.
+                self.ctx.request_repaint();
             }
             AppEvent::PluginFilePicked { path: None, .. } => {}
         }
@@ -1574,5 +1680,227 @@ mod tests {
         );
         // Saturating: no wraparound on absurd inputs.
         assert_eq!(preview_drop_count(&governor, u64::MAX), u64::MAX);
+    }
+
+    /// F34: deltas queued across ticks whose acquisition failed survive and
+    /// are applied in order by the next successful prepare — the old code
+    /// kept a single `textures_delta` slot that every frontend pass
+    /// overwrote, so a Timeout/Outdated/Occluded/Lost/Validation tick lost
+    /// the tick's allocations/patches/frees.
+    #[test]
+    fn queued_deltas_survive_acquisition_failures() {
+        use egui::epaint::{
+            textures::TextureOptions, Color32, ColorImage, ImageData, ImageDelta, TextureId,
+        };
+
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let renderer =
+            EguiWgpu31Renderer::new(ctx.device(), ctx.queue(), wgpu::TextureFormat::Rgba8Unorm);
+        let pass = Arc::new(Mutex::new(PassState::default()));
+        let mut backend = EguiBackend::new(renderer, Arc::clone(&pass));
+
+        // Two frontend passes with no presentation between them (tick 1's
+        // acquisition failed): both deltas queue instead of overwriting.
+        for (id, gray) in [
+            (TextureId::Managed(0), 0x11u8),
+            (TextureId::Managed(1), 0x77),
+        ] {
+            let image = ImageData::Color(Arc::new(ColorImage::filled(
+                [4, 4],
+                Color32::from_gray(gray),
+            )));
+            pass.lock()
+                .expect("pass state")
+                .pending_deltas
+                .push(TexturesDelta {
+                    set: vec![(id, ImageDelta::full(image, TextureOptions::default()))],
+                    free: vec![],
+                });
+        }
+        // The tick that finally presents: screen + empty paint jobs.
+        pass.lock().expect("pass state").screen = Some(ScreenDescriptor {
+            size_in_pixels: [4, 4],
+            pixels_per_point: 1.0,
+        });
+
+        let target = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("f34-target"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            texture_binding_view_dimension: None,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
+        });
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("f34-encode"),
+            });
+        backend.prepare_and_encode(
+            &mut encoder,
+            &target.create_view(&wgpu::TextureViewDescriptor::default()),
+        );
+
+        // Both queued deltas landed — nothing was overwritten.
+        let mut ids = backend.renderer.shadowed_texture_ids();
+        ids.sort();
+        assert_eq!(ids, vec![TextureId::Managed(0), TextureId::Managed(1)]);
+    }
+
+    /// F38: the per-pass refresh touches ONLY the per-pass fields — the
+    /// enumeration fields (cameras/sinks/vcam helper) and the capture-mode
+    /// ladder are untouched (the old code cloned the camera/sink
+    /// enumerations and rebuilt the ladder on every pass).
+    #[test]
+    fn refresh_shell_data_touches_only_per_pass_fields() {
+        let ladder = capture_mode_ladder();
+        let mut data = ShellData {
+            cameras: vec![CameraOption {
+                id: "cam-0".to_owned(),
+                name: "Webcam".to_owned(),
+            }],
+            capture_modes: ladder.clone(),
+            sinks: vec![SinkOption {
+                id: "preview".to_owned(),
+                name: "Preview".to_owned(),
+            }],
+            platform: HostPlatform::Linux,
+            vcam_helper_available: true,
+            camera_state: None,
+            sink_state: SinkState::ProducerNotConnected,
+            virtual_camera_live: false,
+            preview: None,
+            camera_selected: false,
+            capture_dims: (1920, 1080),
+            cadence: CadencePill::Idle,
+            now_ms: 0,
+            diag_data: DiagnosticsBarData::default(),
+        };
+        let tick = TickContext {
+            capture_dims: (640, 480),
+            first_frame: true,
+            ..TickContext::default()
+        };
+        refresh_shell_data(
+            &mut data,
+            true,
+            false,
+            &tick,
+            FrameInput {
+                surface_width: 640,
+                surface_height: 480,
+                now_ms: 42,
+            },
+        );
+
+        // Enumeration fields untouched — refresh never rewrites them.
+        assert_eq!(data.cameras.len(), 1);
+        assert_eq!(data.cameras[0].id, "cam-0");
+        assert_eq!(data.sinks[0].id, "preview");
+        assert!(data.vcam_helper_available);
+        // The ladder is intact — refresh does not rebuild it.
+        assert_eq!(data.capture_modes, ladder);
+        // Per-pass fields DID update.
+        assert_eq!(data.capture_dims, (640, 480));
+        assert_eq!(data.now_ms, 42);
+        assert!(data.camera_selected);
+        assert!(data.preview.is_some());
+        assert_eq!(data.sink_state, tick.sink_state);
+    }
+
+    /// F39: re-probe change detection — an unchanged enumeration reports
+    /// "unchanged" (an idle window does not repaint every REPROBE_INTERVAL),
+    /// while a hot-plugged camera, a renamed camera, a sink change, or the
+    /// vcam-helper flag reports "changed" (the re-probe requests a repaint).
+    /// Composition with the wake decision (F11 pattern): a pending repaint
+    /// whose deadline is due schedules a tick even with nothing arriving —
+    /// the idle/no-capture case the finding describes.
+    #[test]
+    fn enumeration_change_detection_schedules_idle_ticks() {
+        let cam = |id: &str, name: &str| CameraOption {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        };
+        let sink = |id: &str, name: &str| SinkOption {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        };
+        let base_cameras = vec![cam("cam-0", "Webcam")];
+        let base_sinks = vec![sink("preview", "Preview (In-App)")];
+
+        // Identical lists: unchanged — no repaint, no idle tick.
+        assert!(!enumeration_changed(
+            &base_cameras,
+            &base_sinks,
+            false,
+            &base_cameras,
+            &base_sinks,
+            false
+        ));
+        assert!(!wake_schedules_tick(false, false, false, false));
+
+        // A hot-plugged camera appears.
+        let mut added = base_cameras.clone();
+        added.push(cam("cam-1", "Capture card"));
+        assert!(enumeration_changed(
+            &base_cameras,
+            &base_sinks,
+            false,
+            &added,
+            &base_sinks,
+            false
+        ));
+
+        // A camera disappears.
+        assert!(enumeration_changed(
+            &base_cameras,
+            &base_sinks,
+            false,
+            &[],
+            &base_sinks,
+            false
+        ));
+
+        // A camera is renamed (same id, new label).
+        let renamed = vec![cam("cam-0", "Webcam HD")];
+        assert!(enumeration_changed(
+            &base_cameras,
+            &base_sinks,
+            false,
+            &renamed,
+            &base_sinks,
+            false
+        ));
+
+        // The sink list changes.
+        assert!(enumeration_changed(
+            &base_cameras,
+            &base_sinks,
+            false,
+            &base_cameras,
+            &[],
+            false
+        ));
+
+        // The vcam-helper flag flips.
+        assert!(enumeration_changed(
+            &base_cameras,
+            &base_sinks,
+            false,
+            &base_cameras,
+            &base_sinks,
+            true
+        ));
+
+        // A changed enumeration → repaint requested → immediate deadline due
+        // → the wake decision schedules a tick with no capture flowing.
+        assert!(wake_schedules_tick(false, false, true, true));
     }
 }
