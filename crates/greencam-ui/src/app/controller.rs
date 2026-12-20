@@ -1,6 +1,2222 @@
-//! `AppController` (M5 plan Task 6): the state machine that applies
-//! [`crate::app::command::UiCommand`]s, emits [`crate::app::effect::AppEffect`]s,
-//! rebuilds [`crate::app::view_model::UiViewModel`] behind `vm_revision`,
-//! and owns Undo/Redo + Look lifecycle.
+//! [`AppController`] (M5 plan Task 6): the deterministic state machine that
+//! applies [`UiCommand`]s, emits [`AppEffect`]s, rebuilds [`UiViewModel`]
+//! behind `vm_revision` + the ≤ 4 Hz telemetry timer, and owns the Look vs
+//! Device/View split, the ~50-step Undo/Redo ring, the `OPEN-UI-2`
+//! frame-boundary coalescer, the `01` #7 pre-open camera permission gate,
+//! the unified 7-state I/O-bar CTA, and the two-phase `GpuDeviceLost`
+//! banner with TDR trap counts (M5 spec §6.3–§6.6, ui-ux §3–§4).
 //!
-//! Task 1 stub: intentionally empty (YAGNI).
+//! Framework-blind: zero egui/egui_winit/winit/rfd imports
+//! (`tests/ui_boundary_scan.rs`), fully testable under `--no-default-features`.
+//!
+//! # State ownership split (ui-ux §3)
+//!
+//! * **Look draft** (`layers` + `matte_edge` + `mirror_output` + look name)
+//!   is the only dirty-tracked state; edits push ≤ 1 entry per interaction
+//!   onto the ~50-step Undo ring and publish at most one
+//!   `Arc<PipelineConfig>` per frame boundary
+//!   ([`AppController::flush_frame_boundary`], OPEN-UI-2).
+//! * **[`DeviceViewPrefs`]** apply immediately via
+//!   [`AppController::apply_device_prefs`], persist off-cadence through
+//!   [`SettingsStore`], and **never** mark the draft dirty and never push
+//!   Undo.
+//!
+//! # Frozen-contract notes
+//!
+//! [`HostBannerView`]/[`DiagnosticsView`] are frozen empty placeholders
+//! (Task 1 froze the type only), so the banner/CTA/trap/permission state
+//! this task owns lives behind controller accessors
+//! ([`AppController::gpu_banner_phase`], [`AppController::cta`], …) for
+//! Tasks 9/10 to render. `ParamValue` ↔ `toml::Value` conversion is owned
+//! here at the controller boundary — [`crate::app::persistence`] keeps raw
+//! TOML and never learns the core param enums.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use greencam_core::{
+    AspectMode, BlendMode, CapabilityId, DeniedBy, HostPlatform, LayerInstance, LayerKind,
+    LayerScope, MatteEdge, ModelInputPreset, OutputPreset, ParamValue, PassScale, PermissionState,
+    PipelineConfig, SinkState,
+};
+use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
+use greencam_plugin::state::capability_from_name;
+
+use crate::app::command::{LookAction, QuitChoice, UiCommand};
+use crate::app::effect::AppEffect;
+use crate::app::i18n::StringTable;
+use crate::app::keys::StrKey;
+use crate::app::persistence::{
+    DeviceViewPrefs, LayerSnapshot, LookFile, MatteEdgePrefs, SettingsStore,
+};
+use crate::app::port::{PipelinePort, StatusSnapshot};
+use crate::app::retry::SinkRetryTimer;
+use crate::app::view_model::{LayerRowView, UiViewModel, ViewportGizmo, ViewportView, WidgetSpec};
+
+/// Undo/Redo ring capacity (~50 steps, spec §6.3).
+pub const UNDO_LIMIT: usize = 50;
+
+/// Telemetry rebuild cadence: ≤ 4 Hz (spec §6.3) → every 250 ms.
+pub const TELEMETRY_INTERVAL_MS: u64 = 250;
+
+/// Upper bound on the composited layer stack (ui-ux §4.3 `+ Add Layer`).
+pub const MAX_LAYERS: usize = 32;
+
+/// `01` #7 / design §9.1: what the runtime must do **before** opening a
+/// capture device, given the last probed [`PermissionState`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PermissionGate {
+    /// Permission confirmed (or not required): open immediately.
+    Proceed,
+    /// [`PermissionState::Unknown`]: probe said nothing — open only after a
+    /// deliberate OS prompt (never a silent open).
+    PromptBeforeOpen,
+    /// [`DeniedBy::Consent`]: an in-app consent re-request flow (the app's
+    /// own toggle), not an OS dialog.
+    InAppConsent,
+    /// Denied by OS policy / TCC / portal: blocked until the user fixes it
+    /// outside the app (remediation copy only, never auto-retried).
+    Blocked(DeniedBy),
+}
+
+/// The unified I/O-bar CTA across the seven frozen [`SinkState`]s
+/// (ui-ux §4.1, spec §6.4): exactly one action shows at a time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cta {
+    /// `"Start"` — nothing running and no retry armed.
+    Start,
+    /// `"Stop"` — capture/sink running normally.
+    Stop,
+    /// `"Stop retrying"` — a sink retry backoff is armed
+    /// ([`SinkRetryTimer::is_active`]); `UiCommand::StopRetrying` cancels.
+    StopRetrying,
+    /// No CTA: `PermissionDenied` / `GpuDeviceLost` are remediation-only
+    /// states (the banner + copy carry the user action instead).
+    None,
+}
+
+impl Cta {
+    /// The frozen string key for this CTA ([`StrKey::CtaStart`]/
+    /// [`StrKey::CtaStop`]/[`StrKey::CtaStopRetrying`]); `None` for
+    /// [`Cta::None`].
+    #[must_use]
+    pub const fn label_key(self) -> Option<StrKey> {
+        match self {
+            Self::Start => Some(StrKey::CtaStart),
+            Self::Stop => Some(StrKey::CtaStop),
+            Self::StopRetrying => Some(StrKey::CtaStopRetrying),
+            Self::None => None,
+        }
+    }
+}
+
+/// Two-phase `GpuDeviceLost` banner state (spec §6.6, ui-ux §4.2):
+/// phase 1 while the device rebuilds, phase 2 after recovery with
+/// third-party shaders paused until re-enabled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuBannerPhase {
+    /// No GPU incident: banner hidden.
+    Hidden,
+    /// Phase 1 — `"Recovering GPU…"` ([`StrKey::BannerRecoveringGpu`]).
+    Recovering,
+    /// Phase 2 — `"GPU Recovered — third-party shaders paused"`
+    /// ([`StrKey::BannerGpuRecovered`]) with the `"Re-enable all"` button.
+    Recovered,
+}
+
+/// The deterministic app core. See the module docs for the state split.
+pub struct AppController {
+    pipeline: Box<dyn PipelinePort>,
+    store: SettingsStore,
+    platform: HostPlatform,
+    tables: StringTable,
+    /// Registered manifests keyed by plugin id (the inspector + gizmo
+    /// projection read params from here — never by `plugin_id` literal).
+    manifests: HashMap<String, PluginManifest>,
+    /// Device & View prefs: immediate, off-cadence persisted, never dirty.
+    prefs: DeviceViewPrefs,
+    // ---- Look draft (the only dirty-tracked state) ----
+    layers: Vec<LayerInstance>,
+    selected: Option<u64>,
+    mirror_output: bool,
+    matte_edge: MatteEdge,
+    look_name: String,
+    next_instance_id: u64,
+    /// Persistent per-gizmo aspect locks (default `true`, spec §6.3).
+    aspect_locks: HashMap<u64, bool>,
+    // ---- Undo/Redo ring of immutable config snapshots ----
+    undo: VecDeque<Arc<PipelineConfig>>,
+    redo: Vec<Arc<PipelineConfig>>,
+    /// Config snapshot taken when a gizmo drag started; the whole drag
+    /// coalesces into the single entry already pushed (OPEN-UI-2).
+    drag_baseline: Option<Arc<PipelineConfig>>,
+    // ---- Publication state (OPEN-UI-2) ----
+    /// Look draft changed since the last publish.
+    dirty: bool,
+    /// Prefs changed since the last publish (prefs feed the published
+    /// config but never mark the *Look* dirty).
+    prefs_pending: bool,
+    // ---- View-model gating ----
+    vm_revision: u64,
+    built: Option<UiViewModel>,
+    next_telemetry_ms: u64,
+    // ---- Sink status reaction (spec §6.4–§6.6, `01` #7) ----
+    retry: SinkRetryTimer,
+    last_sink: Option<SinkState>,
+    permission: PermissionState,
+    gpu_phase: GpuBannerPhase,
+    /// Per-plugin TDR trap counts (spec §6.6: ≥ 2 → "may crash again" copy).
+    gpu_traps: HashMap<String, u32>,
+    /// Plugin ids paused by the phase-2 banner.
+    gpu_paused: Vec<String>,
+}
+// __CHUNK2__
+impl AppController {
+    /// A controller over `pipeline` + `store` for `platform`. Loads
+    /// `settings.toml` prefs (defaults on absence), starts on the read-only
+    /// `"Default"` Look (empty layer stack), and publishes the initial
+    /// config so the pipeline is never config-less.
+    pub fn new(
+        pipeline: Box<dyn PipelinePort>,
+        store: SettingsStore,
+        platform: HostPlatform,
+    ) -> Self {
+        let (prefs, _issue) = store.load_settings();
+        let mut controller = Self {
+            pipeline,
+            store,
+            platform,
+            tables: StringTable::new(),
+            manifests: HashMap::new(),
+            prefs,
+            layers: Vec::new(),
+            selected: None,
+            mirror_output: false,
+            matte_edge: MatteEdge::default(),
+            look_name: crate::app::persistence::DEFAULT_LOOK.to_owned(),
+            next_instance_id: 1,
+            aspect_locks: HashMap::new(),
+            undo: VecDeque::new(),
+            redo: Vec::new(),
+            drag_baseline: None,
+            dirty: false,
+            prefs_pending: false,
+            vm_revision: 0,
+            built: None,
+            next_telemetry_ms: 0,
+            retry: SinkRetryTimer::new(),
+            last_sink: None,
+            permission: PermissionState::Unknown,
+            gpu_phase: GpuBannerPhase::Hidden,
+            gpu_traps: HashMap::new(),
+            gpu_paused: Vec::new(),
+        };
+        controller.publish();
+        controller
+    }
+
+    // ------------------------------------------------------------------
+    // Registration & instantiation
+    // ------------------------------------------------------------------
+
+    /// Register a plugin manifest (idempotent by `manifest.id`; a re-register
+    /// replaces). The inspector, gizmo projection, defaults, and file-picker
+    /// extensions all read from here — zero `plugin_id` literals anywhere.
+    pub fn register_manifest(&mut self, manifest: PluginManifest) {
+        self.manifests.insert(manifest.id.clone(), manifest);
+    }
+
+    /// The registered manifest for `plugin_id`, if any.
+    #[must_use]
+    pub fn manifest(&self, plugin_id: &str) -> Option<&PluginManifest> {
+        self.manifests.get(plugin_id)
+    }
+
+    /// Instantiate a layer from the registered manifest with manifest
+    /// defaults (never-reused, monotonically increasing instance ids).
+    /// `None` when the plugin has no registered manifest.
+    pub fn instantiate_layer(&mut self, plugin_id: &str) -> Option<u64> {
+        let manifest = self.manifests.get(plugin_id)?;
+        let id = self.next_instance_id;
+        self.next_instance_id = id + 1;
+        let params = manifest
+            .params
+            .iter()
+            .map(|param| (param.name().to_owned(), default_param_value(param)))
+            .collect();
+        let (kind, scope, blend, scale) = layer_defaults(manifest);
+        let requires = manifest
+            .requires
+            .iter()
+            .filter_map(|name| capability_from_name(name))
+            .collect::<Vec<CapabilityId>>();
+        let layer = LayerInstance {
+            instance_id: id,
+            plugin_id: plugin_id.to_owned(),
+            kind,
+            enabled: true,
+            scope,
+            opacity: 1.0,
+            blend,
+            scale,
+            requires,
+            params,
+        };
+        self.push_undo();
+        self.layers.push(layer);
+        self.selected = Some(id);
+        self.mark_dirty();
+        Some(id)
+    }
+
+    /// Remove a layer (and its aspect lock); `false` when unknown.
+    pub fn remove_layer(&mut self, instance_id: u64) -> bool {
+        let Some(pos) = self
+            .layers
+            .iter()
+            .position(|l| l.instance_id == instance_id)
+        else {
+            return false;
+        };
+        self.push_undo();
+        self.layers.remove(pos);
+        self.aspect_locks.remove(&instance_id);
+        if self.selected == Some(instance_id) {
+            self.selected = None;
+        }
+        self.mark_dirty();
+        true
+    }
+
+    /// Toggle a layer's enabled flag (undoable Look edit).
+    pub fn set_layer_enabled(&mut self, instance_id: u64, enabled: bool) -> bool {
+        let Some(pos) = self
+            .layers
+            .iter()
+            .position(|l| l.instance_id == instance_id)
+        else {
+            return false;
+        };
+        if self.layers[pos].enabled == enabled {
+            return true;
+        }
+        self.push_undo();
+        self.layers[pos].enabled = enabled;
+        self.mark_dirty();
+        true
+    }
+
+    /// Set a layer's opacity (undoable Look edit, clamped 0.0..=1.0).
+    pub fn set_layer_opacity(&mut self, instance_id: u64, opacity: f32) -> bool {
+        let Some(pos) = self
+            .layers
+            .iter()
+            .position(|l| l.instance_id == instance_id)
+        else {
+            return false;
+        };
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity.to_bits() == self.layers[pos].opacity.to_bits() {
+            return true;
+        }
+        self.push_undo();
+        self.layers[pos].opacity = opacity;
+        self.mark_dirty();
+        true
+    }
+
+    /// Matte edge feather/threshold (undoable Look edit, clamped like the
+    /// core: feather `0..=32`, threshold `0.0..=1.0`).
+    pub fn set_matte_edge(&mut self, edge: MatteEdge) {
+        let edge = MatteEdge {
+            feather_px: edge.feather_px.min(32),
+            threshold: edge.threshold.clamp(0.0, 1.0),
+        };
+        if edge.feather_px == self.matte_edge.feather_px
+            && edge.threshold.to_bits() == self.matte_edge.threshold.to_bits()
+        {
+            return;
+        }
+        self.push_undo();
+        self.matte_edge = edge;
+        self.mark_dirty();
+    }
+
+    // ------------------------------------------------------------------
+    // Read accessors (Tasks 9/10 render from these)
+    // ------------------------------------------------------------------
+
+    /// The currently selected layer id, if any.
+    #[must_use]
+    pub fn selected_layer(&self) -> Option<u64> {
+        self.selected
+    }
+
+    /// `true` while the Look draft has unpublished edits (drives the
+    /// unsaved-changes quit prompt and `flush_frame_boundary`).
+    #[must_use]
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// The current Look display name (`"Default"` until a user Look loads
+    /// or saves).
+    #[must_use]
+    pub fn look_name(&self) -> &str {
+        &self.look_name
+    }
+
+    /// All saved Look display names (`"Default"` first).
+    pub fn list_looks(&self) -> Result<Vec<String>, crate::app::persistence::SettingsError> {
+        self.store.list_looks()
+    }
+
+    /// The backing config store (Look listing, `--config-dir` plumbing).
+    #[must_use]
+    pub fn store(&self) -> &SettingsStore {
+        &self.store
+    }
+
+    /// The current Device/View prefs.
+    #[must_use]
+    pub fn prefs(&self) -> &DeviceViewPrefs {
+        &self.prefs
+    }
+
+    /// Current `vm_revision` (advances only on state that changes the view).
+    #[must_use]
+    pub fn vm_revision(&self) -> u64 {
+        self.vm_revision
+    }
+
+    /// Undo/Redo availability.
+    #[must_use]
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    #[must_use]
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Undo ring depth (≤ [`UNDO_LIMIT`]).
+    #[must_use]
+    pub fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    /// The last probed camera permission state.
+    #[must_use]
+    pub fn permission_state(&self) -> PermissionState {
+        self.permission
+    }
+
+    /// `01` #7 / design §9.1 gate: what must happen before an open.
+    #[must_use]
+    pub fn permission_gate(&self) -> PermissionGate {
+        match self.permission {
+            PermissionState::Granted | PermissionState::NotRequired => PermissionGate::Proceed,
+            PermissionState::Unknown => PermissionGate::PromptBeforeOpen,
+            PermissionState::Denied(DeniedBy::Consent) => PermissionGate::InAppConsent,
+            PermissionState::Denied(by) => PermissionGate::Blocked(by),
+        }
+    }
+
+    /// Feed the latest probed permission state (runtime probes via
+    /// `greencam_io::probe_capture_permission`, OS-blind here).
+    pub fn set_permission_state(&mut self, state: PermissionState) {
+        if self.permission == state {
+            return;
+        }
+        self.permission = state;
+        self.bump_revision();
+    }
+
+    /// The unified I/O-bar CTA for the current sink state + retry timer
+    /// (ui-ux §4.1): `StopRetrying` whenever a backoff is armed, `None` for
+    /// the two remediation-only states, otherwise [`Cta::Start`].
+    #[must_use]
+    pub fn cta(&self) -> Cta {
+        match self.last_sink {
+            Some(SinkState::PermissionDenied { .. }) | Some(SinkState::GpuDeviceLost) => Cta::None,
+            _ if self.retry.is_active() => Cta::StopRetrying,
+            _ => Cta::Start,
+        }
+    }
+
+    /// Whole seconds until the armed sink retry fires (ceil), for the
+    /// `"retrying in Ns"` countdown.
+    #[must_use]
+    pub fn retry_countdown(&self, now_ms: u64) -> Option<u32> {
+        self.retry.seconds_until_retry(now_ms)
+    }
+
+    /// The two-phase `GpuDeviceLost` banner phase (spec §6.6).
+    #[must_use]
+    pub fn gpu_banner_phase(&self) -> GpuBannerPhase {
+        self.gpu_phase
+    }
+
+    /// TDR trap count for one plugin (spec §6.6).
+    #[must_use]
+    pub fn gpu_trap_count(&self, plugin_id: &str) -> u32 {
+        self.gpu_traps.get(plugin_id).copied().unwrap_or(0)
+    }
+
+    /// Which re-enable copy a trapped shader shows: `"Re-enable all"` below
+    /// the trap threshold, `"Re-enable (may crash again)"` at ≥ 2 traps.
+    #[must_use]
+    pub fn re_enable_key(&self, plugin_id: &str) -> StrKey {
+        if self.gpu_trap_count(plugin_id) >= 2 {
+            StrKey::ActionReEnableMayCrashAgain
+        } else {
+            StrKey::ActionReEnableAll
+        }
+    }
+
+    /// The verbatim remediation string for the current sink state on this
+    /// platform (`None` when no copy exists, e.g. Linux
+    /// `ProducerNotConnected`).
+    #[must_use]
+    pub fn remediation(&self, state: &SinkState) -> Option<&'static str> {
+        let denied_by = match state {
+            SinkState::PermissionDenied { denied_by, .. } => Some(*denied_by),
+            _ => None,
+        };
+        self.tables.remediation(state, denied_by, self.platform)
+    }
+
+    /// The copyable shell command inside a remediation string, if any
+    /// (`AppEffect::CopyToClipboard` payload).
+    #[must_use]
+    pub fn copyable_command(&self, remediation: &str) -> Option<String> {
+        crate::app::i18n::extract_copyable_command(remediation)
+    }
+
+    /// The user-facing string table (frozen labels; panels read it directly).
+    #[must_use]
+    pub fn strings(&self) -> &StringTable {
+        &self.tables
+    }
+    // __CHUNK3__
+    // ------------------------------------------------------------------
+    // Command application (the single input channel, spec §6.3)
+    // ------------------------------------------------------------------
+
+    /// Apply one [`UiCommand`], returning the side effects the shell/runtime
+    /// must execute. State changes are coalesced: at most one config
+    /// publishes per frame boundary ([`Self::flush_frame_boundary`],
+    /// OPEN-UI-2).
+    pub fn apply(&mut self, cmd: UiCommand) -> Vec<AppEffect> {
+        match cmd {
+            UiCommand::SelectLayer(id) => self.on_select(id),
+            UiCommand::SetLayerParam {
+                instance_id,
+                name,
+                value,
+            } => self.on_set_param(instance_id, &name, value),
+            UiCommand::RequestLayerFilePick {
+                instance_id,
+                param_name,
+            } => self.on_file_pick(instance_id, &param_name),
+            UiCommand::UpdateLayerRect {
+                instance_id,
+                pos_param,
+                pos,
+                size_param,
+                size,
+                dragging,
+            } => self.on_rect(instance_id, &pos_param, pos, &size_param, size, dragging),
+            UiCommand::SetGizmoAspectLock {
+                instance_id,
+                locked,
+            } => {
+                self.aspect_locks.insert(instance_id, locked);
+                self.bump_revision();
+                Vec::new()
+            }
+            UiCommand::Look(action) => self.on_look(action),
+            UiCommand::ResetLayerDefaults { instance_id } => {
+                self.on_reset_layer(instance_id);
+                Vec::new()
+            }
+            UiCommand::ResetAllDefaults => {
+                self.on_reset_all();
+                Vec::new()
+            }
+            UiCommand::StopRetrying => {
+                self.retry.stop();
+                self.bump_revision();
+                Vec::new()
+            }
+            UiCommand::Quit(choice) => self.on_quit(choice),
+        }
+    }
+
+    fn on_select(&mut self, id: Option<u64>) -> Vec<AppEffect> {
+        let id = id.filter(|id| self.layers.iter().any(|l| l.instance_id == *id));
+        if self.selected == id {
+            return Vec::new();
+        }
+        self.selected = id;
+        self.bump_revision();
+        Vec::new()
+    }
+
+    fn on_set_param(&mut self, instance_id: u64, name: &str, value: ParamValue) -> Vec<AppEffect> {
+        let Some(idx) = self
+            .layers
+            .iter()
+            .position(|l| l.instance_id == instance_id)
+        else {
+            return Vec::new();
+        };
+        let plugin_id = self.layers[idx].plugin_id.clone();
+        let known = self
+            .manifest(plugin_id.as_str())
+            .is_some_and(|m| m.params.iter().any(|p| p.name() == name));
+        let param_pos = self.layers[idx].params.iter().position(|(n, _)| n == name);
+        match param_pos {
+            Some(pos) => {
+                if values_eq(&self.layers[idx].params[pos].1, &value) {
+                    return Vec::new();
+                }
+                self.push_undo();
+                self.layers[idx].params[pos].1 = value;
+            }
+            None if known => {
+                self.push_undo();
+                self.layers[idx].params.push((name.to_owned(), value));
+            }
+            // Unknown param on an unknown manifest: nothing to validate
+            // against — ignore rather than corrupt the config.
+            None => return Vec::new(),
+        }
+        self.mark_dirty();
+        Vec::new()
+    }
+
+    fn on_file_pick(&mut self, instance_id: u64, param_name: &str) -> Vec<AppEffect> {
+        let Some(layer) = self.layers.iter().find(|l| l.instance_id == instance_id) else {
+            return Vec::new();
+        };
+        let extensions = self.manifest(layer.plugin_id.as_str()).and_then(|m| {
+            m.params.iter().find_map(|p| match p {
+                ParamDescriptor::File {
+                    name, extensions, ..
+                } if name == param_name => Some(extensions.clone()),
+                _ => None,
+            })
+        });
+        let Some(extensions) = extensions else {
+            return Vec::new();
+        };
+        vec![AppEffect::OpenPluginFilePicker {
+            instance_id,
+            param_name: param_name.to_owned(),
+            extensions,
+        }]
+    }
+
+    /// Gizmo move/resize. The whole drag coalesces (OPEN-UI-2): the first
+    /// update pushes ONE undo entry (the pre-drag snapshot) and every
+    /// intermediate `dragging == true` update only mutates the draft; the
+    /// frame boundary publishes at most one config; `dragging == false`
+    /// closes the session.
+    fn on_rect(
+        &mut self,
+        instance_id: u64,
+        pos_param: &str,
+        pos: [f32; 2],
+        size_param: &str,
+        size: [f32; 2],
+        dragging: bool,
+    ) -> Vec<AppEffect> {
+        let Some(plugin_id) = self
+            .layers
+            .iter()
+            .find(|l| l.instance_id == instance_id)
+            .map(|l| l.plugin_id.clone())
+        else {
+            return Vec::new();
+        };
+        // Clamp to the manifest's declared vec2 bounds (generic: bounds come
+        // from the descriptors, never from plugin ids).
+        let (pos, size) =
+            clamp_vec2_pair(self.manifest(&plugin_id), pos_param, pos, size_param, size);
+        // No-op guard: never push an undo entry for an unchanged rect.
+        let changed = {
+            let layer = self
+                .layers
+                .iter()
+                .find(|l| l.instance_id == instance_id)
+                .expect("instance checked above");
+            [(pos_param, pos), (size_param, size)]
+                .iter()
+                .any(|(name, value)| {
+                    layer
+                        .params
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .is_some_and(|(_, current)| !values_eq(current, &ParamValue::Vec2(*value)))
+                })
+        };
+        if !changed {
+            return Vec::new();
+        }
+        if self.drag_baseline.is_none() {
+            // Drag start (or one-shot edit): the pre-edit snapshot is the
+            // single undo entry for this whole interaction.
+            let baseline = self.current_config_arc();
+            self.drag_baseline = Some(baseline.clone());
+            self.push_undo_arc(baseline);
+        }
+        let layer = self
+            .layers
+            .iter_mut()
+            .find(|l| l.instance_id == instance_id)
+            .expect("instance checked above");
+        for (name, value) in [(pos_param, pos), (size_param, size)] {
+            if let Some(slot) = layer.params.iter_mut().find(|(n, _)| n == name) {
+                slot.1 = ParamValue::Vec2(value);
+            }
+        }
+        if !dragging {
+            self.drag_baseline = None;
+        }
+        self.mark_dirty();
+        Vec::new()
+    }
+
+    fn on_reset_layer(&mut self, instance_id: u64) {
+        let Some(layer) = self.layers.iter().find(|l| l.instance_id == instance_id) else {
+            return;
+        };
+        let Some(manifest) = self.manifest(layer.plugin_id.as_str()) else {
+            return;
+        };
+        let defaults: Vec<(String, ParamValue)> = manifest
+            .params
+            .iter()
+            .map(|p| (p.name().to_owned(), default_param_value(p)))
+            .collect();
+        if layer.params == defaults {
+            return;
+        }
+        self.push_undo();
+        if let Some(layer) = self
+            .layers
+            .iter_mut()
+            .find(|l| l.instance_id == instance_id)
+        {
+            layer.params = defaults;
+        }
+        self.mark_dirty();
+    }
+
+    fn on_reset_all(&mut self) {
+        let resets: Vec<(usize, Vec<(String, ParamValue)>)> = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter_map(|(i, layer)| {
+                let manifest = self.manifest(layer.plugin_id.as_str())?;
+                let defaults: Vec<(String, ParamValue)> = manifest
+                    .params
+                    .iter()
+                    .map(|p| (p.name().to_owned(), default_param_value(p)))
+                    .collect();
+                (layer.params != defaults).then_some((i, defaults))
+            })
+            .collect();
+        if resets.is_empty() {
+            return;
+        }
+        self.push_undo();
+        for (i, defaults) in resets {
+            self.layers[i].params = defaults;
+        }
+        self.mark_dirty();
+    }
+
+    fn on_quit(&mut self, choice: QuitChoice) -> Vec<AppEffect> {
+        match choice {
+            QuitChoice::Cancel => Vec::new(),
+            QuitChoice::DiscardAndQuit => vec![AppEffect::QuitNow],
+            QuitChoice::SaveAndQuit => {
+                // Save the dirty draft first (never over "Default" — the
+                // frontend routes Default through Save As before quitting).
+                if self.dirty && self.look_name != crate::app::persistence::DEFAULT_LOOK {
+                    let name = self.look_name.clone();
+                    self.save_current_look(&name);
+                }
+                vec![AppEffect::QuitNow]
+            }
+        }
+    }
+    // __CHUNK3B__
+    // ------------------------------------------------------------------
+    // Look lifecycle (spec §6.3, `05` §7)
+    // ------------------------------------------------------------------
+
+    fn on_look(&mut self, action: LookAction) -> Vec<AppEffect> {
+        match action {
+            LookAction::Load { name } => {
+                if let Ok(Some((look, _issue))) = self.store.load_look(&name) {
+                    self.push_undo();
+                    self.apply_look_file(&look);
+                    self.look_name = look.name;
+                    self.dirty = true;
+                    self.bump_revision();
+                }
+                Vec::new()
+            }
+            LookAction::Save { name } => {
+                // `"Default"` is read-only: Save redirects to Save As — the
+                // frontend offers Save As for the built-in Look, so a Save
+                // addressed to it is a no-op here (the store would reject it
+                // with `DefaultReadOnly` regardless).
+                if name == crate::app::persistence::DEFAULT_LOOK {
+                    return Vec::new();
+                }
+                self.save_current_look(&name);
+                Vec::new()
+            }
+            LookAction::SaveAs { name } => {
+                self.save_current_look(&name);
+                Vec::new()
+            }
+            LookAction::Revert => {
+                self.push_undo();
+                self.revert_draft();
+                self.mark_dirty();
+                Vec::new()
+            }
+            LookAction::Rename { from, to } => {
+                if let Ok(renamed) = self.store.rename_look(&from, &to) {
+                    if self.look_name == from {
+                        self.look_name = renamed.name;
+                    }
+                    self.bump_revision();
+                }
+                Vec::new()
+            }
+            LookAction::Delete { name } => {
+                if self.store.delete_look(&name).is_ok() {
+                    self.bump_revision();
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// Save the draft under `name`, clearing dirtiness on success. Errors
+    /// (read-only Default, I/O) leave the draft dirty for a retry.
+    fn save_current_look(&mut self, name: &str) -> bool {
+        let file = self.draft_to_look_file(name);
+        if self.store.save_look(&file).is_err() {
+            return false;
+        }
+        self.look_name = name.to_owned();
+        self.dirty = false;
+        self.bump_revision();
+        true
+    }
+
+    /// Revert the draft to the last saved state: reload the current Look's
+    /// file when it exists, otherwise reset to the pristine `"Default"`
+    /// draft. Undoable (the caller pushed already).
+    fn revert_draft(&mut self) {
+        let name = self.look_name.clone();
+        if name == crate::app::persistence::DEFAULT_LOOK {
+            self.layers.clear();
+            self.selected = None;
+            self.mirror_output = false;
+            self.matte_edge = MatteEdge::default();
+            self.next_instance_id = 1;
+            return;
+        }
+        if let Ok(Some((look, _issue))) = self.store.load_look(&name) {
+            self.apply_look_file(&look);
+        }
+    }
+
+    /// Apply a [`LookFile`] onto the draft: layers rebuilt against their
+    /// registered manifests (params through the TOML ↔ `ParamValue`
+    /// adapters), matte edge + mirror from the file, instance-id cursor from
+    /// the file's recomputed value.
+    fn apply_look_file(&mut self, look: &LookFile) {
+        self.layers = look
+            .layers
+            .iter()
+            .map(|snapshot| self.snapshot_to_layer(snapshot))
+            .collect();
+        self.selected = None;
+        self.mirror_output = look.mirror_output;
+        self.matte_edge = MatteEdge {
+            feather_px: look.matte_edge.feather_px.min(32),
+            threshold: look.matte_edge.threshold.clamp(0.0, 1.0),
+        };
+        self.next_instance_id = look.next_instance_id;
+        self.drag_baseline = None;
+    }
+
+    fn snapshot_to_layer(&self, snapshot: &LayerSnapshot) -> LayerInstance {
+        let manifest = self.manifest(&snapshot.plugin_id);
+        let (kind, scope, blend, scale) = manifest.map(layer_defaults).unwrap_or((
+            LayerKind::Overlay,
+            LayerScope::All,
+            BlendMode::SrcOver,
+            PassScale::Full,
+        ));
+        let requires = manifest.map_or_else(Vec::new, |m| {
+            m.requires
+                .iter()
+                .filter_map(|name| capability_from_name(name))
+                .collect()
+        });
+        // Manifest order first (stable inspector/stack order), then any
+        // stored extras the manifest no longer describes.
+        let mut params: Vec<(String, ParamValue)> = Vec::new();
+        if let Some(manifest) = manifest {
+            for descriptor in &manifest.params {
+                let name = descriptor.name();
+                if let Some(raw) = snapshot.params.get(name) {
+                    if let Some(value) = toml_to_param(Some(descriptor), raw) {
+                        params.push((name.to_owned(), value));
+                    }
+                }
+            }
+        }
+        for (name, raw) in &snapshot.params {
+            if !params.iter().any(|(n, _)| n == name) {
+                if let Some(value) = toml_to_param(None, raw) {
+                    params.push((name.clone(), value));
+                }
+            }
+        }
+        LayerInstance {
+            instance_id: snapshot.instance_id,
+            plugin_id: snapshot.plugin_id.clone(),
+            kind,
+            enabled: snapshot.enabled,
+            scope,
+            opacity: snapshot.opacity.clamp(0.0, 1.0),
+            blend,
+            scale,
+            requires,
+            params,
+        }
+    }
+
+    fn draft_to_look_file(&self, name: &str) -> LookFile {
+        let layers: Vec<LayerSnapshot> = self
+            .layers
+            .iter()
+            .map(|layer| LayerSnapshot {
+                instance_id: layer.instance_id,
+                plugin_id: layer.plugin_id.clone(),
+                enabled: layer.enabled,
+                opacity: layer.opacity,
+                params: layer
+                    .params
+                    .iter()
+                    .map(|(n, v)| (n.clone(), param_to_toml(v)))
+                    .collect(),
+            })
+            .collect();
+        LookFile {
+            schema_version: crate::app::persistence::SCHEMA_VERSION,
+            name: name.to_owned(),
+            next_instance_id: LookFile::recomputed_next_instance_id(&layers),
+            mirror_output: self.mirror_output,
+            matte_edge: MatteEdgePrefs {
+                feather_px: self.matte_edge.feather_px,
+                threshold: self.matte_edge.threshold,
+            },
+            layers,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Undo / Redo (~50-step ring of immutable snapshots, spec §6.3)
+    // ------------------------------------------------------------------
+
+    /// Undo one step: restores the previous draft snapshot (Look edits,
+    /// loads, resets, and whole gizmo drags are each one step).
+    pub fn undo(&mut self) {
+        let Some(prev) = self.undo.pop_back() else {
+            return;
+        };
+        self.redo.push(self.current_config_arc());
+        self.restore_snapshot(&prev);
+    }
+
+    /// Redo one step (cleared by any new edit).
+    pub fn redo(&mut self) {
+        let Some(next) = self.redo.pop() else {
+            return;
+        };
+        self.undo.push_back(self.current_config_arc());
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.pop_front();
+        }
+        self.restore_snapshot(&next);
+    }
+
+    fn restore_snapshot(&mut self, cfg: &Arc<PipelineConfig>) {
+        self.layers = cfg.layers.clone();
+        self.matte_edge = cfg.matte_edge;
+        self.mirror_output = cfg.mirror_output;
+        self.drag_baseline = None;
+        if !self
+            .layers
+            .iter()
+            .any(|l| Some(l.instance_id) == self.selected)
+        {
+            self.selected = None;
+        }
+        self.dirty = true;
+        self.bump_revision();
+    }
+
+    fn push_undo(&mut self) {
+        self.push_undo_arc(self.current_config_arc());
+    }
+
+    fn push_undo_arc(&mut self, cfg: Arc<PipelineConfig>) {
+        self.undo.push_back(cfg);
+        if self.undo.len() > UNDO_LIMIT {
+            self.undo.pop_front();
+        }
+        self.redo.clear();
+    }
+
+    // ------------------------------------------------------------------
+    // Device/View prefs (ui-ux §3: immediate, off-cadence, never dirty)
+    // ------------------------------------------------------------------
+
+    /// Apply Device/View prefs: persisted off-cadence via the store and
+    /// folded into the next published config — but **never** marks the Look
+    /// draft dirty and never pushes Undo.
+    pub fn apply_device_prefs(
+        &mut self,
+        prefs: DeviceViewPrefs,
+    ) -> Result<(), crate::app::persistence::SettingsError> {
+        self.prefs = prefs.clone();
+        let result = self.store.save_settings(&prefs);
+        self.prefs_pending = true;
+        self.bump_revision();
+        result
+    }
+
+    // ------------------------------------------------------------------
+    // Publication (OPEN-UI-2: ≤ 1 config snapshot per frame boundary)
+    // ------------------------------------------------------------------
+
+    /// Frame boundary: publish at most one immutable `Arc<PipelineConfig>`
+    /// (Look draft and/or pending prefs), `None` when nothing changed since
+    /// the last publish.
+    pub fn flush_frame_boundary(&mut self) -> Option<Arc<PipelineConfig>> {
+        if !self.dirty && !self.prefs_pending {
+            return None;
+        }
+        self.dirty = false;
+        self.prefs_pending = false;
+        let cfg = self.current_config_arc();
+        self.pipeline.publish_config(Arc::clone(&cfg));
+        Some(cfg)
+    }
+
+    fn publish(&mut self) {
+        let cfg = self.current_config_arc();
+        self.pipeline.publish_config(cfg);
+    }
+
+    /// Build the immutable config snapshot from the Look draft + prefs.
+    fn build_config(&self) -> PipelineConfig {
+        let output_preset = match self.prefs.output_resolution {
+            360 => OutputPreset::P360,
+            720 => OutputPreset::P720,
+            _ => OutputPreset::P1080,
+        };
+        let model_input = if self.prefs.model_input >= 512 {
+            ModelInputPreset::M512
+        } else {
+            ModelInputPreset::M256
+        };
+        let aspect_mode = if self.prefs.aspect_fill {
+            AspectMode::Fill
+        } else {
+            AspectMode::Fit
+        };
+        PipelineConfig {
+            layers: self.layers.clone(),
+            output_preset,
+            model_input,
+            aspect_mode,
+            matte_edge: self.matte_edge,
+            mirror_preview: self.prefs.mirror_preview,
+            mirror_output: self.mirror_output,
+            model_id: self.prefs.model_id.clone(),
+        }
+    }
+
+    fn current_config_arc(&self) -> Arc<PipelineConfig> {
+        Arc::new(self.build_config())
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty = true;
+        self.bump_revision();
+    }
+
+    fn bump_revision(&mut self) {
+        self.vm_revision = self.vm_revision.saturating_add(1);
+    }
+    // __CHUNK3C__
+    // ------------------------------------------------------------------
+    // View model (spec §6.3: rebuild gated by vm_revision + ≤ 4 Hz timer)
+    // ------------------------------------------------------------------
+
+    /// Poll the status mailbox, feed the retry timer, and react to sink
+    /// state transitions (the two-phase `GpuDeviceLost` banner). Returns
+    /// the fresh snapshot for the caller to project into widgets.
+    fn poll_status(&mut self, now_ms: u64) -> StatusSnapshot {
+        let snap = self.pipeline.poll_status();
+        let state = &snap.sink_state;
+        let previous = self.last_sink.replace(state.clone());
+        self.retry.on_sink_state(state, now_ms);
+        let changed = previous.as_ref() != Some(state);
+        if changed {
+            match (previous.as_ref(), state) {
+                (_, SinkState::GpuDeviceLost) => {
+                    // Phase 1: device lost, recovery starting.
+                    self.gpu_phase = GpuBannerPhase::Recovering;
+                }
+                (Some(SinkState::GpuDeviceLost), _) => {
+                    // Phase 2: recovered — third-party shaders stay paused
+                    // until re-enabled (spec §6.6).
+                    self.gpu_phase = GpuBannerPhase::Recovered;
+                    self.gpu_paused = self
+                        .layers
+                        .iter()
+                        .map(|l| l.plugin_id.clone())
+                        .filter(|id| !id.is_empty())
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                }
+                _ => {}
+            }
+            self.bump_revision();
+        }
+        snap
+    }
+
+    /// Rebuild (or reuse) the [`UiViewModel`]. Rebuilds when `vm_revision`
+    /// advanced since the last build **or** the ≤ 4 Hz telemetry timer
+    /// fires; telemetry-only rebuilds keep the revision (nothing stateful
+    /// changed — countdowns and the like are recomputed, consumers skip).
+    pub fn build_view_model(&mut self, now_ms: u64) -> UiViewModel {
+        let snap = self.poll_status(now_ms);
+        let telemetry_due = now_ms >= self.next_telemetry_ms;
+        let revision_advanced = self
+            .built
+            .as_ref()
+            .is_none_or(|vm| vm.vm_revision != self.vm_revision);
+        if self.built.is_some() && !revision_advanced && !telemetry_due {
+            return self.built.clone().expect("checked is_some above");
+        }
+        self.next_telemetry_ms = now_ms.saturating_add(TELEMETRY_INTERVAL_MS);
+        let layers: Vec<LayerRowView> = self
+            .layers
+            .iter()
+            .map(|layer| LayerRowView {
+                instance_id: layer.instance_id,
+                plugin_id: layer.plugin_id.clone(),
+                enabled: layer.enabled,
+            })
+            .collect();
+        let gizmos = self.build_gizmos();
+        let inspector = self.build_inspector(&snap);
+        let vm = UiViewModel {
+            vm_revision: self.vm_revision,
+            layers,
+            viewport: ViewportView { gizmos },
+            inspector,
+            diagnostics: Default::default(),
+            host_banner: Default::default(),
+        };
+        self.built = Some(vm.clone());
+        vm
+    }
+
+    /// One gizmo per **enabled** layer whose manifest declares paired
+    /// `position` + `size` `vec2` params — name-based detection, zero
+    /// `plugin_id` hardcoding (spec §6.3). Bounds come from the descriptors;
+    /// the aspect lock is the persistent per-instance state (default locked).
+    fn build_gizmos(&self) -> Vec<ViewportGizmo> {
+        let mut gizmos = Vec::new();
+        for layer in self.layers.iter().filter(|l| l.enabled) {
+            let Some(manifest) = self.manifest(&layer.plugin_id) else {
+                continue;
+            };
+            let Some((pos_desc, size_desc)) = paired_vec2_params(manifest) else {
+                continue;
+            };
+            let ParamDescriptor::Vec2 {
+                min: pos_min,
+                max: pos_max,
+                ..
+            } = pos_desc
+            else {
+                continue;
+            };
+            let ParamDescriptor::Vec2 {
+                min: size_min,
+                max: size_max,
+                ..
+            } = size_desc
+            else {
+                continue;
+            };
+            let Some([px, py]) = param_value(layer, "position").and_then(as_vec2) else {
+                continue;
+            };
+            let Some([sx, sy]) = param_value(layer, "size").and_then(as_vec2) else {
+                continue;
+            };
+            gizmos.push(ViewportGizmo {
+                instance_id: layer.instance_id,
+                label: humanize(&layer.plugin_id),
+                selected: self.selected == Some(layer.instance_id),
+                rect: [px, py, sx, sy],
+                min_pos: *pos_min,
+                max_pos: *pos_max,
+                min_size: *size_min,
+                max_size: *size_max,
+                aspect_locked: self
+                    .aspect_locks
+                    .get(&layer.instance_id)
+                    .copied()
+                    .unwrap_or(true),
+                pos_param_name: "position".to_owned(),
+                size_param_name: "size".to_owned(),
+            });
+        }
+        gizmos
+    }
+
+    /// Inspector widgets for the selected layer (empty for the global view —
+    /// the frontend renders the global model/mask controls from [`StrKey`]s
+    /// directly). Widgets project one manifest param each; paired `vec2`
+    /// params project a single [`WidgetSpec::Vec2Rect`].
+    fn build_inspector(&self, snap: &StatusSnapshot) -> Vec<WidgetSpec> {
+        let Some(layer) = self
+            .layers
+            .iter()
+            .find(|l| Some(l.instance_id) == self.selected)
+        else {
+            return Vec::new();
+        };
+        let Some(manifest) = self.manifest(&layer.plugin_id) else {
+            return Vec::new();
+        };
+        let mut widgets = Vec::new();
+        for descriptor in &manifest.params {
+            match descriptor {
+                ParamDescriptor::Slider {
+                    name,
+                    min,
+                    max,
+                    default,
+                    ..
+                } => {
+                    let value = param_value(layer, name)
+                        .and_then(as_f32_param)
+                        .unwrap_or(*default);
+                    widgets.push(WidgetSpec::Slider {
+                        instance_id: layer.instance_id,
+                        param_name: name.clone(),
+                        min: *min,
+                        max: *max,
+                        value,
+                    });
+                }
+                ParamDescriptor::Toggle { name, default, .. } => {
+                    let value = param_value(layer, name)
+                        .and_then(as_bool_param)
+                        .unwrap_or(*default);
+                    widgets.push(WidgetSpec::Toggle {
+                        instance_id: layer.instance_id,
+                        param_name: name.clone(),
+                        value,
+                    });
+                }
+                ParamDescriptor::Choice {
+                    name,
+                    options,
+                    default,
+                    ..
+                } => {
+                    let value = param_value(layer, name)
+                        .and_then(as_i32_param)
+                        .unwrap_or(*default);
+                    widgets.push(WidgetSpec::Choice {
+                        instance_id: layer.instance_id,
+                        param_name: name.clone(),
+                        options: options.clone(),
+                        value,
+                    });
+                }
+                ParamDescriptor::Color { name, default, .. } => {
+                    let value = param_value(layer, name)
+                        .and_then(as_color_param)
+                        .unwrap_or(*default);
+                    widgets.push(WidgetSpec::Color {
+                        instance_id: layer.instance_id,
+                        param_name: name.clone(),
+                        value,
+                    });
+                }
+                // Paired vec2 → one unified rect widget; unpaired vec2 has
+                // no frozen widget shape (spec §6.3 covers the pair only).
+                ParamDescriptor::Vec2 { name, .. } if name == "position" => {
+                    if paired_vec2_params(manifest).is_some() {
+                        widgets.push(self.vec2_rect_widget(layer, name));
+                    }
+                }
+                ParamDescriptor::Vec2 { .. } => {}
+                ParamDescriptor::File {
+                    name, extensions, ..
+                } => {
+                    let value = param_value(layer, name).and_then(as_file_param).flatten();
+                    let warning = snap
+                        .asset_warnings
+                        .iter()
+                        .find(|w| w.instance_id == layer.instance_id)
+                        .map(|w| w.detail.clone());
+                    widgets.push(WidgetSpec::FilePicker {
+                        instance_id: layer.instance_id,
+                        param_name: name.clone(),
+                        extensions: extensions.clone(),
+                        value,
+                        warning,
+                    });
+                }
+            }
+        }
+        widgets
+    }
+
+    fn vec2_rect_widget(&self, layer: &LayerInstance, pos_param: &str) -> WidgetSpec {
+        let pos = param_value(layer, pos_param)
+            .and_then(as_vec2)
+            .unwrap_or([0.0; 2]);
+        let size = param_value(layer, "size")
+            .and_then(as_vec2)
+            .unwrap_or([0.0; 2]);
+        WidgetSpec::Vec2Rect {
+            instance_id: layer.instance_id,
+            pos_param: pos_param.to_owned(),
+            pos,
+            size_param: "size".to_owned(),
+            size,
+            aspect_locked: self
+                .aspect_locks
+                .get(&layer.instance_id)
+                .copied()
+                .unwrap_or(true),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Mask scope / M6 gating (ui-ux §4.3: M6-disabled controls stay disabled)
+    // ------------------------------------------------------------------
+
+    /// `true` when `scope` is live at M5: only [`LayerScope::All`]. BG/FG
+    /// need Person Cutout (M6) — the frontend renders them disabled from
+    /// this predicate with the [`StrKey::ScopeM6Tooltip`] copy.
+    #[must_use]
+    pub fn mask_scope_supported(&self, scope: LayerScope) -> bool {
+        matches!(scope, LayerScope::All)
+    }
+
+    /// Set a layer's mask scope. `false` (no state change) when the scope
+    /// is M6-gated or the layer is unknown.
+    pub fn set_mask_scope(&mut self, instance_id: u64, scope: LayerScope) -> bool {
+        if !self.mask_scope_supported(scope) {
+            return false;
+        }
+        let Some(layer) = self.layers.iter().find(|l| l.instance_id == instance_id) else {
+            return false;
+        };
+        if layer.scope == scope {
+            return true;
+        }
+        self.push_undo();
+        if let Some(layer) = self
+            .layers
+            .iter_mut()
+            .find(|l| l.instance_id == instance_id)
+        {
+            layer.scope = scope;
+        }
+        self.mark_dirty();
+        true
+    }
+
+    /// `true` when the M6-only starters (`PersonCutout` / `Background Blur`)
+    /// may be offered. Always `false` in M5 — the empty-state card shows
+    /// them with the [`StrKey::RequiresAiMattingM6`] caption, disabled.
+    #[must_use]
+    pub fn m6_starters_enabled(&self) -> bool {
+        false
+    }
+
+    // ------------------------------------------------------------------
+    // GpuDeviceLost banner + TDR trap counts (spec §6.6)
+    // ------------------------------------------------------------------
+
+    /// Record one TDR trap for `plugin_id`; returns the running count
+    /// (≥ 2 → the "may crash again" re-enable copy, ui-ux §4.2).
+    pub fn record_shader_trap(&mut self, plugin_id: &str) -> u32 {
+        let count = self.gpu_traps.entry(plugin_id.to_owned()).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+
+    /// Re-enable every shader the phase-2 banner paused: one
+    /// [`AppEffect::UnquarantineShader`] per paused plugin, banner hidden,
+    /// trap counts cleared (they are incident-scoped).
+    pub fn re_enable_all(&mut self) -> Vec<AppEffect> {
+        let effects = self
+            .gpu_paused
+            .iter()
+            .map(|id| AppEffect::UnquarantineShader(id.clone()))
+            .collect();
+        self.gpu_paused.clear();
+        self.gpu_traps.clear();
+        self.gpu_phase = GpuBannerPhase::Hidden;
+        self.bump_revision();
+        effects
+    }
+
+    /// Re-enable one trapped shader (the per-row "may crash again" button).
+    pub fn re_enable_shader(&mut self, plugin_id: &str) -> Vec<AppEffect> {
+        self.gpu_paused.retain(|id| id != plugin_id);
+        self.gpu_traps.remove(plugin_id);
+        if self.gpu_paused.is_empty() {
+            self.gpu_phase = GpuBannerPhase::Hidden;
+        }
+        self.bump_revision();
+        vec![AppEffect::UnquarantineShader(plugin_id.to_owned())]
+    }
+}
+// ---------------------------------------------------------------------------
+// Param adapters — `ParamValue` ↔ `toml::Value`, owned at the controller
+// boundary so persistence never learns the core param enums (spec §6.4).
+// ---------------------------------------------------------------------------
+
+/// Manifest default → [`ParamValue`] (`file` params default to the bundled
+/// asset: `File(None)`).
+fn default_param_value(descriptor: &ParamDescriptor) -> ParamValue {
+    match descriptor {
+        ParamDescriptor::Slider { default, .. } => ParamValue::Slider(*default),
+        ParamDescriptor::Toggle { default, .. } => ParamValue::Toggle(*default),
+        ParamDescriptor::Choice { default, .. } => ParamValue::Choice(*default),
+        ParamDescriptor::Color { default, .. } => ParamValue::Color(*default),
+        ParamDescriptor::Vec2 { default, .. } => ParamValue::Vec2(*default),
+        ParamDescriptor::File { .. } => ParamValue::File(None),
+    }
+}
+
+/// [`ParamValue`] → raw TOML. `File(None)` (bundled asset) stores as the
+/// empty string; a picked path stores as its display string.
+fn param_to_toml(value: &ParamValue) -> toml::Value {
+    match value {
+        ParamValue::Slider(f) => toml::Value::Float(f64::from(*f)),
+        ParamValue::Toggle(b) => toml::Value::Boolean(*b),
+        ParamValue::Choice(i) => toml::Value::Integer(i64::from(*i)),
+        ParamValue::Color(c) => toml::Value::Array(
+            c.iter()
+                .map(|f| toml::Value::Float(f64::from(*f)))
+                .collect::<Vec<_>>(),
+        ),
+        ParamValue::Vec2(v) => toml::Value::Array(
+            v.iter()
+                .map(|f| toml::Value::Float(f64::from(*f)))
+                .collect::<Vec<_>>(),
+        ),
+        ParamValue::File(None) => toml::Value::String(String::new()),
+        ParamValue::File(Some(path)) => toml::Value::String(path.to_string_lossy().into_owned()),
+    }
+}
+
+/// Raw TOML → [`ParamValue`]. With the manifest descriptor the mapping is
+/// exact; without one (a missing plugin's stored Look) the shape decides:
+/// bool → toggle, int → choice, float → slider, 4-array → color, 2-array →
+/// vec2, string → file (empty = bundled asset).
+fn toml_to_param(descriptor: Option<&ParamDescriptor>, value: &toml::Value) -> Option<ParamValue> {
+    match (descriptor, value) {
+        (_, toml::Value::String(s)) => Some(ParamValue::File(if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s.as_str()))
+        })),
+        (Some(ParamDescriptor::Toggle { .. }), toml::Value::Boolean(b)) => {
+            Some(ParamValue::Toggle(*b))
+        }
+        (None, toml::Value::Boolean(b)) => Some(ParamValue::Toggle(*b)),
+        (Some(ParamDescriptor::Slider { .. }), v) => toml_f32(v).map(ParamValue::Slider),
+        (None, toml::Value::Float(f)) => Some(ParamValue::Slider(*f as f32)),
+        (Some(ParamDescriptor::Choice { .. }), toml::Value::Integer(i)) => {
+            Some(ParamValue::Choice(*i as i32))
+        }
+        (None, toml::Value::Integer(i)) => Some(ParamValue::Choice(*i as i32)),
+        (Some(ParamDescriptor::Color { .. }), v) => {
+            let f = toml_floats(v)?;
+            (f.len() == 4).then_some(ParamValue::Color([f[0], f[1], f[2], f[3]]))
+        }
+        (Some(ParamDescriptor::Vec2 { .. }), v) => {
+            let f = toml_floats(v)?;
+            (f.len() == 2).then_some(ParamValue::Vec2([f[0], f[1]]))
+        }
+        (None, toml::Value::Array(_)) => {
+            let f = toml_floats(value)?;
+            match f.len() {
+                4 => Some(ParamValue::Color([f[0], f[1], f[2], f[3]])),
+                2 => Some(ParamValue::Vec2([f[0], f[1]])),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// TOML number → `f32` (integer literals coerce, so a hand-edited
+/// `strength = 1` still loads as a slider).
+fn toml_f32(value: &toml::Value) -> Option<f32> {
+    match value {
+        toml::Value::Float(f) => Some(*f as f32),
+        toml::Value::Integer(i) => Some(*i as f32),
+        _ => None,
+    }
+}
+
+/// All-elements-float array → `Vec<f32>`; `None` when not an array or any
+/// element is not a number.
+fn toml_floats(value: &toml::Value) -> Option<Vec<f32>> {
+    value
+        .as_array()
+        .map(|items| items.iter().map(toml_f32).collect::<Option<Vec<_>>>())?
+}
+
+// ---------------------------------------------------------------------------
+// Param-value accessors & comparison
+// ---------------------------------------------------------------------------
+
+fn param_value<'a>(layer: &'a LayerInstance, name: &str) -> Option<&'a ParamValue> {
+    layer.params.iter().find(|(n, _)| n == name).map(|(_, v)| v)
+}
+
+fn as_vec2(value: &ParamValue) -> Option<[f32; 2]> {
+    match value {
+        ParamValue::Vec2(v) => Some(*v),
+        _ => None,
+    }
+}
+
+fn as_f32_param(value: &ParamValue) -> Option<f32> {
+    match value {
+        ParamValue::Slider(f) => Some(*f),
+        _ => None,
+    }
+}
+
+fn as_bool_param(value: &ParamValue) -> Option<bool> {
+    match value {
+        ParamValue::Toggle(b) => Some(*b),
+        _ => None,
+    }
+}
+
+fn as_i32_param(value: &ParamValue) -> Option<i32> {
+    match value {
+        ParamValue::Choice(i) => Some(*i),
+        _ => None,
+    }
+}
+
+fn as_color_param(value: &ParamValue) -> Option<[f32; 4]> {
+    match value {
+        ParamValue::Color(c) => Some(*c),
+        _ => None,
+    }
+}
+
+fn as_file_param(value: &ParamValue) -> Option<Option<PathBuf>> {
+    match value {
+        ParamValue::File(p) => Some(p.clone()),
+        _ => None,
+    }
+}
+
+/// NaN-safe param equality: `f32` compares by `to_bits` so a NaN draft
+/// value never spuriously marks dirty (and never spuriously compares
+/// equal to a *different* NaN payload — bits are the honest identity).
+fn values_eq(a: &ParamValue, b: &ParamValue) -> bool {
+    match (a, b) {
+        (ParamValue::Slider(x), ParamValue::Slider(y)) => x.to_bits() == y.to_bits(),
+        (ParamValue::Toggle(x), ParamValue::Toggle(y)) => x == y,
+        (ParamValue::Choice(x), ParamValue::Choice(y)) => x == y,
+        (ParamValue::Color(x), ParamValue::Color(y)) => {
+            x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits())
+        }
+        (ParamValue::Vec2(x), ParamValue::Vec2(y)) => {
+            x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits())
+        }
+        (ParamValue::File(x), ParamValue::File(y)) => x == y,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manifest projection helpers (all name-based; zero plugin_id hardcoding)
+// ---------------------------------------------------------------------------
+
+/// The paired `position` + `size` `vec2` descriptors, when the manifest
+/// declares both (the gizmo / [`WidgetSpec::Vec2Rect`] trigger).
+fn paired_vec2_params(manifest: &PluginManifest) -> Option<(&ParamDescriptor, &ParamDescriptor)> {
+    let find = |name: &str| {
+        manifest
+            .params
+            .iter()
+            .find(|p| matches!(p, ParamDescriptor::Vec2 { name: n, .. } if n == name))
+    };
+    Some((find("position")?, find("size")?))
+}
+
+/// Clamp a rect edit to the manifest's declared vec2 bounds (per axis);
+/// unbounded params pass through.
+fn clamp_vec2_pair(
+    manifest: Option<&PluginManifest>,
+    pos_param: &str,
+    pos: [f32; 2],
+    size_param: &str,
+    size: [f32; 2],
+) -> ([f32; 2], [f32; 2]) {
+    let bounds = |name: &str| {
+        manifest.and_then(|m| {
+            m.params.iter().find_map(|p| match p {
+                ParamDescriptor::Vec2 {
+                    name: n, min, max, ..
+                } if n == name => Some((*min, *max)),
+                _ => None,
+            })
+        })
+    };
+    let clamp = |v: [f32; 2], name: &str| match bounds(name) {
+        Some((min, max)) => [v[0].clamp(min[0], max[0]), v[1].clamp(min[1], max[1])],
+        None => v,
+    };
+    (clamp(pos, pos_param), clamp(size, size_param))
+}
+
+/// Kind/scope/blend/scale defaults for a freshly instantiated layer
+/// (mirrors `PluginRegistry`'s default-layer rules: explicit manifest kind,
+/// inferred when omitted; filter scope/blend from `shaders[0]`).
+fn layer_defaults(manifest: &PluginManifest) -> (LayerKind, LayerScope, BlendMode, PassScale) {
+    let kind = manifest.kind.unwrap_or(if manifest.shaders.is_empty() {
+        LayerKind::Overlay
+    } else {
+        LayerKind::Filter
+    });
+    if kind == LayerKind::Filter {
+        if let Some(entry) = manifest.shaders.first() {
+            return (
+                kind,
+                entry.scope,
+                entry.blend.unwrap_or(BlendMode::Replace),
+                pass_scale_of(entry.scale),
+            );
+        }
+    }
+    (kind, LayerScope::All, BlendMode::SrcOver, PassScale::Full)
+}
+
+fn pass_scale_of(scale: f32) -> PassScale {
+    if (scale - 0.25).abs() < f32::EPSILON {
+        PassScale::Quarter
+    } else if (scale - 0.5).abs() < f32::EPSILON {
+        PassScale::Half
+    } else {
+        PassScale::Full
+    }
+}
+
+/// Plugin slug → display label ("image-sticker" → "Image Sticker").
+fn humanize(plugin_id: &str) -> String {
+    plugin_id
+        .split(['-', '_', ' '])
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+// __CHUNK4_TESTS__
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::port::{MockPipeline, OutputCmd};
+    use std::fs;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// Minimal tempdir (same pattern as the persistence tests).
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "greencam-controller-{}-{}-{}-{}",
+                tag,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&path).expect("create tempdir");
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture_manifest(id: &str) -> PluginManifest {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins")
+            .join(format!("{id}.gcplug"));
+        greencam_plugin::manifest::load_plugin_manifest(&path).expect("fixture manifest")
+    }
+
+    fn controller(tag: &str) -> (AppController, TempDir) {
+        let tmp = TempDir::new(tag);
+        let mut controller = AppController::new(
+            Box::new(MockPipeline::default()),
+            SettingsStore::with_root(tmp.path()),
+            HostPlatform::Linux,
+        );
+        controller.register_manifest(fixture_manifest("tint-color"));
+        controller.register_manifest(fixture_manifest("image-sticker"));
+        (controller, tmp)
+    }
+
+    fn param_of(controller: &AppController, id: u64, name: &str) -> Option<ParamValue> {
+        controller
+            .layers
+            .iter()
+            .find(|l| l.instance_id == id)?
+            .params
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    }
+
+    // ---- Undo/Redo ring + coalesced drag undo (OPEN-UI-2, spec §6.3) ----
+
+    #[test]
+    fn undo_redo_ring_restores_and_caps_at_50() {
+        let (mut c, _tmp) = controller("ring");
+        let id = c.instantiate_layer("image-sticker").expect("layer");
+        // Instantiation itself is one undo step (back to zero layers).
+        assert_eq!(c.undo_depth(), 1);
+
+        c.apply(UiCommand::SetLayerParam {
+            instance_id: id,
+            name: "opacity".to_owned(),
+            value: ParamValue::Slider(0.25),
+        });
+        assert_eq!(c.undo_depth(), 2);
+        assert!(c.is_dirty());
+
+        c.undo();
+        assert_eq!(param_of(&c, id, "opacity"), Some(ParamValue::Slider(1.0)));
+        c.redo();
+        assert_eq!(param_of(&c, id, "opacity"), Some(ParamValue::Slider(0.25)));
+
+        // A new edit clears the redo stack.
+        c.undo();
+        c.apply(UiCommand::SetLayerParam {
+            instance_id: id,
+            name: "opacity".to_owned(),
+            value: ParamValue::Slider(0.75),
+        });
+        assert!(!c.can_redo());
+
+        // The ring never exceeds ~50 steps.
+        for i in 0..(UNDO_LIMIT + 10) {
+            c.apply(UiCommand::SetLayerParam {
+                instance_id: id,
+                name: "opacity".to_owned(),
+                value: ParamValue::Slider(i as f32 / 1000.0),
+            });
+        }
+        assert_eq!(c.undo_depth(), UNDO_LIMIT);
+        // Undoing the whole ring walks back coherently.
+        while c.can_undo() {
+            c.undo();
+        }
+        assert!(!c.can_undo());
+        assert!(c.can_redo());
+    }
+
+    #[test]
+    fn gizmo_drag_coalesces_into_one_undo_step() {
+        let (mut c, _tmp) = controller("drag");
+        let id = c.instantiate_layer("image-sticker").expect("layer");
+        let depth_before = c.undo_depth();
+
+        // One drag: several intermediate frames + the release.
+        for pos in [[0.74, 0.06], [0.72, 0.08], [0.70, 0.10], [0.68, 0.12]] {
+            c.apply(UiCommand::UpdateLayerRect {
+                instance_id: id,
+                pos_param: "position".to_owned(),
+                pos,
+                size_param: "size".to_owned(),
+                size: [0.20, 0.20],
+                dragging: true,
+            });
+        }
+        c.apply(UiCommand::UpdateLayerRect {
+            instance_id: id,
+            pos_param: "position".to_owned(),
+            pos: [0.66, 0.14],
+            size_param: "size".to_owned(),
+            size: [0.25, 0.25],
+            dragging: false,
+        });
+        assert_eq!(
+            c.undo_depth(),
+            depth_before + 1,
+            "the whole drag is ONE undo step"
+        );
+        assert_eq!(
+            param_of(&c, id, "position"),
+            Some(ParamValue::Vec2([0.66, 0.14]))
+        );
+
+        c.undo();
+        assert_eq!(
+            param_of(&c, id, "position"),
+            Some(ParamValue::Vec2([0.75, 0.05])),
+            "undo restores the pre-drag rect"
+        );
+        c.redo();
+        assert_eq!(
+            param_of(&c, id, "position"),
+            Some(ParamValue::Vec2([0.66, 0.14]))
+        );
+
+        // A one-shot rect edit is its own single step.
+        let depth = c.undo_depth();
+        c.apply(UiCommand::UpdateLayerRect {
+            instance_id: id,
+            pos_param: "position".to_owned(),
+            pos: [0.50, 0.50],
+            size_param: "size".to_owned(),
+            size: [0.25, 0.25],
+            dragging: false,
+        });
+        assert_eq!(c.undo_depth(), depth + 1);
+        // Unchanged rect → no undo entry.
+        let depth = c.undo_depth();
+        c.apply(UiCommand::UpdateLayerRect {
+            instance_id: id,
+            pos_param: "position".to_owned(),
+            pos: [0.50, 0.50],
+            size_param: "size".to_owned(),
+            size: [0.25, 0.25],
+            dragging: false,
+        });
+        assert_eq!(c.undo_depth(), depth, "no-op edits push nothing");
+    }
+
+    // ---- Device/View prefs never mark dirty (ui-ux §3) ----
+
+    #[test]
+    fn device_view_prefs_never_dirty_or_undo() {
+        let (mut c, _tmp) = controller("prefs");
+        assert!(!c.is_dirty());
+        assert!(!c.can_undo());
+
+        let prefs = DeviceViewPrefs {
+            output_resolution: 720,
+            aspect_fill: true,
+            model_input: 512,
+            capture_fps: 60,
+            ..DeviceViewPrefs::default()
+        };
+        let revision = c.vm_revision();
+        c.apply_device_prefs(prefs).expect("save settings");
+        assert!(!c.is_dirty(), "prefs NEVER mark the Look dirty");
+        assert!(!c.can_undo(), "prefs NEVER push Undo");
+        assert_eq!(c.vm_revision(), revision + 1, "but the view updates");
+
+        // Prefs feed the published config (immediate apply).
+        let cfg = c.flush_frame_boundary().expect("prefs pending");
+        assert_eq!(cfg.output_preset, OutputPreset::P720);
+        assert_eq!(cfg.aspect_mode, AspectMode::Fill);
+        assert_eq!(cfg.model_input, ModelInputPreset::M512);
+        assert!(c.flush_frame_boundary().is_none(), "nothing left pending");
+
+        // Persisted off-cadence through the store.
+        let (loaded, issue) = c.store().load_settings();
+        assert_eq!(issue, None);
+        assert_eq!(loaded.capture_fps, 60);
+
+        // A Look edit still dirties normally.
+        let id = c.instantiate_layer("tint-color").expect("layer");
+        c.apply(UiCommand::SetLayerParam {
+            instance_id: id,
+            name: "strength".to_owned(),
+            value: ParamValue::Slider(0.9),
+        });
+        assert!(c.is_dirty());
+    }
+
+    // ---- "Default" Look is read-only (spec §6.3, `05` §7) ----
+
+    #[test]
+    fn default_look_is_read_only_and_saves_redirect() {
+        let (mut c, _tmp) = controller("readonly");
+        assert_eq!(c.look_name(), crate::app::persistence::DEFAULT_LOOK);
+
+        // Save addressed to "Default" is a no-op: no file, no state change.
+        c.apply(UiCommand::SetLayerParam {
+            instance_id: u64::MAX,
+            name: "x".to_owned(),
+            value: ParamValue::Toggle(true),
+        });
+        c.apply(UiCommand::Look(LookAction::Save {
+            name: "Default".to_owned(),
+        }));
+        assert!(!c.store().preset_path("Default").exists());
+        assert_eq!(c.look_name(), "Default");
+
+        // Save As under a new name works and clears dirtiness.
+        let id = c.instantiate_layer("tint-color").expect("layer");
+        c.apply(UiCommand::SetLayerParam {
+            instance_id: id,
+            name: "strength".to_owned(),
+            value: ParamValue::Slider(0.1),
+        });
+        assert!(c.is_dirty());
+        c.apply(UiCommand::Look(LookAction::SaveAs {
+            name: "My Look".to_owned(),
+        }));
+        assert!(c.store().preset_path("My Look").exists());
+        assert!(!c.is_dirty());
+        assert_eq!(c.look_name(), "My Look");
+
+        // Loading "Default" always yields the pristine empty draft.
+        c.apply(UiCommand::Look(LookAction::Load {
+            name: "Default".to_owned(),
+        }));
+        assert!(c.layers.is_empty());
+        assert_eq!(c.look_name(), "Default");
+
+        // And the saved Look round-trips its params through the adapters.
+        c.apply(UiCommand::Look(LookAction::Load {
+            name: "My Look".to_owned(),
+        }));
+        assert_eq!(c.look_name(), "My Look");
+        assert_eq!(c.layers.len(), 1);
+        assert_eq!(param_of(&c, id, "strength"), Some(ParamValue::Slider(0.1)));
+    }
+
+    // ---- M6-disabled mask controls stay disabled (ui-ux §4.3) ----
+
+    #[test]
+    fn m6_mask_controls_stay_disabled() {
+        let (mut c, _tmp) = controller("m6");
+        let id = c.instantiate_layer("image-sticker").expect("layer");
+
+        assert!(c.mask_scope_supported(LayerScope::All));
+        assert!(!c.mask_scope_supported(LayerScope::BackgroundOnly));
+        assert!(!c.mask_scope_supported(LayerScope::ForegroundOnly));
+        assert!(!c.m6_starters_enabled(), "M6 starters stay hidden");
+
+        // BG/FG are rejected without touching state; scope stays All.
+        let depth = c.undo_depth();
+        assert!(!c.set_mask_scope(id, LayerScope::BackgroundOnly));
+        assert!(!c.set_mask_scope(id, LayerScope::ForegroundOnly));
+        assert_eq!(c.layers[0].scope, LayerScope::All);
+        assert_eq!(c.undo_depth(), depth, "rejected edits push nothing");
+
+        // All is accepted (no-op here); unknown layers are rejected.
+        assert!(c.set_mask_scope(id, LayerScope::All));
+        assert!(!c.set_mask_scope(u64::MAX, LayerScope::All));
+    }
+
+    // ---- MockPipeline integration through PipelinePort (spec §6.3/§6.5) ----
+
+    /// Shared handle so a test can drive the [`MockPipeline`] (statuses,
+    /// recorded calls) after the controller has boxed it: `PipelinePort`
+    /// methods take `&mut self`, so the wrapper locks and forwards.
+    #[derive(Clone)]
+    struct SharedMock(std::sync::Arc<std::sync::Mutex<MockPipeline>>);
+
+    impl SharedMock {
+        fn new() -> (Self, std::sync::Arc<std::sync::Mutex<MockPipeline>>) {
+            let mock = std::sync::Arc::new(std::sync::Mutex::new(MockPipeline::default()));
+            (Self(std::sync::Arc::clone(&mock)), mock)
+        }
+
+        fn lock(&self) -> std::sync::MutexGuard<'_, MockPipeline> {
+            self.0.lock().expect("mock not poisoned")
+        }
+    }
+
+    impl PipelinePort for SharedMock {
+        fn publish_config(&mut self, cfg: Arc<PipelineConfig>) {
+            self.lock().publish_config(cfg);
+        }
+        fn reconfigure_capture(&mut self, req: greencam_core::CaptureReq) {
+            self.lock().reconfigure_capture(req);
+        }
+        fn send_output_cmd(&mut self, cmd: OutputCmd) {
+            self.lock().send_output_cmd(cmd);
+        }
+        fn unquarantine_shader(&mut self, plugin_id: &str) {
+            self.lock().unquarantine_shader(plugin_id);
+        }
+        fn poll_status(&mut self) -> StatusSnapshot {
+            self.lock().poll_status()
+        }
+        fn tick_render(
+            &mut self,
+        ) -> Result<crate::app::port::RenderTickOutcome, crate::app::port::RenderError> {
+            self.lock().tick_render()
+        }
+    }
+
+    #[test]
+    fn mock_pipeline_integration_publish_retry_and_gpu_banner() {
+        let tmp = TempDir::new("mock");
+        let (shared, mock) = SharedMock::new();
+        let mut c = AppController::new(
+            Box::new(shared),
+            SettingsStore::with_root(tmp.path()),
+            HostPlatform::Linux,
+        );
+        c.register_manifest(fixture_manifest("image-sticker"));
+
+        // Construction publishes the initial config once.
+        assert_eq!(
+            mock.lock()
+                .expect("mock not poisoned")
+                .published_configs
+                .len(),
+            1
+        );
+
+        // Edits coalesce: no publish until the frame boundary (OPEN-UI-2).
+        let id = c.instantiate_layer("image-sticker").expect("layer");
+        c.apply(UiCommand::SetLayerParam {
+            instance_id: id,
+            name: "opacity".to_owned(),
+            value: ParamValue::Slider(0.25),
+        });
+        assert_eq!(
+            mock.lock()
+                .expect("mock not poisoned")
+                .published_configs
+                .len(),
+            1
+        );
+        let cfg = c.flush_frame_boundary().expect("dirty");
+        assert_eq!(
+            mock.lock()
+                .expect("mock not poisoned")
+                .published_configs
+                .len(),
+            2
+        );
+        let published = mock.lock().expect("mock not poisoned").published_configs[1].clone();
+        assert!(
+            Arc::ptr_eq(&cfg, &published),
+            "returned config is the published one"
+        );
+        let opacity = published.layers[0]
+            .params
+            .iter()
+            .find(|(n, _)| n == "opacity")
+            .map(|(_, v)| v.clone());
+        assert_eq!(opacity, Some(ParamValue::Slider(0.25)));
+        assert!(c.flush_frame_boundary().is_none(), "boundary coalesces");
+
+        // Retry CTA: DeviceBusy arms the backoff → "Stop retrying".
+        mock.lock().expect("mock not poisoned").status.sink_state = SinkState::DeviceBusy;
+        let _vm = c.build_view_model(0);
+        assert_eq!(c.cta(), Cta::StopRetrying);
+        assert_eq!(c.retry_countdown(0), Some(2));
+        c.apply(UiCommand::StopRetrying);
+        assert_eq!(c.cta(), Cta::Start);
+        assert_eq!(c.retry_countdown(0), None);
+
+        // Two-phase GpuDeviceLost banner (spec §6.6).
+        mock.lock().expect("mock not poisoned").status.sink_state = SinkState::GpuDeviceLost;
+        let _vm = c.build_view_model(1_000);
+        assert_eq!(c.gpu_banner_phase(), GpuBannerPhase::Recovering);
+        mock.lock().expect("mock not poisoned").status.sink_state = SinkState::Ready;
+        let _vm = c.build_view_model(2_000);
+        assert_eq!(c.gpu_banner_phase(), GpuBannerPhase::Recovered);
+
+        // Trap counts drive the re-enable copy; re-enabling unquarantines.
+        assert_eq!(c.record_shader_trap("image-sticker"), 1);
+        assert_eq!(c.re_enable_key("image-sticker"), StrKey::ActionReEnableAll);
+        assert_eq!(c.record_shader_trap("image-sticker"), 2);
+        assert_eq!(
+            c.re_enable_key("image-sticker"),
+            StrKey::ActionReEnableMayCrashAgain
+        );
+        // The controller stays side-effect free: un-quarantining travels as
+        // an `AppEffect` the host executes (real wiring is Task 7), so the
+        // mock records no direct port call here.
+        let effects = c.re_enable_all();
+        match effects.as_slice() {
+            [AppEffect::UnquarantineShader(id)] => assert_eq!(id, "image-sticker"),
+            other => panic!("unexpected effects: {other:?}"),
+        }
+        assert!(mock
+            .lock()
+            .expect("mock not poisoned")
+            .unquarantine_calls
+            .is_empty());
+        assert_eq!(c.gpu_banner_phase(), GpuBannerPhase::Hidden);
+        assert_eq!(c.gpu_trap_count("image-sticker"), 0);
+    }
+
+    // ---- Param adapters round-trip ----
+
+    #[test]
+    fn param_toml_round_trip() {
+        let manifest = fixture_manifest("image-sticker");
+        let slider = manifest
+            .params
+            .iter()
+            .find(|p| p.name() == "opacity")
+            .expect("opacity");
+        let raw = param_to_toml(&ParamValue::Slider(0.25));
+        assert_eq!(raw, toml::Value::Float(0.25));
+        assert_eq!(
+            toml_to_param(Some(slider), &raw),
+            Some(ParamValue::Slider(0.25))
+        );
+
+        // Integer literals coerce to sliders (hand-edited files).
+        assert_eq!(
+            toml_to_param(Some(slider), &toml::Value::Integer(1)),
+            Some(ParamValue::Slider(1.0))
+        );
+
+        // File round-trips: None ↔ empty string, Some(path) ↔ string.
+        assert_eq!(
+            toml_to_param(None, &param_to_toml(&ParamValue::File(None))),
+            Some(ParamValue::File(None))
+        );
+        let path = PathBuf::from("/tmp/opencode/sticker.png");
+        assert_eq!(
+            toml_to_param(None, &param_to_toml(&ParamValue::File(Some(path.clone())))),
+            Some(ParamValue::File(Some(path)))
+        );
+
+        // Color/Vec2 arrays and choice/toggle shapes.
+        assert_eq!(
+            toml_to_param(
+                None,
+                &param_to_toml(&ParamValue::Color([0.0, 1.0, 0.0, 1.0]))
+            ),
+            Some(ParamValue::Color([0.0, 1.0, 0.0, 1.0]))
+        );
+        assert_eq!(
+            toml_to_param(None, &param_to_toml(&ParamValue::Vec2([0.5, 0.25]))),
+            Some(ParamValue::Vec2([0.5, 0.25]))
+        );
+        assert_eq!(
+            toml_to_param(None, &param_to_toml(&ParamValue::Choice(2))),
+            Some(ParamValue::Choice(2))
+        );
+        assert_eq!(
+            toml_to_param(None, &param_to_toml(&ParamValue::Toggle(true))),
+            Some(ParamValue::Toggle(true))
+        );
+    }
+
+    #[test]
+    fn humanize_plugin_slugs() {
+        assert_eq!(humanize("image-sticker"), "Image Sticker");
+        assert_eq!(humanize("tint-color"), "Tint Color");
+        assert_eq!(humanize("warm_tint"), "Warm Tint");
+    }
+
+    #[test]
+    fn nan_values_never_spuriously_dirty() {
+        let (mut c, _tmp) = controller("nan");
+        let id = c.instantiate_layer("tint-color").expect("layer");
+        let revision = c.vm_revision();
+        c.apply(UiCommand::SetLayerParam {
+            instance_id: id,
+            name: "strength".to_owned(),
+            value: ParamValue::Slider(f32::NAN),
+        });
+        assert!(c.is_dirty(), "NaN is a real change from the default");
+        let depth = c.undo_depth();
+        // Setting the exact same NaN payload again is a no-op (bits equal).
+        c.apply(UiCommand::SetLayerParam {
+            instance_id: id,
+            name: "strength".to_owned(),
+            value: ParamValue::Slider(f32::NAN),
+        });
+        assert_eq!(c.undo_depth(), depth, "NaN-to-NaN pushes nothing");
+        assert_eq!(c.vm_revision(), revision + 1);
+    }
+
+    #[test]
+    fn permission_gate_follows_01_item_7() {
+        let (mut c, _tmp) = controller("perm");
+        // Unknown until probed: never a silent open.
+        assert_eq!(c.permission_gate(), PermissionGate::PromptBeforeOpen);
+        c.set_permission_state(PermissionState::Granted);
+        assert_eq!(c.permission_gate(), PermissionGate::Proceed);
+        c.set_permission_state(PermissionState::NotRequired);
+        assert_eq!(c.permission_gate(), PermissionGate::Proceed);
+        c.set_permission_state(PermissionState::Denied(DeniedBy::Consent));
+        assert_eq!(c.permission_gate(), PermissionGate::InAppConsent);
+        for by in [DeniedBy::Policy, DeniedBy::Tcc, DeniedBy::Portal] {
+            c.set_permission_state(PermissionState::Denied(by));
+            assert_eq!(c.permission_gate(), PermissionGate::Blocked(by));
+        }
+    }
+}
