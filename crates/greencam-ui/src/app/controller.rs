@@ -227,7 +227,6 @@ pub struct AppController {
     /// load, any clean load, or a successful save.
     pending_load_issue: Option<(String, LoadIssue)>,
 }
-// __CHUNK2__
 impl AppController {
     /// A controller over `pipeline` + `store` for `platform`. Loads
     /// `settings.toml` prefs (defaults on absence), starts on the read-only
@@ -628,7 +627,6 @@ impl AppController {
     pub fn strings(&self) -> &StringTable {
         &self.tables
     }
-    // __CHUNK3__
     // ------------------------------------------------------------------
     // Command application (the single input channel, spec §6.3)
     // ------------------------------------------------------------------
@@ -910,7 +908,6 @@ impl AppController {
             }
         }
     }
-    // __CHUNK3B__
     // ------------------------------------------------------------------
     // Look lifecycle (spec §6.3, `05` §7)
     // ------------------------------------------------------------------
@@ -1300,7 +1297,6 @@ impl AppController {
     fn bump_revision(&mut self) {
         self.vm_revision = self.vm_revision.saturating_add(1);
     }
-    // __CHUNK3C__
     // ------------------------------------------------------------------
     // View model (spec §6.3: rebuild gated by vm_revision + ≤ 4 Hz timer)
     // ------------------------------------------------------------------
@@ -2259,7 +2255,6 @@ fn humanize(plugin_id: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-// __CHUNK4_TESTS__
 #[cfg(test)]
 mod tests {
     use super::*;
