@@ -252,6 +252,8 @@ impl StringTable {
             StrKey::GlyphSpinner => "↻",
             StrKey::GlyphAlert => "⚠",
             StrKey::GlyphCheck => "✓",
+            StrKey::SinkPreviewName => "Preview (In-App)",
+            StrKey::SinkVirtualCameraName => "Virtual Camera",
         }
     }
 
@@ -949,6 +951,8 @@ mod tests {
             GlyphSpinner,
             GlyphAlert,
             GlyphCheck,
+            SinkPreviewName,
+            SinkVirtualCameraName,
         ]
     }
 }

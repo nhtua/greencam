@@ -411,4 +411,11 @@ pub enum StrKey {
     GlyphAlert,
     /// `"✓"` — Copy feedback prefix.
     GlyphCheck,
+
+    // ---- M5 Task 11 (additive; shell-supplied sink option labels) ----
+    /// `"Preview (In-App)"` — the always-first output sink option (ui-ux §4.1).
+    SinkPreviewName,
+    /// `"Virtual Camera"` — platform virtual-camera sink option label
+    /// (ui-ux §4.1; the `v4l2loopback` / `PipeWire` families).
+    SinkVirtualCameraName,
 }

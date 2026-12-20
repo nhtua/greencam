@@ -201,17 +201,10 @@ pub(crate) mod testutil {
         draw: impl FnOnce(&mut egui::Ui),
     ) -> egui::FullOutput {
         let ctx = egui::Context::default();
+        // `theme::apply` installs the full studio ladder, including
+        // `TextStyle::Button` (Task 11 fix — egui 0.35 resolves it for every
+        // Button/ComboBox/collapsing header). No per-test patch needed.
         crate::frontend::egui::theme::apply(&ctx);
-        // Stopgap: `theme::studio_text_styles()` omits `TextStyle::Button`,
-        // which egui 0.35 resolves for every button/ComboBox/collapsing
-        // header (panic otherwise). theme.rs is outside Task 9's scope; the
-        // Task 11 shell must add the entry (or drop this line once it does).
-        ctx.style_mut_of(egui::Theme::Dark, |style| {
-            style.text_styles.insert(
-                egui::TextStyle::Button,
-                crate::frontend::egui::theme::body_font(),
-            );
-        });
         headless_in(&ctx, width, height, scale, events, draw)
     }
 
@@ -268,5 +261,1274 @@ pub(crate) mod testutil {
                 modifiers: egui::Modifiers::default(),
             },
         ]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// StudioShell (M5 plan Task 11)
+// ---------------------------------------------------------------------------
+//
+// The responsive layout shell: region navigation (F6 / Cmd+1..5), keyboard
+// shortcuts, breakpoint-driven layout (ui-ux §2), and the translation of
+// [`PanelIntent`]s + panel actions into [`AppController`] mutators and
+// [`AppEffect`]s. Panels stay pure presentation; the shell owns all mutation
+// (the frozen `UiCommand`/`AppEffect` enums cannot express every intent — the
+// shell is the designated translation layer, see the `super` contract note).
+
+use crate::app::command::{LookAction, QuitChoice};
+use crate::app::controller::AppController;
+use crate::app::diagnostics::{CaptureClass, DiagnosticsAggregator, FoldedDiagnostics};
+use crate::app::i18n::StringTable;
+use crate::app::keys::StrKey;
+use crate::app::persistence::DEFAULT_LOOK;
+use crate::app::port::OutputCmd;
+use crate::app::view_model::UiViewModel;
+use crate::app::AppEffect;
+use egui::{Rect, UiBuilder, Vec2};
+use greencam_core::{CaptureReq, FrameFormat, FrameLayout, HostPlatform, MatteEdge, SinkState};
+use greencam_plugin::manifest::PluginManifest;
+
+/// The five navigable studio regions (ui-ux §2 region navigation), in F6
+/// cycle order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
+pub enum StudioRegion {
+    /// [1] Top I/O Bar (incl. the remediation sub-row).
+    #[default]
+    IoBar,
+    /// [2] Layers & Look rail.
+    Layers,
+    /// [3] Live viewport stage (toolbar row).
+    Viewport,
+    /// [4] Dynamic inspector rail.
+    Inspector,
+    /// [5] Diagnostics bar / drawer.
+    Diagnostics,
+}
+
+impl StudioRegion {
+    /// All five regions in F6 cycle order.
+    pub const ALL: [Self; 5] = [
+        Self::IoBar,
+        Self::Layers,
+        Self::Viewport,
+        Self::Inspector,
+        Self::Diagnostics,
+    ];
+
+    /// The next (`forward`) or previous region in the cycle.
+    #[must_use]
+    pub fn cycle(self, forward: bool) -> Self {
+        let pos = Self::ALL.iter().position(|r| *r == self).unwrap_or(0);
+        let len = Self::ALL.len();
+        Self::ALL[(pos + if forward { 1 } else { len - 1 }) % len]
+    }
+}
+
+/// Responsive layout tier keyed on **effective logical width** (egui points:
+/// physical pixels ÷ (OS scale × user UI scale)) — ui-ux §2 table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShellLayout {
+    /// `≥ 1440 px`: three columns + 3-column diagnostics drawer.
+    Wide,
+    /// `1280 – 1439 px`: three columns + tabbed diagnostics drawer.
+    Standard,
+    /// `1024 – 1279 px`: single 300 px right column (Layers top / Inspector
+    /// bottom, vertical splitter); the center viewport grows.
+    Compact,
+    /// `< 1024 px`: rails auto-collapse to a 28 px drawer toggle; panel
+    /// interiors scroll — never clip or panic.
+    Narrow,
+}
+
+impl ShellLayout {
+    /// The tier for one effective logical width in points.
+    #[must_use]
+    pub fn from_width(width: f32) -> Self {
+        if width >= 1440.0 {
+            Self::Wide
+        } else if width >= 1280.0 {
+            Self::Standard
+        } else if width >= 1024.0 {
+            Self::Compact
+        } else {
+            Self::Narrow
+        }
+    }
+}
+
+/// Shell-supplied state the panels cannot derive from the view model alone
+/// (device enumeration lives in `greencam-io`, the live preview/cadence in
+/// the runtime, sink status in the pipeline — the handler fills this per
+/// tick). Owned so the handler can rebuild it on re-probes.
+#[derive(Clone, Debug)]
+pub struct ShellData {
+    /// Enumerated capture devices (loopback-filtered by the handler).
+    pub cameras: Vec<io_bar::CameraOption>,
+    /// Negotiated/requested capture formats.
+    pub capture_modes: Vec<io_bar::CaptureModeOption>,
+    /// Output sinks, `Preview (In-App)` first.
+    pub sinks: Vec<io_bar::SinkOption>,
+    /// Host platform.
+    pub platform: HostPlatform,
+    /// `vcam_setup_helper_available()` — hidden in M5 until packaging ships
+    /// the polkit helper.
+    pub vcam_helper_available: bool,
+    /// Capture-side state; `Some(non-Ready)` renders a `Camera:` row.
+    pub camera_state: Option<SinkState>,
+    /// Selected-output state (drives the tally pill + `Output:` row).
+    pub sink_state: SinkState,
+    /// `true` while a virtual-camera sink is actually live.
+    pub virtual_camera_live: bool,
+    /// Live preview source; `None` → Connecting/NoCamera per
+    /// [`ShellData::camera_selected`].
+    pub preview: Option<viewport::ViewportPreview>,
+    /// `true` when a camera is selected (decides Connecting vs NoCamera).
+    pub camera_selected: bool,
+    /// Negotiated capture dimensions (drive `ReconfigureCapture` + the
+    /// output layout of `CtaStart`).
+    pub capture_dims: (u32, u32),
+    /// Cadence pill state for the viewport toolbar.
+    pub cadence: viewport::CadencePill,
+    /// Monotonic milliseconds since shell start.
+    pub now_ms: u64,
+    /// Diagnostics strip data (Task 11: minimal; T13 wires full recording).
+    pub diag_data: diagnostics::DiagnosticsBarData,
+}
+
+/// One shell render pass's collected outputs: the render phase reads the
+/// controller immutably and fills this; the dispatch phase applies it to a
+/// `&mut AppController` and returns the [`AppEffect`]s the handler executes.
+#[derive(Default)]
+pub struct ShellPass {
+    /// I/O bar + host banner + viewport + quit-modal commands/intents.
+    pub out: PanelOut,
+    /// Layer-rail frozen commands.
+    pub layer_commands: Vec<UiCommand>,
+    /// Layer-rail actions.
+    pub layer_actions: Vec<layer_stack::LayerStackAction>,
+    /// Inspector frozen commands.
+    pub inspector_commands: Vec<UiCommand>,
+    /// Inspector actions.
+    pub inspector_actions: Vec<inspector::InspectorAction>,
+    /// Diagnostics frozen commands.
+    pub diag_commands: Vec<UiCommand>,
+    /// Diagnostics actions.
+    pub diag_actions: Vec<diagnostics::DiagnosticsAction>,
+    /// Viewport video-well rect (the handler composites the preview quad
+    /// there; `None` when the toolbar claimed the whole area).
+    pub video_well: Option<Rect>,
+    /// `Cmd/Ctrl+Z` request (dispatch calls `AppController::undo`).
+    pub want_undo: bool,
+    /// Redo request (`Cmd/Ctrl+Shift+Z` / `Ctrl+Y`).
+    pub want_redo: bool,
+}
+
+/// UI-scale ladder (`1.0 / 1.25 / 1.5 / 2.0`, ui-ux §1, WCAG SC 1.4.4).
+const UI_SCALE_STEPS: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
+
+/// Top I/O Bar height (48 px fixed, ui-ux §2).
+const IO_BAR_HEIGHT: f32 = 48.0;
+
+/// Persistent shell state across frames (owned by the Task 11 frontend).
+#[derive(Debug)]
+pub struct StudioShell {
+    /// Currently focused region (F6 / `Cmd/Ctrl+1..5`).
+    pub region: StudioRegion,
+    /// Layers & Look rail state (panel-owned contract).
+    pub layer_stack: layer_stack::LayerStackState,
+    /// Inspector rail state.
+    pub inspector: inspector::InspectorState,
+    /// Diagnostics panel state.
+    pub diagnostics: diagnostics::DiagnosticsPanelState,
+    /// Look-draft `mirror_output` — the controller has no accessor/mutator
+    /// for it yet (pending lead ruling); the shell tracks it so the I/O-bar
+    /// toggle + viewport caption render persistently. The Look file load
+    /// path owns the authoritative value.
+    pub mirror_output: bool,
+    /// Viewport toolbar `Guides` toggle (rule-of-thirds + title-safe).
+    pub viewport_guides: bool,
+    /// Hold-to-compare (`\` held).
+    pub compare_hold: bool,
+    /// Narrow-layout rail drawer visibility (the 28 px toggle).
+    pub rails_open: bool,
+    /// `✓ Copied` feedback deadline (2 s, ui-ux §4.2).
+    pub copied_until: Option<std::time::Instant>,
+    /// One-time browser-cache advisory currently shown.
+    pub browser_advisory: bool,
+    /// Close requested (winit `CloseRequested` on a dirty draft): the quit
+    /// modal renders while this is set; a clean draft never gets here (the
+    /// handler exits immediately).
+    pub close_requested: bool,
+    /// Handler drains this to re-enumerate output sinks (`CheckAgain`,
+    /// focus regain, periodic 2 s probe).
+    want_reprobe: bool,
+    /// Negotiated capture dims from the last render pass (dispatch reads
+    /// them for the `CtaStart` output layout).
+    capture_dims: (u32, u32),
+    /// Sink ids from the last render pass (dispatch picks the first
+    /// virtual-camera sink for `CtaStart`).
+    sink_ids: Vec<String>,
+    /// Diagnostics fold source (Task 11: empty recording; T13 wires full
+    /// per-frame samples).
+    aggregator: DiagnosticsAggregator,
+    /// Start instant for `now_ms`.
+    start: std::time::Instant,
+    /// Last rendered pass start (cadence-pill placeholder fps).
+    last_pass: Option<std::time::Instant>,
+}
+
+impl Default for StudioShell {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StudioShell {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            region: StudioRegion::default(),
+            layer_stack: layer_stack::LayerStackState::default(),
+            inspector: inspector::InspectorState::default(),
+            diagnostics: diagnostics::DiagnosticsPanelState::default(),
+            mirror_output: false,
+            viewport_guides: false,
+            compare_hold: false,
+            rails_open: false,
+            copied_until: None,
+            browser_advisory: false,
+            close_requested: false,
+            want_reprobe: false,
+            capture_dims: (1920, 1080),
+            sink_ids: Vec::new(),
+            aggregator: DiagnosticsAggregator::new(),
+            start: std::time::Instant::now(),
+            last_pass: None,
+        }
+    }
+
+    /// Monotonic milliseconds since shell start (the `now_ms` clock).
+    #[must_use]
+    pub fn now_ms(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Drain the handler's re-probe request (`CheckAgain` / focus regain /
+    /// periodic probe).
+    pub fn take_reprobe(&mut self) -> bool {
+        std::mem::take(&mut self.want_reprobe)
+    }
+
+    /// Raise the close request (winit `CloseRequested` on a dirty draft).
+    pub fn request_close(&mut self) {
+        self.close_requested = true;
+    }
+
+    // ------------------------------------------------------------------
+    // Render phase (immutable controller)
+    // ------------------------------------------------------------------
+
+    /// Render one shell pass into `ui` (the root UI). Reads `ctrl`
+    /// immutably, lays out the responsive regions, runs the panels, and
+    /// collects commands/intents/actions into `pass`. The handler then calls
+    /// [`Self::dispatch`] with `&mut AppController`.
+    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctrl: &AppController,
+        vm: &UiViewModel,
+        strings: &StringTable,
+        data: &ShellData,
+        manifests: &[PluginManifest],
+        pass: &mut ShellPass,
+    ) {
+        self.capture_dims = data.capture_dims;
+        self.sink_ids = data.sinks.iter().map(|s| s.id.clone()).collect();
+
+        let ctx = ui.ctx().clone();
+        self.handle_shortcuts(&ctx, ctrl, pass);
+
+        let now = std::time::Instant::now();
+        let class = if ctrl.prefs().capture_mjpg {
+            CaptureClass::Mjpg30Hz
+        } else {
+            CaptureClass::RawYuv
+        };
+
+        // Split the borrow: `fold` mutably borrows `aggregator`; the panel
+        // calls borrow the other fields (disjoint field borrows).
+        let Self {
+            region,
+            layer_stack,
+            inspector,
+            diagnostics,
+            mirror_output,
+            rails_open,
+            copied_until,
+            browser_advisory,
+            close_requested,
+            aggregator,
+            last_pass,
+            ..
+        } = self;
+        let folded = aggregator.fold(now, class);
+
+        let screen = ui.max_rect();
+        let layout = ShellLayout::from_width(screen.width());
+
+        // --- [1] Top I/O Bar (48 px fixed, full width, top) ---
+        let io_rect = Rect::from_min_size(screen.min, Vec2::new(screen.width(), IO_BAR_HEIGHT));
+        {
+            let mut io_ui = ui.new_child(UiBuilder::new().max_rect(io_rect));
+            let io_ctx = io_bar::IoBarCtx {
+                cameras: &data.cameras,
+                capture_modes: &data.capture_modes,
+                sinks: &data.sinks,
+                sink_state: &data.sink_state,
+                virtual_camera_live: data.virtual_camera_live,
+                mirror_output: *mirror_output,
+                now_ms: data.now_ms,
+            };
+            io_bar::io_bar(&mut io_ui, ctrl, strings, &io_ctx, &mut pass.out);
+        }
+
+        // --- [1b] Remediation sub-row (auto-height, directly beneath) ---
+        let banner_height = {
+            let mut banner_ui = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
+                egui::pos2(screen.min.x, io_rect.max.y),
+                Vec2::new(screen.width(), (screen.height() - IO_BAR_HEIGHT).max(0.0)),
+            )));
+            let copied = copied_until.is_some_and(|until| std::time::Instant::now() < until);
+            let banner_ctx = host_banner::HostBannerCtx {
+                camera_state: data.camera_state.as_ref(),
+                sink_state: Some(&data.sink_state),
+                platform: data.platform,
+                vcam_helper_available: data.vcam_helper_available,
+                browser_advisory: *browser_advisory,
+                undo_toast: None,
+                copied_feedback: copied,
+                now_ms: data.now_ms,
+            };
+            host_banner::host_banner(
+                &mut banner_ui,
+                ctrl,
+                strings,
+                vm,
+                &banner_ctx,
+                &mut pass.out,
+            );
+            banner_ui.min_rect().height()
+        };
+
+        // --- [5] Diagnostics bar / drawer (full width, bottom) ---
+        let diag_open = ctrl.prefs().diagnostics_open;
+        let diag_height = if diag_open {
+            diagnostics::DRAWER_HEIGHT
+        } else {
+            diagnostics::BAR_HEIGHT
+        };
+        let diag_rect = Rect::from_min_size(
+            egui::pos2(screen.min.x, screen.max.y - diag_height),
+            Vec2::new(screen.width(), diag_height),
+        );
+
+        // --- Middle band: rails + viewport (tier-driven) ---
+        let mid_top = io_rect.max.y + banner_height;
+        let mid = Rect::from_min_size(
+            egui::pos2(screen.min.x, mid_top),
+            Vec2::new(screen.width(), (diag_rect.min.y - mid_top).max(0.0)),
+        );
+        Self::render_middle(
+            ui,
+            ctrl,
+            vm,
+            strings,
+            data,
+            manifests,
+            folded,
+            mid,
+            layout,
+            pass,
+            rails_open,
+            *mirror_output,
+            layer_stack,
+            inspector,
+        );
+
+        // Diagnostics strip/drawer.
+        Self::render_diagnostics(
+            ui,
+            ctrl,
+            vm,
+            strings,
+            data,
+            manifests,
+            folded,
+            diag_rect,
+            diagnostics,
+            pass,
+        );
+
+        // Region-focus highlight (1 px ring: F6 / Cmd+digit feedback).
+        Self::paint_region_focus(ui, io_rect, banner_height, mid, diag_rect, layout, *region);
+
+        // --- Quit modal (top-modal layer; renders nothing when clean) ---
+        if *close_requested {
+            modals::quit_modal(ui, ctrl, strings, &mut pass.out);
+        }
+
+        *last_pass = Some(now);
+    }
+
+    /// The middle band (rails + viewport) per layout tier.
+    #[allow(clippy::too_many_arguments)]
+    fn render_middle(
+        ui: &mut egui::Ui,
+        ctrl: &AppController,
+        vm: &UiViewModel,
+        strings: &StringTable,
+        data: &ShellData,
+        manifests: &[PluginManifest],
+        folded: &FoldedDiagnostics,
+        mid: Rect,
+        layout: ShellLayout,
+        pass: &mut ShellPass,
+        rails_open: &mut bool,
+        mirror_output: bool,
+        stack: &mut layer_stack::LayerStackState,
+        inspector_state: &mut inspector::InspectorState,
+    ) {
+        let prefs = ctrl.prefs();
+        let left_w = prefs.rail_widths[0].clamp(240, 360) as f32;
+        let right_w = prefs.rail_widths[1].clamp(260, 400) as f32;
+        let mirror_preview = prefs.mirror_preview;
+
+        match layout {
+            ShellLayout::Wide | ShellLayout::Standard => {
+                let left = Rect::from_min_size(mid.min, Vec2::new(left_w, mid.height()));
+                let right = Rect::from_min_size(
+                    egui::pos2(mid.max.x - right_w, mid.min.y),
+                    Vec2::new(right_w, mid.height()),
+                );
+                let center = Rect::from_min_size(
+                    egui::pos2(left.max.x, mid.min.y),
+                    Vec2::new((right.min.x - left.max.x).max(0.0), mid.height()),
+                );
+                Self::render_layers(ui, ctrl, vm, strings, manifests, folded, left, stack, pass);
+                Self::render_viewport(
+                    ui,
+                    vm,
+                    strings,
+                    data,
+                    mirror_preview,
+                    mirror_output,
+                    center,
+                    pass,
+                );
+                Self::render_inspector(ui, ctrl, vm, strings, right, inspector_state, pass);
+            }
+            ShellLayout::Compact => {
+                // Single right-hand studio column split vertically: Layers
+                // (top) + Inspector (bottom); the viewport grows.
+                let right = Rect::from_min_size(
+                    egui::pos2(mid.max.x - right_w, mid.min.y),
+                    Vec2::new(right_w, mid.height()),
+                );
+                let center = Rect::from_min_size(
+                    mid.min,
+                    Vec2::new((right.min.x - mid.min.x).max(0.0), mid.height()),
+                );
+                let split = right.min.y + right.height() / 2.0;
+                Self::render_viewport(
+                    ui,
+                    vm,
+                    strings,
+                    data,
+                    mirror_preview,
+                    mirror_output,
+                    center,
+                    pass,
+                );
+                Self::render_layers(
+                    ui,
+                    ctrl,
+                    vm,
+                    strings,
+                    manifests,
+                    folded,
+                    Rect::from_min_size(right.min, Vec2::new(right_w, split - right.min.y)),
+                    stack,
+                    pass,
+                );
+                Self::render_inspector(
+                    ui,
+                    ctrl,
+                    vm,
+                    strings,
+                    Rect::from_min_size(
+                        egui::pos2(right.min.x, split),
+                        Vec2::new(right_w, right.max.y - split),
+                    ),
+                    inspector_state,
+                    pass,
+                );
+            }
+            ShellLayout::Narrow => {
+                // Rails auto-collapse: the viewport fills; the 28 px toggle
+                // opens an overlay drawer with scrolling interiors.
+                Self::render_viewport(
+                    ui,
+                    vm,
+                    strings,
+                    data,
+                    mirror_preview,
+                    mirror_output,
+                    mid,
+                    pass,
+                );
+                let toggle = Rect::from_min_size(mid.min, Vec2::new(28.0, mid.height()));
+                {
+                    let mut toggle_ui = ui.new_child(UiBuilder::new().max_rect(toggle));
+                    let label = if *rails_open {
+                        strings.get(StrKey::GlyphCross)
+                    } else {
+                        strings.get(StrKey::GlyphSettings)
+                    };
+                    if toggle_ui
+                        .add(egui::Button::new(label).min_size(Vec2::new(28.0, 28.0)))
+                        .clicked()
+                    {
+                        *rails_open = !*rails_open;
+                    }
+                }
+                if *rails_open {
+                    let drawer = Rect::from_min_size(
+                        egui::pos2(mid.min.x + 28.0, mid.min.y),
+                        Vec2::new((mid.width() - 28.0).clamp(0.0, 360.0), mid.height()),
+                    );
+                    let mut drawer_ui = ui.new_child(UiBuilder::new().max_rect(drawer));
+                    egui::ScrollArea::vertical()
+                        .id_salt("greencam.narrow_rails")
+                        .max_height(drawer.height())
+                        .show(&mut drawer_ui, |ui| {
+                            Self::layers_content(
+                                ui, ctrl, vm, strings, manifests, folded, stack, pass,
+                            );
+                            Self::inspector_content(ui, ctrl, vm, strings, inspector_state, pass);
+                        });
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_layers(
+        ui: &mut egui::Ui,
+        ctrl: &AppController,
+        vm: &UiViewModel,
+        strings: &StringTable,
+        manifests: &[PluginManifest],
+        folded: &FoldedDiagnostics,
+        rect: Rect,
+        stack: &mut layer_stack::LayerStackState,
+        pass: &mut ShellPass,
+    ) {
+        let mut rail = ui.new_child(UiBuilder::new().max_rect(rect));
+        Self::layers_content(&mut rail, ctrl, vm, strings, manifests, folded, stack, pass);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layers_content(
+        ui: &mut egui::Ui,
+        ctrl: &AppController,
+        vm: &UiViewModel,
+        strings: &StringTable,
+        manifests: &[PluginManifest],
+        folded: &FoldedDiagnostics,
+        stack: &mut layer_stack::LayerStackState,
+        pass: &mut ShellPass,
+    ) {
+        layer_stack::render(
+            ui,
+            vm,
+            strings,
+            ctrl,
+            manifests,
+            folded,
+            stack,
+            &mut pass.layer_commands,
+            &mut pass.layer_actions,
+        );
+    }
+
+    fn render_inspector(
+        ui: &mut egui::Ui,
+        ctrl: &AppController,
+        vm: &UiViewModel,
+        strings: &StringTable,
+        rect: Rect,
+        state: &mut inspector::InspectorState,
+        pass: &mut ShellPass,
+    ) {
+        let mut rail = ui.new_child(UiBuilder::new().max_rect(rect));
+        Self::inspector_content(&mut rail, ctrl, vm, strings, state, pass);
+    }
+
+    fn inspector_content(
+        ui: &mut egui::Ui,
+        ctrl: &AppController,
+        vm: &UiViewModel,
+        strings: &StringTable,
+        state: &mut inspector::InspectorState,
+        pass: &mut ShellPass,
+    ) {
+        inspector::render(
+            ui,
+            vm,
+            strings,
+            ctrl,
+            state,
+            &mut pass.inspector_commands,
+            &mut pass.inspector_actions,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_viewport(
+        ui: &mut egui::Ui,
+        vm: &UiViewModel,
+        strings: &StringTable,
+        data: &ShellData,
+        mirror_preview: bool,
+        mirror_output: bool,
+        rect: Rect,
+        pass: &mut ShellPass,
+    ) {
+        let mut vp = ui.new_child(UiBuilder::new().max_rect(rect));
+        let source = match data.preview {
+            Some(preview) => viewport::ViewportSource::Live(preview),
+            None if data.camera_selected => viewport::ViewportSource::Connecting,
+            None => viewport::ViewportSource::NoCamera,
+        };
+        let ctx = viewport::ViewportCtx {
+            source: &source,
+            mirror_preview,
+            mirror_output,
+            cadence: data.cadence,
+        };
+        let out = viewport::viewport(&mut vp, strings, vm, &ctx, &mut pass.out);
+        pass.video_well = out.video_well;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_diagnostics(
+        ui: &mut egui::Ui,
+        ctrl: &AppController,
+        vm: &UiViewModel,
+        strings: &StringTable,
+        data: &ShellData,
+        manifests: &[PluginManifest],
+        folded: &FoldedDiagnostics,
+        rect: Rect,
+        state: &mut diagnostics::DiagnosticsPanelState,
+        pass: &mut ShellPass,
+    ) {
+        let mut diag = ui.new_child(UiBuilder::new().max_rect(rect));
+        diagnostics::render(
+            &mut diag,
+            vm,
+            strings,
+            ctrl,
+            manifests,
+            folded,
+            &data.diag_data,
+            state,
+            &mut pass.diag_commands,
+            &mut pass.diag_actions,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_region_focus(
+        ui: &egui::Ui,
+        io_rect: Rect,
+        banner_height: f32,
+        mid: Rect,
+        diag_rect: Rect,
+        layout: ShellLayout,
+        region: StudioRegion,
+    ) {
+        let stroke = egui::Stroke::new(1.0, crate::frontend::egui::theme::FOCUS_RING);
+        match region {
+            StudioRegion::IoBar => {
+                let io = Rect::from_min_size(
+                    io_rect.min,
+                    Vec2::new(io_rect.width(), io_rect.height() + banner_height),
+                );
+                ui.painter()
+                    .rect_stroke(io, 0.0, stroke, egui::StrokeKind::Middle);
+            }
+            StudioRegion::Diagnostics => {
+                ui.painter()
+                    .rect_stroke(diag_rect, 0.0, stroke, egui::StrokeKind::Middle);
+            }
+            StudioRegion::Layers | StudioRegion::Inspector | StudioRegion::Viewport => {
+                if let Some(rect) = Self::rail_rect(mid, layout, region) {
+                    ui.painter()
+                        .rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Middle);
+                }
+            }
+        }
+    }
+
+    /// The focused rail/viewport rect for the current tier (matches the
+    /// geometry `render_middle` lays out; the narrow collapsed state is the
+    /// viewport — the toggle owns focus there).
+    fn rail_rect(mid: Rect, layout: ShellLayout, region: StudioRegion) -> Option<Rect> {
+        let left_w = 280.0;
+        let right_w = 300.0;
+        match layout {
+            ShellLayout::Wide | ShellLayout::Standard => {
+                let left = Rect::from_min_size(mid.min, Vec2::new(left_w, mid.height()));
+                let right = Rect::from_min_size(
+                    egui::pos2(mid.max.x - right_w, mid.min.y),
+                    Vec2::new(right_w, mid.height()),
+                );
+                let center = Rect::from_min_size(
+                    egui::pos2(left.max.x, mid.min.y),
+                    Vec2::new((right.min.x - left.max.x).max(0.0), mid.height()),
+                );
+                Some(match region {
+                    StudioRegion::Layers => left,
+                    StudioRegion::Inspector => right,
+                    _ => center,
+                })
+            }
+            ShellLayout::Compact => {
+                let right = Rect::from_min_size(
+                    egui::pos2(mid.max.x - right_w, mid.min.y),
+                    Vec2::new(right_w, mid.height()),
+                );
+                let center = Rect::from_min_size(
+                    mid.min,
+                    Vec2::new((right.min.x - mid.min.x).max(0.0), mid.height()),
+                );
+                let split = right.min.y + right.height() / 2.0;
+                Some(match region {
+                    StudioRegion::Layers => {
+                        Rect::from_min_size(right.min, Vec2::new(right_w, split - right.min.y))
+                    }
+                    StudioRegion::Inspector => Rect::from_min_size(
+                        egui::pos2(right.min.x, split),
+                        Vec2::new(right_w, right.max.y - split),
+                    ),
+                    _ => center,
+                })
+            }
+            ShellLayout::Narrow => Some(mid),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Keyboard shortcuts (ui-ux §2)
+    // ------------------------------------------------------------------
+
+    fn handle_shortcuts(
+        &mut self,
+        ctx: &egui::Context,
+        ctrl: &AppController,
+        pass: &mut ShellPass,
+    ) {
+        let events = ctx.input(|i| i.events.clone());
+        let text_focused = ctx.text_edit_focused();
+        for event in events {
+            let egui::Event::Key {
+                key,
+                pressed,
+                repeat,
+                modifiers,
+                ..
+            } = event
+            else {
+                continue;
+            };
+            if !pressed {
+                if key == egui::Key::Backslash {
+                    self.compare_hold = false;
+                }
+                continue;
+            }
+            if repeat || text_focused {
+                // Key auto-repeat re-fires the same press; text editing owns
+                // every shortcut while a text field has focus (egui's native
+                // Escape-out-of-text-field still applies).
+                continue;
+            }
+            // Hold-to-compare: plain `\` with no modifiers.
+            if key == egui::Key::Backslash && !modifiers.command && !modifiers.ctrl {
+                self.compare_hold = true;
+                continue;
+            }
+            if key == egui::Key::Escape {
+                self.dismiss_popovers();
+                continue;
+            }
+            let cmd = modifiers.command || modifiers.ctrl;
+            // F6 / Shift+F6 region cycling (no command modifier).
+            if key == egui::Key::F6 && !cmd {
+                self.region = self.region.cycle(!modifiers.shift);
+                continue;
+            }
+            if !cmd {
+                continue;
+            }
+            match key {
+                egui::Key::Num1 => self.region = StudioRegion::IoBar,
+                egui::Key::Num2 => self.region = StudioRegion::Layers,
+                egui::Key::Num3 => self.region = StudioRegion::Viewport,
+                egui::Key::Num4 => self.region = StudioRegion::Inspector,
+                egui::Key::Num5 => {
+                    self.region = StudioRegion::Diagnostics;
+                    // Toggle & focus: flip the persisted drawer state.
+                    pass.diag_actions
+                        .push(diagnostics::DiagnosticsAction::SetDrawerOpen {
+                            open: !ctrl.prefs().diagnostics_open,
+                        });
+                }
+                egui::Key::Z if modifiers.shift => pass.want_redo = true,
+                egui::Key::Z => pass.want_undo = true,
+                egui::Key::Y => pass.want_redo = true,
+                egui::Key::S if modifiers.shift => self.open_save_as(),
+                egui::Key::S => {
+                    let name = ctrl.look_name().to_owned();
+                    if name == DEFAULT_LOOK {
+                        // "Default" is read-only: Save redirects to Save As.
+                        self.open_save_as();
+                    } else {
+                        pass.out.command(UiCommand::Look(LookAction::Save { name }));
+                    }
+                }
+                egui::Key::R if modifiers.shift => {
+                    pass.out.command(UiCommand::Look(LookAction::Revert));
+                }
+                egui::Key::Equals | egui::Key::Plus => self.step_ui_scale(ctrl, pass, 1),
+                egui::Key::Minus => self.step_ui_scale(ctrl, pass, -1),
+                egui::Key::Num0 => pass.out.intent(PanelIntent::SetUiScale(UI_SCALE_STEPS[0])),
+                _ => {}
+            }
+        }
+    }
+
+    fn open_save_as(&mut self) {
+        self.layer_stack.look_edit = Some(layer_stack::LookEdit::SaveAs { buf: String::new() });
+    }
+
+    fn step_ui_scale(&mut self, ctrl: &AppController, pass: &mut ShellPass, dir: i32) {
+        let current = ctrl.prefs().ui_scale;
+        let next = if dir > 0 {
+            UI_SCALE_STEPS
+                .iter()
+                .find(|s| **s > current + 0.001)
+                .copied()
+                .unwrap_or(UI_SCALE_STEPS[UI_SCALE_STEPS.len() - 1])
+        } else {
+            UI_SCALE_STEPS
+                .iter()
+                .rev()
+                .find(|s| **s < current - 0.001)
+                .copied()
+                .unwrap_or(UI_SCALE_STEPS[0])
+        };
+        pass.out.intent(PanelIntent::SetUiScale(next));
+    }
+
+    fn dismiss_popovers(&mut self) {
+        self.layer_stack.add_popover_open = false;
+        self.layer_stack.context_menu_row = None;
+        self.layer_stack.look_edit = None;
+        self.layer_stack.pending_look_delete = None;
+        self.compare_hold = false;
+    }
+
+    // ------------------------------------------------------------------
+    // Dispatch phase (mutable controller)
+    // ------------------------------------------------------------------
+
+    /// Apply one render pass: frozen commands through `AppController::apply`,
+    /// intents/actions through the designated mutators, returning the
+    /// [`AppEffect`]s the handler executes (clipboard, pickers, port commands).
+    pub fn dispatch(&mut self, ctrl: &mut AppController, pass: &mut ShellPass) -> Vec<AppEffect> {
+        let mut effects: Vec<AppEffect> = Vec::new();
+        if pass.want_undo {
+            ctrl.undo();
+        }
+        if pass.want_redo {
+            ctrl.redo();
+        }
+        for cmd in std::mem::take(&mut pass.out.commands) {
+            self.apply_cmd(ctrl, cmd, &mut effects);
+        }
+        for cmd in std::mem::take(&mut pass.layer_commands) {
+            self.apply_cmd(ctrl, cmd, &mut effects);
+        }
+        for cmd in std::mem::take(&mut pass.inspector_commands) {
+            self.apply_cmd(ctrl, cmd, &mut effects);
+        }
+        for cmd in std::mem::take(&mut pass.diag_commands) {
+            self.apply_cmd(ctrl, cmd, &mut effects);
+        }
+        for intent in std::mem::take(&mut pass.out.intents) {
+            self.dispatch_intent(ctrl, intent, &mut effects);
+        }
+        for action in std::mem::take(&mut pass.layer_actions) {
+            self.dispatch_layer_action(ctrl, action, &mut effects);
+        }
+        for action in std::mem::take(&mut pass.inspector_actions) {
+            self.dispatch_inspector_action(ctrl, action, &mut effects);
+        }
+        for action in std::mem::take(&mut pass.diag_actions) {
+            self.dispatch_diag_action(ctrl, action, &mut effects);
+        }
+        effects
+    }
+
+    fn apply_cmd(
+        &mut self,
+        ctrl: &mut AppController,
+        cmd: UiCommand,
+        effects: &mut Vec<AppEffect>,
+    ) {
+        if let UiCommand::Quit(QuitChoice::Cancel) = cmd {
+            // Escape/backdrop on the quit dialog: the close request is done.
+            self.close_requested = false;
+        }
+        effects.extend(ctrl.apply(cmd));
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_intent(
+        &mut self,
+        ctrl: &mut AppController,
+        intent: PanelIntent,
+        effects: &mut Vec<AppEffect>,
+    ) {
+        match intent {
+            PanelIntent::SelectCamera(id) => {
+                let mut prefs = ctrl.prefs().clone();
+                prefs.camera_id = id.clone();
+                let _ = ctrl.apply_device_prefs(prefs);
+                if let Some(device_id) = id {
+                    effects.push(AppEffect::ReconfigureCapture(
+                        self.capture_req(ctrl, device_id),
+                    ));
+                }
+            }
+            PanelIntent::SelectSink(id) => {
+                let mut prefs = ctrl.prefs().clone();
+                prefs.sink_id = id;
+                let _ = ctrl.apply_device_prefs(prefs);
+            }
+            PanelIntent::SetCaptureMode { fps, mjpg } => {
+                let mut prefs = ctrl.prefs().clone();
+                prefs.capture_fps = fps;
+                prefs.capture_mjpg = mjpg;
+                let _ = ctrl.apply_device_prefs(prefs);
+                if let Some(device_id) = ctrl.prefs().camera_id.clone() {
+                    effects.push(AppEffect::ReconfigureCapture(
+                        self.capture_req(ctrl, device_id),
+                    ));
+                }
+            }
+            PanelIntent::SetOutputResolution(height) => {
+                let mut prefs = ctrl.prefs().clone();
+                prefs.output_resolution = height;
+                let _ = ctrl.apply_device_prefs(prefs);
+            }
+            PanelIntent::SetAspectFill(fill) => {
+                let mut prefs = ctrl.prefs().clone();
+                prefs.aspect_fill = fill;
+                let _ = ctrl.apply_device_prefs(prefs);
+            }
+            PanelIntent::SetMirrorPreview(mirror) => {
+                let mut prefs = ctrl.prefs().clone();
+                prefs.mirror_preview = mirror;
+                let _ = ctrl.apply_device_prefs(prefs);
+            }
+            PanelIntent::SetMirrorOutput(mirror) => {
+                // Look-draft field with no controller mutator/accessor yet
+                // (pending lead ruling): shell-tracked so the toggle +
+                // viewport caption render persistently.
+                self.mirror_output = mirror;
+            }
+            PanelIntent::SetUiScale(scale) => {
+                let mut prefs = ctrl.prefs().clone();
+                prefs.ui_scale = scale.clamp(1.0, 2.0);
+                let _ = ctrl.apply_device_prefs(prefs);
+            }
+            PanelIntent::CtaStart => {
+                // Switch Preview-only selection to the first virtual-camera
+                // sink and start it (ui-ux §4.1).
+                let vcam = self
+                    .sink_ids
+                    .iter()
+                    .find(|id| id.as_str() != greencam_io::host::PREVIEW_SINK_ID)
+                    .cloned();
+                let sink_id = vcam.unwrap_or_else(|| greencam_io::host::PREVIEW_SINK_ID.to_owned());
+                let mut prefs = ctrl.prefs().clone();
+                prefs.sink_id = Some(sink_id.clone());
+                let _ = ctrl.apply_device_prefs(prefs);
+                let (width, height) = self.capture_dims;
+                effects.push(AppEffect::SendOutputCmd(OutputCmd::Start {
+                    sink_id,
+                    layout: FrameLayout {
+                        width,
+                        height,
+                        stride_bytes: width.saturating_mul(4),
+                        format: FrameFormat::Bgra8Unorm,
+                    },
+                }));
+            }
+            PanelIntent::CtaStop => {
+                effects.push(AppEffect::SendOutputCmd(OutputCmd::Stop));
+            }
+            PanelIntent::CopyCommand(command) => {
+                self.copied_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+                effects.push(AppEffect::CopyToClipboard(command));
+            }
+            PanelIntent::CheckAgain => {
+                // The handler owns enumeration; drain it on the next tick.
+                self.want_reprobe = true;
+            }
+            PanelIntent::LaunchVcamSetupHelper => {
+                // Reserved hook — hidden in M5 until packaging ships the
+                // polkit helper (`vcam_setup_helper_available() == false`).
+                effects.push(AppEffect::LaunchVcamSetupHelper);
+            }
+            PanelIntent::ReEnableAll => {
+                effects.extend(ctrl.re_enable_all());
+            }
+            PanelIntent::DismissBrowserAdvisory => {
+                self.browser_advisory = false;
+                let mut prefs = ctrl.prefs().clone();
+                prefs.browser_advisory_seen = true;
+                let _ = ctrl.apply_device_prefs(prefs);
+            }
+            PanelIntent::UndoLastEdit => {
+                ctrl.undo();
+            }
+            PanelIntent::SetViewportGuides(guides) => {
+                self.viewport_guides = guides;
+            }
+            PanelIntent::SetCompareHold(hold) => {
+                self.compare_hold = hold;
+            }
+        }
+    }
+
+    fn dispatch_layer_action(
+        &mut self,
+        ctrl: &mut AppController,
+        action: layer_stack::LayerStackAction,
+        effects: &mut Vec<AppEffect>,
+    ) {
+        match action {
+            layer_stack::LayerStackAction::AddLayer { plugin_id } => {
+                let _ = ctrl.instantiate_layer(&plugin_id);
+            }
+            layer_stack::LayerStackAction::RemoveLayer { instance_id } => {
+                let _ = ctrl.remove_layer(instance_id);
+            }
+            layer_stack::LayerStackAction::SetLayerEnabled {
+                instance_id,
+                enabled,
+            } => {
+                let _ = ctrl.set_layer_enabled(instance_id, enabled);
+            }
+            layer_stack::LayerStackAction::SetLayerOpacity {
+                instance_id,
+                opacity,
+            } => {
+                let _ = ctrl.set_layer_opacity(instance_id, opacity);
+            }
+            layer_stack::LayerStackAction::MoveLayer { .. }
+            | layer_stack::LayerStackAction::DuplicateLayer { .. }
+            | layer_stack::LayerStackAction::RenameLayer { .. }
+            | layer_stack::LayerStackAction::MeasureDelta => {
+                // No controller mutator for reorder/duplicate/rename/measure
+                // yet (pending lead ruling, flagged in the panel contract):
+                // no-op rather than corrupt state.
+            }
+            layer_stack::LayerStackAction::ReEnableShader { plugin_id } => {
+                effects.extend(ctrl.re_enable_shader(&plugin_id));
+            }
+            layer_stack::LayerStackAction::FocusInspector => {
+                self.region = StudioRegion::Inspector;
+            }
+        }
+    }
+
+    fn dispatch_inspector_action(
+        &mut self,
+        ctrl: &mut AppController,
+        action: inspector::InspectorAction,
+        effects: &mut Vec<AppEffect>,
+    ) {
+        match action {
+            inspector::InspectorAction::SetLayerEnabled {
+                instance_id,
+                enabled,
+            } => {
+                let _ = ctrl.set_layer_enabled(instance_id, enabled);
+            }
+            inspector::InspectorAction::SetLayerOpacity {
+                instance_id,
+                opacity,
+            } => {
+                let _ = ctrl.set_layer_opacity(instance_id, opacity);
+            }
+            inspector::InspectorAction::SetMaskScope { instance_id, scope } => {
+                let _ = ctrl.set_mask_scope(instance_id, scope);
+            }
+            inspector::InspectorAction::SetPassScale { .. }
+            | inspector::InspectorAction::SetBlendMode { .. } => {
+                // No controller mutator yet (pending lead ruling): no-op.
+            }
+            inspector::InspectorAction::SetMatteEdge {
+                feather_px,
+                threshold,
+            } => {
+                ctrl.set_matte_edge(MatteEdge::clamped(feather_px, threshold));
+            }
+            inspector::InspectorAction::ApplyDevicePrefs(prefs) => {
+                let _ = ctrl.apply_device_prefs(prefs);
+            }
+            inspector::InspectorAction::ChooseRvmFolder => {
+                effects.push(AppEffect::OpenRvmDirPicker);
+            }
+        }
+    }
+
+    fn dispatch_diag_action(
+        &mut self,
+        ctrl: &mut AppController,
+        action: diagnostics::DiagnosticsAction,
+        _effects: &mut Vec<AppEffect>,
+    ) {
+        match action {
+            diagnostics::DiagnosticsAction::DisableLayer { instance_id } => {
+                let _ = ctrl.set_layer_enabled(instance_id, false);
+            }
+            diagnostics::DiagnosticsAction::SetDrawerOpen { open } => {
+                let mut prefs = ctrl.prefs().clone();
+                prefs.diagnostics_open = open;
+                let _ = ctrl.apply_device_prefs(prefs);
+            }
+        }
+    }
+
+    /// Build the capture request for the current prefs + device.
+    fn capture_req(&self, ctrl: &AppController, device_id: String) -> CaptureReq {
+        let prefs = ctrl.prefs();
+        CaptureReq {
+            device_id: Some(device_id),
+            width: self.capture_dims.0.max(1),
+            height: self.capture_dims.1.max(1),
+            fps: prefs.capture_fps.max(1),
+            preferred_formats: vec![FrameFormat::Yuyv, FrameFormat::Nv12],
+        }
+    }
+}
+
+#[cfg(test)]
+mod shell_tests {
+    //! Headless smoke tests for the Task 11 layout shell (every breakpoint ×
+    //! scale renders without panicking; dispatch consumes the collected pass).
+
+    use super::testutil;
+    use super::*;
+
+    fn shell_data() -> ShellData {
+        ShellData {
+            cameras: Vec::new(),
+            capture_modes: Vec::new(),
+            sinks: Vec::new(),
+            platform: HostPlatform::Linux,
+            vcam_helper_available: false,
+            camera_state: None,
+            sink_state: SinkState::Ready,
+            virtual_camera_live: false,
+            preview: None,
+            camera_selected: false,
+            capture_dims: (1920, 1080),
+            cadence: viewport::CadencePill::Idle,
+            now_ms: 0,
+            diag_data: diagnostics::DiagnosticsBarData::default(),
+        }
+    }
+
+    /// The shell renders at every breakpoint width × scale and dispatch
+    /// consumes the pass without panicking (empty controller → no effects).
+    #[test]
+    fn shell_renders_and_dispatches_at_every_breakpoint() {
+        for width in [1600.0, 1300.0, 1100.0, 800.0] {
+            for scale in [1.0, 1.5, 2.0] {
+                let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+                let data = shell_data();
+                let vm = ctrl.build_view_model(0);
+                let ctx = egui::Context::default();
+                crate::frontend::egui::theme::apply(&ctx);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        Vec2::new(width, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .entry(ctx.viewport_id())
+                    .or_default()
+                    .native_pixels_per_point = Some(scale);
+                let mut shell = StudioShell::new();
+                let mut pass = ShellPass::default();
+                // The test only cares about the collected `pass` outputs; the
+                // FullOutput is discarded on purpose.
+                let _ = ctx.run_ui(input, |ui| {
+                    shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+                });
+                let effects = shell.dispatch(&mut ctrl, &mut pass);
+                assert!(effects.is_empty(), "empty controller must emit no effects");
+            }
+        }
+    }
+
+    /// F6 cycles the region focus forward and backward through all five.
+    #[test]
+    fn f6_cycles_regions() {
+        let mut shell = StudioShell::new();
+        assert_eq!(shell.region, StudioRegion::IoBar);
+        shell.region = shell.region.cycle(true);
+        assert_eq!(shell.region, StudioRegion::Layers);
+        shell.region = shell.region.cycle(true);
+        assert_eq!(shell.region, StudioRegion::Viewport);
+        shell.region = shell.region.cycle(false);
+        assert_eq!(shell.region, StudioRegion::Layers);
+        shell.region = StudioRegion::Diagnostics;
+        shell.region = shell.region.cycle(true);
+        assert_eq!(shell.region, StudioRegion::IoBar);
+    }
+
+    /// Breakpoint mapping (ui-ux §2 table): logical-width boundaries.
+    #[test]
+    fn breakpoint_tiers() {
+        assert_eq!(ShellLayout::from_width(1440.0), ShellLayout::Wide);
+        assert_eq!(ShellLayout::from_width(1439.0), ShellLayout::Standard);
+        assert_eq!(ShellLayout::from_width(1280.0), ShellLayout::Standard);
+        assert_eq!(ShellLayout::from_width(1279.0), ShellLayout::Compact);
+        assert_eq!(ShellLayout::from_width(1024.0), ShellLayout::Compact);
+        assert_eq!(ShellLayout::from_width(1023.0), ShellLayout::Narrow);
     }
 }

@@ -220,10 +220,17 @@ pub fn mono_font() -> FontId {
 }
 
 /// The `Style.text_styles` map for the studio hierarchy.
+///
+/// `TextStyle::Button` **must** be present: egui 0.35 resolves the button
+/// text style for every `Button`, `ComboBox`, and collapsing-header label via
+/// `TextStyle::Button`, and panics when the map has no entry (the studio
+/// ladder otherwise omits it). It shares the body font so control labels match
+/// [`ui-ux.md`] §1's 13 px body size.
 pub fn studio_text_styles() -> std::collections::BTreeMap<TextStyle, FontId> {
     let mut styles = std::collections::BTreeMap::new();
     styles.insert(TextStyle::Heading, title_font());
     styles.insert(TextStyle::Body, body_font());
+    styles.insert(TextStyle::Button, body_font());
     styles.insert(TextStyle::Small, caption_font());
     styles.insert(TextStyle::Monospace, mono_font());
     styles
@@ -434,5 +441,30 @@ mod tests {
         assert_eq!(mono_font().family, FontFamily::Monospace);
         let styles = studio_text_styles();
         assert_eq!(styles[&TextStyle::Monospace], mono_font());
+    }
+
+    /// `TextStyle::Button` is present in the studio ladder: egui 0.35 resolves
+    /// it for every `Button`/`ComboBox`/collapsing header and panics without it.
+    /// A headless render of a `Button` proves the style resolves end to end.
+    #[test]
+    fn button_text_style_is_present_and_renders() {
+        let styles = studio_text_styles();
+        let button = styles
+            .get(&TextStyle::Button)
+            .expect("TextStyle::Button must be in the studio ladder");
+        assert_eq!(*button, body_font());
+
+        let ctx = Context::default();
+        apply(&ctx);
+        let clicked = std::sync::atomic::AtomicBool::new(false);
+        let _full = ctx.run_ui(egui::RawInput::default(), |ui| {
+            if ui.button("x").clicked() {
+                clicked.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        // Rendering a button must not panic (the style resolved); the pass
+        // produced geometry for the button mesh.
+        assert!(!_full.shapes.is_empty());
+        let _ = clicked.load(std::sync::atomic::Ordering::Relaxed);
     }
 }
