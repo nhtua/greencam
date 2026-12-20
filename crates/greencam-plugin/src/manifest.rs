@@ -681,6 +681,31 @@ fn validate_params(
         }
         validate_param_bounds(param, kind, asset_names)?;
     }
+    // Review finding 43: `file` params are Overlay-only — the UI requests
+    // custom assets only for Overlay layers — and exactly ONE: overlay
+    // resolution uses a single selected file param, so additional file
+    // params would be silently ignored. Reject both shapes at load instead
+    // of honoring configurations the host cannot.
+    let file_params: Vec<&str> = manifest
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            ParamDescriptor::File { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !file_params.is_empty() && kind != LayerKind::Overlay {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "file param \"{}\" requires kind = \"overlay\": the host resolves custom asset files only for Overlay layers",
+            file_params[0]
+        )));
+    }
+    if file_params.len() > 1 {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "at most one file param is supported (found {}): overlay resolution uses a single selected asset file",
+            file_params.len()
+        )));
+    }
     // Unique indices, each < count, with exactly `count` entries ⇒ contiguous 0..count.
     Ok(())
 }
@@ -1497,6 +1522,59 @@ path = "assets/big.png"
             validate_manifest(&manifest, pkg.path()).unwrap_err(),
             RejectionReason::ManifestInvalid(_)
         ));
+    }
+
+    // Review finding 43: `file` params are configurations the host cannot
+    // honor — the UI requests custom assets only for Overlay layers, and
+    // overlay resolution uses a SINGLE selected file param (extra ones are
+    // silently ignored). Reject both shapes at load instead.
+
+    #[test]
+    fn file_param_on_filter_kind_is_rejected() {
+        let pkg = TempPackage::new("p");
+        pkg.write("shaders/tint.wgsl", b"// tint");
+        let raw = format!(
+            "{}\n[[params]]\nname = \"custom\"\nkind = \"file\"\nindex = 1\nextensions = [\"png\"]\n",
+            filter_toml("p")
+        );
+        let manifest = parse_manifest_toml(&raw).unwrap();
+        assert!(
+            matches!(
+                validate_manifest(&manifest, pkg.path()).unwrap_err(),
+                RejectionReason::ManifestInvalid(_)
+            ),
+            "file param on a Filter manifest must be rejected at load"
+        );
+    }
+
+    #[test]
+    fn single_file_param_on_overlay_kind_is_accepted() {
+        let pkg = TempPackage::new("p");
+        pkg.write("assets/orb.png", b"");
+        let raw = format!(
+            "{}\n[[params]]\nname = \"custom\"\nkind = \"file\"\nindex = 1\nextensions = [\"png\"]\n",
+            overlay_toml("p")
+        );
+        let manifest = parse_manifest_toml(&raw).unwrap();
+        validate_manifest(&manifest, pkg.path()).unwrap();
+    }
+
+    #[test]
+    fn multiple_file_params_are_rejected() {
+        let pkg = TempPackage::new("p");
+        pkg.write("assets/orb.png", b"");
+        let raw = format!(
+            "{}\n[[params]]\nname = \"custom_a\"\nkind = \"file\"\nindex = 1\nextensions = [\"png\"]\n\n[[params]]\nname = \"custom_b\"\nkind = \"file\"\nindex = 2\nextensions = [\"png\"]\n",
+            overlay_toml("p")
+        );
+        let manifest = parse_manifest_toml(&raw).unwrap();
+        assert!(
+            matches!(
+                validate_manifest(&manifest, pkg.path()).unwrap_err(),
+                RejectionReason::ManifestInvalid(_)
+            ),
+            "multiple file params must be rejected (only one asset is resolvable)"
+        );
     }
 
     #[test]
