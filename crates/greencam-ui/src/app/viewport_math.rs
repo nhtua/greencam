@@ -150,8 +150,9 @@ pub fn hit_test_gizmos(
 /// * Corner handles: the **opposite corner stays anchored**, the dragged edge
 ///   size clamps to `[min_size, max_size]` per axis. With
 ///   `aspect_locked == true && !unlock_aspect` the resize preserves the
-///   rect's current aspect `a = w/h`: the dominant axis' clamped scale wins
-///   and the other dimension is derived (`w = a·h` / `h = w / a`) inside the
+///   rect's current aspect `a = w/h`: the dominant pointer axis (the larger
+///   absolute raw delta, finding 36) sets the signed scale and the other
+///   dimension is derived (`w = a·h` / `h = w / a`) inside the
 ///   aspect-compatible sub-interval of the size bounds. Since the current
 ///   rect itself satisfies the bounds, that interval is never empty and the
 ///   result always honors aspect + bounds simultaneously.
@@ -192,8 +193,18 @@ pub fn apply_gizmo_drag(
     let locked = gizmo.aspect_locked && !unlock_aspect && w > 0.0 && h > 0.0;
     if locked {
         let a = w / h;
-        // Dominant-axis scale from the (already clamped) raw targets.
-        let scale = (new_w / w).max(new_h / h);
+        // Finding 36: the DOMINANT SIGNED pointer axis decides the scale —
+        // the axis with the larger absolute raw pointer delta, in its own
+        // direction. The stationary axis no longer contributes its 1.0
+        // scale, so a single-axis shrink actually shrinks (the old
+        // `.max()` of the two scales picked the stationary 1.0 and ignored
+        // the move), and mixed grow/shrink follows the dominant axis instead
+        // of always favoring growth.
+        let scale = if delta_output[0].abs() >= delta_output[1].abs() {
+            (w + dw) / w
+        } else {
+            (h + dh) / h
+        };
         // Aspect-compatible width interval: [max(wmin, a·hmin), min(wmax, a·hmax)].
         let w_lo = gizmo.min_size[0].max(a * gizmo.min_size[1]);
         let w_hi = gizmo.max_size[0].min(a * gizmo.max_size[1]);
@@ -379,6 +390,51 @@ mod tests {
             close(r[2], 0.7) && close(r[3], 0.2),
             "unlocked result {r:?}"
         );
+    }
+
+    /// Review finding 36: an aspect-locked single-axis SHRINK must actually
+    /// shrink. The old `(new_w / w).max(new_h / h)` picked the STATIONARY
+    /// axis's 1.0 scale and ignored the move (a horizontal-only shrink on a
+    /// 2:1 rect produced scales 0.875 and 1.0 → 1.0 won → no-op).
+    #[test]
+    fn aspect_locked_single_axis_shrink_is_not_ignored() {
+        let g = gizmo(7, [0.2, 0.2, 0.4, 0.2], true);
+        // Horizontal-only shrink: width 0.4 → 0.35, height derived at aspect.
+        let r = apply_gizmo_drag(&g, GizmoHandle::BottomRight, [-0.05, 0.0], false);
+        assert!(
+            r[2] < 0.4 - 1e-4,
+            "horizontal-only shrink must shrink width: {r:?}"
+        );
+        assert_rect_close(r, [0.2, 0.2, 0.35, 0.175]);
+        assert!(close(r[2] / r[3], 2.0), "aspect broken: {r:?}");
+        // Vertical-only shrink: height 0.2 → 0.15, width derived at aspect.
+        let r = apply_gizmo_drag(&g, GizmoHandle::BottomRight, [0.0, -0.05], false);
+        assert!(
+            r[3] < 0.2 - 1e-4,
+            "vertical-only shrink must shrink height: {r:?}"
+        );
+        assert_rect_close(r, [0.2, 0.2, 0.3, 0.15]);
+        assert!(close(r[2] / r[3], 2.0), "aspect broken: {r:?}");
+    }
+
+    /// Review finding 36: mixed grow/shrink input favors the DOMINANT SIGNED
+    /// pointer axis (the larger absolute delta), in its own direction — not
+    /// always growth (the old `.max()` of scales picked the growing axis
+    /// whenever one axis grew at all).
+    #[test]
+    fn aspect_locked_mixed_direction_picks_the_dominant_signed_axis() {
+        let g = gizmo(7, [0.2, 0.2, 0.4, 0.2], true);
+        // Y-dominant shrink: both axes shrink proportionally (Y wins).
+        let r = apply_gizmo_drag(&g, GizmoHandle::BottomRight, [-0.02, -0.1], false);
+        assert_rect_close(r, [0.2, 0.2, 0.2, 0.1]);
+        assert!(close(r[2] / r[3], 2.0), "aspect broken: {r:?}");
+        // X-dominant grow: both axes grow proportionally (X wins).
+        let r = apply_gizmo_drag(&g, GizmoHandle::BottomRight, [0.1, -0.05], false);
+        assert_rect_close(r, [0.2, 0.2, 0.5, 0.25]);
+        assert!(close(r[2] / r[3], 2.0), "aspect broken: {r:?}");
+        // Zero delta: no-op (release with no movement).
+        let r = apply_gizmo_drag(&g, GizmoHandle::BottomRight, [0.0, 0.0], false);
+        assert_rect_close(r, [0.2, 0.2, 0.4, 0.2]);
     }
 
     #[test]
