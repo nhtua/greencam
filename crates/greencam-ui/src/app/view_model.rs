@@ -5,6 +5,10 @@
 
 use std::path::PathBuf;
 
+use greencam_core::{BlendMode, LayerScope, PassScale};
+
+use crate::app::persistence::LoadIssue;
+
 /// Immutable view-model snapshot; rebuilds gated by `vm_revision` (spec §6.3).
 #[derive(Clone, Debug, Default)]
 pub struct UiViewModel {
@@ -21,6 +25,12 @@ pub struct UiViewModel {
     pub diagnostics: DiagnosticsView,
     /// Host remediation banner state.
     pub host_banner: HostBannerView,
+    /// Finding 26: the `(name, issue)` of a corrupt / drifted / unreadable
+    /// Look awaiting explicit acknowledgment, if any. The shell renders this
+    /// as a one-time notice and requires a second Load of `name` to replace
+    /// the draft with the empty placeholder. `None` when there is no pending
+    /// issue.
+    pub load_issue: Option<(String, LoadIssue)>,
 }
 
 /// One row of the Layers & Look rail (built by Task 6, rendered by Task 10).
@@ -29,6 +39,14 @@ pub struct LayerRowView {
     pub instance_id: u64,
     pub plugin_id: String,
     pub enabled: bool,
+    /// Finding 40: the layer's REAL state, projected from the live config so
+    /// the inspector (and any other consumer) renders current values — Load /
+    /// Undo / Redo can no longer leave stale controls behind. These mirror
+    /// [`greencam_core::LayerInstance`] one-for-one.
+    pub opacity: f32,
+    pub scope: LayerScope,
+    pub blend: BlendMode,
+    pub scale: PassScale,
 }
 
 /// Viewport stage state carried in [`UiViewModel::viewport`] (spec §6.3).

@@ -418,4 +418,15 @@ pub enum StrKey {
     /// `"Virtual Camera"` — platform virtual-camera sink option label
     /// (ui-ux §4.1; the `v4l2loopback` / `PipeWire` families).
     SinkVirtualCameraName,
+
+    // ---- M5 final-review finding 5/26 (additive; end of the enum) ----
+    /// Quit-modal save-failure copy (I/O): the draft stays open — nothing
+    /// was discarded (finding 5).
+    QuitSaveFailedIo,
+    /// Quit-modal refusal copy: `"Default"` is read-only, Save & Quit needs
+    /// a new name (finding 5).
+    QuitSaveFailedDefault,
+    /// Look-name field label inside the quit modal's Save As route
+    /// (finding 5).
+    QuitSaveAsNameLabel,
 }

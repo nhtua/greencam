@@ -307,6 +307,121 @@ fn layer_stack_multi_instance_rows_and_trapped_pills() {
         .is_some_and(|b| b.instance_id == tint));
 }
 
+/// Finding 24: the inline rename editor commits on `Enter` — selecting the
+/// row FIRST (so the shell's `RenameLayer` fallback targets the right row)
+/// then emitting the rename — and cancels on `Escape`. An empty/blank buffer
+/// never commits.
+#[test]
+fn layer_stack_rename_editor_commits_and_cancels() {
+    let (mut ctrl, _tmp) = controller("rename-editor");
+    let id = ctrl.instantiate_layer("tint-color").expect("layer");
+    let vm = ctrl.build_view_model(3);
+    let folded = folded(0, &[]);
+    let manifests = vec![fixture_manifest("tint-color")];
+    let ctx = Context::default();
+    let strings = StringTable::new();
+
+    // `Enter` with a seeded buffer commits SelectLayer + RenameLayer and
+    // closes the editor.
+    let mut state = LayerStackState {
+        renaming: Some((id, "Warm Tint".to_owned())),
+        ..Default::default()
+    };
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::Enter, Modifiers::default()),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &folded,
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert!(
+        matches!(out.as_slice(), [UiCommand::SelectLayer(Some(s))] if *s == id),
+        "the row is selected first so the rename lands on it: {out:?}"
+    );
+    assert_eq!(
+        actions,
+        vec![LayerStackAction::RenameLayer {
+            name: "Warm Tint".to_owned()
+        }]
+    );
+    assert!(state.renaming.is_none(), "Enter closes the editor");
+
+    // `Escape` cancels: nothing emitted, editor closed.
+    let mut state = LayerStackState {
+        renaming: Some((id, "Discard".to_owned())),
+        ..Default::default()
+    };
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::Escape, Modifiers::default()),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &folded,
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert!(out.is_empty() && actions.is_empty());
+    assert!(state.renaming.is_none(), "Escape closes the editor");
+
+    // A blank buffer never commits (Enter is a no-op, editor stays open).
+    let mut state = LayerStackState {
+        renaming: Some((id, "   ".to_owned())),
+        ..Default::default()
+    };
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::Enter, Modifiers::default()),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &folded,
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert!(
+        out.is_empty() && actions.is_empty(),
+        "a blank name commits nothing"
+    );
+    assert!(
+        state.renaming.is_some(),
+        "the editor stays open on a blank buffer"
+    );
+}
+
 #[test]
 fn layer_stack_keyboard_space_toggles_and_grabs() {
     let (mut ctrl, _tmp) = controller("keys");
@@ -493,8 +608,10 @@ fn inspector_global_view_when_nothing_selected() {
     let ctx = Context::default();
     let strings = StringTable::new();
     let mut state = InspectorState::default();
-    assert_eq!(state.matte_feather_px, 2);
-    assert!((state.matte_threshold - 0.5).abs() < f32::EPSILON);
+    // Finding 40: the matte defaults now live on the controller (the read
+    // path the inspector renders from), not in panel-local state.
+    assert_eq!(ctrl.matte_edge().feather_px, 2);
+    assert!((ctrl.matte_edge().threshold - 0.5).abs() < f32::EPSILON);
 
     let mut out: Vec<UiCommand> = Vec::new();
     let mut actions: Vec<InspectorAction> = Vec::new();

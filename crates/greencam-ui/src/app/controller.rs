@@ -48,9 +48,9 @@ use crate::app::effect::AppEffect;
 use crate::app::i18n::StringTable;
 use crate::app::keys::StrKey;
 use crate::app::persistence::{
-    DeviceViewPrefs, LayerSnapshot, LookFile, MatteEdgePrefs, SettingsStore,
+    DeviceViewPrefs, LayerSnapshot, LoadIssue, LookFile, MatteEdgePrefs, SettingsStore,
 };
-use crate::app::port::{PipelinePort, StatusSnapshot};
+use crate::app::port::{ActiveSink, LayerAssetWarning, OutputCmd, PipelinePort, StatusSnapshot};
 use crate::app::retry::SinkRetryTimer;
 use crate::app::view_model::{LayerRowView, UiViewModel, ViewportGizmo, ViewportView, WidgetSpec};
 
@@ -125,6 +125,21 @@ pub enum GpuBannerPhase {
     Recovered,
 }
 
+/// Why a `Save & Quit` refused to quit (finding 5). The quit modal keeps
+/// itself open and shows the reason; the draft stays dirty for a retry.
+/// [`Self::Io`] carries the store's error text (a display mask, not a
+/// frozen string — the frontend pairs it with
+/// [`StrKey::QuitSaveFailedIo`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum QuitSaveFailure {
+    /// `"Default"` is read-only — the draft must be saved under a new name
+    /// first (the modal routes Save As for exactly this case).
+    DefaultReadOnly,
+    /// The store rejected the write (I/O or otherwise); `String` is the
+    /// [`crate::app::persistence::SettingsError`] display text.
+    Io(String),
+}
+
 /// The deterministic app core. See the module docs for the state split.
 pub struct AppController {
     pipeline: Box<dyn PipelinePort>,
@@ -152,8 +167,13 @@ pub struct AppController {
     /// coalesces into the single entry already pushed (OPEN-UI-2).
     drag_baseline: Option<Arc<PipelineConfig>>,
     // ---- Publication state (OPEN-UI-2) ----
-    /// Look draft changed since the last publish.
-    dirty: bool,
+    /// Look draft changed since the last publish (cleared by
+    /// [`Self::flush_frame_boundary`] — publication alone, finding 4).
+    publish_pending: bool,
+    /// The Look draft differs from what is saved on disk (the unsaved-Look
+    /// star + quit protection). Set by every Look edit; cleared only by a
+    /// successful save, a Load, or a Revert — NEVER by a frame publish.
+    look_unsaved: bool,
     /// Prefs changed since the last publish (prefs feed the published
     /// config but never mark the *Look* dirty).
     prefs_pending: bool,
@@ -164,6 +184,17 @@ pub struct AppController {
     // ---- Sink status reaction (spec §6.4–§6.6, `01` #7) ----
     retry: SinkRetryTimer,
     last_sink: Option<SinkState>,
+    /// The output sink actually live (finding 12), cached from
+    /// [`PipelinePort::active_sink`] on every status poll — the Stop CTA
+    /// derives from this, never from prefs + `Ready`.
+    active_sink: Option<ActiveSink>,
+    /// Finding 19: the asset warnings seen on the last status poll. The
+    /// pipeline retains warnings (no destructive drain) and the window no
+    /// longer steals them, so the controller must notice when a poll brings
+    /// NEW warnings and bump the revision — otherwise a cached VM would keep
+    /// serving a stale `FilePicker.warning` and the notice would never reach
+    /// the user.
+    last_warnings: Option<Vec<LayerAssetWarning>>,
     permission: PermissionState,
     gpu_phase: GpuBannerPhase,
     /// Per-plugin TDR trap counts (spec §6.6: ≥ 2 → "may crash again" copy).
@@ -176,6 +207,21 @@ pub struct AppController {
     /// `Measure Δ` A/B tracker (ui-ux §4.3): the T6 `MeasureDeltaTracker`
     /// logic reused, not duplicated (M5 Task 11 residual).
     measure_tracker: crate::app::diagnostics::MeasureDeltaTracker,
+    /// Why the last `Save & Quit` refused to quit (finding 5); the quit
+    /// modal shows it and stays open. Cleared by `Cancel` / a successful
+    /// save / a clean `SaveAndQuit`.
+    quit_save_failure: Option<QuitSaveFailure>,
+    /// Layers dropped by [`Self::apply_look_file`] because a Look file
+    /// exceeded [`MAX_LAYERS`] (finding 23 diagnostics): the explicit cap is
+    /// applied here rather than letting excess layers silently vanish
+    /// downstream. `0` after every non-truncating load.
+    look_truncated_count: usize,
+    /// Finding 26: the `(name, issue)` of a corrupt / drifted / unreadable
+    /// Look whose FIRST load surfaced a notice but left the draft untouched.
+    /// Loading that same name again is the explicit acknowledgment that
+    /// replaces the draft with the empty placeholder. Cleared by a confirmed
+    /// load, any clean load, or a successful save.
+    pending_load_issue: Option<(String, LoadIssue)>,
 }
 // __CHUNK2__
 impl AppController {
@@ -206,19 +252,25 @@ impl AppController {
             undo: VecDeque::new(),
             redo: Vec::new(),
             drag_baseline: None,
-            dirty: false,
+            publish_pending: false,
+            look_unsaved: false,
             prefs_pending: false,
             vm_revision: 0,
             built: None,
             next_telemetry_ms: 0,
             retry: SinkRetryTimer::new(),
             last_sink: None,
+            active_sink: None,
+            last_warnings: None,
             permission: PermissionState::Unknown,
             gpu_phase: GpuBannerPhase::Hidden,
             gpu_traps: HashMap::new(),
             gpu_paused: Vec::new(),
             layer_labels: HashMap::new(),
             measure_tracker: crate::app::diagnostics::MeasureDeltaTracker::new(),
+            quit_save_failure: None,
+            look_truncated_count: 0,
+            pending_load_issue: None,
         };
         controller.publish();
         controller
@@ -243,11 +295,19 @@ impl AppController {
 
     /// Instantiate a layer from the registered manifest with manifest
     /// defaults (never-reused, monotonically increasing instance ids).
-    /// `None` when the plugin has no registered manifest.
+    /// `None` when the plugin has no registered manifest **or** the stack is
+    /// already at [`MAX_LAYERS`] (finding 23: the cap is enforced here, not
+    /// only in the UI — excess layers would silently not render).
     pub fn instantiate_layer(&mut self, plugin_id: &str) -> Option<u64> {
         let manifest = self.manifests.get(plugin_id)?;
+        if self.layers.len() >= MAX_LAYERS {
+            return None;
+        }
+        // Finding 25: checked allocation — id-space exhaustion (only reachable
+        // from a corrupt state) refuses instead of wrapping or panicking.
+        let next = self.next_instance_id.checked_add(1)?;
         let id = self.next_instance_id;
-        self.next_instance_id = id + 1;
+        self.next_instance_id = next;
         let params = manifest
             .params
             .iter()
@@ -351,6 +411,14 @@ impl AppController {
         self.mark_dirty();
     }
 
+    /// Finding 40: the CURRENT matte edge (feather px + threshold) — the
+    /// read path the frozen contract lacked, so the inspector's MatteEdge
+    /// sliders render real state and Load / Undo / Redo are reflected.
+    #[must_use]
+    pub fn matte_edge(&self) -> MatteEdge {
+        self.matte_edge
+    }
+
     // ------------------------------------------------------------------
     // Read accessors (Tasks 9/10 render from these)
     // ------------------------------------------------------------------
@@ -361,11 +429,48 @@ impl AppController {
         self.selected
     }
 
-    /// `true` while the Look draft has unpublished edits (drives the
-    /// unsaved-changes quit prompt and `flush_frame_boundary`).
+    /// `true` while the Look draft has **unsaved** edits (the unsaved-Look
+    /// star, the quit protection at the window Close, and the quit modal).
+    /// Finding 4: publication ([`Self::flush_frame_boundary`]) never clears
+    /// this — only a successful save, a Load, or a Revert does. Use
+    /// [`Self::publish_pending`] for the frame-boundary publish flag.
     #[must_use]
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.look_unsaved
+    }
+
+    /// `true` while the Look draft has edits not yet published to the
+    /// pipeline at a frame boundary ([`Self::flush_frame_boundary`]).
+    #[must_use]
+    pub fn publish_pending(&self) -> bool {
+        self.publish_pending
+    }
+
+    /// Why the last `Save & Quit` refused to quit (finding 5), if it did.
+    /// The quit modal renders this and stays open; [`QuitChoice::Cancel`],
+    /// a successful save, or a clean draft clears it.
+    #[must_use]
+    pub fn quit_save_failure(&self) -> Option<&QuitSaveFailure> {
+        self.quit_save_failure.as_ref()
+    }
+
+    /// Layers the most recent Look load had to drop to respect
+    /// [`MAX_LAYERS`] (finding 23 diagnostics). `0` when the loaded Look fit
+    /// (or no Look was loaded); the frontend pairs a non-zero value with a
+    /// visible "Look truncated" notice.
+    #[must_use]
+    pub fn look_truncated_count(&self) -> usize {
+        self.look_truncated_count
+    }
+
+    /// The `(name, issue)` of a corrupt / drifted / unreadable Look awaiting
+    /// explicit acknowledgment (finding 26), if any. The shell renders this
+    /// as a one-time notice (via
+    /// [`crate::app::i18n::StringTable::load_issue_notice`]); loading `name`
+    /// again acknowledges it, applies the empty placeholder, and clears it.
+    #[must_use]
+    pub fn pending_load_issue(&self) -> Option<&(String, LoadIssue)> {
+        self.pending_load_issue.as_ref()
     }
 
     /// The current Look display name (`"Default"` until a user Look loads
@@ -444,14 +549,24 @@ impl AppController {
 
     /// The unified I/O-bar CTA for the current sink state + retry timer
     /// (ui-ux §4.1): `StopRetrying` whenever a backoff is armed, `None` for
-    /// the two remediation-only states, otherwise [`Cta::Start`].
+    /// the two remediation-only states, `Stop` while a real output sink is
+    /// live (finding 12 — derived from [`PipelinePort::active_sink`], never
+    /// from prefs + `Ready`), otherwise [`Cta::Start`].
     #[must_use]
     pub fn cta(&self) -> Cta {
         match self.last_sink {
             Some(SinkState::PermissionDenied { .. }) | Some(SinkState::GpuDeviceLost) => Cta::None,
             _ if self.retry.is_active() => Cta::StopRetrying,
+            _ if self.active_sink.is_some() => Cta::Stop,
             _ => Cta::Start,
         }
+    }
+
+    /// The output sink actually live right now (finding 12), cached from the
+    /// pipeline on the last status poll. `None` when nothing is running.
+    #[must_use]
+    pub fn active_sink(&self) -> Option<&ActiveSink> {
+        self.active_sink.as_ref()
     }
 
     /// Whole seconds until the armed sink retry fires (ceil), for the
@@ -672,6 +787,13 @@ impl AppController {
                 })
         };
         if !changed {
+            // Finding 21: a zero-delta release must still close the rect
+            // session — otherwise `drag_baseline` survives and the NEXT edit
+            // merges into the previous drag instead of starting its own undo
+            // entry.
+            if !dragging {
+                self.drag_baseline = None;
+            }
             return Vec::new();
         }
         if self.drag_baseline.is_none() {
@@ -751,16 +873,35 @@ impl AppController {
 
     fn on_quit(&mut self, choice: QuitChoice) -> Vec<AppEffect> {
         match choice {
-            QuitChoice::Cancel => Vec::new(),
+            QuitChoice::Cancel => {
+                // A dismissed modal clears any stale save-failure copy.
+                self.quit_save_failure = None;
+                Vec::new()
+            }
             QuitChoice::DiscardAndQuit => vec![AppEffect::QuitNow],
             QuitChoice::SaveAndQuit => {
-                // Save the dirty draft first (never over "Default" — the
-                // frontend routes Default through Save As before quitting).
-                if self.dirty && self.look_name != crate::app::persistence::DEFAULT_LOOK {
-                    let name = self.look_name.clone();
-                    self.save_current_look(&name);
+                // Finding 5: quit ONLY after the save actually succeeded —
+                // a failed save keeps the modal open (no `QuitNow`) with a
+                // visible [`Self::quit_save_failure`] reason.
+                if !self.look_unsaved {
+                    self.quit_save_failure = None;
+                    return vec![AppEffect::QuitNow];
                 }
-                vec![AppEffect::QuitNow]
+                if self.look_name == crate::app::persistence::DEFAULT_LOOK {
+                    // `"Default"` is read-only: the frontend routes a dirty
+                    // Default through Save As (the quit modal renders the
+                    // name field for exactly this case). Refuse to quit.
+                    self.quit_save_failure = Some(QuitSaveFailure::DefaultReadOnly);
+                    return Vec::new();
+                }
+                let name = self.look_name.clone();
+                match self.save_current_look(&name) {
+                    Ok(()) => vec![AppEffect::QuitNow],
+                    Err(err) => {
+                        self.quit_save_failure = Some(QuitSaveFailure::Io(err.to_string()));
+                        Vec::new()
+                    }
+                }
             }
         }
     }
@@ -772,12 +913,44 @@ impl AppController {
     fn on_look(&mut self, action: LookAction) -> Vec<AppEffect> {
         match action {
             LookAction::Load { name } => {
-                if let Ok(Some((look, _issue))) = self.store.load_look(&name) {
-                    self.push_undo();
-                    self.apply_look_file(&look);
-                    self.look_name = look.name;
-                    self.dirty = true;
-                    self.bump_revision();
+                if let Ok(Some((look, issue))) = self.store.load_look(&name) {
+                    match issue {
+                        // Finding 26: corrupt / drifted / unreadable Look. The
+                        // FIRST load only surfaces a notice (draft + file left
+                        // untouched); loading the SAME name again is the
+                        // explicit acknowledgment that replaces the draft with
+                        // the empty placeholder.
+                        Some(issue) => {
+                            let confirmed = self
+                                .pending_load_issue
+                                .as_ref()
+                                .is_some_and(|(n, i)| *n == name && *i == issue);
+                            if confirmed {
+                                self.push_undo();
+                                self.apply_look_file(&look);
+                                self.look_name = look.name;
+                                self.publish_pending = true;
+                                self.look_unsaved = false;
+                                self.pending_load_issue = None;
+                                self.bump_revision();
+                            } else {
+                                self.pending_load_issue = Some((name, issue));
+                                self.bump_revision();
+                            }
+                        }
+                        // Clean load: apply and clear any stale notice.
+                        None => {
+                            self.push_undo();
+                            self.apply_look_file(&look);
+                            self.look_name = look.name;
+                            // The draft now mirrors the saved file: nothing
+                            // left to save, but the loaded config publishes.
+                            self.publish_pending = true;
+                            self.look_unsaved = false;
+                            self.pending_load_issue = None;
+                            self.bump_revision();
+                        }
+                    }
                 }
                 Vec::new()
             }
@@ -789,17 +962,21 @@ impl AppController {
                 if name == crate::app::persistence::DEFAULT_LOOK {
                     return Vec::new();
                 }
-                self.save_current_look(&name);
+                let _ = self.save_current_look(&name);
                 Vec::new()
             }
             LookAction::SaveAs { name } => {
-                self.save_current_look(&name);
+                let _ = self.save_current_look(&name);
                 Vec::new()
             }
             LookAction::Revert => {
                 self.push_undo();
                 self.revert_draft();
-                self.mark_dirty();
+                // Revert restores the saved state: the draft must publish,
+                // but nothing is left unsaved.
+                self.publish_pending = true;
+                self.look_unsaved = false;
+                self.bump_revision();
                 Vec::new()
             }
             LookAction::Rename { from, to } => {
@@ -820,17 +997,24 @@ impl AppController {
         }
     }
 
-    /// Save the draft under `name`, clearing dirtiness on success. Errors
-    /// (read-only Default, I/O) leave the draft dirty for a retry.
-    fn save_current_look(&mut self, name: &str) -> bool {
+    /// Save the draft under `name`, clearing the unsaved-Look flag on
+    /// success. Errors (read-only Default, I/O) leave the draft dirty for a
+    /// retry — the quit path surfaces them via [`Self::quit_save_failure`]
+    /// (finding 5).
+    fn save_current_look(
+        &mut self,
+        name: &str,
+    ) -> Result<(), crate::app::persistence::SettingsError> {
         let file = self.draft_to_look_file(name);
-        if self.store.save_look(&file).is_err() {
-            return false;
-        }
+        self.store.save_look(&file)?;
         self.look_name = name.to_owned();
-        self.dirty = false;
+        self.look_unsaved = false;
+        self.quit_save_failure = None;
+        // A successful save supersedes any pending corrupt-Look notice
+        // (finding 26): the draft is now persisted under a known name.
+        self.pending_load_issue = None;
         self.bump_revision();
-        true
+        Ok(())
     }
 
     /// Revert the draft to the last saved state: reload the current Look's
@@ -856,9 +1040,15 @@ impl AppController {
     /// adapters), matte edge + mirror from the file, instance-id cursor from
     /// the file's recomputed value.
     fn apply_look_file(&mut self, look: &LookFile) {
+        // Finding 23: a Look file can never exceed the pipeline's
+        // [`MAX_LAYERS`] output capacity. Excess layers are truncated HERE —
+        // explicitly and counted for diagnostics — instead of being silently
+        // dropped downstream (`PluginHost::prepare_frame` / the compositor).
+        self.look_truncated_count = look.layers.len().saturating_sub(MAX_LAYERS);
         self.layers = look
             .layers
             .iter()
+            .take(MAX_LAYERS)
             .map(|snapshot| self.snapshot_to_layer(snapshot))
             .collect();
         self.selected = None;
@@ -910,10 +1100,24 @@ impl AppController {
             plugin_id: snapshot.plugin_id.clone(),
             kind,
             enabled: snapshot.enabled,
-            scope,
+            // Finding 16: the stored Advanced state wins over the manifest
+            // default; an unknown/missing name falls back to it.
+            scope: snapshot
+                .scope
+                .as_deref()
+                .and_then(scope_from_str)
+                .unwrap_or(scope),
             opacity: snapshot.opacity.clamp(0.0, 1.0),
-            blend,
-            scale,
+            blend: snapshot
+                .blend
+                .as_deref()
+                .and_then(blend_from_str)
+                .unwrap_or(blend),
+            scale: snapshot
+                .scale
+                .as_deref()
+                .and_then(scale_from_str)
+                .unwrap_or(scale),
             requires,
             params,
         }
@@ -928,6 +1132,11 @@ impl AppController {
                 plugin_id: layer.plugin_id.clone(),
                 enabled: layer.enabled,
                 opacity: layer.opacity,
+                // Finding 16: the editable Advanced state persists with the
+                // Look (variant names; the controller owns the conversion).
+                scope: Some(scope_to_str(layer.scope).to_owned()),
+                blend: Some(blend_to_str(layer.blend).to_owned()),
+                scale: Some(scale_to_str(layer.scale).to_owned()),
                 params: layer
                     .params
                     .iter()
@@ -986,7 +1195,8 @@ impl AppController {
         {
             self.selected = None;
         }
-        self.dirty = true;
+        self.publish_pending = true;
+        self.look_unsaved = true;
         self.bump_revision();
     }
 
@@ -1028,10 +1238,10 @@ impl AppController {
     /// (Look draft and/or pending prefs), `None` when nothing changed since
     /// the last publish.
     pub fn flush_frame_boundary(&mut self) -> Option<Arc<PipelineConfig>> {
-        if !self.dirty && !self.prefs_pending {
+        if !self.publish_pending && !self.prefs_pending {
             return None;
         }
-        self.dirty = false;
+        self.publish_pending = false;
         self.prefs_pending = false;
         let cfg = self.current_config_arc();
         self.pipeline.publish_config(Arc::clone(&cfg));
@@ -1077,7 +1287,8 @@ impl AppController {
     }
 
     fn mark_dirty(&mut self) {
-        self.dirty = true;
+        self.publish_pending = true;
+        self.look_unsaved = true;
         self.bump_revision();
     }
 
@@ -1094,9 +1305,33 @@ impl AppController {
     /// the fresh snapshot for the caller to project into widgets.
     fn poll_status(&mut self, now_ms: u64) -> StatusSnapshot {
         let snap = self.pipeline.poll_status();
+        // Finding 19: warnings the pipeline RETAINS (no destructive drain)
+        // must still force a VM rebuild — otherwise a cached VM keeps
+        // serving the stale `FilePicker.warning` and the notice never shows.
+        if self.last_warnings.as_ref() != Some(&snap.asset_warnings) {
+            self.last_warnings = Some(snap.asset_warnings.clone());
+            self.bump_revision();
+        }
         let state = &snap.sink_state;
         let previous = self.last_sink.replace(state.clone());
         self.retry.on_sink_state(state, now_ms);
+        // Finding 12: cache the pipeline's real active-sink identity (the
+        // Stop CTA derives from it, never from prefs + `Ready`).
+        let active = self.pipeline.active_sink();
+        if active != self.active_sink {
+            self.active_sink = active;
+            self.bump_revision();
+        }
+        // Finding 12: dispatch due retries through the one cancelable path —
+        // `StopRetrying` cancels the timer, so a stopped ladder never fires.
+        // Only the backoff class (DeviceBusy/DeviceLost) rebuilds an output
+        // sink; the fixed re-probe class (ProducerNotConnected/
+        // NeedsSystemInstall) is host-side and has no output command.
+        if self.retry.retry_due(now_ms)
+            && matches!(state, SinkState::DeviceBusy | SinkState::DeviceLost)
+        {
+            self.pipeline.send_output_cmd(OutputCmd::Retry);
+        }
         let changed = previous.as_ref() != Some(state);
         if changed {
             match (previous.as_ref(), state) {
@@ -1146,6 +1381,12 @@ impl AppController {
                 instance_id: layer.instance_id,
                 plugin_id: layer.plugin_id.clone(),
                 enabled: layer.enabled,
+                // Finding 40: project the real state so consumers never
+                // render stale panel-local values.
+                opacity: layer.opacity,
+                scope: layer.scope,
+                blend: layer.blend,
+                scale: layer.scale,
             })
             .collect();
         let gizmos = self.build_gizmos();
@@ -1157,6 +1398,7 @@ impl AppController {
             inspector,
             diagnostics: Default::default(),
             host_banner: Default::default(),
+            load_issue: self.pending_load_issue.clone(),
         };
         self.built = Some(vm.clone());
         vm
@@ -1471,9 +1713,15 @@ impl AppController {
             .layers
             .iter()
             .position(|l| l.instance_id == instance_id)?;
+        // Finding 23: duplication is capped exactly like instantiation.
+        if self.layers.len() >= MAX_LAYERS {
+            return None;
+        }
         let mut clone = self.layers[pos].clone();
+        // Finding 25: checked allocation (same discipline as instantiate).
+        let next = self.next_instance_id.checked_add(1)?;
         let id = self.next_instance_id;
-        self.next_instance_id = id + 1;
+        self.next_instance_id = next;
         clone.instance_id = id;
         self.push_undo();
         self.layers.insert(pos + 1, clone);
@@ -1710,6 +1958,72 @@ fn toml_floats(value: &toml::Value) -> Option<Vec<f32>> {
 }
 
 // ---------------------------------------------------------------------------
+// Advanced layer-state adapters (finding 16) — core enum ↔ stored name
+// ---------------------------------------------------------------------------
+//
+// The Look file stores the editable Advanced state as the core enum variant
+// names (the manifest TOML convention: `blend = "Replace"`). An unknown or
+// missing name falls back to the manifest defaults at the controller
+// boundary — persistence never learns the core enums.
+
+/// [`LayerScope`] → stored variant name.
+fn scope_to_str(scope: LayerScope) -> &'static str {
+    match scope {
+        LayerScope::All => "All",
+        LayerScope::BackgroundOnly => "BackgroundOnly",
+        LayerScope::ForegroundOnly => "ForegroundOnly",
+    }
+}
+
+/// Stored variant name → [`LayerScope`] (`None` when unknown).
+fn scope_from_str(name: &str) -> Option<LayerScope> {
+    match name {
+        "All" => Some(LayerScope::All),
+        "BackgroundOnly" => Some(LayerScope::BackgroundOnly),
+        "ForegroundOnly" => Some(LayerScope::ForegroundOnly),
+        _ => None,
+    }
+}
+
+/// [`BlendMode`] → stored variant name.
+fn blend_to_str(blend: BlendMode) -> &'static str {
+    match blend {
+        BlendMode::SrcOver => "SrcOver",
+        BlendMode::Additive => "Additive",
+        BlendMode::Replace => "Replace",
+    }
+}
+
+/// Stored variant name → [`BlendMode`] (`None` when unknown).
+fn blend_from_str(name: &str) -> Option<BlendMode> {
+    match name {
+        "SrcOver" => Some(BlendMode::SrcOver),
+        "Additive" => Some(BlendMode::Additive),
+        "Replace" => Some(BlendMode::Replace),
+        _ => None,
+    }
+}
+
+/// [`PassScale`] → stored variant name.
+fn scale_to_str(scale: PassScale) -> &'static str {
+    match scale {
+        PassScale::Full => "Full",
+        PassScale::Half => "Half",
+        PassScale::Quarter => "Quarter",
+    }
+}
+
+/// Stored variant name → [`PassScale`] (`None` when unknown).
+fn scale_from_str(name: &str) -> Option<PassScale> {
+    match name {
+        "Full" => Some(PassScale::Full),
+        "Half" => Some(PassScale::Half),
+        "Quarter" => Some(PassScale::Quarter),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Param-value accessors & comparison
 // ---------------------------------------------------------------------------
 
@@ -1871,7 +2185,8 @@ fn humanize(plugin_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::port::{MockPipeline, OutputCmd};
+    use crate::app::port::{ActiveSink, MockPipeline, OutputCmd};
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -2056,6 +2371,61 @@ mod tests {
         assert_eq!(c.undo_depth(), depth, "no-op edits push nothing");
     }
 
+    /// Finding 21: a zero-delta rect release (`dragging == false`, value
+    /// unchanged) still closes the drag session, so the NEXT edit starts its
+    /// own undo entry instead of merging into the previous drag.
+    #[test]
+    fn zero_delta_rect_release_closes_the_undo_session() {
+        let (mut c, _tmp) = controller("zerodelta");
+        let id = c.instantiate_layer("image-sticker").expect("layer");
+        let depth = c.undo_depth();
+
+        // Drag start (a real move) → ONE undo entry for the session.
+        c.apply(UiCommand::UpdateLayerRect {
+            instance_id: id,
+            pos_param: "position".to_owned(),
+            pos: [0.60, 0.40],
+            size_param: "size".to_owned(),
+            size: [0.20, 0.20],
+            dragging: true,
+        });
+        assert_eq!(c.undo_depth(), depth + 1);
+
+        // Zero-delta release: the value did not move on the release frame,
+        // but the session MUST close (nothing pushed).
+        c.apply(UiCommand::UpdateLayerRect {
+            instance_id: id,
+            pos_param: "position".to_owned(),
+            pos: [0.60, 0.40],
+            size_param: "size".to_owned(),
+            size: [0.20, 0.20],
+            dragging: false,
+        });
+        assert_eq!(c.undo_depth(), depth + 1, "a no-op release pushes nothing");
+
+        // The next edit is its own session — not merged into the closed one.
+        c.apply(UiCommand::UpdateLayerRect {
+            instance_id: id,
+            pos_param: "position".to_owned(),
+            pos: [0.30, 0.30],
+            size_param: "size".to_owned(),
+            size: [0.20, 0.20],
+            dragging: false,
+        });
+        assert_eq!(
+            c.undo_depth(),
+            depth + 2,
+            "the next drag is a new undo step"
+        );
+
+        // Undo returns to the previous session's end state, not further back.
+        c.undo();
+        assert_eq!(
+            param_of(&c, id, "position"),
+            Some(ParamValue::Vec2([0.60, 0.40]))
+        );
+    }
+
     // ---- Device/View prefs never mark dirty (ui-ux §3) ----
 
     #[test]
@@ -2097,6 +2467,46 @@ mod tests {
             value: ParamValue::Slider(0.9),
         });
         assert!(c.is_dirty());
+    }
+
+    // ---- Finding 4: publish flag vs unsaved-Look flag stay split ----
+
+    #[test]
+    fn publishing_does_not_clear_the_unsaved_look_flag() {
+        let (mut c, _tmp) = controller("split-flags");
+        assert!(!c.is_dirty());
+        assert!(!c.publish_pending());
+
+        let id = c.instantiate_layer("tint-color").expect("layer");
+        c.apply(UiCommand::SetLayerParam {
+            instance_id: id,
+            name: "strength".to_owned(),
+            value: ParamValue::Slider(0.5),
+        });
+        assert!(c.is_dirty(), "a Look edit is unsaved");
+        assert!(c.publish_pending(), "a Look edit awaits publication");
+
+        // The frame boundary publishes — but publication is not saving.
+        assert!(c.flush_frame_boundary().is_some());
+        assert!(!c.publish_pending(), "publishing clears the pending flag");
+        assert!(
+            c.is_dirty(),
+            "edit → flush → close still prompts (finding 4)"
+        );
+
+        // A successful save is the only edit-path that clears the star.
+        c.apply(UiCommand::Look(LookAction::SaveAs {
+            name: "Starred".to_owned(),
+        }));
+        assert!(!c.is_dirty(), "saving clears the unsaved-Look flag");
+
+        // Loading mirrors the saved file (nothing left to save) but still
+        // publishes the loaded config.
+        c.apply(UiCommand::Look(LookAction::Load {
+            name: "Starred".to_owned(),
+        }));
+        assert!(!c.is_dirty(), "a loaded draft mirrors its file");
+        assert!(c.publish_pending(), "the loaded config must publish");
     }
 
     // ---- "Default" Look is read-only (spec §6.3, `05` §7) ----
@@ -2147,6 +2557,172 @@ mod tests {
         assert_eq!(c.look_name(), "My Look");
         assert_eq!(c.layers.len(), 1);
         assert_eq!(param_of(&c, id, "strength"), Some(ParamValue::Slider(0.1)));
+    }
+
+    // ---- Finding 5: Save & Quit verifies the save before quitting ----
+
+    #[test]
+    fn save_and_quit_only_quits_after_a_successful_save() {
+        let tmp = TempDir::new("quit5");
+        let mut c = AppController::new(
+            Box::new(MockPipeline::default()),
+            SettingsStore::with_root(tmp.path()),
+            HostPlatform::Linux,
+        );
+        c.register_manifest(fixture_manifest("tint-color"));
+        let id = c.instantiate_layer("tint-color").expect("layer");
+
+        // A dirty "Default" draft refuses to quit (read-only Look): no
+        // QuitNow, the refusal is surfaced, the draft stays dirty.
+        assert!(c.is_dirty());
+        let effects = c.apply(UiCommand::Quit(QuitChoice::SaveAndQuit));
+        assert!(
+            effects.is_empty(),
+            "a dirty Default must NOT quit: {effects:?}"
+        );
+        assert_eq!(
+            c.quit_save_failure(),
+            Some(&QuitSaveFailure::DefaultReadOnly)
+        );
+        assert!(c.is_dirty(), "the refused save leaves the draft open");
+
+        // Cancel clears the stale failure.
+        c.apply(UiCommand::Quit(QuitChoice::Cancel));
+        assert_eq!(c.quit_save_failure(), None);
+
+        // Save under a real name works; a later edit + a broken store then
+        // refuses to quit with the I/O reason.
+        c.apply(UiCommand::Look(LookAction::SaveAs {
+            name: "Quittable".to_owned(),
+        }));
+        assert_eq!(c.look_name(), "Quittable");
+        c.set_layer_opacity(id, 0.25);
+        assert!(c.is_dirty());
+        // Sabotage the store: `presets` becomes a regular file so every
+        // write fails with a real I/O error.
+        fs::remove_dir_all(tmp.path().join("presets")).expect("presets dir");
+        fs::write(tmp.path().join("presets"), b"not a directory").expect("sabotage");
+        let effects = c.apply(UiCommand::Quit(QuitChoice::SaveAndQuit));
+        assert!(effects.is_empty(), "a failed save must NOT quit");
+        assert!(matches!(
+            c.quit_save_failure(),
+            Some(QuitSaveFailure::Io(_))
+        ));
+        assert!(c.is_dirty(), "the failed save keeps the work");
+
+        // Repair the store: the same answer now saves and quits.
+        fs::remove_file(tmp.path().join("presets")).expect("remove sabotage");
+        let effects = c.apply(UiCommand::Quit(QuitChoice::SaveAndQuit));
+        assert!(matches!(effects.as_slice(), [AppEffect::QuitNow]));
+        assert!(!c.is_dirty(), "the successful save cleared the draft");
+        assert_eq!(c.quit_save_failure(), None);
+    }
+
+    #[test]
+    fn save_and_quit_on_a_clean_draft_quits_without_saving() {
+        let (mut c, _tmp) = controller("quit-clean");
+        // Nothing unsaved: Save & Quit exits immediately, no failure.
+        let effects = c.apply(UiCommand::Quit(QuitChoice::SaveAndQuit));
+        assert!(matches!(effects.as_slice(), [AppEffect::QuitNow]));
+        assert_eq!(c.quit_save_failure(), None);
+    }
+
+    // ---- Finding 16: Advanced layer state round-trips through the Look ----
+
+    #[test]
+    fn advanced_layer_state_round_trips_through_save_and_load() {
+        let (mut c, _tmp) = controller("adv16");
+        let a = c.instantiate_layer("tint-color").expect("a");
+        // Manifest-derived defaults, captured rather than assumed.
+        let (def_blend, def_scale) = (c.layers[0].blend, c.layers[0].scale);
+
+        assert!(c.set_blend_mode(a, BlendMode::Additive));
+        assert!(c.set_pass_scale(a, PassScale::Half));
+        assert!(c.set_mask_scope(a, LayerScope::All));
+        c.apply(UiCommand::Look(LookAction::SaveAs {
+            name: "Advanced".to_owned(),
+        }));
+
+        // Wipe the draft, then load it back: every Advanced control survives.
+        c.remove_layer(a);
+        assert!(c.layers.is_empty());
+        c.apply(UiCommand::Look(LookAction::Load {
+            name: "Advanced".to_owned(),
+        }));
+        assert_eq!(c.layers.len(), 1);
+        assert_eq!(c.layers[0].blend, BlendMode::Additive);
+        assert_eq!(c.layers[0].scale, PassScale::Half);
+        assert_eq!(c.layers[0].scope, LayerScope::All);
+
+        // A hand-edited file with an unknown Advanced name falls back to
+        // the manifest defaults — never a corrupted draft.
+        let mut file = c
+            .store()
+            .load_look("Advanced")
+            .unwrap()
+            .expect("saved look");
+        file.0.layers[0].blend = Some("Chartreuse".to_owned());
+        file.0.layers[0].scale = None;
+        c.store().save_look(&file.0).expect("rewrite look");
+        c.apply(UiCommand::Look(LookAction::Load {
+            name: "Advanced".to_owned(),
+        }));
+        assert_eq!(c.layers[0].blend, def_blend, "unknown name → default");
+        assert_eq!(c.layers[0].scale, def_scale, "missing name → default");
+    }
+
+    // ---- Finding 40: the VM projects the REAL layer state ----
+
+    /// The inspector renders opacity/scope/blend/scale from
+    /// [`LayerRowView`], not panel-local memory, so Load / Undo / Redo can
+    /// never leave stale controls behind. This pins the projection: the VM
+    /// carries the live `LayerInstance` values, and they track every
+    /// controller mutation. Defaults are CAPTURED (manifest-derived, not
+    /// assumed) exactly like the finding-16 round-trip test.
+    #[test]
+    fn view_model_projects_real_layer_state() {
+        let (mut c, _tmp) = controller("vm40");
+        let a = c.instantiate_layer("tint-color").expect("a");
+        let (def_opacity, def_blend, def_scale) =
+            (c.layers[0].opacity, c.layers[0].blend, c.layers[0].scale);
+
+        // Fresh layer: the VM mirrors the manifest-derived defaults.
+        let vm = c.build_view_model(1);
+        let row = vm.layers.iter().find(|r| r.instance_id == a).expect("row");
+        assert!((row.opacity - def_opacity).abs() < f32::EPSILON);
+        assert_eq!(row.scope, c.layers[0].scope);
+        assert_eq!(row.blend, def_blend);
+        assert_eq!(row.scale, def_scale);
+
+        // Mutate the draft to values guaranteed different from the defaults;
+        // a rebuilt VM carries the NEW values.
+        assert!(c.set_layer_opacity(a, 0.25));
+        assert!(c.set_blend_mode(a, BlendMode::Additive));
+        assert!(c.set_pass_scale(a, PassScale::Quarter));
+        let vm = c.build_view_model(2);
+        let row = vm.layers.iter().find(|r| r.instance_id == a).expect("row");
+        assert!((row.opacity - 0.25).abs() < f32::EPSILON);
+        assert_eq!(row.blend, BlendMode::Additive);
+        assert_eq!(row.scale, PassScale::Quarter);
+
+        // Undo rewinds every field; the VM follows (no stale panel state).
+        c.undo();
+        c.undo();
+        c.undo();
+        let vm = c.build_view_model(3);
+        let row = vm.layers.iter().find(|r| r.instance_id == a).expect("row");
+        assert!((row.opacity - def_opacity).abs() < f32::EPSILON);
+        assert_eq!(row.blend, def_blend);
+        assert_eq!(row.scale, def_scale);
+
+        // The matte-edge read accessor reflects the live draft.
+        assert_eq!(c.matte_edge(), MatteEdge::default());
+        c.set_matte_edge(MatteEdge {
+            feather_px: 9,
+            threshold: 0.75,
+        });
+        assert_eq!(c.matte_edge().feather_px, 9);
+        assert!((c.matte_edge().threshold - 0.75).abs() < f32::EPSILON);
     }
 
     // ---- M6-disabled mask controls stay disabled (ui-ux §4.3) ----
@@ -2213,6 +2789,95 @@ mod tests {
         ) -> Result<crate::app::port::RenderTickOutcome, crate::app::port::RenderError> {
             self.lock().tick_render()
         }
+        fn active_sink(&self) -> Option<crate::app::port::ActiveSink> {
+            // `active_sink` takes `&self` on the port but the mock guards a
+            // `Mutex<MockPipeline>`; lock briefly to read the canned sink.
+            self.lock().active_sink.clone()
+        }
+    }
+
+    /// A minimal Overlay manifest with exactly one `file` param, so the
+    /// inspector projects a `WidgetSpec::FilePicker` (the consumer of
+    /// `StatusSnapshot::asset_warnings`).
+    fn file_param_manifest() -> PluginManifest {
+        PluginManifest {
+            id: "test-file".to_owned(),
+            version: "1.0.0".to_owned(),
+            api_version: greencam_core::HOST_API_VERSION,
+            kind: Some(LayerKind::Overlay),
+            requires: Vec::new(),
+            shaders: Vec::new(),
+            params: vec![ParamDescriptor::File {
+                name: "overlay".to_owned(),
+                index: 0,
+                extensions: vec!["png".to_owned()],
+            }],
+            assets: Vec::new(),
+            wasm: None,
+            limits: None,
+            trusted: false,
+        }
+    }
+
+    /// Finding 19: the pipeline RETAINS asset warnings (no destructive
+    /// drain) and the window no longer steals them, so the controller must
+    /// force a VM rebuild when a poll brings NEW warnings — otherwise a
+    /// cached VM keeps serving the stale `FilePicker.warning` and the notice
+    /// never reaches the user. Unchanged warnings must NOT churn the VM.
+    #[test]
+    fn asset_warnings_force_a_view_model_rebuild() {
+        let tmp = TempDir::new("warn19");
+        let (shared, mock) = SharedMock::new();
+        let mut c = AppController::new(
+            Box::new(shared),
+            SettingsStore::with_root(tmp.path()),
+            HostPlatform::Linux,
+        );
+        c.register_manifest(file_param_manifest());
+        let id = c.instantiate_layer("test-file").expect("layer");
+
+        let picker_warning = |vm: &UiViewModel| {
+            vm.inspector.iter().find_map(|spec| match spec {
+                WidgetSpec::FilePicker { warning, .. } => warning.clone(),
+                _ => None,
+            })
+        };
+
+        // First build: no warnings yet → the FilePicker carries none.
+        let vm = c.build_view_model(1);
+        assert_eq!(picker_warning(&vm), None, "no warning before the report");
+        let rev0 = vm.vm_revision;
+
+        // The pipeline now reports a warning for THIS layer.
+        mock.lock()
+            .expect("mock not poisoned")
+            .status
+            .asset_warnings = vec![LayerAssetWarning {
+            instance_id: id,
+            detail: "custom file missing; using bundled asset".to_owned(),
+        }];
+
+        // Next build: poll_status notices the change, bumps the revision, and
+        // the warning reaches the FilePicker.
+        let vm = c.build_view_model(2);
+        assert!(vm.vm_revision > rev0, "new warnings force a rebuild");
+        assert_eq!(
+            picker_warning(&vm).as_deref(),
+            Some("custom file missing; using bundled asset")
+        );
+
+        // A poll with UNCHANGED warnings does not bump the revision (the
+        // cached VM is reused — no spurious rebuild churn).
+        let rev_stable = vm.vm_revision;
+        let vm = c.build_view_model(3);
+        assert_eq!(
+            vm.vm_revision, rev_stable,
+            "unchanged warnings → no rebuild"
+        );
+        assert_eq!(
+            picker_warning(&vm).as_deref(),
+            Some("custom file missing; using bundled asset")
+        );
     }
 
     #[test]
@@ -2310,6 +2975,76 @@ mod tests {
             .is_empty());
         assert_eq!(c.gpu_banner_phase(), GpuBannerPhase::Hidden);
         assert_eq!(c.gpu_trap_count("image-sticker"), 0);
+    }
+
+    // ---- Finding 12: Stop CTA + retry dispatch follow real output ----
+
+    #[test]
+    fn stop_cta_and_retry_dispatch_follow_real_output() {
+        let tmp = TempDir::new("cta12");
+        let (shared, mock) = SharedMock::new();
+        let mut c = AppController::new(
+            Box::new(shared),
+            SettingsStore::with_root(tmp.path()),
+            HostPlatform::Linux,
+        );
+
+        // No live sink: Start.
+        let _ = c.build_view_model(0);
+        assert_eq!(c.cta(), Cta::Start);
+        assert_eq!(c.active_sink(), None);
+
+        // A live virtual-camera sink → Stop (finding 12: liveness comes from
+        // the pipeline's real sink identity, not prefs + `Ready`).
+        mock.lock().expect("mock not poisoned").active_sink = Some(ActiveSink {
+            id: "vcam-0".to_owned(),
+            kind: greencam_core::SinkKind::VirtualCamera,
+            generation: 1,
+        });
+        let _ = c.build_view_model(10);
+        assert_eq!(c.cta(), Cta::Stop);
+        assert_eq!(c.active_sink().map(|s| s.id.as_str()), Some("vcam-0"));
+
+        // The sink stops → Start again.
+        mock.lock().expect("mock not poisoned").active_sink = None;
+        let _ = c.build_view_model(20);
+        assert_eq!(c.cta(), Cta::Start);
+
+        // Due retries dispatch `OutputCmd::Retry` through the one cancelable
+        // path (the ladder arms at 100 + 2 s).
+        mock.lock().expect("mock not poisoned").status.sink_state = SinkState::DeviceBusy;
+        let _ = c.build_view_model(100);
+        let _ = c.build_view_model(2_099);
+        assert!(
+            mock.lock()
+                .expect("mock not poisoned")
+                .output_commands
+                .is_empty(),
+            "not due yet"
+        );
+        let _ = c.build_view_model(2_100);
+        assert!(
+            matches!(
+                mock.lock()
+                    .expect("mock not poisoned")
+                    .output_commands
+                    .as_slice(),
+                [OutputCmd::Retry]
+            ),
+            "the due retry reached the output thread"
+        );
+
+        // `StopRetrying` cancels the ladder: no further dispatch, ever.
+        c.apply(UiCommand::StopRetrying);
+        let _ = c.build_view_model(100_000);
+        assert_eq!(
+            mock.lock()
+                .expect("mock not poisoned")
+                .output_commands
+                .len(),
+            1,
+            "a stopped ladder never dispatches"
+        );
     }
 
     // ---- Param adapters round-trip ----
@@ -2499,6 +3234,151 @@ mod tests {
 
         // Unknown layers are rejected.
         assert!(c.duplicate_layer(u64::MAX).is_none());
+    }
+
+    /// Finding 23: the 32-layer cap is enforced in EVERY creation path —
+    /// instantiate and duplicate refuse at the cap, and freeing a slot frees
+    /// exactly one.
+    #[test]
+    fn layer_cap_is_enforced_on_instantiate_and_duplicate() {
+        let (mut c, _tmp) = controller("cap");
+
+        // Fill to MAX_LAYERS through instantiate.
+        for _ in 0..MAX_LAYERS {
+            assert!(c.instantiate_layer("tint-color").is_some());
+        }
+        assert_eq!(c.layers.len(), MAX_LAYERS);
+
+        // The 33rd instantiate is refused; the stack is untouched.
+        assert!(c.instantiate_layer("tint-color").is_none());
+        assert_eq!(c.layers.len(), MAX_LAYERS);
+
+        // Duplicate at the cap is refused too.
+        let first = c.layers[0].instance_id;
+        assert!(c.duplicate_layer(first).is_none());
+        assert_eq!(c.layers.len(), MAX_LAYERS);
+
+        // Removing one layer frees exactly one slot.
+        assert!(c.remove_layer(first));
+        assert_eq!(c.layers.len(), MAX_LAYERS - 1);
+        assert!(c.instantiate_layer("tint-color").is_some());
+        assert_eq!(c.layers.len(), MAX_LAYERS);
+    }
+
+    /// Finding 23: an oversized Look file is truncated to [`MAX_LAYERS`] on
+    /// load with an explicit diagnostic count — excess layers are never
+    /// silently dropped downstream. A Look that fits resets the counter.
+    #[test]
+    fn oversized_look_is_truncated_with_a_diagnostic_count() {
+        let (mut c, _tmp) = controller("capload");
+        let total = MAX_LAYERS + 8;
+
+        let layers = (0..total)
+            .map(|i| LayerSnapshot {
+                instance_id: i as u64 + 1,
+                plugin_id: "tint-color".to_owned(),
+                enabled: true,
+                opacity: 1.0,
+                scope: None,
+                blend: None,
+                scale: None,
+                params: BTreeMap::new(),
+            })
+            .collect();
+        let huge = LookFile {
+            name: "Huge".to_owned(),
+            layers,
+            ..LookFile::default()
+        };
+        c.store().save_look(&huge).expect("save oversized look");
+
+        // Load truncates to the cap and reports the dropped count.
+        c.apply(UiCommand::Look(LookAction::Load {
+            name: "Huge".to_owned(),
+        }));
+        assert_eq!(c.layers.len(), MAX_LAYERS, "truncated to the cap");
+        assert_eq!(
+            c.look_truncated_count(),
+            total - MAX_LAYERS,
+            "the excess is counted for diagnostics"
+        );
+
+        // A Look that fits loads whole and resets the counter to 0.
+        let fits = LookFile {
+            name: "Fits".to_owned(),
+            layers: huge.layers[..3].to_vec(),
+            ..LookFile::default()
+        };
+        c.store().save_look(&fits).expect("save fitting look");
+        c.apply(UiCommand::Look(LookAction::Load {
+            name: "Fits".to_owned(),
+        }));
+        assert_eq!(c.layers.len(), 3);
+        assert_eq!(
+            c.look_truncated_count(),
+            0,
+            "a fitting Look truncates nothing"
+        );
+    }
+
+    /// Finding 26: a corrupt Look's FIRST load only surfaces a notice — the
+    /// draft and the file stay untouched. Loading the SAME name again is the
+    /// explicit acknowledgment that replaces the draft with the empty
+    /// placeholder and clears the notice. A clean load of another Look (or a
+    /// successful save) also clears a stale notice without acknowledging it.
+    #[test]
+    fn corrupt_look_requires_explicit_acknowledgment_before_replacing_draft() {
+        let (mut c, _tmp) = controller("ackload");
+        c.instantiate_layer("tint-color").expect("layer");
+        let draft_len = c.layers.len();
+
+        // Hand-write a Look file that cannot parse: the only pathology is
+        // corrupt content (schema v1 would parse fine).
+        let broken_path = c.store().preset_path("Broken");
+        fs::create_dir_all(broken_path.parent().expect("presets dir")).expect("presets dir");
+        fs::write(broken_path, "name = [unclosed\n").expect("write corrupt look");
+
+        // First load: notice only — the draft is untouched.
+        c.apply(UiCommand::Look(LookAction::Load {
+            name: "Broken".to_owned(),
+        }));
+        assert_eq!(
+            c.pending_load_issue(),
+            Some(&("Broken".to_owned(), LoadIssue::Corrupt)),
+            "the first load surfaces the notice"
+        );
+        assert_eq!(c.layers.len(), draft_len, "the draft is untouched");
+        assert_eq!(c.look_name(), "Default", "the look name is untouched");
+
+        // Loading a DIFFERENT name does not acknowledge the pending issue;
+        // it loads cleanly and clears the stale notice.
+        let fits = LookFile {
+            name: "Fits".to_owned(),
+            ..LookFile::default()
+        };
+        c.store().save_look(&fits).expect("save fits look");
+        c.apply(UiCommand::Look(LookAction::Load {
+            name: "Fits".to_owned(),
+        }));
+        assert_eq!(
+            c.pending_load_issue(),
+            None,
+            "a clean load clears the stale notice"
+        );
+
+        // Re-arm the notice, then acknowledge it: the second Load of the same
+        // name replaces the draft with the empty placeholder.
+        c.apply(UiCommand::Look(LookAction::Load {
+            name: "Broken".to_owned(),
+        }));
+        assert!(c.pending_load_issue().is_some());
+        c.apply(UiCommand::Look(LookAction::Load {
+            name: "Broken".to_owned(),
+        }));
+        assert_eq!(c.pending_load_issue(), None, "acknowledged → cleared");
+        assert!(c.layers.is_empty(), "the draft became the placeholder");
+        assert_eq!(c.look_name(), "Broken");
+        assert!(c.undo_depth() >= 1, "the swap is undoable");
     }
 
     #[test]

@@ -190,6 +190,9 @@ fn layer_snapshot(instance_id: u64, plugin_id: &str, opacity: f32) -> LayerSnaps
         plugin_id: plugin_id.to_owned(),
         enabled: true,
         opacity,
+        scope: None,
+        blend: None,
+        scale: None,
         params: BTreeMap::new(),
     }
 }
@@ -376,13 +379,26 @@ fn look_and_device_view_dirty_stay_split() {
     c.register_manifest(fixture_manifest("tint-color"));
     let layer = c.instantiate_layer("tint-color").expect("layer");
     c.flush_frame_boundary().expect("base publish");
-    assert!(!c.is_dirty());
+    assert!(
+        !c.publish_pending(),
+        "the base publish clears the pending-publish flag"
+    );
 
-    // Look edit → dirty until the boundary publishes it.
+    // Look edit → pending until the boundary publishes it.
     c.set_layer_opacity(layer, 0.5);
     assert!(c.is_dirty(), "Look edits dirty the draft");
     let look_publish = c.flush_frame_boundary().expect("look publishes");
     assert_eq!(look_publish.layers[0].opacity, 0.5);
+    assert!(!c.publish_pending());
+    // Finding 4 (inverted): publication is NOT saving — the unsaved-Look
+    // flag survives the boundary, so edit → flush → close still prompts.
+    assert!(c.is_dirty(), "publishing does not save the Look");
+
+    // Anchor: save the Look so the prefs section below proves on a clean
+    // draft that prefs never dirty-tracked the Look.
+    c.apply(UiCommand::Look(LookAction::SaveAs {
+        name: "Split".to_owned(),
+    }));
     assert!(!c.is_dirty());
 
     // Device/View prefs → NEVER dirty the Look, but still publish.
@@ -413,6 +429,7 @@ fn look_and_device_view_dirty_stay_split() {
     let both = c.flush_frame_boundary().expect("one snapshot");
     assert_eq!(both.layers[0].opacity, 0.25, "Look half");
     assert_eq!(both.output_preset, OutputPreset::P360, "prefs half");
+    assert!(c.is_dirty(), "the Look edit is unsaved again");
     assert_eq!(
         handle.with(|m| m.published_configs.len()),
         5,

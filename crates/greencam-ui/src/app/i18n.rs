@@ -254,6 +254,13 @@ impl StringTable {
             StrKey::GlyphCheck => "✓",
             StrKey::SinkPreviewName => "Preview (In-App)",
             StrKey::SinkVirtualCameraName => "Virtual Camera",
+            StrKey::QuitSaveFailedIo => {
+                "Could not save the Look — your changes are still open. Try again, or choose Discard & Quit."
+            }
+            StrKey::QuitSaveFailedDefault => {
+                "The \"Default\" Look is read-only — enter a new name to Save & Quit."
+            }
+            StrKey::QuitSaveAsNameLabel => "Save as name",
         }
     }
 
@@ -354,6 +361,29 @@ impl StringTable {
     #[must_use]
     pub fn unsaved_changes_prompt(&self, count: usize, look_name: &str) -> String {
         format!("You have {count} unsaved changes in '{look_name}'")
+    }
+
+    /// One-time Load notice for a corrupt / schema-drifted / unreadable
+    /// saved Look (finding 26): the file was left untouched; loading it
+    /// again is the explicit acknowledgment that replaces it.
+    #[must_use]
+    pub fn load_issue_notice(&self, look_name: &str, detail: &str) -> String {
+        format!(
+            "The saved Look \"{look_name}\" could not be loaded ({detail}). \
+             It was left untouched — load it again to replace it with an empty Look."
+        )
+    }
+
+    /// Short human detail for a [`crate::app::persistence::LoadIssue`]
+    /// (finding 26 notice mask).
+    #[must_use]
+    pub fn load_issue_detail(&self, issue: crate::app::persistence::LoadIssue) -> &'static str {
+        use crate::app::persistence::LoadIssue;
+        match issue {
+            LoadIssue::Corrupt => "the file is corrupt",
+            LoadIssue::SchemaDrift => "its schema version differs",
+            LoadIssue::Io => "the file could not be read",
+        }
     }
 
     /// Empty-state onboarding card (ui-ux §4.3: `"Showing your camera
@@ -960,6 +990,9 @@ mod tests {
             GlyphCheck,
             SinkPreviewName,
             SinkVirtualCameraName,
+            QuitSaveFailedIo,
+            QuitSaveFailedDefault,
+            QuitSaveAsNameLabel,
         ]
     }
 }

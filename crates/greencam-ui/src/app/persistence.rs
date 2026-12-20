@@ -39,6 +39,9 @@ pub enum LoadIssue {
     Corrupt,
     /// `schema_version` != [`SCHEMA_VERSION`] — fields cannot be trusted.
     SchemaDrift,
+    /// A real I/O error (finding 26): distinct from "missing" — the file
+    /// may exist but could not be read (permissions, I/O failure).
+    Io,
 }
 
 /// Persistence failures.
@@ -55,6 +58,11 @@ pub enum SettingsError {
     AlreadyExists,
     /// The named Look file could not be parsed (Rename needs its `name`).
     Corrupt,
+    /// Finding 25: the target filename is already owned by a Look with a
+    /// DIFFERENT name. `slugify` collapses distinct names onto one path
+    /// (`"A B"` and `"A/B"` both → `"a-b"`), so saving the second would
+    /// silently clobber the first. The write is refused instead.
+    SlugCollision,
 }
 
 impl fmt::Display for SettingsError {
@@ -65,6 +73,10 @@ impl fmt::Display for SettingsError {
             Self::NotFound => write!(f, "look not found"),
             Self::AlreadyExists => write!(f, "a look with that name already exists"),
             Self::Corrupt => write!(f, "look file is corrupt"),
+            Self::SlugCollision => write!(
+                f,
+                "another look already uses the name that this one maps to on disk"
+            ),
         }
     }
 }
@@ -255,6 +267,13 @@ fn d_threshold() -> f32 {
 /// One serialized layer inside a Look file. `params` keeps arbitrary
 /// manifest values as raw TOML so the store never needs core's param enums
 /// (Task 6 converts to/from `ParamValue` at the controller boundary).
+///
+/// `scope` / `blend` / `scale` (finding 16) carry the editable Advanced
+/// layer state as core-enum variant names — the same convention the
+/// manifest TOML uses (`blend = "Replace"`). They are **additive in schema
+/// v1**: `Option` + `#[serde(default)]` means an old file loads with `None`
+/// (the controller falls back to manifest defaults) and an old reader
+/// ignores the extra keys — [`SCHEMA_VERSION`] stays 1.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LayerSnapshot {
     pub instance_id: u64,
@@ -263,6 +282,18 @@ pub struct LayerSnapshot {
     pub enabled: bool,
     #[serde(default = "d_one")]
     pub opacity: f32,
+    /// Core `LayerScope` variant name (`"All"` / `"BackgroundOnly"` /
+    /// `"ForegroundOnly"`); `None` → manifest default on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Core `BlendMode` variant name (`"SrcOver"` / `"Additive"` /
+    /// `"Replace"`); `None` → manifest default on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend: Option<String>,
+    /// Core `PassScale` variant name (`"Full"` / `"Half"` / `"Quarter"`);
+    /// `None` → manifest default on load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<String>,
     #[serde(default)]
     pub params: BTreeMap<String, toml::Value>,
 }
@@ -311,14 +342,25 @@ impl Default for LookFile {
 
 impl LookFile {
     /// `max(loaded instance ids) + 1` (min 1) — the never-reused-instance-id
-    /// rule (ui-ux §4.3, spec §6.3).
+    /// rule (ui-ux §4.3, spec §6.3). Saturating: a corrupt file carrying
+    /// `u64::MAX` ids yields `u64::MAX` here, which [`Self::is_id_cursor_safe`]
+    /// (and `load_look`) reject as corrupt rather than panicking or wrapping.
     #[must_use]
     pub fn recomputed_next_instance_id(layers: &[LayerSnapshot]) -> u64 {
         layers
             .iter()
             .map(|layer| layer.instance_id)
             .max()
-            .map_or(1, |max| max + 1)
+            .map_or(1, |max| max.saturating_add(1))
+    }
+
+    /// Finding 25: `true` when the next-id cursor leaves room for one more
+    /// allocation. A cursor at `u64::MAX` means the file carried ids at the
+    /// very top of the range — the next `id + 1` would overflow — so the Look
+    /// is treated as corrupt instead of wrapping or panicking.
+    #[must_use]
+    pub fn is_id_cursor_safe(next_instance_id: u64) -> bool {
+        next_instance_id != u64::MAX
     }
 }
 
@@ -372,12 +414,20 @@ impl SettingsStore {
     // ---- DeviceViewPrefs: settings.toml (immediate, off-cadence) ----
 
     /// Load `settings.toml`. A missing file yields defaults with no issue;
-    /// a corrupt file or schema drift yields defaults **plus** the
-    /// [`LoadIssue`] for the UI notice. The offending file is left untouched
-    /// until the next save overwrites it atomically.
+    /// a corrupt file, schema drift, or a real I/O error yields defaults
+    /// **plus** the [`LoadIssue`] for the UI notice. The offending file is
+    /// left untouched until the next save overwrites it atomically.
+    ///
+    /// Finding 26: a genuine read error (permissions, I/O) is distinguished
+    /// from "missing" — only `NotFound` is silent, everything else surfaces
+    /// [`LoadIssue::Io`] instead of masquerading as a fresh default.
     pub fn load_settings(&self) -> (DeviceViewPrefs, Option<LoadIssue>) {
-        let Ok(raw) = fs::read_to_string(self.settings_path()) else {
-            return (DeviceViewPrefs::default(), None);
+        let raw = match fs::read_to_string(self.settings_path()) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return (DeviceViewPrefs::default(), None);
+            }
+            Err(_) => return (DeviceViewPrefs::default(), Some(LoadIssue::Io)),
         };
         match toml::from_str::<SettingsFile>(&raw) {
             Ok(file) if file.schema_version == SCHEMA_VERSION => (file.prefs, None),
@@ -444,8 +494,15 @@ impl SettingsStore {
             return Ok(Some((LookFile::default(), None)));
         }
         let path = self.preset_path(name);
-        let Ok(raw) = fs::read_to_string(&path) else {
-            return Ok(None);
+        // Finding 26: distinguish "missing" (NotFound → `Ok(None)`) from a
+        // real read error (permissions / I/O → placeholder + `LoadIssue::Io`),
+        // so an unreadable file is never silently treated as absent.
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {
+                return Ok(Some((Self::placeholder_look(name), Some(LoadIssue::Io))));
+            }
         };
         let parsed = match toml::from_str::<LookFile>(&raw) {
             Ok(file) if file.schema_version == SCHEMA_VERSION => (file, None),
@@ -454,6 +511,17 @@ impl SettingsStore {
         };
         let (mut look, issue) = parsed;
         look.next_instance_id = LookFile::recomputed_next_instance_id(&look.layers);
+        // Finding 25: ids at the very top of the u64 range would overflow the
+        // next-id cursor (and the controller's `id + 1` allocation) — treat the
+        // file as corrupt rather than panicking or wrapping. Only a cleanly
+        // parsed file can reach here with pathological ids (drift/corrupt files
+        // already became empty placeholders above).
+        if !LookFile::is_id_cursor_safe(look.next_instance_id) {
+            return Ok(Some((
+                Self::placeholder_look(name),
+                Some(LoadIssue::Corrupt),
+            )));
+        }
         Ok(Some((look, issue)))
     }
 
@@ -468,16 +536,31 @@ impl SettingsStore {
     }
 
     /// Atomically save a Look to `presets/<slug>.toml`. `"Default"` is
-    /// read-only → [`SettingsError::DefaultReadOnly`].
+    /// read-only → [`SettingsError::DefaultReadOnly`]. A target path already
+    /// owned by a DIFFERENTLY-named Look is refused with
+    /// [`SettingsError::SlugCollision`] (finding 25: `slugify` collapses
+    /// distinct names onto one path, so an unchecked write would clobber).
     pub fn save_look(&self, look: &LookFile) -> Result<(), SettingsError> {
         if look.name == DEFAULT_LOOK {
             return Err(SettingsError::DefaultReadOnly);
+        }
+        let path = self.preset_path(&look.name);
+        // Finding 25: refuse to overwrite a file owned by another name. A
+        // missing or unparseable existing file is not an ownership conflict
+        // (it gets replaced), so only a parsed file with a different `name`
+        // blocks the write.
+        if let Ok(existing) = fs::read_to_string(&path) {
+            if let Ok(parsed) = toml::from_str::<LookFile>(&existing) {
+                if parsed.name != look.name {
+                    return Err(SettingsError::SlugCollision);
+                }
+            }
         }
         let mut stored = look.clone();
         stored.schema_version = SCHEMA_VERSION;
         let raw = toml::to_string(&stored).map_err(ser_error)?;
         fs::create_dir_all(self.presets_dir())?;
-        write_atomic(&self.preset_path(&look.name), &raw)
+        write_atomic(&path, &raw)
     }
 
     /// Rename a saved Look (file move + `name` rewrite, preserving every
@@ -631,6 +714,9 @@ mod tests {
                     plugin_id: "tint-color".to_owned(),
                     enabled: true,
                     opacity: 0.8,
+                    scope: None,
+                    blend: None,
+                    scale: None,
                     params: BTreeMap::new(),
                 },
                 LayerSnapshot {
@@ -638,6 +724,9 @@ mod tests {
                     plugin_id: "image-sticker".to_owned(),
                     enabled: false,
                     opacity: 1.0,
+                    scope: None,
+                    blend: None,
+                    scale: None,
                     params,
                 },
             ],
@@ -737,6 +826,9 @@ mod tests {
                 plugin_id: format!("p{i}"),
                 enabled: true,
                 opacity: 1.0,
+                scope: None,
+                blend: None,
+                scale: None,
                 params: BTreeMap::new(),
             });
         }
@@ -871,5 +963,143 @@ mod tests {
         assert_eq!(slugify("Studio Pro!"), "studio-pro");
         assert_eq!(slugify("  "), "look");
         assert_eq!(slugify("A/B"), "a-b");
+    }
+
+    /// Finding 16: `scope`/`blend`/`scale` are additive in schema v1 — a
+    /// v1-era file without the keys loads with `None`, the new fields
+    /// round-trip, and `None` fields stay out of the written file.
+    #[test]
+    fn advanced_layer_state_fields_are_additive_in_v1() {
+        let tmp = TempDir::new("advserde");
+        let store = SettingsStore::with_root(tmp.path());
+
+        // A v1-era file (no scope/blend/scale keys) loads with `None`.
+        fs::create_dir_all(store.presets_dir()).expect("presets dir");
+        fs::write(
+            store.preset_path("Legacy"),
+            "name = \"Legacy\"\nschema_version = 1\n[[layers]]\ninstance_id = 3\nplugin_id = \"tint-color\"\nenabled = true\nopacity = 0.5\n",
+        )
+        .expect("write legacy look");
+        let (look, issue) = store.load_look("Legacy").unwrap().unwrap();
+        assert_eq!(issue, None, "additive fields never drift the schema");
+        assert_eq!(look.layers[0].scope, None);
+        assert_eq!(look.layers[0].blend, None);
+        assert_eq!(look.layers[0].scale, None);
+
+        // The new fields round-trip through the atomic write.
+        let mut file = sample_look("Modern");
+        file.layers[0].scope = Some("All".to_owned());
+        file.layers[0].blend = Some("Additive".to_owned());
+        file.layers[0].scale = Some("Half".to_owned());
+        store.save_look(&file).unwrap();
+        let (loaded, issue) = store.load_look("Modern").unwrap().unwrap();
+        assert_eq!(issue, None);
+        assert_eq!(loaded.layers[0].scope.as_deref(), Some("All"));
+        assert_eq!(loaded.layers[0].blend.as_deref(), Some("Additive"));
+        assert_eq!(loaded.layers[0].scale.as_deref(), Some("Half"));
+        let raw = fs::read_to_string(store.preset_path("Modern")).unwrap();
+        assert!(raw.contains("blend = \"Additive\""));
+
+        // `None` fields stay out of the written file (sample_look leaves
+        // them unset on both layers).
+        store.save_look(&sample_look("Bare")).unwrap();
+        let raw = fs::read_to_string(store.preset_path("Bare")).unwrap();
+        assert!(!raw.contains("scope"));
+        assert!(!raw.contains("blend"));
+        assert!(!raw.contains("scale"));
+    }
+
+    /// Finding 25: slug collisions — two distinct names that map to one
+    /// filename must not clobber each other. The second save is refused with
+    /// `SlugCollision`; the first Look survives intact.
+    #[test]
+    fn slug_collisions_are_rejected_not_clobbered() {
+        let tmp = TempDir::new("slug");
+        let store = SettingsStore::with_root(tmp.path());
+
+        // "A B" and "A/B" both slugify to "a-b" — one path, two names.
+        assert_eq!(slugify("A B"), "a-b");
+        assert_eq!(slugify("A/B"), "a-b");
+
+        store.save_look(&sample_look("A B")).expect("first save");
+        // A DIFFERENT name mapping to the same path is refused.
+        assert!(matches!(
+            store.save_look(&sample_look("A/B")),
+            Err(SettingsError::SlugCollision)
+        ));
+
+        // The first Look is untouched.
+        let (loaded, issue) = store.load_look("A B").unwrap().unwrap();
+        assert_eq!(issue, None);
+        assert_eq!(loaded.name, "A B");
+
+        // Re-saving the SAME name is fine (it owns the file).
+        store
+            .save_look(&sample_look("A B"))
+            .expect("re-save own name");
+    }
+
+    /// Finding 25: a Look whose instance id sits at the top of the u64 range
+    /// is treated as corrupt on load — the id cursor never overflows, wraps,
+    /// or panics.
+    #[test]
+    fn u64_max_instance_id_is_corrupt_not_an_overflow() {
+        let tmp = TempDir::new("overflow");
+        let store = SettingsStore::with_root(tmp.path());
+
+        // Hand-write a cleanly-parsing (schema v1) file whose only pathology
+        // is `instance_id = u64::MAX`.
+        fs::create_dir_all(store.presets_dir()).expect("presets dir");
+        fs::write(
+            store.preset_path("Huge"),
+            format!(
+                "name = \"Huge\"\nschema_version = {}\n\
+                 [[layers]]\ninstance_id = {}\nplugin_id = \"tint-color\"\n\
+                 enabled = true\nopacity = 1.0\n",
+                SCHEMA_VERSION,
+                u64::MAX
+            ),
+        )
+        .expect("write overflow look");
+
+        let (look, issue) = store.load_look("Huge").unwrap().unwrap();
+        assert_eq!(issue, Some(LoadIssue::Corrupt));
+        assert!(look.layers.is_empty(), "corrupt → empty placeholder");
+        assert!(
+            LookFile::is_id_cursor_safe(look.next_instance_id),
+            "the placeholder cursor is safe"
+        );
+
+        // The cursor helper: only `u64::MAX` is unsafe.
+        assert!(!LookFile::is_id_cursor_safe(u64::MAX));
+        assert!(LookFile::is_id_cursor_safe(u64::MAX - 1));
+        assert!(LookFile::is_id_cursor_safe(1));
+    }
+
+    /// Finding 26: a genuine I/O error is distinguished from "missing". A
+    /// directory sitting where a file should be reads as `IsADirectory`
+    /// (not `NotFound`), so both loaders surface [`LoadIssue::Io`] instead
+    /// of masquerading as a fresh default / absent Look.
+    #[test]
+    fn real_io_errors_are_reported_not_silent_missing() {
+        let tmp = TempDir::new("io");
+        let store = SettingsStore::with_root(tmp.path());
+
+        // A missing file stays silent.
+        assert_eq!(store.load_settings().1, None);
+        assert_eq!(store.load_look("Nope").unwrap(), None);
+
+        // A non-NotFound read error on settings.toml surfaces Io.
+        fs::create_dir_all(tmp.path().join("settings.toml")).unwrap();
+        let (_, issue) = store.load_settings();
+        assert_eq!(issue, Some(LoadIssue::Io));
+
+        // ...and the same for a Look file: empty placeholder + Io.
+        fs::create_dir_all(store.presets_dir()).unwrap();
+        fs::create_dir_all(store.preset_path("Blocked")).unwrap();
+        let (look, issue) = store.load_look("Blocked").unwrap().unwrap();
+        assert_eq!(issue, Some(LoadIssue::Io));
+        assert!(look.layers.is_empty(), "Io → empty placeholder");
+        assert_eq!(look.name, "Blocked");
     }
 }

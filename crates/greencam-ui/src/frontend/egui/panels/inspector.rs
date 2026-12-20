@@ -13,8 +13,6 @@
 //! hardcoding via `LayerKind`) → global Model/Mask-Quality view when no
 //! layer is selected.
 
-use std::collections::BTreeMap;
-
 use egui::{
     pos2, vec2,
     widgets::color_picker::{color_edit_button_srgba, Alpha},
@@ -56,76 +54,37 @@ pub enum InspectorAction {
     ChooseRvmFolder,
 }
 
-/// Shared cutout edge + per-layer `Layer`-section values the frozen
-/// `UiViewModel` cannot read back (contract gap flagged to the lead): the
-/// panel keeps the last-edited values so sliders render persistently, and
-/// emits actions for the shell to apply.
-#[derive(Clone, Debug)]
-pub struct LayerSectionValues {
-    /// Layer opacity 0..=1 (default 1.0).
-    pub opacity: f32,
-    /// Mask scope (default `All`; BG/FG are M5-disabled).
-    pub scope: LayerScope,
-    /// Render scale (default `Full`).
-    pub pass_scale: PassScale,
-    /// Blend mode (default `SrcOver`).
-    pub blend: BlendMode,
-}
-
-impl Default for LayerSectionValues {
-    fn default() -> Self {
-        Self {
-            opacity: 1.0,
-            scope: LayerScope::All,
-            pass_scale: PassScale::Full,
-            blend: BlendMode::SrcOver,
-        }
-    }
-}
-
 /// Persistent UI state for the Inspector rail (owned by the Task 11 shell).
-#[derive(Clone, Debug)]
-pub struct InspectorState {
-    /// Per-layer `Layer`-section values (see [`LayerSectionValues`]).
-    pub layer_values: BTreeMap<u64, LayerSectionValues>,
-    /// Shared cutout edge (MatteEdge section): feather px + threshold.
-    /// Seeded with [`MatteEdge::default`] (feather 2, threshold 0.5) — the
-    /// frozen contract has no matte-edge read accessor.
-    pub matte_feather_px: u32,
-    pub matte_threshold: f32,
-}
-
-impl Default for InspectorState {
-    fn default() -> Self {
-        Self {
-            layer_values: BTreeMap::new(),
-            matte_feather_px: 2,
-            matte_threshold: 0.5,
-        }
-    }
-}
-
-impl InspectorState {
-    fn layer_values(&mut self, instance_id: u64) -> &mut LayerSectionValues {
-        self.layer_values.entry(instance_id).or_default()
-    }
-}
+///
+/// Finding 40: the per-layer `Layer`-section values (opacity / scope / scale
+/// / blend) and the shared MatteEdge values are NO LONGER kept panel-local —
+/// they are projected into [`UiViewModel::layers`] (`LayerRowView`) and
+/// [`AppController::matte_edge`], so Load / Undo / Redo are always reflected
+/// and no stale controls can survive a state change. This struct remains the
+/// shell-owned state anchor for the rail.
+#[derive(Clone, Debug, Default)]
+pub struct InspectorState {}
 
 /// Render the Inspector rail content into `ui` (`ui-ux` §4.5): the `Layer`
 /// section + manifest params for the selected layer, or the global
 /// Model/Mask-Quality view when nothing is selected.
+///
+/// `_state`: the shell-owned [`InspectorState`] is kept in the signature for
+/// the rail's state anchor, but finding 40 moved every rendered value into
+/// the [`UiViewModel`] / [`AppController`], so nothing panel-local is read
+/// or written any more.
 pub fn render(
     ui: &mut Ui,
     vm: &UiViewModel,
     strings: &StringTable,
     ctrl: &AppController,
-    state: &mut InspectorState,
+    _state: &mut InspectorState,
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<InspectorAction>,
 ) {
     ui.vertical(|ui| match ctrl.selected_layer() {
         Some(instance_id) => {
-            layer_section(ui, vm, strings, ctrl, state, instance_id, out, actions);
+            layer_section(ui, vm, strings, ctrl, instance_id, out, actions);
         }
         None => global_view(ui, strings, ctrl, out, actions),
     });
@@ -133,13 +92,11 @@ pub fn render(
 
 /// Header + Section 1 (`Layer` common controls) + Section 2 (manifest
 /// params) + the `MatteEdge` section (PersonCutout kind only).
-#[allow(clippy::too_many_arguments)]
 fn layer_section(
     ui: &mut Ui,
     vm: &UiViewModel,
     strings: &StringTable,
     ctrl: &AppController,
-    state: &mut InspectorState,
     instance_id: u64,
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<InspectorAction>,
@@ -190,15 +147,22 @@ fn layer_section(
         });
     }
 
-    // Layer opacity slider (0–100%): the frozen view model has no read path
-    // for opacity (contract gap flagged to the lead), so the slider renders
-    // the panel's last-edited value and emits `SetLayerOpacity`.
-    let mut opacity = state.layer_values(instance_id).opacity;
-    if ui
-        .add(Slider::new(&mut opacity, 0.0..=1.0).text(strings.get(StrKey::ControlLayerOpacity)))
-        .changed()
-    {
-        state.layer_values(instance_id).opacity = opacity;
+    // Layer opacity slider (0–100%): finding 40 — the slider renders the
+    // VM's REAL value (`LayerRowView::opacity`), so Load / Undo / Redo are
+    // reflected immediately; `SetLayerOpacity` commits at interaction
+    // boundaries.
+    let mut opacity = row.opacity;
+    let opacity_resp =
+        ui.add(Slider::new(&mut opacity, 0.0..=1.0).text(strings.get(StrKey::ControlLayerOpacity)));
+    // Finding 21: the command fires only at interaction boundaries — a
+    // release always commits (even when the release frame itself is a
+    // no-op), and non-drag changes (keyboard, click) emit at once. One undo
+    // entry per drag instead of one per frame.
+    if emits_at_boundary(
+        opacity_resp.drag_stopped(),
+        opacity_resp.changed(),
+        opacity_resp.dragged(),
+    ) {
         actions.push(InspectorAction::SetLayerOpacity {
             instance_id,
             opacity,
@@ -206,7 +170,9 @@ fn layer_section(
     }
 
     // Mask scope segmented control: `All | BG | FG`; BG/FG are M5-disabled
-    // with the `"Requires Person Cutout (M6)"` tooltip.
+    // with the `"Requires Person Cutout (M6)"` tooltip. Finding 40: the
+    // selection renders the VM's REAL `LayerRowView::scope`.
+    let mut current_scope = row.scope;
     ui.horizontal(|ui| {
         ui.label(strings.get(StrKey::ControlMaskScope));
         let segments = [
@@ -218,11 +184,7 @@ fn layer_section(
             let supported = ctrl.mask_scope_supported(scope);
             let mut resp = ui
                 .add_enabled_ui(supported, |ui| {
-                    ui.radio_value(
-                        &mut state.layer_values(instance_id).scope,
-                        scope,
-                        strings.get(key),
-                    )
+                    ui.radio_value(&mut current_scope, scope, strings.get(key))
                 })
                 .inner;
             if !supported {
@@ -231,36 +193,32 @@ fn layer_section(
             if resp.changed() {
                 actions.push(InspectorAction::SetMaskScope {
                     instance_id,
-                    scope: state.layer_values(instance_id).scope,
+                    scope: current_scope,
                 });
             }
         }
     });
 
-    // Advanced ▸ disclosure: Render scale + Blend mode.
+    // Advanced ▸ disclosure: Render scale + Blend mode. Finding 40: both
+    // render the VM's REAL `LayerRowView` values.
     ui.collapsing(strings.get(StrKey::AdvancedDisclosure), |ui| {
         // Render scale: `1× | 0.5× | 0.25×` (numeric labels from the frozen
         // `PassScale::factor` multipliers — no copy literals).
+        let mut current_scale = row.scale;
         ui.horizontal(|ui| {
             for scale in [PassScale::Full, PassScale::Half, PassScale::Quarter] {
                 let label = format!("{}×", scale.factor());
-                if ui
-                    .radio_value(
-                        &mut state.layer_values(instance_id).pass_scale,
-                        scale,
-                        label,
-                    )
-                    .changed()
-                {
+                if ui.radio_value(&mut current_scale, scale, label).changed() {
                     actions.push(InspectorAction::SetPassScale {
                         instance_id,
-                        scale: state.layer_values(instance_id).pass_scale,
+                        scale: current_scale,
                     });
                 }
             }
         });
         // Blend mode: technical identifiers as they appear in manifest TOML
         // (`blend = "Replace"`), not localized copy.
+        let mut current_blend = row.blend;
         ui.horizontal(|ui| {
             for blend in [BlendMode::SrcOver, BlendMode::Additive, BlendMode::Replace] {
                 let label = match blend {
@@ -268,13 +226,10 @@ fn layer_section(
                     BlendMode::Additive => "Additive",
                     BlendMode::Replace => "Replace",
                 };
-                if ui
-                    .radio_value(&mut state.layer_values(instance_id).blend, blend, label)
-                    .changed()
-                {
+                if ui.radio_value(&mut current_blend, blend, label).changed() {
                     actions.push(InspectorAction::SetBlendMode {
                         instance_id,
-                        blend: state.layer_values(instance_id).blend,
+                        blend: current_blend,
                     });
                 }
             }
@@ -295,28 +250,36 @@ fn layer_section(
         ui.strong(strings.get(StrKey::MatteEdgeSection));
         ui.weak(strings.get(StrKey::MatteEdgeSharedCaption));
 
-        let mut feather = state.matte_feather_px as f32;
-        if ui
-            .add(
-                Slider::new(&mut feather, 0.0..=32.0).text(strings.get(StrKey::MatteFeatherRadius)),
-            )
-            .changed()
-        {
-            state.matte_feather_px = feather.round() as u32;
+        // Finding 40: the MatteEdge sliders render the controller's REAL
+        // matte edge (`AppController::matte_edge`), so Load / Undo / Redo
+        // are reflected; commands still fire at interaction boundaries
+        // (finding 21 — one undo entry per drag).
+        let edge = ctrl.matte_edge();
+        let mut feather = edge.feather_px as f32;
+        let feather_resp = ui.add(
+            Slider::new(&mut feather, 0.0..=32.0).text(strings.get(StrKey::MatteFeatherRadius)),
+        );
+        if emits_at_boundary(
+            feather_resp.drag_stopped(),
+            feather_resp.changed(),
+            feather_resp.dragged(),
+        ) {
             actions.push(InspectorAction::SetMatteEdge {
-                feather_px: state.matte_feather_px,
-                threshold: state.matte_threshold,
+                feather_px: feather.round() as u32,
+                threshold: edge.threshold,
             });
         }
 
-        let mut threshold = state.matte_threshold;
-        if ui
-            .add(Slider::new(&mut threshold, 0.0..=1.0).text(strings.get(StrKey::MatteThreshold)))
-            .changed()
-        {
-            state.matte_threshold = threshold;
+        let mut threshold = edge.threshold;
+        let threshold_resp = ui
+            .add(Slider::new(&mut threshold, 0.0..=1.0).text(strings.get(StrKey::MatteThreshold)));
+        if emits_at_boundary(
+            threshold_resp.drag_stopped(),
+            threshold_resp.changed(),
+            threshold_resp.dragged(),
+        ) {
             actions.push(InspectorAction::SetMatteEdge {
-                feather_px: state.matte_feather_px,
+                feather_px: edge.feather_px,
                 threshold,
             });
         }
@@ -327,6 +290,15 @@ fn layer_section(
 // ---------------------------------------------------------------------------
 // Manifest param widgets (all six frozen `WidgetSpec` kinds)
 // ---------------------------------------------------------------------------
+
+/// Finding 21: a drag-sensitive control (slider) emits its command ONLY at
+/// interaction boundaries — never on intermediate drag frames. A release
+/// always commits (`drag_stopped`), and non-drag changes (keyboard, click)
+/// emit at once (`!dragged`). Coalescing a whole drag into one controller
+/// command means one Undo entry per drag instead of one per frame.
+fn emits_at_boundary(drag_stopped: bool, changed: bool, dragged: bool) -> bool {
+    drag_stopped || (changed && !dragged)
+}
 
 /// One manifest param widget. Micro-interactions per `ui-ux` §4.5:
 /// double-click resets to the manifest default, a modified dot marks
@@ -366,7 +338,11 @@ fn render_spec(
                         value: ParamValue::Slider(default_value),
                     });
                 }
-            } else if resp.changed() {
+            } else if emits_at_boundary(resp.drag_stopped(), resp.changed(), resp.dragged()) {
+                // Finding 21: emit only at interaction boundaries — the drag
+                // release commits the final value (egui recomputes it from
+                // the pointer on the release frame), and non-drag changes
+                // (keyboard, click) emit at once. One undo entry per drag.
                 out.push(UiCommand::SetLayerParam {
                     instance_id: *instance_id,
                     name: param_name.clone(),
@@ -744,5 +720,29 @@ fn global_view(
         .clicked()
     {
         out.push(UiCommand::ResetAllDefaults);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::emits_at_boundary;
+
+    /// Finding 21: the slider emission gate is boundary-only — a whole drag
+    /// coalesces into ONE command (one Undo entry), while non-drag changes
+    /// emit at once and idle frames emit nothing.
+    #[test]
+    fn slider_emission_is_boundary_only() {
+        // Intermediate drag frame: dragging + changed → deferred (no emit).
+        assert!(!emits_at_boundary(false, true, true));
+        // Drag frame where the pointer held still (no value change) → no emit.
+        assert!(!emits_at_boundary(false, false, true));
+        // Release frame: `drag_stopped` → commit, even when the release
+        // frame itself is a no-op (changed == false).
+        assert!(emits_at_boundary(true, false, false));
+        assert!(emits_at_boundary(true, true, false));
+        // Keyboard / click (not a drag): changed → emit at once.
+        assert!(emits_at_boundary(false, true, false));
+        // Idle frame: nothing changed, no drag → no emit.
+        assert!(!emits_at_boundary(false, false, false));
     }
 }

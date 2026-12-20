@@ -89,6 +89,10 @@ pub struct LayerStackState {
     pub pending_look_delete: Option<String>,
     /// Open per-row context menu: instance id of the row.
     pub context_menu_row: Option<u64>,
+    /// Inline layer-name editor (finding 24): the row being renamed and its
+    /// current buffer (seeded with the row's current label). `Enter` commits
+    /// via [`LayerStackAction::RenameLayer`], `Escape` cancels.
+    pub renaming: Option<(u64, String)>,
     /// Pointer-drag reorder in flight: (instance id, insertion index).
     pub dragging: Option<(u64, usize)>,
     /// Last-frame row geometry (drag insertion math reads the previous
@@ -729,7 +733,12 @@ fn layer_row(
     let selected = ctrl.selected_layer() == Some(row.instance_id);
     let missing = ctrl.manifest(&row.plugin_id).is_none();
     let traps = ctrl.gpu_trap_count(&row.plugin_id);
-    let name = humanize(&row.plugin_id);
+    // Finding 24: show the user's label when one exists, else the humanized
+    // plugin id. The same name feeds the row label, its tooltip, and the
+    // reorder announcement.
+    let name = ctrl
+        .layer_label(row.instance_id)
+        .map_or_else(|| humanize(&row.plugin_id), |l| l.to_owned());
     let total = vm.layers.len();
 
     let frame_resp = Frame::new()
@@ -792,7 +801,10 @@ fn layer_row(
                                     target,
                                 });
                                 state.last_announcement = Some(strings.moved_to_position(
-                                    &humanize(&dragged_row.plugin_id),
+                                    &ctrl.layer_label(dragged_row.instance_id).map_or_else(
+                                        || humanize(&dragged_row.plugin_id),
+                                        |l| l.to_owned(),
+                                    ),
                                     target + 1,
                                     total,
                                 ));
@@ -810,16 +822,37 @@ fn layer_row(
                     });
                 }
 
-                // Truncated name with stable `#N` + full tooltip.
-                ui.add(
-                    Label::new(RichText::new(format!("#{} {name}", row.instance_id))).truncate(),
-                )
-                .on_hover_text(name.as_str());
+                // Truncated name with stable `#N` + full tooltip — or the
+                // inline rename editor (finding 24) when this row is the one
+                // being renamed.
+                if state
+                    .renaming
+                    .as_ref()
+                    .is_some_and(|(id, _)| *id == row.instance_id)
+                {
+                    render_rename_editor(ui, state, out, actions, row.instance_id);
+                } else {
+                    ui.add(
+                        Label::new(RichText::new(format!("#{} {name}", row.instance_id)))
+                            .truncate(),
+                    )
+                    .on_hover_text(name.as_str());
+                }
 
                 // Right-aligned cost badge + ⋯ menu.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.menu_button(GLYPH_MENU, |ui| {
-                        row_menu(ui, row, index, total, strings, actions);
+                        row_menu(
+                            ui,
+                            row,
+                            index,
+                            total,
+                            strings,
+                            state,
+                            name.as_str(),
+                            out,
+                            actions,
+                        );
                     });
                     if row.enabled && !missing {
                         if let Some(badge) = folded.layer(row.instance_id) {
@@ -924,7 +957,17 @@ fn layer_row(
         .open_bool(&mut menu_open)
         .close_behavior(PopupCloseBehavior::CloseOnClick)
         .show(|ui| {
-            row_menu(ui, row, index, total, strings, actions);
+            row_menu(
+                ui,
+                row,
+                index,
+                total,
+                strings,
+                state,
+                name.as_str(),
+                out,
+                actions,
+            );
         });
         if !menu_open {
             state.context_menu_row = None;
@@ -933,29 +976,97 @@ fn layer_row(
 }
 
 /// Per-row context menu / ⋯ menu content (ui-ux §4.3 line 1).
+/// Inline layer-name editor (finding 24): `Enter` commits the trimmed buffer
+/// via [`LayerStackAction::RenameLayer`], `Escape` cancels. The commit also
+/// selects the row first, so the shell's `row_action_target` fallback (which
+/// `RenameLayer` relies on — the frozen action carries no instance id) lands
+/// on THIS row even when the menu was opened without selecting it.
+fn render_rename_editor(
+    ui: &mut Ui,
+    state: &mut LayerStackState,
+    out: &mut Vec<UiCommand>,
+    actions: &mut Vec<LayerStackAction>,
+    instance_id: u64,
+) {
+    // Clone the buffer, edit it, write it back — the same pattern as the
+    // Look-name editor (no long-lived borrow across the widget call).
+    let Some((_, mut buf)) = state.renaming.clone() else {
+        return;
+    };
+    ui.add(
+        TextEdit::singleline(&mut buf)
+            .desired_width(120.0)
+            .cursor_at_end(true),
+    );
+    let enter = ui.ctx().input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Key {
+                    key: Key::Enter,
+                    pressed: true,
+                    ..
+                }
+            )
+        })
+    });
+    let esc = ui.ctx().input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                }
+            )
+        })
+    });
+    if esc {
+        state.renaming = None;
+    } else if enter && !buf.trim().is_empty() {
+        // Select first (dispatched before `layer_actions`), then rename.
+        out.push(UiCommand::SelectLayer(Some(instance_id)));
+        actions.push(LayerStackAction::RenameLayer {
+            name: buf.trim().to_owned(),
+        });
+        state.renaming = None;
+    } else {
+        state.renaming = Some((instance_id, buf));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn row_menu(
     ui: &mut Ui,
     row: &LayerRowView,
     index: usize,
     total: usize,
     strings: &StringTable,
+    state: &mut LayerStackState,
+    current_label: &str,
+    out: &mut Vec<UiCommand>,
     actions: &mut Vec<LayerStackAction>,
 ) {
-    if ui
-        .small_button(strings.get(StrKey::MenuDuplicate))
-        .clicked()
-    {
+    // Finding 23: Duplicate is capped exactly like Add — at the cap it is
+    // disabled with the same visible explanation (`MaxLayersReached`).
+    let at_cap = total >= MAX_LAYERS;
+    let mut dup_btn = ui.add_enabled(
+        !at_cap,
+        Button::new(strings.get(StrKey::MenuDuplicate)).small(),
+    );
+    if at_cap {
+        dup_btn = dup_btn.on_hover_text(strings.get(StrKey::MaxLayersReached));
+    }
+    if dup_btn.clicked() {
         actions.push(LayerStackAction::DuplicateLayer {
             instance_id: row.instance_id,
         });
     }
-    // Rename F2: `LayerInstance` has no user-label field yet — the shell
-    // dispatches this to `AppController::rename_layer` (draft-private label
-    // map); the label is not carried in `PipelineConfig` snapshots.
+    // Rename: open the targeted inline editor (finding 24) seeded with the
+    // row's current label — never supply the humanized id as a no-op name.
     if ui.small_button(strings.get(StrKey::ActionRename)).clicked() {
-        actions.push(LayerStackAction::RenameLayer {
-            name: humanize(&row.plugin_id),
-        });
+        state.renaming = Some((row.instance_id, current_label.to_owned()));
     }
     if index > 0 && ui.small_button(strings.get(StrKey::MenuMoveUp)).clicked() {
         actions.push(LayerStackAction::MoveLayer {
@@ -993,6 +1104,14 @@ fn row_menu(
         .small_button(strings.get(StrKey::MenuMeasureDelta))
         .clicked()
     {
+        // Finding 40: pin the target BEFORE the action. The menu closes on
+        // click (which clears `context_menu_row`), and `MeasureDelta`
+        // carries no explicit instance id — the shell's fallback would use
+        // whatever row is selected at dispatch time, which may not be the
+        // row whose menu was opened. Selecting the menu's row first (the
+        // shell dispatches `out.commands` before `layer_actions`) pins the
+        // measurement to THIS row.
+        out.push(UiCommand::SelectLayer(Some(row.instance_id)));
         actions.push(LayerStackAction::MeasureDelta);
     }
     if ui.small_button(strings.get(StrKey::MenuRemove)).clicked() {

@@ -6,7 +6,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use greencam_core::{CaptureReq, FrameLayout, PipelineConfig, SinkState};
+use greencam_core::{CaptureReq, FrameLayout, PipelineConfig, SinkKind, SinkState};
 
 /// Output-sink commands handled by the Output Thread off the UI thread
 /// (spec §6.5).
@@ -42,6 +42,21 @@ pub struct StatusSnapshot {
     pub sink_state: SinkState,
     /// Pending inline asset warnings (spec §6.5).
     pub asset_warnings: Vec<LayerAssetWarning>,
+}
+
+/// The output sink actually live right now (finding 12). Published through
+/// [`PipelinePort::active_sink`] — liveness is the pipeline's real sink
+/// identity, never inferred from a preference plus a `Ready` state (a fresh
+/// session is inactive but `Ready`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveSink {
+    /// The started sink's id (e.g. `"preview"` or a virtual-camera id).
+    pub id: String,
+    /// What the sink is.
+    pub kind: SinkKind,
+    /// Sink-instance generation: bumps on every (re)start, so a stale
+    /// liveness can never masquerade as the current one.
+    pub generation: u64,
 }
 
 impl Default for StatusSnapshot {
@@ -110,6 +125,13 @@ pub trait PipelinePort {
     fn poll_status(&mut self) -> StatusSnapshot;
     /// Run one render tick and return the owned outcome (zero borrow lock).
     fn tick_render(&mut self) -> Result<RenderTickOutcome, RenderError>;
+    /// The output sink actually live right now, if any (finding 12). The
+    /// default `None` keeps every existing implementer source-compatible;
+    /// the live `PipelineSession` overrides it from its Output Thread state
+    /// so the controller derives the Stop CTA from real liveness.
+    fn active_sink(&self) -> Option<ActiveSink> {
+        None
+    }
 }
 
 /// Deterministic headless [`PipelinePort`] (spec §6.3): records every call
@@ -133,6 +155,9 @@ pub struct MockPipeline {
     pub unquarantine_calls: Vec<String>,
     /// `tick_render` call count.
     pub ticks: u64,
+    /// The [`ActiveSink`] returned by [`PipelinePort::active_sink`] (finding
+    /// 12); set it to drive the Stop CTA / tally in headless tests.
+    pub active_sink: Option<ActiveSink>,
 }
 
 impl Default for MockPipeline {
@@ -154,6 +179,7 @@ impl Default for MockPipeline {
             output_commands: Vec::new(),
             unquarantine_calls: Vec::new(),
             ticks: 0,
+            active_sink: None,
         }
     }
 }
@@ -182,5 +208,9 @@ impl PipelinePort for MockPipeline {
     fn tick_render(&mut self) -> Result<RenderTickOutcome, RenderError> {
         self.ticks += 1;
         self.tick_outcome.clone()
+    }
+
+    fn active_sink(&self) -> Option<ActiveSink> {
+        self.active_sink.clone()
     }
 }
