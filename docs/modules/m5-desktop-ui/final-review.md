@@ -121,3 +121,64 @@ Genuinely verified as solid or correctly scoped:
 - The preview texture itself is sampled directly from externally bound views at `crates/greencam-ui/src/frontend/egui/renderer.rs:947-970`; no whole-frame CPU readback was found in the reviewed UI preview path. The performance findings concern UI geometry/atlas staging and CPU work, not a hidden preview frame copy.
 - No new `unsafe` or `extern "C"` block was found in the reviewed crate diffs, and no production `target_os` conditional was found outside `greencam-io`. Local Cargo metadata inspection found no copyleft-only dependency; the GPL/LGPL matches offer permissive alternative licenses.
 - `cargo fmt --all -- --check`, `git diff --check main..HEAD`, and `rayloc scan --diff main` completed successfully; rayloc completed all 67 files with zero unsuppressed findings. `python3 scripts/check-docs.py --strict` passed all 32 documents with zero failures/warnings, and a separate bounds check validated all 143 file:line citations. `cargo test`, clippy, and benchmarks were not run because this review was read-only and those commands write build artifacts. Pinned wgpu 31.0.1 sources were checked directly for `SurfaceTexture` clone/drop/present and staging-allocation semantics; Context7 had no indexed 31.0.1 documentation.
+
+## Resolution
+
+All 50 findings are resolved before the PR opens: **49 fixed with regression coverage, 1 accepted deviation (finding 32)**. The verdict above records the review-time state; this ledger closes the loop. The `file:line` citations in the findings are historical — they describe the branch at review time, and the fix commits below shifted line numbers in the cited files.
+
+| # | Severity | Resolution | Commit(s) |
+| :--- | :--- | :--- | :--- |
+| 1 | BLOCKER | Fixed | `47dd8cc` |
+| 2 | BLOCKER | Fixed | `7a92d3c`, `7cec657` |
+| 3 | BLOCKER | Fixed | `7a92d3c`, `7cec657` |
+| 4 | BLOCKER | Fixed | `40a5aa4` |
+| 5 | BLOCKER | Fixed | `40a5aa4` |
+| 6 | BLOCKER | Fixed | `7cec657` |
+| 7 | BLOCKER | Fixed | `47dd8cc` |
+| 8 | BLOCKER | Fixed | `47dd8cc` |
+| 9 | BLOCKER | Fixed | `7cec657` |
+| 10 | BLOCKER | Fixed | `9c2aa09` |
+| 11 | BLOCKER | Fixed | `7cec657` |
+| 12 | BLOCKER | Fixed | `40a5aa4`, `af83845`, `41ba9af` |
+| 13 | BLOCKER | Fixed | `671c822` |
+| 14 | MAJOR | Fixed | `c9e5e9e` |
+| 15 | MAJOR | Fixed | `5c37074` |
+| 16 | MAJOR | Fixed | `40a5aa4` |
+| 17 | MAJOR | Fixed | `7cec657`, `f4c1c45` |
+| 18 | MAJOR | Fixed | `7cec657` |
+| 19 | MAJOR | Fixed | `40a5aa4`, `7cec657` |
+| 20 | MAJOR | Fixed | `7cec657` |
+| 21 | MAJOR | Fixed | `40a5aa4` |
+| 22 | MAJOR | Fixed | `b0fe3d4` |
+| 23 | MAJOR | Fixed | `40a5aa4` |
+| 24 | MAJOR | Fixed | `40a5aa4` |
+| 25 | MAJOR | Fixed | `40a5aa4` |
+| 26 | MAJOR | Fixed | `367e73b`, `d104875`, `40a5aa4` |
+| 27 | MAJOR | Fixed | `47dd8cc` |
+| 28 | MAJOR | Fixed | `47dd8cc` |
+| 29 | MAJOR | Fixed | `47dd8cc`, `7cec657` |
+| 30 | MAJOR | Fixed | `47dd8cc` |
+| 31 | MAJOR | Fixed | `47dd8cc` |
+| 32 | MAJOR | Accepted deviation | none (see below) |
+| 33 | MAJOR | Fixed | `671c822` |
+| 34 | MAJOR | Fixed | `671c822` |
+| 35 | MAJOR | Fixed | `3cd97f2`, `13d1340`, `5f2038a` |
+| 36 | MAJOR | Fixed | `2726b83` |
+| 37 | MAJOR | Fixed | `40a5aa4`, `faf8f9a` |
+| 38 | MAJOR | Fixed | `671c822`, `47a8fe4` |
+| 39 | MAJOR | Fixed | `671c822` |
+| 40 | MAJOR | Fixed | `40a5aa4` |
+| 41 | MAJOR | Fixed | `47dd8cc`, `7cec657` |
+| 42 | MAJOR | Fixed | `fbeacd0` |
+| 43 | MAJOR | Fixed | `f9e51a4` |
+| 44 | MAJOR | Fixed | `c9e5e9e` |
+| 45 | MAJOR | Fixed | `c9e5e9e` |
+| 46 | MAJOR | Fixed | `47dd8cc` |
+| 47 | MAJOR | Fixed | `f788827`, `8c6934f` |
+| 48 | MINOR | Fixed | `40a5aa4` |
+| 49 | MINOR | Fixed | `e317ee9`, `8c6934f`, `c9e5e9e` |
+| 50 | NIT | Fixed | `34dbd5c` |
+
+### Finding 32 — accepted deviation (no code change)
+
+The frozen `UiFrontend::run` seam returns `(Vec<UiCommand>, PaintOutput)`: it carries runtime-to-app commands but has no frontend-to-runtime intent/action channel, so making `EguiFrontend` presentation-only and returning intents for `AppRuntime` to apply is infeasible without amending the frozen trait. The landed shape instead mirrors the runtime: `Studio::run_tick` reproduces `AppRuntime::tick`'s exact step order, and `AppController` is owned by value by `EguiFrontend` (its `Box<dyn PipelinePort>` has no `Send`/`Sync` bound, so it cannot be shared through `Arc<Mutex<..>>`); the studio reaches it strictly between passes via `EguiFrontend::with_controller`, never nested inside `UiFrontend::run`. In production there is exactly one controller — the one `EguiFrontend` owns; `build_runtime`/`AppRuntime` remain exported for headless/test construction but have no production caller. Recorded in the `window.rs` header doc ("Tick driving (deviation, reported to the lead)").
