@@ -325,22 +325,29 @@ impl PreviewPresenter {
         Ok(())
     }
 
-    /// Acquire → classify → act (spec §6.6 table). The payload-bearing
-    /// branches (`Success`/`Suboptimal`) are unreachable headlessly
-    /// (`SurfaceTexture` needs a live surface) and are covered by the
-    /// compile-time exhaustive match in `from_current_texture` + the pure
-    /// `classify` mapping tests.
+    /// Acquire → classify → act (spec §6.6 table). The payload is MOVED in by
+    /// value and consumed by `Queue::present` — never cloned: wgpu 31.0.1's
+    /// `SurfaceTexture::clone` copies `presented: false`, so presenting the
+    /// clone and dropping the original calls `texture_discard()` on an
+    /// acquisition that was already taken (`NothingToPresent` under the
+    /// default fatal error handler). The payload branches need a live surface:
+    /// the headless suite covers the payload-free variants, and
+    /// `tests/presenter_payload_hardware.rs` drives real `Success`/`Suboptimal`
+    /// acquisitions.
     fn present_payload(
         &mut self,
         backend: &mut dyn UiRendererBackend,
-        tex: &CurrentSurfaceTexture,
+        tex: CurrentSurfaceTexture,
     ) -> SurfaceFrameOutcome {
         let surface_texture = match tex {
-            CurrentSurfaceTexture::Success(st) | CurrentSurfaceTexture::Suboptimal(st) => {
-                st.clone()
-            }
-            // classify() routes only payload variants here.
-            _ => return SurfaceFrameOutcome::Dropped,
+            CurrentSurfaceTexture::Success(st) | CurrentSurfaceTexture::Suboptimal(st) => st,
+            // classify() routes only payload variants here; a payload-free
+            // variant reaching this arm is a contract violation — drop it.
+            CurrentSurfaceTexture::Outdated
+            | CurrentSurfaceTexture::Timeout
+            | CurrentSurfaceTexture::Occluded
+            | CurrentSurfaceTexture::Lost
+            | CurrentSurfaceTexture::Validation => return SurfaceFrameOutcome::Dropped,
         };
         // Swapchain textures rotate every tick; the view is per-pass (wgpu 31
         // has no cached-view path for SurfaceTexture). These are wgpu-side
@@ -375,14 +382,25 @@ impl PresenterPort for PreviewPresenter {
         target_generation: u64,
     ) -> PresenterSync {
         if self.device_generation == 0 && self.target_generation == 0 {
-            // First sync: adopt the engine baseline, no action.
+            // First sync: adopt the engine baseline. Finding 8 — the engine
+            // bumps the epoch on EVERY view replacement INCLUDING THE FIRST
+            // install, so a baseline above 1 means the preview targets were
+            // already replaced once: rebind before the UI pass reads them.
+            // A plain (1, 1) startup baseline needs no rebind.
             self.device_generation = device_generation;
             self.target_generation = target_generation;
+            if target_generation > 1 {
+                return PresenterSync::TargetRebind;
+            }
             return PresenterSync::UpToDate;
         }
         if device_generation != self.device_generation {
-            self.device_generation = device_generation;
-            self.target_generation = target_generation;
+            // Finding 7: a device generation change means the engine rebuilt,
+            // but THIS presenter still holds the OLD device/queue — do NOT
+            // adopt the new epochs here (that would report `UpToDate` on the
+            // next tick and present with stale handles). Keep reporting
+            // `DeviceRebuild` until `reconfigure_for_tdr` installs the
+            // post-recovery handles, which set both generations.
             return PresenterSync::DeviceRebuild;
         }
         if target_generation != self.target_generation {
@@ -433,12 +451,21 @@ impl PresenterPort for PreviewPresenter {
             .as_ref()
             .expect("surface checked above")
             .get_current_texture();
-        match classify(SurfaceTextureCase::from_current_texture(&tex)) {
-            SurfaceTickAction::Present => self.present_payload(backend, &tex),
+        // Classify by borrow first, then MOVE `tex` into the payload arms —
+        // the original acquisition must be the one presented (finding 1).
+        let action = classify(SurfaceTextureCase::from_current_texture(&tex));
+        match action {
+            SurfaceTickAction::Present => self.present_payload(backend, tex),
             SurfaceTickAction::PresentThenReconfigure => {
-                let outcome = self.present_payload(backend, &tex);
+                let outcome = self.present_payload(backend, tex);
                 self.needs_reconfigure = true;
-                outcome
+                // The swapchain reported Suboptimal and we presented anyway
+                // (finding 41): surface the degraded outcome so accounting and
+                // diagnostics see it instead of a plain `Presented`.
+                match outcome {
+                    SurfaceFrameOutcome::Presented => SurfaceFrameOutcome::PresentedSuboptimal,
+                    other => other,
+                }
             }
             SurfaceTickAction::ReconfigureSurface => {
                 self.configure_surface();
@@ -792,11 +819,23 @@ mod tests {
             PresenterSync::UpToDate,
             "first sync adopts the baseline"
         );
+        // Finding 7: the bump must NOT adopt the new epoch before the handles
+        // exist — the presenter keeps the old one and keeps reporting
+        // DeviceRebuild until reconfigure_for_tdr installs them.
         assert_eq!(
             presenter.sync_generations(2, 1),
             PresenterSync::DeviceRebuild
         );
-        assert_eq!(presenter.device_generation(), 2);
+        assert_eq!(
+            presenter.device_generation(),
+            1,
+            "old epoch retained until the handles are installed"
+        );
+        assert_eq!(
+            presenter.sync_generations(2, 1),
+            PresenterSync::DeviceRebuild,
+            "still DeviceRebuild while recovery is pending"
+        );
 
         // Recovery hands over the post-recovery handles; the mock surface must
         // see a configure on the NEW device (one more call than baseline).
@@ -806,6 +845,12 @@ mod tests {
         let configures = surface.configures.lock().expect("mock");
         assert_eq!(configures.len(), before + 1);
         assert_eq!(configures.last().expect("configure").width, 1280);
+        assert_eq!(presenter.device_generation(), 2);
+        assert_eq!(
+            presenter.sync_generations(2, 1),
+            PresenterSync::UpToDate,
+            "post-recovery sync is clean"
+        );
     }
 
     #[test]
@@ -819,5 +864,30 @@ mod tests {
         );
         assert_eq!(presenter.target_generation(), 2);
         assert_eq!(presenter.sync_generations(1, 2), PresenterSync::UpToDate);
+    }
+
+    /// Finding 8: a first-sync baseline above generation 1 means the engine
+    /// already replaced the preview targets (every replacement — including
+    /// the first install — bumps the epoch). The presenter must rebind before
+    /// the UI pass reads them; a plain (1, 1) startup baseline does not.
+    #[test]
+    fn first_sync_baseline_above_one_rebinds() {
+        let (device, queue) = headless_gpu();
+        let mut presenter = PreviewPresenter::new(device, queue, None);
+        assert_eq!(
+            presenter.sync_generations(1, 2),
+            PresenterSync::TargetRebind,
+            "a replaced-target baseline rebinds on first sync"
+        );
+        assert_eq!(presenter.device_generation(), 1);
+        assert_eq!(presenter.target_generation(), 2);
+
+        let (device2, queue2) = headless_gpu();
+        let mut fresh = PreviewPresenter::new(device2, queue2, None);
+        assert_eq!(
+            fresh.sync_generations(1, 1),
+            PresenterSync::UpToDate,
+            "a plain startup baseline needs no rebind"
+        );
     }
 }

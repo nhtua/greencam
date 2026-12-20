@@ -404,6 +404,10 @@ impl MattePipeline {
     ///   through the one pre-built pipeline — horizontal `raw_mask ->
     ///   blur_tmp`, then vertical `blur_tmp -> feathered_mask` — and the
     ///   `feathered_mask` view is returned.
+    ///
+    /// Finding 31 (accounting): both matte passes carry `timestamp_writes:
+    /// None` — they are deliberately NOT instrumented and consume zero
+    /// timestamp queries (the compositor's query sizing accounts for that).
     pub fn apply(&self, encoder: &mut wgpu::CommandEncoder) -> &wgpu::TextureView {
         if self.band.load(Ordering::Acquire) == band_to_u8(MatteEdgeBand::None) {
             return &self.raw_mask_view;

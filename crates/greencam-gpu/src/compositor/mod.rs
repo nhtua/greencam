@@ -40,7 +40,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use greencam_core::{
@@ -259,14 +259,23 @@ struct TimestampState {
     /// 2-slot `MAP_READ | COPY_DST` readback ring, one slot per in-flight
     /// frame: the staging resolve target copies into the frame's slot.
     readback: [wgpu::Buffer; TIMESTAMP_READBACK_SLOTS],
-    /// Pre-allocated map signals (zero-alloc `map_async` arming, mirroring
-    /// `output/ring.rs`): `true` = the map completed OK. Reset when re-armed
-    /// so a stale completion never outranks the current copy.
-    map_signals: [Arc<AtomicBool>; TIMESTAMP_READBACK_SLOTS],
+    /// Pre-allocated tri-state map signals (zero-alloc `map_async` arming,
+    /// mirroring `output/ring.rs`): `MAP_PENDING` / `MAP_OK` / `MAP_ERR`.
+    /// Reset when re-armed so a stale completion never outranks the current
+    /// copy; `MAP_ERR` recycles the slot instead of wedging it (finding 31).
+    map_signals: [Arc<AtomicU8>; TIMESTAMP_READBACK_SLOTS],
     /// Render-private per-slot lifecycle; never shared across threads.
     phases: [TsSlotPhase; TIMESTAMP_READBACK_SLOTS],
     /// Per-slot pass-span tables + frame metadata.
     slots: [TimestampSlotData; TIMESTAMP_READBACK_SLOTS],
+    /// Monotonic stamp counter (finding 31): `begin_timestamp_frame` assigns
+    /// the next value to a slot; attribution compares it against
+    /// `last_attributed_seq` so an older completion can never overwrite a
+    /// newer frame's timings.
+    next_frame_seq: u64,
+    /// The highest `frame_seq` already attributed into `last` (finding 31):
+    /// completions at or below it are stale — dropped, slot recycled.
+    last_attributed_seq: u64,
     /// The most recent completed frame's per-layer timings. The `Vec`
     /// capacity is reserved at build; attribution `clear()`s + refills it,
     /// so steady state never reallocates. `last_valid` flips on the first
@@ -280,6 +289,15 @@ struct TimestampState {
 /// Depth of the timestamp readback ring (spec §6.2 item 3): two slots keep
 /// one frame's copy in flight while the next frame records.
 const TIMESTAMP_READBACK_SLOTS: usize = 2;
+
+/// Tri-state map signals, mirroring `output/ring.rs`'s `MAP_*` values
+/// (finding 31): `MAP_PENDING` = in flight, `MAP_OK` = completed,
+/// `MAP_ERR` = failed — a failed map RECYCLES the slot instead of wedging
+/// it pending forever (the pre-fix boolean could not tell failed from
+/// in-flight, so both slots could stay pending until a rebuild).
+const MAP_PENDING: u8 = 0;
+const MAP_OK: u8 = 1;
+const MAP_ERR: u8 = 2;
 
 /// One recorded timestamped pass (Task 3b): the query pair bracketing the
 /// pass plus the layer it belongs to. `None` accrues to `unattributed_ns`
@@ -318,6 +336,10 @@ struct TimestampSlotData {
     spans: RefCell<Vec<PassSpan>>,
     /// Spans recorded this frame (valid prefix of `spans`).
     spans_written: u32,
+    /// The frame this slot carries (finding 31): stamped monotonically by
+    /// `begin_timestamp_frame`, compared against `last_attributed_seq` at
+    /// attribution so a stale completion never overwrites newer timings.
+    frame_seq: u64,
 }
 
 /// Per-layer GPU timing sample (spec §6.2 item 3): one entry per
@@ -690,12 +712,18 @@ impl<'m> LayerCompositor<'m> {
             .collect();
 
         // Optional GPU timestamps (spec §5.7 step 5): two queries per possible
-        // compositor pass (base blit + one per layer), never inside passes.
-        // Task 3b (spec §6.2 item 3): the 2-slot `MAP_READ | COPY_DST`
-        // readback ring, its pre-allocated map signals, and the per-slot
-        // pass-span tables sized `(query_count / 2)` — never hardcoded — are
-        // all allocated here, off the hot path.
-        let query_count = 2 * u32::try_from(limits.max_layers + 2).expect("pass count fits u32");
+        // compositor pass, never inside passes. Finding 31: sized for the
+        // WORST case — a `Background` layer encodes four passes (down/h/v/up),
+        // so `4 * max_layers + 2` covers every possible span (the +2 margin
+        // is the base blit plus headroom); the old `max_layers + 2` undercounted
+        // and dropped tail spans. `MatteEdge` passes carry `timestamp_writes:
+        // None` (matte.rs) and consume zero queries — explicitly accounted
+        // for, not instrumented. Task 3b (spec §6.2 item 3): the 2-slot
+        // `MAP_READ | COPY_DST` readback ring, its pre-allocated tri-state map
+        // signals, and the per-slot pass-span tables sized `(query_count / 2)`
+        // — never hardcoded — are all allocated here, off the hot path.
+        let query_count =
+            2 * u32::try_from(4 * limits.max_layers + 2).expect("pass count fits u32");
         let timestamps = ctx.supports_timestamp_queries().then(|| {
             let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("greencam-compositor-timestamps"),
@@ -723,7 +751,7 @@ impl<'m> LayerCompositor<'m> {
                 staging,
                 query_count,
                 readback,
-                map_signals: std::array::from_fn(|_| Arc::new(AtomicBool::new(false))),
+                map_signals: std::array::from_fn(|_| Arc::new(AtomicU8::new(MAP_PENDING))),
                 phases: std::array::from_fn(|_| TsSlotPhase::Unmapped),
                 slots: std::array::from_fn(|_| TimestampSlotData {
                     spans: RefCell::new(vec![
@@ -735,7 +763,10 @@ impl<'m> LayerCompositor<'m> {
                         span_slots
                     ]),
                     spans_written: 0,
+                    frame_seq: 0,
                 }),
+                next_frame_seq: 0,
+                last_attributed_seq: 0,
                 last: FrameGpuTimings {
                     layers: Vec::with_capacity(span_slots),
                     unattributed_ns: 0,
@@ -961,7 +992,9 @@ fn overlay_shader_id(blend: BlendMode) -> u64 {
 /// 0.25× chain and clamped to the shader's `MAX_TAPS_PER_SIDE` (16), matching
 /// the matte's CPU-side radius clamp. Returns `None` when the layer declares
 /// no positive radius — a bare `Background` stays a zero-pass no-op.
-fn background_blur_radius(layer: &LayerInstance) -> Option<u32> {
+/// `pub(crate)` so the engine's structural sync key derives the same
+/// `needs_blur` bit the blur prewarm keys on (finding 27).
+pub(crate) fn background_blur_radius(layer: &LayerInstance) -> Option<u32> {
     let value = layer.params.iter().find_map(|(name, value)| {
         (name == "radius")
             .then_some(value)
@@ -1028,27 +1061,34 @@ impl<'m> LayerCompositor<'m> {
     /// (`unmap`); no `BufferView` survives the call (the scoped view drops
     /// before `unmap`, mirroring `output/ring.rs`).
     ///
-    /// Diagnostics are best-effort: a slot whose map is still in flight stays
-    /// busy (the next frame may skip attribution when both slots are busy),
-    /// and a failed map leaves the slot pending until a device rebuild — map
-    /// failure is device-loss territory. The frame loop never waits.
+    /// Diagnostics are best-effort but never wedge (finding 31): a slot whose
+    /// map is still in flight stays busy (the next frame may skip attribution
+    /// when both slots are busy); a FAILED map recycles the slot to `Unmapped`
+    /// (attribution drops for that frame — better than the pre-fix permanent
+    /// pending wedge); a stale completion (older `frame_seq` than the last
+    /// attributed) is dropped without overwriting newer timings. The frame
+    /// loop never waits.
     pub fn poll_timestamp_readback(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let Some(ts) = self.timestamps.as_mut() else {
             return;
         };
         let period = queue.get_timestamp_period();
 
-        // 1 — arm the read map for submitted copies: the signal resets first
-        // (a stale completion must never outrank this copy) and the callback
-        // captures only an `Arc` clone — no heap allocation per arm.
+        // 1 — arm the read map for submitted copies: the tri-state signal
+        // resets to `MAP_PENDING` first (a stale completion must never outrank
+        // this copy) and the callback captures only an `Arc` clone — no heap
+        // allocation per arm.
         for slot in 0..TIMESTAMP_READBACK_SLOTS {
             if matches!(ts.phases[slot], TsSlotPhase::CopyPending) {
-                ts.map_signals[slot].store(false, Ordering::Release);
+                ts.map_signals[slot].store(MAP_PENDING, Ordering::Release);
                 let signal_cb = Arc::clone(&ts.map_signals[slot]);
                 ts.readback[slot]
                     .slice(..)
                     .map_async(wgpu::MapMode::Read, move |res| {
-                        signal_cb.store(res.is_ok(), Ordering::Release);
+                        signal_cb.store(
+                            if res.is_ok() { MAP_OK } else { MAP_ERR },
+                            Ordering::Release,
+                        );
                     });
                 ts.phases[slot] = TsSlotPhase::MapPending;
             }
@@ -1056,20 +1096,40 @@ impl<'m> LayerCompositor<'m> {
 
         let _ = device.poll(wgpu::PollType::Poll);
 
-        // 2 — attribute completed frames (latest-frame-wins) and recycle.
+        // 2 — attribute completed frames (latest-frame-wins via `frame_seq`)
+        // and recycle every slot, failed or stale included (finding 31).
         for slot in 0..TIMESTAMP_READBACK_SLOTS {
             if !matches!(ts.phases[slot], TsSlotPhase::MapPending) {
                 continue;
             }
-            if !ts.map_signals[slot].load(Ordering::Acquire) {
-                continue; // still in flight: the strict poll did not complete it
+            match ts.map_signals[slot].load(Ordering::Acquire) {
+                MAP_PENDING => continue, // still in flight: the strict poll did not complete it
+                MAP_ERR => {
+                    // Map failed (device-loss territory): recycle instead of
+                    // wedging — attribution drops for this frame; a rebuild
+                    // replaces the whole state. The buffer was never mapped,
+                    // so no `unmap`.
+                    ts.phases[slot] = TsSlotPhase::Unmapped;
+                    continue;
+                }
+                _ => {} // MAP_OK
+            }
+            let data = &ts.slots[slot];
+            if data.frame_seq <= ts.last_attributed_seq {
+                // Finding 31: an OLDER frame's completion arrived after a
+                // newer frame was already attributed — drop its timings
+                // (`last` keeps the newer sample) and recycle. The buffer IS
+                // mapped (MAP_OK), so `unmap` before releasing the slot.
+                ts.readback[slot].unmap();
+                ts.phases[slot] = TsSlotPhase::Unmapped;
+                continue;
             }
             let Ok(view) = ts.readback[slot].slice(..).get_mapped_range() else {
-                // Map failed (device-loss territory): leave the slot pending;
-                // a rebuild replaces the whole state.
+                // Unreachable while `MAP_OK` (the buffer is mapped): recycle
+                // defensively instead of wedging.
+                ts.phases[slot] = TsSlotPhase::Unmapped;
                 continue;
             };
-            let data = &ts.slots[slot];
             // Scoped `RefCell` borrow: attribution is a pure read of the
             // span table and never re-enters a span write, so the borrow
             // cannot conflict (frame loop is single-threaded).
@@ -1091,6 +1151,7 @@ impl<'m> LayerCompositor<'m> {
             );
             drop(spans);
             drop(view);
+            ts.last_attributed_seq = data.frame_seq;
             ts.last_valid = true;
             ts.readback[slot].unmap();
             ts.phases[slot] = TsSlotPhase::Unmapped;
@@ -1111,6 +1172,11 @@ impl<'m> LayerCompositor<'m> {
             .iter()
             .position(|phase| matches!(phase, TsSlotPhase::Unmapped))
         {
+            // Finding 31: monotonic frame stamp — attribution compares it
+            // against `last_attributed_seq` so an older completion can never
+            // overwrite a newer frame's timings (latest-frame-wins).
+            ts.next_frame_seq = ts.next_frame_seq.wrapping_add(1);
+            ts.slots[slot].frame_seq = ts.next_frame_seq;
             state.ts_slot = Some(slot);
             state.spans_written = 0;
         }

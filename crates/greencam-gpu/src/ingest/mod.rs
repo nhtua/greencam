@@ -239,12 +239,19 @@ impl GpuContext {
         self.timestamp_queries
     }
 
-    /// Re-requests device + queue and re-registers the device-lost callback,
-    /// clearing the lost flag and bumping `generation` (spec §5.8, §6.2 item
-    /// 1). **Adapter-first** (ponytail): a `wgpu::Surface` belongs to the
-    /// `Instance`, and the current adapter is already surface-compatible —
-    /// the device is retried on the *existing* adapter first, and a fresh
-    /// adapter is requested from the instance only if that fails.
+    /// Re-requests device + queue and installs a FRESH per-device lost flag,
+    /// bumping `generation` (spec §5.8, §6.2 item 1). **Adapter-first**
+    /// (ponytail): a `wgpu::Surface` belongs to the `Instance`, and the
+    /// current adapter is already surface-compatible — the device is retried
+    /// on the *existing* adapter first, and a fresh adapter is requested from
+    /// the instance only if that fails.
+    ///
+    /// Finding 29: the flag is a fresh `Arc<AtomicBool>` per device — the OLD
+    /// device's callback keeps writing the OLD flag, so a stale (old-device)
+    /// event can never erase the new device's signal, and the new device's
+    /// callback owns this flag. The flag starts `false` because the fresh
+    /// device was successfully requested; a failure AFTER this point is
+    /// signalled engine-side (RenderEngine keeps recovery pending), not here.
     pub fn rebuild_headless(&mut self) -> Result<(), GpuInitError> {
         let (device, queue, timestamp_queries) = match Self::request_device(&self.adapter) {
             Ok(handles) => handles,
@@ -255,13 +262,13 @@ impl GpuContext {
                 (device, queue, timestamp_queries)
             }
         };
+        self.device_lost = Arc::new(AtomicBool::new(false));
         Self::register_device_lost_callback(&device, Arc::clone(&self.device_lost));
 
         self.device = device;
         self.queue = queue;
         self.timestamp_queries = timestamp_queries;
         self.generation += 1;
-        self.device_lost.store(false, Ordering::Release);
         Ok(())
     }
 }

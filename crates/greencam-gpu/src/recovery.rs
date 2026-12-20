@@ -55,14 +55,15 @@ use std::borrow::Cow;
 use std::fmt;
 
 use greencam_core::{
-    layer::{AspectMode, BlendMode, LayerKind, LayerScope, MatteEdgeBand, OutputPreset, PassScale},
+    layer::{AspectMode, BlendMode, LayerKind, LayerScope, OutputPreset, PassScale},
     HostError, PipelineConfig, PipelineError, StageTimingRing,
 };
 
 use crate::cache::PipelineCacheStats;
 use crate::compositor::{
-    CompositorError, CompositorFrame, FilterPluginShaderDesc, FrameGpuTimings, LayerCompositor,
-    LayerFrameInput, PluginShaderDesc, PluginShaderKind, PreviewSlot, TimingSource,
+    background_blur_radius, CompositorError, CompositorFrame, FilterPluginShaderDesc,
+    FrameGpuTimings, LayerCompositor, LayerFrameInput, PluginShaderDesc, PluginShaderKind,
+    PreviewSlot, TimingSource,
 };
 use crate::ingest::{CaptureIngestWriter, GpuContext, IngestError, IngestPipeline};
 use crate::limits::{RenderCounters, ShaderHealth};
@@ -126,13 +127,24 @@ struct OverlayReg {
 /// pipeline-cache misses** — the per-frame [`Self::matches`] compares field by
 /// field (String-vs-String, no formatting, no cloning); the owned key is
 /// rebuilt only on a structural change, off the hot path.
+///
+/// Finding 27: the key carries the state `sync_pipelines` actually consumes —
+/// the FULL clamped matte feather (sync writes the real blur radius, so a
+/// within-band change like 2→3 must re-sync; the discrete band alone ignored
+/// it) and a derived `layers_need_blur` bit (a Background radius 0→positive
+/// flips the frame from zero-pass to the blur chain, which needs the `fs_blur`
+/// prewarm). `MatteEdge::threshold` stays OUT: it is a per-frame uniform
+/// (frame_loop cuts it into every frame), never sync-consumed.
 struct PipelineStructureKey {
     output_preset: OutputPreset,
     aspect_mode: AspectMode,
     mirror_output: bool,
-    /// `matte_edge.band()` — the discrete band the mask bindings key on, not
-    /// the raw feather/threshold pair.
-    matte_band: MatteEdgeBand,
+    /// `config.matte_edge.feather_px` clamped to 0..=32 — the exact value the
+    /// matte edge sync writes, not the discrete band.
+    matte_feather_px: u32,
+    /// `true` when any enabled `Background` layer declares a positive radius
+    /// (same derivation `sync_pipelines` prewarms with).
+    layers_need_blur: bool,
     layers: Vec<LayerStructKey>,
 }
 
@@ -155,7 +167,8 @@ impl PipelineStructureKey {
             output_preset: config.output_preset,
             aspect_mode: config.aspect_mode,
             mirror_output: config.mirror_output,
-            matte_band: config.matte_edge.band(),
+            matte_feather_px: config.matte_edge.feather_px.min(32),
+            layers_need_blur: layers_need_blur(config),
             layers: config
                 .layers
                 .iter()
@@ -179,7 +192,8 @@ impl PipelineStructureKey {
         self.output_preset == config.output_preset
             && self.aspect_mode == config.aspect_mode
             && self.mirror_output == config.mirror_output
-            && self.matte_band == config.matte_edge.band()
+            && self.matte_feather_px == config.matte_edge.feather_px.min(32)
+            && self.layers_need_blur == layers_need_blur(config)
             && self.layers.len() == config.layers.len()
             && self
                 .layers
@@ -195,6 +209,18 @@ impl PipelineStructureKey {
                         && stored.scale == layer.scale
                 })
     }
+}
+
+/// Derives the `layers_need_blur` bit (finding 27): `true` when any enabled
+/// `Background` layer declares a positive blur radius — the same derivation
+/// `sync_pipelines` warms `fs_blur` with, so the key and the prewarm can never
+/// disagree. Zero-allocation (param scan only).
+fn layers_need_blur(config: &PipelineConfig) -> bool {
+    config.layers.iter().any(|layer| {
+        layer.enabled
+            && layer.kind == LayerKind::Background
+            && background_blur_radius(layer).is_some()
+    })
 }
 
 /// The Render Thread's single GPU submitter: owns the context, ingest ring,
@@ -222,11 +248,26 @@ pub struct RenderEngine {
     /// rebuilt, never per frame and never for non-structural drags.
     structure_key: Option<PipelineStructureKey>,
     need_sync: bool,
+    /// Finding 29 — transactional recovery: set when a loss is detected,
+    /// cleared ONLY on full success. A partial failure (fresh device up but
+    /// ingest/compositor rebuild failed) leaves it set, so the next
+    /// [`Self::render_frame`] retries recovery instead of rendering
+    /// half-rebuilt state — the per-device loss flag alone cannot signal
+    /// that, because a successful `rebuild_headless` already cleared it.
+    recovery_pending: bool,
     /// Target-texture epoch (spec §6.2 item 2): 1 at construction, `+1`
-    /// whenever `camera_base` or `targets[0..2]` are recreated —
-    /// `reconfigure_capture`, an `output_preset` change, or a TDR rebuild.
-    /// The UI presenter keys its preview rebinding on it.
+    /// whenever `camera_base` or `targets[0..2]` are recreated — the first
+    /// `sync_pipelines` install (finding 8: bump on EVERY view replacement
+    /// including the first), `reconfigure_capture`, an `output_preset`
+    /// change, or a TDR rebuild. The UI presenter keys its preview
+    /// rebinding on it.
     target_generation: u64,
+    /// The preview targets have been installed and their generation
+    /// accounted for (finding 8): false until the first `sync_pipelines`
+    /// install, or any replacement that bumps itself (`reconfigure_capture`,
+    /// a TDR rebuild) sets it true. The first sync bumps `target_generation`
+    /// for the FIRST view replacement; later syncs never do.
+    targets_installed: bool,
     ingest_dims: (u32, u32),
     /// Aligned ingest capacity retained for the post-rebuild `IngestPipeline`.
     max_frame_bytes: usize,
@@ -269,7 +310,9 @@ impl RenderEngine {
             counters: RenderCounters::default(),
             structure_key: None,
             need_sync: true,
+            recovery_pending: false,
             target_generation: 1,
+            targets_installed: false,
             output_ring: None,
             output_reader: None,
             output_config: None,
@@ -306,6 +349,17 @@ impl RenderEngine {
         self.max_frame_bytes = max_frame_bytes;
         self.need_sync = true;
         self.target_generation += 1;
+        // The fresh `camera_base` IS a view replacement whose epoch is now
+        // accounted for — the next first sync must not bump again.
+        self.targets_installed = true;
+        // Finding 28: the fresh `camera_base` replaces the old one — drop the
+        // output ring's cached pack passes (releases the obsolete texture
+        // instead of retaining it) and prebuild the replacement pass here,
+        // OFF the render path, so the next frame binds a cached pass.
+        if let Some(ring) = self.output_ring.as_mut() {
+            ring.invalidate_sources();
+            ring.prebuild_source(self.ctx.device(), self.ingest.camera_base());
+        }
         Ok(writer)
     }
 
@@ -326,14 +380,20 @@ impl RenderEngine {
     }
 
     /// Detaches the output readback ring (spec §6.5, M5 Task 7 follow-up):
-    /// clears the ring, the reader, and the retained config so Preview-only
-    /// mode pays zero GPU pack + PCIe readback cost — and the detached state
-    /// survives a device-loss rebuild (step 4 recreates the ring only from a
-    /// retained config). A later [`Self::attach_output`] re-sets the config,
-    /// so Starts are unaffected. Stale reader handles on the Output Thread
-    /// keep consuming gracefully (`None`), never panicking. Adds no per-frame
-    /// cost while detached.
+    /// invalidates every retained reader, then clears the ring, the reader,
+    /// and the retained config so Preview-only mode pays zero GPU pack +
+    /// PCIe readback cost — and the detached state survives a device-loss
+    /// rebuild (step 4 recreates the ring only from a retained config). A
+    /// later [`Self::attach_output`] re-sets the config, so Starts are
+    /// unaffected. A reader that outlives detach surfaces `None` immediately
+    /// (finding 30: it can never consume a pre-detach frame), never panics.
+    /// Adds no per-frame cost while detached.
     pub fn detach_output(&mut self) {
+        // Invalidate BEFORE dropping the engine's handles: a reader that
+        // outlives this call must see the detached state, not a waiting frame.
+        if let Some(ring) = self.output_ring.as_ref() {
+            ring.deactivate();
+        }
         self.output_ring = None;
         self.output_reader = None;
         self.output_config = None;
@@ -345,6 +405,17 @@ impl RenderEngine {
     /// state and consume gracefully (`None`), never panicking.
     pub fn output_reader(&self) -> Option<OutputReadbackReader> {
         self.output_reader.clone()
+    }
+
+    /// Diagnostic (off the hot path): `true` when the attached ring has a
+    /// published frame waiting in its mailbox. `false` when detached. Used by
+    /// the detach-invalidation test to prove the mailbox held a frame when
+    /// detach ran (finding 30).
+    #[must_use]
+    pub fn output_ring_has_published(&self) -> bool {
+        self.output_ring
+            .as_ref()
+            .is_some_and(OutputReadbackRing::has_published_frame)
     }
 
     /// Render-Thread pump access to the attached ring (test/diagnostic use):
@@ -586,10 +657,14 @@ impl RenderEngine {
         inputs: &[LayerFrameInput<'a>],
     ) -> Result<CompositorFrame<'a>, RenderError> {
         // Step 1 — detect loss at the frame boundary; drop the in-flight frame.
-        if self.ctx.is_device_lost() {
+        // Finding 29: ALSO trigger while recovery is pending — a partial
+        // rebuild can leave the per-device flag cleared (the fresh device was
+        // successfully requested) with ingest/compositor still missing; retry
+        // recovery instead of rendering half-rebuilt state.
+        if self.ctx.is_device_lost() || self.recovery_pending {
             return match self.recover_from_device_lost() {
                 Err(host_err) => Err(RenderError::DeviceLost(host_err)),
-                // Unreachable while the flag is set, but kept panic-free.
+                // Unreachable while the trigger held, but kept panic-free.
                 Ok(()) => Err(RenderError::DeviceLost(HostError::GpuDeviceLost)),
             };
         }
@@ -625,6 +700,17 @@ impl RenderEngine {
             .is_some_and(|key| key.matches(config));
         if self.need_sync || structural_change {
             self.need_sync = false;
+            self.counters.sync_runs += 1;
+            // Finding 8: bump on EVERY view replacement INCLUDING THE FIRST —
+            // the startup sync installs `camera_base` and the ping-pong
+            // targets for the first time, and the UI presenter keys its
+            // preview rebind on this epoch. Replacements that bump themselves
+            // (`reconfigure_capture`, a TDR rebuild) set `targets_installed`,
+            // so this arm fires at most once per engine lifetime.
+            if !self.targets_installed {
+                self.targets_installed = true;
+                self.target_generation += 1;
+            }
             // An output_preset change recreates the ping-pong targets inside
             // `sync_pipelines` — bump the epoch the UI presenter keys on.
             if self
@@ -633,6 +719,15 @@ impl RenderEngine {
                 .is_some_and(|key| key.output_preset != config.output_preset)
             {
                 self.target_generation += 1;
+                // Finding 28: the replaced targets' cached pack passes must
+                // not be retained — invalidate, and prebuild the stable
+                // `camera_base` pass off the render path. The fresh targets
+                // are compositor-internal: their passes build on the first
+                // config frame (bounded, never in steady state).
+                if let Some(ring) = self.output_ring.as_mut() {
+                    ring.invalidate_sources();
+                    ring.prebuild_source(self.ctx.device(), self.ingest.camera_base());
+                }
             }
             self.structure_key = Some(PipelineStructureKey::from_config(config));
             compositor.sync_pipelines(self.ingest.camera_base(), config);
@@ -697,12 +792,31 @@ impl RenderEngine {
     /// Runs the exact seven-step TDR recovery (spec §5.8). Returns
     /// [`HostError::GpuDeviceLost`] after a successful rebuild so callers/UI
     /// transition to `SinkState::GpuDeviceLost`; returns `Ok(())` when the
-    /// device is not lost (nothing to recover). Idempotent: a second call after
-    /// a successful recovery is a no-op and never double-counts.
+    /// device is not lost and no recovery is pending. Idempotent: a second
+    /// call after a successful recovery is a no-op and never double-counts.
+    ///
+    /// Finding 29 — transactional pending: `recovery_pending` is set at entry
+    /// and cleared ONLY on full success. A partial failure (e.g. the fresh
+    /// device is up but the ingest rebuild fails) leaves it set, so the next
+    /// [`Self::render_frame`] retries instead of rendering half-rebuilt state
+    /// or failing open — the fresh per-device loss flag alone cannot signal
+    /// that, because the successful `rebuild_headless` already cleared it.
+    ///
+    /// HANDLE SEAM: recovery replaces every render-side GPU resource. Workers
+    /// holding pre-rebuild handles must be re-handed the fresh ones — capture
+    /// takes a writer via [`Self::ingest_mut`] (`.writer()`; the old writer
+    /// keeps pointing at the dropped ring and drains gracefully), output takes
+    /// the fresh reader via [`Self::output_reader`], and the UI presenter
+    /// syncs through [`Self::ctx`] `.generation()` / [`Self::target_generation`].
+    /// Re-handing those handles to the Capture/Output threads is app-side
+    /// (shell) work; the engine only guarantees the fresh handles exist.
     pub fn recover_from_device_lost(&mut self) -> Result<(), HostError> {
-        if !self.ctx.is_device_lost() {
+        if !self.ctx.is_device_lost() && !self.recovery_pending {
             return Ok(());
         }
+        // Finding 29: pending until every resource succeeds — the failure
+        // returns below leave it set so the next frame retries.
+        self.recovery_pending = true;
 
         // Step 2 — quarantine every active third-party shader referenced by an
         // enabled layer. Built-ins are never quarantined. Field-disjoint borrows
@@ -759,12 +873,16 @@ impl RenderEngine {
         self.compositor = Some(compositor);
 
         // Step 4 (spec §5.2) — rebuild the output readback ring on the new
-        // device: drop the old ring first (never `buffer.destroy()` — mapped
-        // `BufferView`s on a lost device are dropped, not touched; stale
-        // reader handles map gracefully to `None`), then configure a fresh
-        // ring with the retained config. A failed configure leaves the ring
-        // `None`; `render_frame` skips readback until the next attach.
+        // device: deactivate + drop the old ring first (never `buffer.destroy()`
+        // — mapped `BufferView`s on a lost device are dropped, not touched;
+        // retained readers are invalidated per finding 30, so they surface
+        // `None` instead of consuming pre-rebuild state), then configure a
+        // fresh ring with the retained config. A failed configure leaves the
+        // ring `None`; `render_frame` skips readback until the next attach.
         if let Some(config) = self.output_config {
+            if let Some(ring) = self.output_ring.as_ref() {
+                ring.deactivate();
+            }
             self.output_ring = None;
             self.output_reader = None;
             if let Ok((ring, reader)) = OutputReadbackRing::configure(self.ctx.device(), &config) {
@@ -812,12 +930,18 @@ impl RenderEngine {
         self.structure_key = None;
         // The rebuild recreated `camera_base` and both ping-pong targets on
         // the new device — bump the epoch the UI presenter keys on
-        // (spec §6.2 item 2).
+        // (spec §6.2 item 2). The fresh targets are installed: the next sync
+        // must not bump again (finding 8).
         self.target_generation += 1;
+        self.targets_installed = true;
 
         // Step 6 — counters, then report the loss to callers/UI.
         self.counters.device_lost_count += 1;
         self.counters.quarantined_shader_count += quarantined;
+        // Full success (finding 29): clear pending — every resource rebuilt,
+        // and the rebuild installed a fresh per-device flag (`false`), so the
+        // next frame renders on the fresh device without re-triggering.
+        self.recovery_pending = false;
         Err(HostError::GpuDeviceLost)
     }
 }
@@ -865,8 +989,8 @@ mod tests {
     use super::*;
     use greencam_core::{
         layer::{
-            BlendMode, LayerInstance, LayerKind, LayerScope, ModelInputPreset, OutputPreset,
-            ParamValue, PassScale,
+            BlendMode, LayerInstance, LayerKind, LayerScope, MatteEdge, ModelInputPreset,
+            OutputPreset, ParamValue, PassScale,
         },
         Capture, CaptureReq, FrameFormat, FrameLayout, MockCapture, YuvColorSpace,
     };
@@ -912,9 +1036,11 @@ mod tests {
         }
     }
 
-    /// `target_generation` starts at 1 (startup allocation), bumps on
-    /// `reconfigure_capture` and on a TDR rebuild, and never bumps on plain
-    /// renders. The reconfigured pipeline still renders.
+    /// `target_generation` starts at 1 (startup allocation), bumps on the
+    /// FIRST `sync_pipelines` install (finding 8 — every view replacement
+    /// includes the first), on `reconfigure_capture`, and on a TDR rebuild,
+    /// and never bumps on plain renders. The reconfigured pipeline still
+    /// renders.
     #[test]
     fn target_generation_bumps_on_reconfigure_and_device_rebuild() {
         let (mut engine, _capture) = build_engine();
@@ -952,6 +1078,42 @@ mod tests {
         engine
             .render_frame(&passthrough_config(), &[])
             .expect("post-recovery frame");
+    }
+
+    /// Finding 8: the FIRST view replacement bumps — the startup
+    /// `sync_pipelines` install (camera_base appears for the first time)
+    /// bumps `target_generation` 1 → 2, and later plain renders never bump.
+    /// The UI presenter keys its first-sync rebind on this epoch.
+    #[test]
+    fn first_sync_install_bumps_generation_once() {
+        let (mut engine, _capture) = build_engine();
+        assert_eq!(engine.target_generation(), 1, "startup is generation 1");
+        assert!(
+            engine.preview_view(PreviewSlot::CameraBase).is_none(),
+            "no camera view before the first sync"
+        );
+
+        // First render runs the startup sync: targets install, epoch bumps.
+        engine
+            .render_frame(&passthrough_config(), &[])
+            .expect("first frame");
+        assert_eq!(
+            engine.target_generation(),
+            2,
+            "the first install bumps the epoch"
+        );
+        assert!(
+            engine.preview_view(PreviewSlot::CameraBase).is_some(),
+            "the first sync installed the camera view"
+        );
+
+        // Steady renders never bump again.
+        for _ in 0..5 {
+            engine
+                .render_frame(&passthrough_config(), &[])
+                .expect("steady frame");
+        }
+        assert_eq!(engine.target_generation(), 2, "steady renders never bump");
     }
 
     /// The structural sync guard: `params`, `opacity`, `mirror_preview`,
@@ -1214,5 +1376,362 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         panic!("re-attached ring never published");
+    }
+
+    /// Finding 30: `detach_output` must invalidate RETAINED readers. A reader
+    /// that outlives the engine's handle clear surfaces `None` — it must never
+    /// consume a pre-detach published frame (which would keep the old ring's
+    /// state alive against the `None` guarantee).
+    #[test]
+    fn detach_output_invalidates_retained_readers() {
+        let (mut engine, mut capture) = build_engine();
+        let layout = FrameLayout {
+            width: W,
+            height: H,
+            stride_bytes: W * 2,
+            format: FrameFormat::Yuyv,
+        };
+        let config = passthrough_config();
+        let color = YuvColorSpace::for_raw_yuv(layout.height);
+
+        let reader = engine
+            .attach_output(&RingConfig::new(layout, color))
+            .expect("attach_output");
+        // A retained handle the test keeps across the detach.
+        let retained = engine.output_reader().expect("reader handle");
+        let mut writer = engine.ingest_mut().writer();
+        feed_one(&mut writer, &mut capture);
+
+        // Render until a frame is published into the mailbox — WITHOUT
+        // consuming it (nothing calls try_consume before the detach).
+        let mut published = false;
+        for _ in 0..200 {
+            engine
+                .render_frame(&config, &[])
+                .expect("render while attached");
+            if engine.output_ring_has_published() {
+                published = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(published, "the attached ring must publish before detach");
+        drop(reader);
+
+        // Detach with the frame still waiting in the mailbox.
+        engine.detach_output();
+        assert!(engine.output_reader().is_none());
+
+        // The retained reader must surface nothing: pre-fix it would consume
+        // the pre-detach frame (the mailbox hands out the mapped slot).
+        assert!(
+            retained.try_consume(|_| ()).is_none(),
+            "a detached ring's retained reader must consume nothing"
+        );
+    }
+
+    /// Finding 28: replaced composited sources must never accumulate cached
+    /// pack passes. `reconfigure_capture` invalidates + prebuilds OFF the
+    /// render path, and the cache is hard-bounded by `SOURCE_CACHE_CAPACITY`
+    /// (4) even when an invalidation is missed.
+    #[test]
+    fn source_cache_never_accumulates_replaced_sources() {
+        let (mut engine, mut capture) = build_engine();
+        let layout = FrameLayout {
+            width: W,
+            height: H,
+            stride_bytes: W * 2,
+            format: FrameFormat::Yuyv,
+        };
+        let config = passthrough_config();
+        engine
+            .attach_output(&RingConfig::new(
+                layout,
+                YuvColorSpace::for_raw_yuv(layout.height),
+            ))
+            .expect("attach_output");
+        let mut writer = engine.ingest_mut().writer();
+        feed_one(&mut writer, &mut capture);
+
+        // Steady passthrough packs `camera_base` directly: one cached pass.
+        engine.render_frame(&config, &[]).expect("render");
+        assert_eq!(
+            engine
+                .output_ring_mut()
+                .expect("ring")
+                .cached_source_count(),
+            1
+        );
+
+        // Reconfigure replaces `camera_base`: invalidate + prebuild happen
+        // here, OFF the render path — still one entry (the FRESH pass, not
+        // the obsolete one).
+        let mut writer = engine
+            .reconfigure_capture(W, H, W as usize * H as usize * 4)
+            .expect("reconfigure_capture");
+        assert_eq!(
+            engine
+                .output_ring_mut()
+                .expect("ring")
+                .cached_source_count(),
+            1,
+            "the obsolete pass is dropped and the fresh one prebuilt"
+        );
+        feed_one(&mut writer, &mut capture);
+        engine
+            .render_frame(&config, &[])
+            .expect("render after reconfigure");
+        assert_eq!(
+            engine
+                .output_ring_mut()
+                .expect("ring")
+                .cached_source_count(),
+            1,
+            "the fresh pass binds as a cache hit — no per-frame build"
+        );
+
+        // Defensive bound: identities arriving WITHOUT an invalidation (a
+        // missed sync) are FIFO-evicted at SOURCE_CACHE_CAPACITY — the cache
+        // never grows past 4 distinct pack passes.
+        let device = engine.ctx().device().clone();
+        let fmt = engine.ingest_mut().camera_base().format();
+        for i in 0..6 {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("evict-probe"),
+                size: wgpu::Extent3d {
+                    width: 2,
+                    height: 2,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: fmt,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            let ring = engine.output_ring_mut().expect("ring");
+            ring.prebuild_source(&device, &tex);
+            assert!(
+                ring.cached_source_count() <= 4,
+                "cache exceeded the hard bound after inserting probe {i}"
+            );
+        }
+        assert_eq!(
+            engine
+                .output_ring_mut()
+                .expect("ring")
+                .cached_source_count(),
+            4,
+            "the bound holds exactly at SOURCE_CACHE_CAPACITY"
+        );
+    }
+
+    /// Finding 27: the sync key carries the FULL clamped feather, not the
+    /// discrete band — a within-band change (2→3, both `MatteEdgeBand::Small`)
+    /// must re-run `sync_pipelines` so the matte edge uniform tracks the
+    /// requested feather. Steady frames never re-sync; threshold stays a
+    /// per-frame uniform and never re-syncs.
+    #[test]
+    fn within_band_feather_change_re_syncs_and_steady_frames_do_not() {
+        let (mut engine, _capture) = build_engine();
+        let mut cfg = passthrough_config();
+
+        // First frame runs the single startup sync.
+        engine.render_frame(&cfg, &[]).expect("first frame");
+        assert_eq!(engine.counters().sync_runs, 1);
+
+        // Steady frames: same config → no sync.
+        for _ in 0..5 {
+            engine.render_frame(&cfg, &[]).expect("steady frame");
+        }
+        assert_eq!(
+            engine.counters().sync_runs,
+            1,
+            "steady frames must not re-sync"
+        );
+
+        // Within-band feather drag 2 → 3 (both Small): the band alone would
+        // ignore it; the full feather value must re-sync.
+        cfg.matte_edge = MatteEdge::clamped(3, cfg.matte_edge.threshold);
+        engine.render_frame(&cfg, &[]).expect("feather frame");
+        assert_eq!(
+            engine.counters().sync_runs,
+            2,
+            "within-band feather change must re-sync"
+        );
+
+        // Threshold is a per-frame uniform: changing it alone never re-syncs.
+        cfg.matte_edge = MatteEdge::clamped(3, 0.7);
+        engine.render_frame(&cfg, &[]).expect("threshold frame");
+        assert_eq!(
+            engine.counters().sync_runs,
+            2,
+            "threshold is not structural"
+        );
+    }
+
+    /// Finding 27: a Background radius 0→positive flip is structural (the
+    /// derived `layers_need_blur` bit): sync prewarms `fs_blur`, so the flip
+    /// frame and every frame after it are cache HITS. Pre-fix the flip skipped
+    /// sync, and the first blur frame took a mid-frame cache miss that
+    /// skipped the layer entirely.
+    #[test]
+    fn background_radius_flip_pre_warms_blur_without_cache_miss() {
+        let (mut engine, _capture) = build_engine();
+        let mut cfg = passthrough_config();
+        cfg.layers = vec![LayerInstance {
+            instance_id: 1,
+            plugin_id: String::new(),
+            kind: LayerKind::Background,
+            enabled: true,
+            scope: LayerScope::default(),
+            opacity: 1.0,
+            blend: BlendMode::default(),
+            scale: PassScale::default(),
+            requires: Vec::new(),
+            params: vec![("radius".to_owned(), ParamValue::Slider(0.0))],
+        }];
+
+        // Frame 1: bare Background (radius 0 → zero-pass no-op), startup sync.
+        engine
+            .render_frame(&cfg, &[])
+            .expect("bare background frame");
+        assert_eq!(engine.counters().sync_runs, 1);
+
+        // Flip radius 0 → positive: needs_blur flips → sync prewarms fs_blur
+        // and INSERTS it (occupancy +1). Pre-fix the flip skipped sync, and
+        // the frame-time miss skips the layer without ever inserting.
+        cfg.layers[0].params = vec![("radius".to_owned(), ParamValue::Slider(8.0))];
+        let occ_before = engine.cache_stats().expect("cache stats").occupancy;
+        engine.render_frame(&cfg, &[]).expect("flip frame");
+        assert_eq!(engine.counters().sync_runs, 2, "radius flip must re-sync");
+        assert_eq!(
+            engine.cache_stats().expect("cache stats").occupancy,
+            occ_before + 1,
+            "sync prewarmed fs_blur into the cache"
+        );
+
+        // Steady blur frames are pure cache hits: no misses, no new entries.
+        let misses_after_flip = engine
+            .compositor_counters()
+            .expect("compositor counters")
+            .pipeline_cache_misses;
+        engine.render_frame(&cfg, &[]).expect("steady blur frame 1");
+        engine.render_frame(&cfg, &[]).expect("steady blur frame 2");
+        assert_eq!(
+            engine
+                .compositor_counters()
+                .expect("compositor counters")
+                .pipeline_cache_misses,
+            misses_after_flip,
+            "prewarmed blur must not miss on steady frames"
+        );
+        assert_eq!(
+            engine.cache_stats().expect("cache stats").occupancy,
+            occ_before + 1,
+            "steady blur frames add no cache entries"
+        );
+    }
+
+    /// Finding 29 (success side): after a completed recovery the engine is
+    /// clean — an explicit second `recover_from_device_lost` is a no-op
+    /// (`Ok(())`, no double-count) and the next frame renders without
+    /// re-triggering recovery. The partial-failure retry side
+    /// (`recovery_pending` staying set while the per-device flag is already
+    /// cleared) is only reachable via real device loss or fault injection;
+    /// it is covered structurally by the pending guard and the doc'd seam.
+    #[test]
+    fn completed_recovery_is_clean_and_never_double_counts() {
+        let (mut engine, _capture) = build_engine();
+        engine.ctx().simulate_device_lost();
+
+        let err = engine.render_frame(&passthrough_config(), &[]).unwrap_err();
+        assert!(matches!(err, RenderError::DeviceLost(_)));
+        assert_eq!(engine.counters().device_lost_count, 1);
+
+        // Idempotent: nothing left to recover, nothing double-counted.
+        assert!(engine.recover_from_device_lost().is_ok());
+        assert_eq!(engine.counters().device_lost_count, 1);
+
+        // The next frame renders — recovery does not re-trigger.
+        engine
+            .render_frame(&passthrough_config(), &[])
+            .expect("post-recovery frame");
+        assert_eq!(engine.counters().device_lost_count, 1);
+        assert_eq!(engine.counters().frames_rendered, 1);
+    }
+
+    /// Finding 31: timestamp queries are sized for the WORST case — a
+    /// `Background` layer encodes four timestamped passes (down/h/v/up), so
+    /// `max_layers` Background layers need `4 * max_layers + 2` query pairs.
+    /// The old `max_layers + 2` sizing silently undercounted: passes past the
+    /// query bound got `timestamp_writes: None` and tail layers never
+    /// appeared in attribution. With the fix every layer is present with all
+    /// four of its passes.
+    #[test]
+    fn worst_case_background_stack_attributes_every_pass() {
+        let (mut engine, _capture) = build_engine();
+        if !engine.ctx().supports_timestamp_queries() {
+            // OPEN-UI-10: the CPU fallback never produces GPU samples.
+            assert!(engine.last_layer_timings().is_none());
+            return;
+        }
+
+        let max_layers = crate::limits::GpuLimits::default().max_layers;
+        let mut cfg = passthrough_config();
+        // Non-Overlay layers skip without a runtime input (AM-32), so every
+        // Background layer needs its own `LayerFrameInput`.
+        let mut inputs: Vec<LayerFrameInput<'static>> = Vec::with_capacity(max_layers);
+        cfg.layers = (0..max_layers)
+            .map(|i| {
+                let id = u64::try_from(i).expect("layer index fits u64") + 1;
+                inputs.push(LayerFrameInput {
+                    instance_id: id,
+                    active: true,
+                    uniform_bytes: &[],
+                    overlay: None,
+                });
+                LayerInstance {
+                    instance_id: id,
+                    plugin_id: String::new(),
+                    kind: LayerKind::Background,
+                    enabled: true,
+                    scope: LayerScope::default(),
+                    opacity: 1.0,
+                    blend: BlendMode::default(),
+                    scale: PassScale::default(),
+                    requires: Vec::new(),
+                    params: vec![("radius".to_owned(), ParamValue::Slider(4.0))],
+                }
+            })
+            .collect();
+
+        // Render until the 2-slot readback ring completes an attribution.
+        for _ in 0..50 {
+            engine.render_frame(&cfg, &inputs).expect("frame");
+            if engine.last_layer_timings().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let timings = engine
+            .last_layer_timings()
+            .expect("the readback ring must attribute within 50 frames");
+
+        // Every layer present, with all four blur passes attributed.
+        for i in 0..max_layers {
+            let id = u64::try_from(i).expect("layer index fits u64") + 1;
+            let sample = timings
+                .layers
+                .iter()
+                .find(|sample| sample.instance_id == id)
+                .unwrap_or_else(|| panic!("layer {id} missing: {:?}", timings.layers));
+            assert_eq!(
+                sample.passes, 4,
+                "Background layer {id} draws four blur passes"
+            );
+        }
     }
 }

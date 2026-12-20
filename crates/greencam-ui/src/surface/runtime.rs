@@ -124,7 +124,8 @@ impl PreviewSource for PipelineSession {
 pub struct TickReport {
     /// Present-path outcome (spec §6.6 table + runtime outcomes).
     pub outcome: SurfaceFrameOutcome,
-    /// `tick_render` ran (false only if the tick was skipped — never today).
+    /// `tick_render` ran; `false` when the TDR gate skipped the whole tick
+    /// (recovery pending — the pipeline device is gone or mid-rebuild).
     pub render_ticked: bool,
     /// The optional frontend pass ran.
     pub ui_ran: bool,
@@ -147,8 +148,16 @@ pub struct AppRuntime<P: PipelinePort> {
     governor: PreviewCadenceGovernor,
     start: Instant,
     /// Set when the render tick failed or `device_generation` bumped; the
-    /// shell runs engine recovery, then calls [`Self::recover_tdr`].
+    /// shell runs engine recovery, then calls [`Self::recover_tdr`]. While
+    /// set, [`Self::tick`] is gated: the pipeline is never ticked and no UI
+    /// pass runs (finding 7 — no tick against a gone/mid-rebuild device).
     tdr_pending: bool,
+    /// The generations the last `DeviceRebuild` sync reported (finding 7):
+    /// `recover_tdr` installs THESE, because the presenter deliberately still
+    /// holds the old epochs. `Some((0, 0))` on the `RenderError::DeviceLost`
+    /// path means "unset" — the next sync adopts the engine baseline per the
+    /// [`PresenterPort`] 0/0 contract.
+    pending_generations: Option<(u64, u64)>,
     /// Set by `AppEffect::QuitNow`; the shell drains it.
     quit_requested: bool,
     /// Effects the runtime cannot execute (clipboard, native pickers) — the
@@ -157,6 +166,11 @@ pub struct AppRuntime<P: PipelinePort> {
     /// Occlusion was detected via the surface; restored to `Focused` on the
     /// first successful present after it.
     was_occluded: bool,
+    /// The last explicit winit attention event from the frontend (finding 41):
+    /// `None` = no event yet. Tracked SEPARATELY from surface occlusion — an
+    /// explicit `Unfocused` wins over occlusion; an explicit `Focused` does
+    /// NOT override a surface-detected occlusion.
+    explicit_attention: Option<WindowAttention>,
 }
 
 impl<P: PipelinePort> AppRuntime<P> {
@@ -178,9 +192,11 @@ impl<P: PipelinePort> AppRuntime<P> {
             governor: PreviewCadenceGovernor::new(),
             start: Instant::now(),
             tdr_pending: false,
+            pending_generations: None,
             quit_requested: false,
             shell_effects: Vec::new(),
             was_occluded: false,
+            explicit_attention: None,
         }
     }
 
@@ -188,13 +204,6 @@ impl<P: PipelinePort> AppRuntime<P> {
     /// present) runs only when the governor allows and the frontend exists;
     /// TDR skips it entirely.
     pub fn tick(&mut self) -> TickReport {
-        let now_instant = Instant::now();
-        let now_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-        // 1. Frame boundary: at most one coalesced config publish (OPEN-UI-2).
-        self.controller.flush_frame_boundary();
-
-        // 2. Render tick (tick 1 of the AM-29 submit model).
         let mut report = TickReport {
             outcome: SurfaceFrameOutcome::NoSurface,
             render_ticked: false,
@@ -202,10 +211,30 @@ impl<P: PipelinePort> AppRuntime<P> {
             device_generation: 0,
             target_generation: 0,
         };
+
+        // 0. TDR gate (finding 7): while recovery is pending the render device
+        // is gone or mid-rebuild — touch neither the pipeline nor the UI.
+        // Report DeviceLost until the shell runs engine recovery and calls
+        // `recover_tdr` with the fresh handles.
+        if self.tdr_pending {
+            report.outcome = SurfaceFrameOutcome::DeviceLost;
+            return report;
+        }
+
+        let now_instant = Instant::now();
+        let now_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        // 1. Frame boundary: at most one coalesced config publish (OPEN-UI-2).
+        self.controller.flush_frame_boundary();
+
+        // 2. Render tick (tick 1 of the AM-29 submit model).
         let outcome = match self.port.tick_render() {
             Err(RenderError::DeviceLost(_)) => {
                 report.render_ticked = true;
                 self.tdr_pending = true;
+                // No fresh epochs exist (the tick failed): install "unset"
+                // so the post-recovery sync adopts the engine baseline.
+                self.pending_generations = Some((0, 0));
                 report.outcome = SurfaceFrameOutcome::DeviceLost;
                 return report;
             }
@@ -220,12 +249,22 @@ impl<P: PipelinePort> AppRuntime<P> {
             .presenter
             .sync_generations(outcome.device_generation, outcome.target_generation)
         {
+            // First-sync adoption (0/0 → engine baseline): a baseline above
+            // generation 1 means the engine already replaced the preview
+            // targets (finding 8 — every replacement including the first
+            // install bumps the epoch), and the presenter reports
+            // `TargetRebind` for it — the arm below rebinds. A plain startup
+            // baseline reports `UpToDate` and needs nothing.
             PresenterSync::UpToDate => {}
             PresenterSync::TargetRebind => self.rebind_preview_slots(),
             PresenterSync::DeviceRebuild => {
                 // Dropped frame: skip the UI pass; the shell recovers the
                 // engine, then calls `recover_tdr` with the fresh handles.
+                // Record the reported generations — the presenter still
+                // holds the OLD epochs (finding 7).
                 self.tdr_pending = true;
+                self.pending_generations =
+                    Some((outcome.device_generation, outcome.target_generation));
                 report.outcome = SurfaceFrameOutcome::DeviceLost;
                 return report;
             }
@@ -268,8 +307,20 @@ impl<P: PipelinePort> AppRuntime<P> {
     /// device → backend atlas rebuild → all 3 `PreviewSlot` rebinds. Strictly
     /// ordered — no cross-device command ever reaches the old handles.
     pub fn recover_tdr(&mut self, device: Device, queue: Queue) {
-        let device_generation = self.presenter.device_generation();
-        let target_generation = self.presenter.target_generation();
+        // Finding 7: install the generations the failed sync reported — the
+        // presenter deliberately still holds the OLD epochs until now. A
+        // `RenderError::DeviceLost` path recorded `(0, 0)` ("unset"), so the
+        // next sync adopts the engine baseline per the PresenterPort contract.
+        // `None` (recover_tdr without a detected TDR) falls back to the
+        // presenter's current generations.
+        let (device_generation, target_generation) =
+            self.pending_generations.unwrap_or_else(|| {
+                (
+                    self.presenter.device_generation(),
+                    self.presenter.target_generation(),
+                )
+            });
+        self.pending_generations = None;
         self.presenter.reconfigure_for_tdr(
             device.clone(),
             queue.clone(),
@@ -317,9 +368,11 @@ impl<P: PipelinePort> AppRuntime<P> {
 
     /// Window focus/occlusion update from the frontend event loop (spec
     /// §6.6: unfocused/occluded idle the preview to 1 Hz; the pipeline never
-    /// idles).
+    /// idles). Recorded as the explicit attention source and reconciled with
+    /// surface occlusion by [`Self::sync_attention`] (finding 41).
     pub fn set_window_attention(&mut self, attention: WindowAttention) {
-        self.governor.set_attention(attention);
+        self.explicit_attention = Some(attention);
+        self.sync_attention();
     }
 
     /// The cadence right now — the frontend uses it for
@@ -350,16 +403,33 @@ impl<P: PipelinePort> AppRuntime<P> {
     }
 
     /// Surface-derived attention tracking: `Occluded` idles the governor to
-    /// 1 Hz; the first successful present after occlusion restores `Focused`
+    /// 1 Hz; the first successful present after occlusion clears the flag
     /// (winit focus events still win via [`Self::set_window_attention`]).
+    /// Both sources feed [`Self::sync_attention`], so a present outcome can
+    /// never silently override an explicit `Unfocused` event (finding 41).
     fn track_attention(&mut self, outcome: SurfaceFrameOutcome) {
         if outcome == SurfaceFrameOutcome::Occluded {
             self.was_occluded = true;
-            self.governor.set_attention(WindowAttention::Occluded);
         } else if self.was_occluded {
             self.was_occluded = false;
-            self.governor.set_attention(WindowAttention::Focused);
         }
+        self.sync_attention();
+    }
+
+    /// Derive the governor attention from both sources (finding 41):
+    ///
+    /// * an explicit `Unfocused` window event wins over everything — a
+    ///   successful present never restores `Focused` over it;
+    /// * an explicit `Focused` (or no event at all) does NOT override a
+    ///   surface-detected occlusion — `was_occluded` keeps the preview idled
+    ///   until a successful present proves the window is visible again.
+    fn sync_attention(&mut self) {
+        let attention = match self.explicit_attention {
+            Some(WindowAttention::Unfocused) => WindowAttention::Unfocused,
+            Some(_) | None if self.was_occluded => WindowAttention::Occluded,
+            Some(_) | None => WindowAttention::Focused,
+        };
+        self.governor.set_attention(attention);
     }
 }
 
@@ -459,13 +529,21 @@ mod tests {
                 .expect("log")
                 .push((device_generation, target_generation));
             if self.device_generation == 0 && self.target_generation == 0 {
+                // Mirror PreviewPresenter (finding 8): adopt the baseline; a
+                // target above 1 means the engine already replaced the
+                // preview targets, so the first sync rebinds.
                 self.device_generation = device_generation;
                 self.target_generation = target_generation;
-                return PresenterSync::UpToDate;
+                return if target_generation > 1 {
+                    PresenterSync::TargetRebind
+                } else {
+                    PresenterSync::UpToDate
+                };
             }
             if device_generation != self.device_generation {
-                self.device_generation = device_generation;
-                self.target_generation = target_generation;
+                // Mirror PreviewPresenter (finding 7): never adopt a changed
+                // device epoch before the handles exist — keep reporting
+                // DeviceRebuild until `reconfigure_for_tdr` installs them.
                 return PresenterSync::DeviceRebuild;
             }
             if target_generation != self.target_generation {
@@ -722,6 +800,10 @@ mod tests {
         let baseline = fx.runtime.tick();
         assert_eq!(baseline.outcome, SurfaceFrameOutcome::NoSurface);
         assert_eq!(baseline.device_generation, 1);
+        assert!(
+            fx.recorder.binds.lock().expect("log").is_empty(),
+            "a plain (1, 1) startup baseline needs no rebind"
+        );
 
         // Mid-session TDR: the engine recovers and bumps device_generation.
         port.with(|m| {
@@ -745,10 +827,51 @@ mod tests {
         assert_eq!(
             *fx.recorder.binds.lock().expect("log"),
             vec![
+                // TDR recovery rebind → 3 (the (1, 1) baseline tick never
+                // rebinds: no replacement is reflected in the epochs).
                 PreviewSlot::CameraBase,
                 PreviewSlot::TargetA,
                 PreviewSlot::TargetB,
             ]
+        );
+        assert!(!fx.runtime.tdr_pending());
+    }
+
+    /// Finding 8: a first-sync baseline above generation 1 — the engine's
+    /// first install bumped the epoch — rebinds all 3 preview slots on tick 1,
+    /// before the UI pass reads them.
+    #[test]
+    fn first_sync_replaced_baseline_rebinds_three_slots() {
+        let (device, _queue) = headless_gpu();
+        let views = headless_views(&device);
+        let pipeline = MockPipeline::default();
+        let port = PortHandle::new(pipeline);
+        let mut fx = fixtures(
+            port.clone(),
+            None,
+            views,
+            SurfaceFrameOutcome::Presented,
+            Recorder::default(),
+        );
+        // The engine's first install bumped the target epoch: 1 → 2.
+        port.with(|m| {
+            m.tick_outcome = Ok(RenderTickOutcome {
+                target_generation: 2,
+                ..default_outcome()
+            });
+        });
+
+        let report = fx.runtime.tick();
+        assert_eq!(report.outcome, SurfaceFrameOutcome::NoSurface);
+        assert_eq!(report.target_generation, 2);
+        assert_eq!(
+            *fx.recorder.binds.lock().expect("log"),
+            vec![
+                PreviewSlot::CameraBase,
+                PreviewSlot::TargetA,
+                PreviewSlot::TargetB,
+            ],
+            "a replaced-target baseline rebinds on the first sync"
         );
         assert!(!fx.runtime.tdr_pending());
     }
@@ -769,6 +892,69 @@ mod tests {
         assert_eq!(report.outcome, SurfaceFrameOutcome::DeviceLost);
         assert!(!report.ui_ran);
         assert!(fx.runtime.tdr_pending());
+    }
+
+    /// Finding 7: while TDR recovery is pending, ticks are gated — the
+    /// pipeline is never ticked again (the device is gone or mid-rebuild)
+    /// and no UI pass runs.
+    #[test]
+    fn ticks_are_gated_while_tdr_recovery_is_pending() {
+        let pipeline = mock_pipeline_with(Err(RenderError::DeviceLost("simulated TDR".to_owned())));
+        let port = PortHandle::new(pipeline);
+        let mut fx = fixtures(
+            port.clone(),
+            None,
+            Vec::new(),
+            SurfaceFrameOutcome::Presented,
+            Recorder::default(),
+        );
+        let first = fx.runtime.tick();
+        assert_eq!(first.outcome, SurfaceFrameOutcome::DeviceLost);
+        assert!(first.render_ticked);
+        assert!(fx.runtime.tdr_pending());
+
+        let ticks_before = fx.port.with(|m| m.ticks);
+        let second = fx.runtime.tick();
+        assert_eq!(second.outcome, SurfaceFrameOutcome::DeviceLost);
+        assert!(
+            !second.render_ticked,
+            "the gated tick must not touch the port"
+        );
+        assert!(!second.ui_ran);
+        assert_eq!(fx.port.with(|m| m.ticks), ticks_before);
+    }
+
+    /// Finding 41: an explicit `Focused` window event must NOT override a
+    /// surface-detected occlusion — the preview stays idled until a
+    /// successful present proves the window is visible again.
+    #[test]
+    fn explicit_focus_does_not_override_surface_occlusion() {
+        let port = PortHandle::new(MockPipeline::default());
+        let frontend = RecordingFrontend {
+            port: port.clone(),
+            recorder: Recorder::default(),
+            paint: PaintOutput { painted: true },
+            commands: Vec::new(),
+        };
+        let mut fx = fixtures(
+            port,
+            Some(Box::new(frontend)),
+            Vec::new(),
+            SurfaceFrameOutcome::Occluded,
+            Recorder::default(),
+        );
+        let report = fx.runtime.tick();
+        assert_eq!(report.outcome, SurfaceFrameOutcome::Occluded);
+        assert_eq!(fx.runtime.cadence(), PreviewCadence::Hz1);
+
+        // Pre-fix this flipped the governor straight to Focused (60 Hz) while
+        // the surface still reported the window occluded.
+        fx.runtime.set_window_attention(WindowAttention::Focused);
+        assert_eq!(
+            fx.runtime.cadence(),
+            PreviewCadence::Hz1,
+            "surface occlusion outranks an explicit Focused event"
+        );
     }
 
     // ------------------------------------------------------------------

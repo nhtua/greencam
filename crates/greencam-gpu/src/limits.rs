@@ -142,6 +142,10 @@ pub struct RenderCounters {
     pub uniform_overruns: u64,
     pub device_lost_count: u64,
     pub quarantined_shader_count: u64,
+    /// `sync_pipelines` invocations (finding 27): one per structural change,
+    /// one per device rebuild, plus the first frame. Steady 60 Hz frames never
+    /// bump it — tests observe the structural-sync trigger through this.
+    pub sync_runs: u64,
 }
 
 #[cfg(test)]
@@ -185,6 +189,7 @@ mod tests {
                 uniform_overruns: 0,
                 device_lost_count: 0,
                 quarantined_shader_count: 0,
+                sync_runs: 0,
             }
         );
     }

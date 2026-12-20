@@ -162,7 +162,10 @@ pub trait PresenterPort {
     fn target_generation(&self) -> u64;
     /// Record one tick's generations; returns what the runtime must do.
     /// `0`/`0` means "unset" (presenter built before the first tick): the
-    /// first sync adopts the baseline without an action.
+    /// first sync adopts the baseline — and if the baseline's
+    /// `target_generation` is above 1 the engine already replaced the
+    /// preview targets (finding 8: every replacement, including the first
+    /// install, bumps the epoch), so the sync returns `TargetRebind`.
     fn sync_generations(&mut self, device_generation: u64, target_generation: u64)
         -> PresenterSync;
     /// TDR (spec §6.6): swap the cloned `Device`/`Queue` to the post-recovery

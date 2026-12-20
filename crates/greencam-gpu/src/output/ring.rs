@@ -18,7 +18,7 @@
 //! frame — the ping-pong targets and `camera_base` are stable frame-to-frame
 //! under a fixed config.
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use greencam_core::budget::SINK_MAILBOX_SLOTS;
@@ -92,6 +92,11 @@ struct ReadbackShared {
     buffers: [wgpu::Buffer; SINK_MAILBOX_SLOTS],
     seqs: [AtomicU64; SINK_MAILBOX_SLOTS],
     pts_ns: [AtomicU64; SINK_MAILBOX_SLOTS],
+    /// `false` once the owning engine detaches this ring (detach or the TDR
+    /// rebuild): retained readers must surface `None` instead of consuming a
+    /// pre-detach frame (finding 30). Plain atomic inside the Arc-shared
+    /// struct — no mutex; the engine's detach sites are the only writers.
+    active: AtomicBool,
 }
 
 /// Output-thread consumer handle: acquires the latest `Published` slot, maps a
@@ -109,6 +114,12 @@ impl OutputReadbackReader {
     /// Returns `None` when no frame is published or the scoped map fails
     /// (stale/device-lost state) — never blocks, never panics.
     pub fn try_consume<T>(&self, f: impl FnOnce(&OutputFrame<'_>) -> T) -> Option<T> {
+        // Detached (finding 30): the engine cleared its ring handle — surface
+        // nothing, never hand out a pre-detach frame. Checked before the
+        // mailbox so a retained reader cannot keep the old ring state alive.
+        if !self.shared.active.load(Ordering::Acquire) {
+            return None;
+        }
         let slot = self.shared.mailbox.try_acquire()?;
         let view = match self.shared.buffers[slot].slice(..).get_mapped_range() {
             Ok(view) => view,
@@ -201,6 +212,7 @@ impl OutputReadbackRing {
                 buffers,
                 seqs: std::array::from_fn(|_| AtomicU64::new(0)),
                 pts_ns: std::array::from_fn(|_| AtomicU64::new(0)),
+                active: AtomicBool::new(true),
             }),
             pipelines,
             scratch,
@@ -245,6 +257,70 @@ impl OutputReadbackRing {
     #[must_use]
     pub fn skipped_readbacks(&self) -> u64 {
         self.skipped
+    }
+
+    /// Marks this ring detached (finding 30): every retained reader's next
+    /// `try_consume` surfaces `None` immediately, so a reader that outlives
+    /// the engine's handle clear can never consume a pre-detach frame or keep
+    /// the old ring state alive. Idempotent; the engine stops publishing once
+    /// it drops the ring, so only mailbox slots already published are affected
+    /// (a stale map on a lost device fails gracefully to `None` anyway).
+    pub fn deactivate(&self) {
+        self.shared.active.store(false, Ordering::Release);
+    }
+
+    /// Diagnostic (off the hot path): `true` when at least one slot is mapped
+    /// and published into the mailbox — a retained reader could consume it.
+    /// The detach-invalidation test uses it to prove the mailbox actually
+    /// held a frame when detach ran.
+    #[must_use]
+    pub fn has_published_frame(&self) -> bool {
+        self.phases
+            .iter()
+            .any(|phase| matches!(phase, ReadbackSlotPhase::Mapped))
+    }
+
+    /// Drops every cached pack pass (finding 28): call when the composited
+    /// sources are replaced (capture reconfigure rebuilds `camera_base`; an
+    /// `output_preset` change recreates the ping-pong targets) so obsolete
+    /// GPU textures are released instead of retained. The next render
+    /// repopulates the cache from the fresh sources. Off the hot path.
+    pub fn invalidate_sources(&mut self) {
+        self.source_cache.clear();
+    }
+
+    /// Pre-builds the pack pass for `src` off the steady-state path
+    /// (finding 28): call with a fresh source right after a replacement so
+    /// the next render binds a cached pass instead of constructing one
+    /// inside `encode_pack_and_copy`. Idempotent per texture identity.
+    pub fn prebuild_source(&mut self, device: &wgpu::Device, src: &wgpu::Texture) {
+        self.record_source_bounded(device, src);
+    }
+
+    /// Lookup-or-insert under the hard bound (finding 28): returns the cache
+    /// index for `src`, building its pack pass on a miss and FIFO-evicting
+    /// the oldest entry at [`SOURCE_CACHE_CAPACITY`] — replaced sources can
+    /// never accumulate past the bound even if an invalidation was missed.
+    /// Cold path only: steady state always hits an existing identity.
+    fn record_source_bounded(&mut self, device: &wgpu::Device, src: &wgpu::Texture) -> usize {
+        if let Some(idx) = self.source_cache.iter().position(|(tex, _)| tex == src) {
+            return idx;
+        }
+        if self.source_cache.len() >= SOURCE_CACHE_CAPACITY {
+            self.source_cache.remove(0);
+        }
+        self.source_cache.push((
+            src.clone(),
+            PackPass::new(device, &self.pipelines, src, &self.scratch),
+        ));
+        self.source_cache.len() - 1
+    }
+
+    /// Diagnostic (off the hot path): number of cached pack passes — hard-
+    /// bounded by [`SOURCE_CACHE_CAPACITY`].
+    #[must_use]
+    pub fn cached_source_count(&self) -> usize {
+        self.source_cache.len()
     }
 
     /// Cold-path stall triage summary (never called in the render loop):
@@ -319,16 +395,7 @@ impl OutputReadbackRing {
         // Bind the pack pass to the current composited source; cache by texture
         // identity so the ping-pong targets and `camera_base` each bind once
         // and steady state never rebuilds a pass.
-        let idx = match self.source_cache.iter().position(|(tex, _)| tex == src) {
-            Some(idx) => idx,
-            None => {
-                self.source_cache.push((
-                    src.clone(),
-                    PackPass::new(device, &self.pipelines, src, &self.scratch),
-                ));
-                self.source_cache.len() - 1
-            }
-        };
+        let idx = self.record_source_bounded(device, src);
         let (_, pack) = &self.source_cache[idx];
         pack.encode(queue, encoder, &self.pipelines, self.layout, &uniforms);
 
