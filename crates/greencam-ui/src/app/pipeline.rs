@@ -1254,9 +1254,41 @@ impl PipelineSession {
             if matches!(err, PipelineError::AssetBudgetExceeded(_)) {
                 self.asset_budget_exceeded = true;
             }
-            // Budget/decode failure: assets stay inactive; drop the pending set
-            // so the next `publish_config` re-requests (spec §6.5 warn path).
-            self.pending_assets.clear();
+            // M5-UX-T3 / Review Focus #5: a custom decode failure (oversized
+            // file past the compressed cap, oversized decode, ...) gets the
+            // SAME inline amber warning as the request-time validation path —
+            // the budget-strip cell alone is not the per-file notice spec
+            // §6.5 promises. The error does not name the failing slot, so
+            // every in-flight custom selection is treated as fallen back (and
+            // dropped below — the next `publish_config` re-requests).
+            let reason = match &err {
+                PipelineError::AssetBudgetExceeded(_) => "file too large",
+                _ => "file unreadable",
+            };
+            let failed_customs: Vec<(u64, PathBuf)> = self
+                .pending_assets
+                .iter()
+                .filter_map(|(_, kind)| {
+                    if let PendingKind::Custom { instance_id, path } = kind {
+                        Some((*instance_id, path.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (instance_id, path) in &failed_customs {
+                self.warn_asset(*instance_id, path, reason);
+            }
+            // Budget/decode failure: assets stay inactive; drop the custom
+            // pendings so the next `publish_config` re-requests (spec §6.5
+            // warn path) but KEEP bundled pendings — clearing those too (the
+            // old behavior) left the bundled fallback unregistered until the
+            // next publish, so "falls back to the bundled asset" only became
+            // true on a re-publish. Bundled fixtures are repo-committed and
+            // cannot hit the budget caps, so a retained bundled pending is
+            // never a dead entry in practice.
+            self.pending_assets
+                .retain(|(_, kind)| matches!(kind, PendingKind::Bundled { .. }));
             return;
         }
         let mut ready: Vec<(u32, PendingKind)> = Vec::new();
