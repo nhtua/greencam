@@ -12,6 +12,7 @@
 
 use greencam_core::{DeniedBy, HostPlatform, SinkState};
 
+use crate::app::diagnostics::{CaptureClass, GateStatus};
 use crate::app::keys::StrKey;
 
 /// The single user-facing string table. Currently locale-less (English,
@@ -159,6 +160,68 @@ impl StringTable {
             StrKey::QuitSaveAndQuit => "Save & Quit",
             StrKey::QuitDiscardAndQuit => "Discard & Quit",
             StrKey::QuitCancel => "Cancel",
+
+            // ---- M5 Task 10: Layers / Inspector / Diagnostics panels ----
+            StrKey::SigmaLayers => "Σ layers",
+            StrKey::BuiltinPersonCutout => "Person Cutout",
+            StrKey::BuiltinBackgroundBlur => "Background Blur",
+            StrKey::BadgeUnverifiedTooltip => {
+                "Community plugin — not bundled with GreenCam and unsigned"
+            }
+            StrKey::Tier1Wgsl => "Tier 1 (WGSL)",
+            StrKey::ToggleOn => "On",
+            StrKey::ToggleOff => "Off",
+            StrKey::AspectLock => "Aspect Lock",
+            StrKey::RectPreviewCaption => {
+                "Output coordinates — top-left anchor; drag directly on live preview or edit here"
+            }
+            StrKey::ClampHintMax => "Clamped to max",
+            StrKey::ClampHintMin => "Clamped to min",
+            StrKey::ModelModnet => "MODNet (Apache-2.0, default)",
+            StrKey::AiModelSection => "AI Model",
+            StrKey::MaskQualitySection => "Mask Quality",
+            StrKey::ChooseRvmFolder => "Choose Weights Folder…",
+            StrKey::ModelRvm => "RVM (User-loaded GPL-3.0)",
+            StrKey::ModelM6Badge => "AI inference activates in M6 — 0.0 ms active",
+            StrKey::MaskQualityFast => "Fast 256",
+            StrKey::MaskQualityDetailed => "Detailed 512",
+            StrKey::MatteEdgeSection => "MatteEdge",
+            StrKey::MatteEdgeSharedCaption => "Shared cutout edge across all layers",
+            StrKey::MatteFeatherRadius => "Feather radius",
+            StrKey::MatteThreshold => "Threshold",
+            StrKey::MatteEdgeCaption => "Adjusts cutout edge softness in real time.",
+            StrKey::StageCapture => "Capture",
+            StrKey::StageUnpack => "Unpack",
+            StrKey::StagePreprocess => "Preprocess",
+            StrKey::StageInference => "Inference",
+            StrKey::StageControl => "Control",
+            StrKey::StageComposite => "Composite",
+            StrKey::StagePack => "Pack",
+            StrKey::StageOutput => "Output",
+            StrKey::TotalActiveLabel => "Total Active",
+            StrKey::UiCpuDeltaLabel => "UI CPU Delta",
+            StrKey::UnattributedGpuLabel => "Unattributed GPU",
+            StrKey::TimestampGpuPill => "GPU TIMESTAMP_QUERY",
+            StrKey::TimestampCpuPill => "CPU estimate (OPEN-UI-10)",
+            StrKey::GateOkLabel => "Performance OK",
+            StrKey::GateNearLabel => "Near budget",
+            StrKey::GateOverLabel => "Over budget",
+            StrKey::UiDeltaLabel => "UI Δ",
+            StrKey::VramLabel => "VRAM",
+            StrKey::ActionDisable => "Disable",
+            StrKey::EngineModel => "Model",
+            StrKey::EngineModelInput => "Model input",
+            StrKey::EngineEpChain => "EP chain",
+            StrKey::EngineAiCaps => "AI capabilities",
+            StrKey::EngineResolution => "Resolution",
+            StrKey::EngineMirrorPreview => "Mirror preview",
+            StrKey::EngineMirrorOutput => "Mirror output",
+            StrKey::EpNoneM5 => "none — M5",
+            StrKey::AiCapabilitiesNone => "none (0 ms)",
+            StrKey::PipelineCacheLabel => "Pipeline cache",
+            StrKey::PreviewDropsLabel => "Preview drops",
+            StrKey::FpsShedsLabel => "30 fps sheds",
+            StrKey::AssetBudgetExceededLabel => "Asset budget exceeded",
         }
     }
 
@@ -265,6 +328,89 @@ impl StringTable {
     #[must_use]
     pub fn layer_count(&self, total: usize, enabled: usize) -> String {
         format!("{total} layers ({enabled} on)")
+    }
+
+    /// The full performance-gate pill line (ui-ux §4.6: `"Performance OK —
+    /// 7.1 of 11.5 ms budget"` / `"Near budget — 19.8 of 22.0 ms (MJPG 30Hz)"`).
+    /// The status glyph (●/▲/✕) is drawn by the panel; the capture-class
+    /// annotation names the budget ruler (AM-25: a gate is never quoted
+    /// without naming it).
+    #[must_use]
+    pub fn gate_pill(
+        &self,
+        status: GateStatus,
+        used_ms: f32,
+        budget_ms: f32,
+        class: CaptureClass,
+    ) -> String {
+        let label = match status {
+            GateStatus::Ok => self.get(StrKey::GateOkLabel),
+            GateStatus::NearBudget => self.get(StrKey::GateNearLabel),
+            GateStatus::OverBudget => self.get(StrKey::GateOverLabel),
+        };
+        match class {
+            CaptureClass::RawYuv => {
+                format!("{label} — {used_ms:.1} of {budget_ms:.1} ms budget")
+            }
+            CaptureClass::Mjpg30Hz => {
+                format!("{label} — {used_ms:.1} of {budget_ms:.1} ms (MJPG 30Hz)")
+            }
+        }
+    }
+
+    /// The clickable-`Over` detail line (ui-ux §4.6: `"Heaviest: Tint Color
+    /// (4.1 ms)"`; the `[Disable]` affordance is the panel's button).
+    #[must_use]
+    pub fn heaviest_label(&self, name: &str, ms: f32) -> String {
+        format!("Heaviest: {name} ({ms:.1} ms)")
+    }
+
+    /// Keyboard-reorder announcement (ui-ux §4.3: `"Moved Tint Color to
+    /// position 2 of 3"`).
+    #[must_use]
+    pub fn moved_to_position(&self, name: &str, pos: usize, total: usize) -> String {
+        format!("Moved {name} to position {pos} of {total}")
+    }
+
+    /// Layers-rail footer total (ui-ux §4.3: `"Σ layers 0.6 ms"`).
+    #[must_use]
+    pub fn sigma_total(&self, total_ms: f32) -> String {
+        format!("{} {total_ms:.1} ms", self.get(StrKey::SigmaLayers))
+    }
+
+    /// Per-layer live cost badge (ui-ux §4.3: solid `0.4 ms` for GPU
+    /// timestamps, `~0.4 ms` for the CPU-fallback approximation).
+    #[must_use]
+    pub fn cost_badge(&self, ms: f32, approximate: bool) -> String {
+        if approximate {
+            format!("~{ms:.1} ms")
+        } else {
+            format!("{ms:.1} ms")
+        }
+    }
+
+    /// Bar cell: `"UI Δ: 0.4 ms"` (strictly separate from the pipeline
+    /// total, `05` §9).
+    #[must_use]
+    pub fn ui_delta_label(&self, ms: f32) -> String {
+        format!("{}: {ms:.1} ms", self.get(StrKey::UiDeltaLabel))
+    }
+
+    /// Bar cell: `"VRAM 1.2 / 256 MiB"` mini-bar label.
+    #[must_use]
+    pub fn vram_label(&self, used_mib: f32, total_mib: f32) -> String {
+        format!(
+            "{} {:.1} / {:.0} MiB",
+            self.get(StrKey::VramLabel),
+            used_mib,
+            total_mib
+        )
+    }
+
+    /// Timing table cells: median / p95 pair, e.g. `"0.4 / 0.9 ms"`.
+    #[must_use]
+    pub fn timing_cells(&self, median_ms: f32, p95_ms: f32) -> String {
+        format!("{median_ms:.1} / {p95_ms:.1} ms")
     }
 }
 
@@ -688,6 +834,63 @@ mod tests {
             QuitSaveAndQuit,
             QuitDiscardAndQuit,
             QuitCancel,
+            // ---- M5 Task 10 additive ----
+            SigmaLayers,
+            BuiltinPersonCutout,
+            BuiltinBackgroundBlur,
+            BadgeUnverifiedTooltip,
+            Tier1Wgsl,
+            ToggleOn,
+            ToggleOff,
+            AspectLock,
+            RectPreviewCaption,
+            ClampHintMax,
+            ClampHintMin,
+            ModelModnet,
+            AiModelSection,
+            MaskQualitySection,
+            ChooseRvmFolder,
+            ModelRvm,
+            ModelM6Badge,
+            MaskQualityFast,
+            MaskQualityDetailed,
+            MatteEdgeSection,
+            MatteEdgeSharedCaption,
+            MatteFeatherRadius,
+            MatteThreshold,
+            MatteEdgeCaption,
+            StageCapture,
+            StageUnpack,
+            StagePreprocess,
+            StageInference,
+            StageControl,
+            StageComposite,
+            StagePack,
+            StageOutput,
+            TotalActiveLabel,
+            UiCpuDeltaLabel,
+            UnattributedGpuLabel,
+            TimestampGpuPill,
+            TimestampCpuPill,
+            GateOkLabel,
+            GateNearLabel,
+            GateOverLabel,
+            UiDeltaLabel,
+            VramLabel,
+            ActionDisable,
+            EngineModel,
+            EngineModelInput,
+            EngineEpChain,
+            EngineAiCaps,
+            EngineResolution,
+            EngineMirrorPreview,
+            EngineMirrorOutput,
+            EpNoneM5,
+            AiCapabilitiesNone,
+            PipelineCacheLabel,
+            PreviewDropsLabel,
+            FpsShedsLabel,
+            AssetBudgetExceededLabel,
         ]
     }
 }

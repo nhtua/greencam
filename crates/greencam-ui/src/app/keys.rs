@@ -221,4 +221,122 @@ pub enum StrKey {
     QuitDiscardAndQuit,
     /// Quit-modal button: `"Cancel"` (ui-ux §5, `Escape`).
     QuitCancel,
+
+    // ---- M5 Task 10 (additive; Layers/Inspector/Diagnostics panel labels
+    // whose copy was not yet named in the frozen key set). Never reorder. ----
+    /// Layer-stack footer prefix: `"Σ layers"` (ui-ux §4.3).
+    SigmaLayers,
+    /// M6-disabled built-in row in `+ Add Layer`: `"Person Cutout"`.
+    BuiltinPersonCutout,
+    /// M6-disabled built-in row in `+ Add Layer`: `"Background Blur"`.
+    BuiltinBackgroundBlur,
+    /// `Unverified` badge tooltip (community unsigned plugin).
+    BadgeUnverifiedTooltip,
+    /// Plugin details metadata: `"Tier 1 (WGSL)"` (ui-ux §4.3).
+    Tier1Wgsl,
+    /// Toggle param explicit state label: `"On"` (ui-ux §4.5).
+    ToggleOn,
+    /// Toggle param explicit state label: `"Off"`.
+    ToggleOff,
+    /// Unified rect placement control: `"Aspect Lock"` (ui-ux §4.5).
+    AspectLock,
+    /// Unified rect mini-preview caption (ui-ux §4.5, verbatim).
+    RectPreviewCaption,
+    /// Out-of-range clamp hint: `"Clamped to max"` (ui-ux §4.5).
+    ClampHintMax,
+    /// Out-of-range clamp hint: `"Clamped to min"`.
+    ClampHintMin,
+    /// Global-view AI model option: `"MODNet (Apache-2.0, default)"`.
+    ModelModnet,
+    /// Global-view section title: `"AI Model"`.
+    AiModelSection,
+    /// Global-view section title: `"Mask Quality"`.
+    MaskQualitySection,
+    /// Global-view RVM weights folder picker button: `"Choose Weights Folder…"`.
+    ChooseRvmFolder,
+    /// Global-view AI model option: `"RVM (User-loaded GPL-3.0)"`.
+    ModelRvm,
+    /// Global-view informational badge: `"AI inference activates in M6 — 0.0 ms active"`.
+    ModelM6Badge,
+    /// Global-view mask quality option: `"Fast 256"`.
+    MaskQualityFast,
+    /// Global-view mask quality option: `"Detailed 512"`.
+    MaskQualityDetailed,
+    /// Inspector section title for the shared cutout edge (`PersonCutout` only).
+    MatteEdgeSection,
+    /// MatteEdge shared caption: `"Shared cutout edge across all layers"`.
+    MatteEdgeSharedCaption,
+    /// MatteEdge control: `"Feather radius"`.
+    MatteFeatherRadius,
+    /// MatteEdge control: `"Threshold"`.
+    MatteThreshold,
+    /// MatteEdge caption: `"Adjusts cutout edge softness in real time."`.
+    MatteEdgeCaption,
+
+    /// Timing row: `"Capture"`.
+    StageCapture,
+    /// Timing row: `"Unpack"`.
+    StageUnpack,
+    /// Timing row: `"Preprocess"`.
+    StagePreprocess,
+    /// Timing row: `"Inference"`.
+    StageInference,
+    /// Timing row: `"Control"`.
+    StageControl,
+    /// Timing row: `"Composite"`.
+    StageComposite,
+    /// Timing row: `"Pack"`.
+    StagePack,
+    /// Timing row: `"Output"`.
+    StageOutput,
+    /// Timing row: `"Total Active"` (separated from stage rows).
+    TotalActiveLabel,
+    /// Timing row: `"UI CPU Delta"` (strictly separate, `05` §9).
+    UiCpuDeltaLabel,
+    /// Timing row: `"Unattributed GPU"` (timestamps active).
+    UnattributedGpuLabel,
+    /// Timing pill: `"GPU TIMESTAMP_QUERY"`.
+    TimestampGpuPill,
+    /// Timing pill: `"CPU estimate (OPEN-UI-10)"`.
+    TimestampCpuPill,
+
+    /// Gate pill status: `"Performance OK"` (ui-ux §4.6).
+    GateOkLabel,
+    /// Gate pill status: `"Near budget"`.
+    GateNearLabel,
+    /// Gate pill status: `"Over budget"`.
+    GateOverLabel,
+    /// Bar cell label: `"UI Δ"` (strictly separate cell).
+    UiDeltaLabel,
+    /// Bar cell label: `"VRAM"`.
+    VramLabel,
+    /// Heaviest-layer detail button: `"Disable"`.
+    ActionDisable,
+
+    /// Engine row label: `"Model"`.
+    EngineModel,
+    /// Engine row label: `"Model input"`.
+    EngineModelInput,
+    /// Engine row label: `"EP chain"` (winning execution provider).
+    EngineEpChain,
+    /// Engine row label: `"AI capabilities"` (active AI features).
+    EngineAiCaps,
+    /// Engine row label: `"Resolution"`.
+    EngineResolution,
+    /// Engine row label: `"Mirror preview"`.
+    EngineMirrorPreview,
+    /// Engine row label: `"Mirror output"`.
+    EngineMirrorOutput,
+    /// Engine row value: `"none — M5"` (EP chain / winning EP).
+    EpNoneM5,
+    /// Engine row value: `"none (0 ms)"` (active AI capabilities).
+    AiCapabilitiesNone,
+    /// Engine row label: `"Pipeline cache"`.
+    PipelineCacheLabel,
+    /// Engine row label: `"Preview drops"`.
+    PreviewDropsLabel,
+    /// Engine row label: `"30 fps sheds"`.
+    FpsShedsLabel,
+    /// Engine inline warning: `"Asset budget exceeded"`.
+    AssetBudgetExceededLabel,
 }

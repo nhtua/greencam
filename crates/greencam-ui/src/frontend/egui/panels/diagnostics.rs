@@ -1,0 +1,493 @@
+//! Diagnostics Bar & Collapsible Drawer panel (M5 plan Task 10,
+//! `ui-ux.md` §4.6).
+//!
+//! Pure presentation: reads [`UiViewModel`] + [`StringTable`] +
+//! [`AppController`] read accessors + [`FoldedDiagnostics`] (Task 5) +
+//! shell-supplied [`DiagnosticsBarData`], appends [`UiCommand`]s, and emits
+//! panel-local [`DiagnosticsAction`]s for ops the frozen `UiCommand` set
+//! cannot express. Zero inline user-facing string literals; zero pipeline or
+//! `std::fs` calls.
+//!
+//! Layout: compact 28 px status strip (truncation priority: capture summary
+//! → VRAM → UI Δ → gate pill always kept; clickable `Over` pill reveals the
+//! heaviest-layer detail) + collapsible 188 px drawer (`Timing | Engine |
+//! Plugins` tabs at `< 1440 px`, 3 columns at `≥ 1440 px`).
+
+use egui::{Align, Frame, Id, Label, Layout, Margin, ScrollArea, Sense, Ui};
+
+use greencam_core::budget::SYSTEM_GATE_RAW_YUV_P95_NS;
+use greencam_core::{StageId, StageSummary};
+use greencam_plugin::manifest::PluginManifest;
+
+use crate::app::command::UiCommand;
+use crate::app::controller::AppController;
+use crate::app::diagnostics::{CaptureClass, FoldedDiagnostics, GateStatus};
+use crate::app::i18n::StringTable;
+use crate::app::keys::StrKey;
+use crate::app::view_model::UiViewModel;
+use crate::frontend::egui::theme;
+
+use super::layer_stack::humanize;
+
+/// Compact status-strip height (`ui-ux` §4.6).
+pub const BAR_HEIGHT: f32 = 28.0;
+/// Expanded drawer height (`ui-ux` §4.6).
+pub const DRAWER_HEIGHT: f32 = 188.0;
+/// Responsive breakpoint: tabbed drawer below, 3 columns at/above.
+pub const WIDE_BREAKPOINT: f32 = 1440.0;
+
+/// Shell-supplied data for bar/drawer cells the frozen contracts don't
+/// carry (capture summary, VRAM, pipeline cache, drops, timestamp source).
+/// The Task 11 shell fills this from `StatusSnapshot`/runtime state — the
+/// panel never touches the pipeline.
+#[derive(Clone, Debug, Default)]
+pub struct DiagnosticsBarData {
+    /// Capture/decode summary, e.g. `"1080p60 YUYV · BT.709"` (preformatted
+    /// by the shell; `None` hides the cell).
+    pub capture_summary: Option<String>,
+    /// VRAM used / total in MiB (mini-bar label).
+    pub vram_used_mib: Option<f32>,
+    pub vram_total_mib: Option<f32>,
+    /// `true` → `GPU TIMESTAMP_QUERY` pill, `false` → CPU-estimate pill.
+    pub timestamp_source_gpu: bool,
+    /// PipelineCache occupancy `used / total`.
+    pub pipeline_cache_used: Option<u32>,
+    pub pipeline_cache_total: Option<u32>,
+    /// Preview drops and 30 fps sheds counters (Engine tab).
+    pub preview_drops: Option<u64>,
+    pub fps_sheds: Option<u64>,
+    /// Engine-tab inline amber warning.
+    pub asset_budget_exceeded: bool,
+}
+
+/// Drawer tabs (frozen `DiagTab*` keys).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
+pub enum DiagTab {
+    #[default]
+    Timing,
+    Engine,
+    Plugins,
+}
+
+/// Diagnostics operations the frozen `UiCommand` set cannot express. The
+/// shell (Task 11) dispatches these; panel code never mutates the
+/// controller itself (pure-presentation rule). The `Over`-pill layer
+/// selection uses the frozen `UiCommand::SelectLayer` instead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DiagnosticsAction {
+    /// `[Disable]` affordance on the heaviest-layer detail row
+    /// (controller `set_layer_enabled`).
+    DisableLayer { instance_id: u64 },
+    /// Expand chevron / `Cmd/Ctrl+5`: persist the drawer open state
+    /// (`DeviceViewPrefs::diagnostics_open`).
+    SetDrawerOpen { open: bool },
+}
+
+/// Persistent UI state for the Diagnostics panel (owned by the Task 11
+/// shell across frames).
+#[derive(Clone, Debug, Default)]
+pub struct DiagnosticsPanelState {
+    /// Active drawer tab (tabbed layout only).
+    pub tab: DiagTab,
+    /// `Over` gate pill expanded (heaviest-layer detail visible).
+    pub gate_pill_expanded: bool,
+}
+
+/// Pictographic glyphs (icons, not localized copy).
+const GLYPH_OK: &str = "●";
+const GLYPH_NEAR: &str = "▲";
+const GLYPH_OVER: &str = "✕";
+const GLYPH_EXPAND: &str = "▾";
+const GLYPH_COLLAPSE: &str = "▴";
+
+/// Render the diagnostics bar (and the drawer below it when open) into
+/// `ui` (`ui-ux` §4.6). The shell positions the strip at the window bottom.
+#[allow(clippy::too_many_arguments)]
+pub fn render(
+    ui: &mut Ui,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    ctrl: &AppController,
+    manifests: &[PluginManifest],
+    folded: &FoldedDiagnostics,
+    data: &DiagnosticsBarData,
+    state: &mut DiagnosticsPanelState,
+    out: &mut Vec<UiCommand>,
+    actions: &mut Vec<DiagnosticsAction>,
+) {
+    let drawer_open = ctrl.prefs().diagnostics_open;
+    render_bar(
+        ui,
+        vm,
+        strings,
+        folded,
+        data,
+        drawer_open,
+        state,
+        out,
+        actions,
+    );
+    if drawer_open {
+        render_drawer(ui, strings, ctrl, manifests, folded, data, state);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compact 28 px status strip
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn render_bar(
+    ui: &mut Ui,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    folded: &FoldedDiagnostics,
+    data: &DiagnosticsBarData,
+    drawer_open: bool,
+    state: &mut DiagnosticsPanelState,
+    out: &mut Vec<UiCommand>,
+    actions: &mut Vec<DiagnosticsAction>,
+) {
+    Frame::new()
+        .fill(theme::BG_CHROME)
+        .inner_margin(Margin::symmetric(
+            theme::spacing::SM as i8,
+            theme::spacing::XS as i8,
+        ))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                // Explicit truncation priority: capture summary → VRAM →
+                // UI Δ → gate pill always kept (`ui-ux` §4.6).
+                if let Some(summary) = &data.capture_summary {
+                    ui.add(Label::new(summary.as_str()).truncate());
+                }
+                if let (Some(used), Some(total)) = (data.vram_used_mib, data.vram_total_mib) {
+                    ui.weak(strings.vram_label(used, total));
+                }
+                if let Some(delta) = folded.ui_cpu_delta() {
+                    let ms = delta.median_ns as f32 / 1_000_000.0;
+                    ui.colored_label(theme::TEXT_SECONDARY, strings.ui_delta_label(ms));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let chevron = ui.small_button(if drawer_open {
+                        GLYPH_COLLAPSE
+                    } else {
+                        GLYPH_EXPAND
+                    });
+                    if chevron.clicked() {
+                        actions.push(DiagnosticsAction::SetDrawerOpen { open: !drawer_open });
+                    }
+                    gate_pill(ui, vm, strings, folded, state, out);
+                });
+            });
+        });
+
+    // Heaviest-layer detail under the bar (revealed by clicking `Over`).
+    if state.gate_pill_expanded {
+        heaviest_detail(ui, vm, strings, folded, actions);
+    }
+}
+
+/// Performance gate pill: `● Performance OK — 7.1 of 11.5 ms budget` style,
+/// clickable when `Over` (selects the heaviest enabled layer via the frozen
+/// `UiCommand::SelectLayer`).
+fn gate_pill(
+    ui: &mut Ui,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    folded: &FoldedDiagnostics,
+    state: &mut DiagnosticsPanelState,
+    out: &mut Vec<UiCommand>,
+) {
+    let gate = folded.gate();
+    // The budget ruler names the capture class (AM-25: a gate is never
+    // quoted without naming it); derive it from the frozen budget constant.
+    let class = if gate.budget_ns == SYSTEM_GATE_RAW_YUV_P95_NS {
+        CaptureClass::RawYuv
+    } else {
+        CaptureClass::Mjpg30Hz
+    };
+    let used_ms = gate.p95_ns as f32 / 1_000_000.0;
+    let budget_ms = gate.budget_ns as f32 / 1_000_000.0;
+    let (glyph, color) = match gate.status {
+        GateStatus::Ok => (GLYPH_OK, theme::ACCENT_SIGNAL_TEXT),
+        GateStatus::NearBudget => (GLYPH_NEAR, theme::STATE_WARN_TEXT),
+        GateStatus::OverBudget => (GLYPH_OVER, theme::STATE_ERROR_TEXT),
+    };
+    let text = strings.gate_pill(gate.status, used_ms, budget_ms, class);
+    let resp = ui.colored_label(color, format!("{glyph} {text}"));
+
+    if gate.status == GateStatus::OverBudget {
+        let interact = ui.interact(resp.rect, Id::new("gate_pill"), Sense::click());
+        if interact.clicked() {
+            state.gate_pill_expanded = !state.gate_pill_expanded;
+            if state.gate_pill_expanded {
+                let enabled: Vec<u64> = vm
+                    .layers
+                    .iter()
+                    .filter(|row| row.enabled)
+                    .map(|row| row.instance_id)
+                    .collect();
+                if let Some(badge) = folded.heaviest_layer(&enabled) {
+                    out.push(UiCommand::SelectLayer(Some(badge.instance_id)));
+                }
+            }
+        }
+    }
+}
+
+/// `"Heaviest: Tint Color (4.1 ms) [Disable]"` detail row.
+fn heaviest_detail(
+    ui: &mut Ui,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    folded: &FoldedDiagnostics,
+    actions: &mut Vec<DiagnosticsAction>,
+) {
+    let enabled: Vec<u64> = vm
+        .layers
+        .iter()
+        .filter(|row| row.enabled)
+        .map(|row| row.instance_id)
+        .collect();
+    if let Some(badge) = folded.heaviest_layer(&enabled) {
+        if let Some(row) = vm
+            .layers
+            .iter()
+            .find(|r| r.instance_id == badge.instance_id)
+        {
+            let name = humanize(&row.plugin_id);
+            let ms = badge.median_ns as f32 / 1_000_000.0;
+            ui.horizontal(|ui| {
+                ui.weak(strings.heaviest_label(&name, ms));
+                if ui
+                    .small_button(strings.get(StrKey::ActionDisable))
+                    .clicked()
+                {
+                    actions.push(DiagnosticsAction::DisableLayer {
+                        instance_id: badge.instance_id,
+                    });
+                }
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Collapsible 188 px drawer
+// ---------------------------------------------------------------------------
+
+/// Expanded drawer: 3 tabs (`Timing | Engine | Plugins`) at `< 1440 px`,
+/// 3 columns at `≥ 1440 px` (`ui-ux` §4.6). AccessKit announcements on
+/// transitions are emitted by the shell (T11).
+fn render_drawer(
+    ui: &mut Ui,
+    strings: &StringTable,
+    ctrl: &AppController,
+    manifests: &[PluginManifest],
+    folded: &FoldedDiagnostics,
+    data: &DiagnosticsBarData,
+    state: &mut DiagnosticsPanelState,
+) {
+    let wide = ui.available_width() >= WIDE_BREAKPOINT;
+    ScrollArea::vertical()
+        .max_height(DRAWER_HEIGHT)
+        .show(ui, |ui| {
+            Frame::new()
+                .fill(theme::BG_CHROME)
+                .inner_margin(Margin::same(theme::spacing::SM as i8))
+                .show(ui, |ui| {
+                    if wide {
+                        ui.columns(3, |columns| {
+                            timing_tab(&mut columns[0], strings, folded, data);
+                            engine_tab(&mut columns[1], strings, ctrl, data);
+                            plugins_tab(&mut columns[2], strings, ctrl, manifests);
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            for (tab, key) in [
+                                (DiagTab::Timing, StrKey::DiagTabTiming),
+                                (DiagTab::Engine, StrKey::DiagTabEngine),
+                                (DiagTab::Plugins, StrKey::DiagTabPlugins),
+                            ] {
+                                if ui
+                                    .selectable_label(state.tab == tab, strings.get(key))
+                                    .clicked()
+                                {
+                                    state.tab = tab;
+                                }
+                            }
+                        });
+                        ui.separator();
+                        match state.tab {
+                            DiagTab::Timing => timing_tab(ui, strings, folded, data),
+                            DiagTab::Engine => engine_tab(ui, strings, ctrl, data),
+                            DiagTab::Plugins => plugins_tab(ui, strings, ctrl, manifests),
+                        }
+                    }
+                });
+        });
+}
+
+/// Timing tab: 300-frame rolling median & p95 per stage, separated totals,
+/// and the timestamp-source pill (`ui-ux` §4.6).
+fn timing_tab(
+    ui: &mut Ui,
+    strings: &StringTable,
+    folded: &FoldedDiagnostics,
+    data: &DiagnosticsBarData,
+) {
+    const STAGES: [(StageId, StrKey); StageId::COUNT] = [
+        (StageId::Capture, StrKey::StageCapture),
+        (StageId::Unpack, StrKey::StageUnpack),
+        (StageId::Preprocess, StrKey::StagePreprocess),
+        (StageId::Inference, StrKey::StageInference),
+        (StageId::Control, StrKey::StageControl),
+        (StageId::Composite, StrKey::StageComposite),
+        (StageId::Pack, StrKey::StagePack),
+        (StageId::Output, StrKey::StageOutput),
+    ];
+    for (stage, key) in STAGES {
+        if let Some(summary) = folded.stage(stage) {
+            timing_row(ui, strings, strings.get(key), summary);
+        }
+    }
+    ui.separator();
+    if let Some(summary) = folded.total_active() {
+        timing_row(ui, strings, strings.get(StrKey::TotalActiveLabel), summary);
+    }
+    if let Some(summary) = folded.ui_cpu_delta() {
+        timing_row(ui, strings, strings.get(StrKey::UiCpuDeltaLabel), summary);
+    }
+    if let Some(summary) = folded.unattributed_gpu() {
+        timing_row(
+            ui,
+            strings,
+            strings.get(StrKey::UnattributedGpuLabel),
+            summary,
+        );
+    }
+    // Timestamp-source pill (OPEN-UI-10).
+    let pill = if data.timestamp_source_gpu {
+        StrKey::TimestampGpuPill
+    } else {
+        StrKey::TimestampCpuPill
+    };
+    ui.weak(strings.get(pill));
+}
+
+fn timing_row(ui: &mut Ui, strings: &StringTable, label: &str, summary: StageSummary) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.monospace(strings.timing_cells(
+                summary.median_ns as f32 / 1_000_000.0,
+                summary.p95_ns as f32 / 1_000_000.0,
+            ));
+        });
+    });
+}
+
+/// Engine tab: prefs-backed rows + shell-supplied runtime cells.
+fn engine_tab(ui: &mut Ui, strings: &StringTable, ctrl: &AppController, data: &DiagnosticsBarData) {
+    let prefs = ctrl.prefs();
+    engine_row(
+        ui,
+        strings.get(StrKey::EngineModel),
+        prefs.model_id.as_str(),
+    );
+    engine_row(
+        ui,
+        strings.get(StrKey::EngineModelInput),
+        &prefs.model_input.to_string(),
+    );
+    engine_row(
+        ui,
+        strings.get(StrKey::EngineResolution),
+        &prefs.output_resolution.to_string(),
+    );
+    engine_row(
+        ui,
+        strings.get(StrKey::EngineMirrorPreview),
+        strings.get(if prefs.mirror_preview {
+            StrKey::ToggleOn
+        } else {
+            StrKey::ToggleOff
+        }),
+    );
+    engine_row(
+        ui,
+        strings.get(StrKey::EngineMirrorOutput),
+        strings.get(StrKey::MirrorDivergentCaption),
+    );
+    // M5: no EP chain, no active AI capabilities.
+    engine_row(
+        ui,
+        strings.get(StrKey::EngineEpChain),
+        strings.get(StrKey::EpNoneM5),
+    );
+    engine_row(
+        ui,
+        strings.get(StrKey::EngineAiCaps),
+        strings.get(StrKey::AiCapabilitiesNone),
+    );
+    if let (Some(used), Some(total)) = (data.pipeline_cache_used, data.pipeline_cache_total) {
+        engine_row(
+            ui,
+            strings.get(StrKey::PipelineCacheLabel),
+            &format!("{used} / {total}"),
+        );
+    }
+    if let Some(drops) = data.preview_drops {
+        engine_row(
+            ui,
+            strings.get(StrKey::PreviewDropsLabel),
+            &drops.to_string(),
+        );
+    }
+    if let Some(sheds) = data.fps_sheds {
+        engine_row(ui, strings.get(StrKey::FpsShedsLabel), &sheds.to_string());
+    }
+    if data.asset_budget_exceeded {
+        ui.colored_label(
+            theme::STATE_WARN_TEXT,
+            strings.get(StrKey::AssetBudgetExceededLabel),
+        );
+    }
+}
+
+fn engine_row(ui: &mut Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.weak(value);
+        });
+    });
+}
+
+/// Plugins tab: all discovered plugins with `plugin_id`, `Tier`,
+/// `Bundled`/`Unverified`, and trapped count. (`uniform_overruns` /
+/// `active==0 skips` have no data source yet — residual for T12.)
+fn plugins_tab(
+    ui: &mut Ui,
+    strings: &StringTable,
+    ctrl: &AppController,
+    manifests: &[PluginManifest],
+) {
+    for manifest in manifests {
+        ui.horizontal(|ui| {
+            ui.monospace(manifest.id.as_str());
+            ui.weak(strings.get(StrKey::Tier1Wgsl));
+            let (badge, color) = if manifest.trusted {
+                (strings.get(StrKey::BadgeBundled), theme::ACCENT_SIGNAL_TEXT)
+            } else {
+                (strings.get(StrKey::BadgeUnverified), theme::TEXT_MUTED)
+            };
+            ui.colored_label(color, badge);
+            let traps = ctrl.gpu_trap_count(&manifest.id);
+            if traps > 0 {
+                ui.colored_label(theme::STATE_ERROR_TEXT, traps.to_string());
+            }
+        });
+    }
+}

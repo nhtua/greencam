@@ -8,6 +8,7 @@
 //! the binary by `include_str!` inside [`renderer`] — it is deliberately not
 //! a module of its own.
 
+pub mod panels;
 pub mod renderer;
 pub mod theme;
 pub mod window;

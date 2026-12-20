@@ -1,0 +1,748 @@
+//! Dynamic Inspector Rail panel (M5 plan Task 10, `ui-ux.md` §4.5).
+//!
+//! Pure presentation: reads [`UiViewModel::inspector`] ([`WidgetSpec`]s from
+//! Task 6) + [`StringTable`] + [`AppController`] read accessors, appends
+//! [`UiCommand`]s, and emits panel-local [`InspectorAction`]s for operations
+//! the frozen `UiCommand` set cannot express (Task 11 shell dispatches them
+//! to `AppController` mutators). Zero inline user-facing string literals;
+//! zero pipeline or `std::fs` calls.
+//!
+//! Sections: `Layer` common controls (Enabled / opacity / M5-disabled scope
+//! segments / Advanced ▸ scale + blend) → `<Plugin>` manifest params (all
+//! six kinds) → `MatteEdge` (PersonCutout kind only, zero `plugin_id`
+//! hardcoding via `LayerKind`) → global Model/Mask-Quality view when no
+//! layer is selected.
+
+use std::collections::BTreeMap;
+
+use egui::{
+    pos2, vec2,
+    widgets::color_picker::{color_edit_button_srgba, Alpha},
+    Color32, DragValue, Rect, Sense, Slider, Stroke, StrokeKind, Ui,
+};
+
+use greencam_core::{BlendMode, LayerKind, LayerScope, ParamValue, PassScale};
+use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
+
+use crate::app::command::UiCommand;
+use crate::app::controller::AppController;
+use crate::app::i18n::StringTable;
+use crate::app::keys::StrKey;
+use crate::app::persistence::DeviceViewPrefs;
+use crate::app::view_model::{UiViewModel, WidgetSpec};
+use crate::frontend::egui::theme;
+
+/// Inspector operations the frozen `UiCommand` set cannot express. The
+/// shell (Task 11) dispatches these to `AppController` mutators; panel code
+/// never calls mutators itself (pure-presentation rule).
+#[derive(Clone, Debug)]
+pub enum InspectorAction {
+    /// Toggle enabled state of a layer (controller `set_layer_enabled`).
+    SetLayerEnabled { instance_id: u64, enabled: bool },
+    /// Set layer opacity 0..=1 (controller `set_layer_opacity`).
+    SetLayerOpacity { instance_id: u64, opacity: f32 },
+    /// Set mask scope (controller `set_mask_scope`).
+    SetMaskScope { instance_id: u64, scope: LayerScope },
+    /// Set render scale (no controller mutator yet — pending lead ruling).
+    SetPassScale { instance_id: u64, scale: PassScale },
+    /// Set blend mode (no controller mutator yet — pending lead ruling).
+    SetBlendMode { instance_id: u64, blend: BlendMode },
+    /// Set the shared cutout edge (controller `set_matte_edge`).
+    SetMatteEdge { feather_px: u32, threshold: f32 },
+    /// Persist changed device prefs (controller `apply_device_prefs`).
+    ApplyDevicePrefs(DeviceViewPrefs),
+    /// Open the native RVM weights folder picker (shell `rfd` handler for
+    /// `AppEffect::OpenRvmDirPicker`).
+    ChooseRvmFolder,
+}
+
+/// Shared cutout edge + per-layer `Layer`-section values the frozen
+/// `UiViewModel` cannot read back (contract gap flagged to the lead): the
+/// panel keeps the last-edited values so sliders render persistently, and
+/// emits actions for the shell to apply.
+#[derive(Clone, Debug)]
+pub struct LayerSectionValues {
+    /// Layer opacity 0..=1 (default 1.0).
+    pub opacity: f32,
+    /// Mask scope (default `All`; BG/FG are M5-disabled).
+    pub scope: LayerScope,
+    /// Render scale (default `Full`).
+    pub pass_scale: PassScale,
+    /// Blend mode (default `SrcOver`).
+    pub blend: BlendMode,
+}
+
+impl Default for LayerSectionValues {
+    fn default() -> Self {
+        Self {
+            opacity: 1.0,
+            scope: LayerScope::All,
+            pass_scale: PassScale::Full,
+            blend: BlendMode::SrcOver,
+        }
+    }
+}
+
+/// Persistent UI state for the Inspector rail (owned by the Task 11 shell).
+#[derive(Clone, Debug)]
+pub struct InspectorState {
+    /// Per-layer `Layer`-section values (see [`LayerSectionValues`]).
+    pub layer_values: BTreeMap<u64, LayerSectionValues>,
+    /// Shared cutout edge (MatteEdge section): feather px + threshold.
+    /// Seeded with [`MatteEdge::default`] (feather 2, threshold 0.5) — the
+    /// frozen contract has no matte-edge read accessor.
+    pub matte_feather_px: u32,
+    pub matte_threshold: f32,
+}
+
+impl Default for InspectorState {
+    fn default() -> Self {
+        Self {
+            layer_values: BTreeMap::new(),
+            matte_feather_px: 2,
+            matte_threshold: 0.5,
+        }
+    }
+}
+
+impl InspectorState {
+    fn layer_values(&mut self, instance_id: u64) -> &mut LayerSectionValues {
+        self.layer_values.entry(instance_id).or_default()
+    }
+}
+
+/// Render the Inspector rail content into `ui` (`ui-ux` §4.5): the `Layer`
+/// section + manifest params for the selected layer, or the global
+/// Model/Mask-Quality view when nothing is selected.
+pub fn render(
+    ui: &mut Ui,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    ctrl: &AppController,
+    state: &mut InspectorState,
+    out: &mut Vec<UiCommand>,
+    actions: &mut Vec<InspectorAction>,
+) {
+    ui.vertical(|ui| match ctrl.selected_layer() {
+        Some(instance_id) => {
+            layer_section(ui, vm, strings, ctrl, state, instance_id, out, actions);
+        }
+        None => global_view(ui, strings, ctrl, out, actions),
+    });
+}
+
+/// Header + Section 1 (`Layer` common controls) + Section 2 (manifest
+/// params) + the `MatteEdge` section (PersonCutout kind only).
+#[allow(clippy::too_many_arguments)]
+fn layer_section(
+    ui: &mut Ui,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    ctrl: &AppController,
+    state: &mut InspectorState,
+    instance_id: u64,
+    out: &mut Vec<UiCommand>,
+    actions: &mut Vec<InspectorAction>,
+) {
+    let Some(row) = vm.layers.iter().find(|r| r.instance_id == instance_id) else {
+        return;
+    };
+    let manifest = ctrl.manifest(&row.plugin_id);
+    let name = super::layer_stack::humanize(&row.plugin_id);
+
+    // Header: stable `#N` badge + humanized name + version + trust pill.
+    ui.horizontal(|ui| {
+        ui.strong(format!("#{instance_id} {name}"));
+        if let Some(manifest) = manifest {
+            ui.weak(manifest.version.as_str());
+            let badge = if manifest.trusted {
+                strings.get(StrKey::BadgeBundled)
+            } else {
+                strings.get(StrKey::BadgeUnverified)
+            };
+            let badge_resp = ui.colored_label(
+                if manifest.trusted {
+                    theme::ACCENT_SIGNAL_TEXT
+                } else {
+                    theme::TEXT_MUTED
+                },
+                badge,
+            );
+            if !manifest.trusted {
+                badge_resp.on_hover_text(strings.get(StrKey::BadgeUnverifiedTooltip));
+            }
+        }
+    });
+    ui.separator();
+
+    // --- Section 1: Layer common controls ---
+    ui.strong(strings.get(StrKey::SectionLayer));
+
+    // Enabled switch.
+    let mut enabled = row.enabled;
+    if ui
+        .checkbox(&mut enabled, strings.get(StrKey::ControlEnabled))
+        .changed()
+    {
+        actions.push(InspectorAction::SetLayerEnabled {
+            instance_id,
+            enabled,
+        });
+    }
+
+    // Layer opacity slider (0–100%): the frozen view model has no read path
+    // for opacity (contract gap flagged to the lead), so the slider renders
+    // the panel's last-edited value and emits `SetLayerOpacity`.
+    let mut opacity = state.layer_values(instance_id).opacity;
+    if ui
+        .add(Slider::new(&mut opacity, 0.0..=1.0).text(strings.get(StrKey::ControlLayerOpacity)))
+        .changed()
+    {
+        state.layer_values(instance_id).opacity = opacity;
+        actions.push(InspectorAction::SetLayerOpacity {
+            instance_id,
+            opacity,
+        });
+    }
+
+    // Mask scope segmented control: `All | BG | FG`; BG/FG are M5-disabled
+    // with the `"Requires Person Cutout (M6)"` tooltip.
+    ui.horizontal(|ui| {
+        ui.label(strings.get(StrKey::ControlMaskScope));
+        let segments = [
+            (LayerScope::All, StrKey::ScopeAll),
+            (LayerScope::BackgroundOnly, StrKey::ScopeBg),
+            (LayerScope::ForegroundOnly, StrKey::ScopeFg),
+        ];
+        for (scope, key) in segments {
+            let supported = ctrl.mask_scope_supported(scope);
+            let mut resp = ui
+                .add_enabled_ui(supported, |ui| {
+                    ui.radio_value(
+                        &mut state.layer_values(instance_id).scope,
+                        scope,
+                        strings.get(key),
+                    )
+                })
+                .inner;
+            if !supported {
+                resp = resp.on_hover_text(strings.get(StrKey::ScopeM6Tooltip));
+            }
+            if resp.changed() {
+                actions.push(InspectorAction::SetMaskScope {
+                    instance_id,
+                    scope: state.layer_values(instance_id).scope,
+                });
+            }
+        }
+    });
+
+    // Advanced ▸ disclosure: Render scale + Blend mode.
+    ui.collapsing(strings.get(StrKey::AdvancedDisclosure), |ui| {
+        // Render scale: `1× | 0.5× | 0.25×` (numeric labels from the frozen
+        // `PassScale::factor` multipliers — no copy literals).
+        ui.horizontal(|ui| {
+            for scale in [PassScale::Full, PassScale::Half, PassScale::Quarter] {
+                let label = format!("{}×", scale.factor());
+                if ui
+                    .radio_value(
+                        &mut state.layer_values(instance_id).pass_scale,
+                        scale,
+                        label,
+                    )
+                    .changed()
+                {
+                    actions.push(InspectorAction::SetPassScale {
+                        instance_id,
+                        scale: state.layer_values(instance_id).pass_scale,
+                    });
+                }
+            }
+        });
+        // Blend mode: technical identifiers as they appear in manifest TOML
+        // (`blend = "Replace"`), not localized copy.
+        ui.horizontal(|ui| {
+            for blend in [BlendMode::SrcOver, BlendMode::Additive, BlendMode::Replace] {
+                let label = match blend {
+                    BlendMode::SrcOver => "SrcOver",
+                    BlendMode::Additive => "Additive",
+                    BlendMode::Replace => "Replace",
+                };
+                if ui
+                    .radio_value(&mut state.layer_values(instance_id).blend, blend, label)
+                    .changed()
+                {
+                    actions.push(InspectorAction::SetBlendMode {
+                        instance_id,
+                        blend: state.layer_values(instance_id).blend,
+                    });
+                }
+            }
+        });
+    });
+
+    // --- Section 2: manifest params (zero plugin_id hardcoding — every
+    // widget comes from Task 6's `WidgetSpec`s built from the manifest). ---
+    for spec in &vm.inspector {
+        render_spec(ui, strings, manifest, spec, out);
+    }
+
+    // --- MatteEdge section: PersonCutout kind only (zero plugin_id
+    // hardcoding via the frozen `LayerKind`; M6+ feature). ---
+    let is_person_cutout = manifest.is_some_and(|m| m.kind == Some(LayerKind::PersonCutout));
+    if is_person_cutout {
+        ui.separator();
+        ui.strong(strings.get(StrKey::MatteEdgeSection));
+        ui.weak(strings.get(StrKey::MatteEdgeSharedCaption));
+
+        let mut feather = state.matte_feather_px as f32;
+        if ui
+            .add(
+                Slider::new(&mut feather, 0.0..=32.0).text(strings.get(StrKey::MatteFeatherRadius)),
+            )
+            .changed()
+        {
+            state.matte_feather_px = feather.round() as u32;
+            actions.push(InspectorAction::SetMatteEdge {
+                feather_px: state.matte_feather_px,
+                threshold: state.matte_threshold,
+            });
+        }
+
+        let mut threshold = state.matte_threshold;
+        if ui
+            .add(Slider::new(&mut threshold, 0.0..=1.0).text(strings.get(StrKey::MatteThreshold)))
+            .changed()
+        {
+            state.matte_threshold = threshold;
+            actions.push(InspectorAction::SetMatteEdge {
+                feather_px: state.matte_feather_px,
+                threshold,
+            });
+        }
+        ui.weak(strings.get(StrKey::MatteEdgeCaption));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manifest param widgets (all six frozen `WidgetSpec` kinds)
+// ---------------------------------------------------------------------------
+
+/// One manifest param widget. Micro-interactions per `ui-ux` §4.5:
+/// double-click resets to the manifest default, a modified dot marks
+/// deviations, `Shift` holds 0.1× fine adjustment, slider step is
+/// `(max − min) / 100`, and typed values clamp on commit.
+fn render_spec(
+    ui: &mut Ui,
+    strings: &StringTable,
+    manifest: Option<&PluginManifest>,
+    spec: &WidgetSpec,
+    out: &mut Vec<UiCommand>,
+) {
+    match spec {
+        WidgetSpec::Slider {
+            instance_id,
+            param_name,
+            min,
+            max,
+            value,
+        } => {
+            let default_value = manifest_default(manifest, param_name);
+            let mut v = *value;
+            let shift = ui.ctx().input(|i| i.modifiers.shift);
+            let mut slider =
+                Slider::new(&mut v, *min..=*max).text(super::layer_stack::humanize(param_name));
+            let step = (*max - *min) / 100.0;
+            if step > 0.0 {
+                let step = if shift { step / 10.0 } else { step };
+                slider = slider.step_by(f64::from(step));
+            }
+            let resp = ui.add(slider);
+            if resp.double_clicked() {
+                if let Some(default_value) = default_value {
+                    out.push(UiCommand::SetLayerParam {
+                        instance_id: *instance_id,
+                        name: param_name.clone(),
+                        value: ParamValue::Slider(default_value),
+                    });
+                }
+            } else if resp.changed() {
+                out.push(UiCommand::SetLayerParam {
+                    instance_id: *instance_id,
+                    name: param_name.clone(),
+                    value: ParamValue::Slider(v),
+                });
+            }
+            // Subtle modified dot beside non-default params.
+            let modified = default_value.is_some_and(|d| (d - v).abs() > f32::EPSILON);
+            if modified {
+                let dot_center = resp.rect.right_top() + vec2(6.0, -2.0);
+                ui.painter()
+                    .circle_filled(dot_center, 2.0, theme::ACCENT_SIGNAL);
+            }
+        }
+
+        WidgetSpec::Toggle {
+            instance_id,
+            param_name,
+            value,
+        } => {
+            let mut v = *value;
+            ui.horizontal(|ui| {
+                if ui
+                    .checkbox(&mut v, super::layer_stack::humanize(param_name))
+                    .changed()
+                {
+                    out.push(UiCommand::SetLayerParam {
+                        instance_id: *instance_id,
+                        name: param_name.clone(),
+                        value: ParamValue::Toggle(v),
+                    });
+                }
+                // Explicit On/Off state label (disambiguated from Layer
+                // Enabled, ui-ux §4.5).
+                ui.colored_label(
+                    theme::TEXT_MUTED,
+                    strings.get(if v {
+                        StrKey::ToggleOn
+                    } else {
+                        StrKey::ToggleOff
+                    }),
+                );
+            });
+        }
+
+        WidgetSpec::Choice {
+            instance_id,
+            param_name,
+            options,
+            value,
+        } => {
+            let mut v = *value;
+            ui.horizontal(|ui| {
+                ui.label(super::layer_stack::humanize(param_name));
+                if options.len() <= 4 {
+                    // Segmented control; option names come from the manifest
+                    // (data, not copy). Asset thumbnails / GIF play-pause need
+                    // texture plumbing panels don't have — residual for T12.
+                    for (i, option) in options.iter().enumerate() {
+                        if ui.radio_value(&mut v, i as i32, option.as_str()).changed() {
+                            out.push(UiCommand::SetLayerParam {
+                                instance_id: *instance_id,
+                                name: param_name.clone(),
+                                value: ParamValue::Choice(v),
+                            });
+                        }
+                    }
+                } else {
+                    // ComboBox with type-ahead for > 4 options.
+                    let selected = options
+                        .get(usize::try_from(v).unwrap_or(0))
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    egui::ComboBox::from_id_salt(("choice", param_name.as_str()))
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for (i, option) in options.iter().enumerate() {
+                                if ui
+                                    .selectable_label(i as i32 == v, option.as_str())
+                                    .clicked()
+                                {
+                                    v = i as i32;
+                                    out.push(UiCommand::SetLayerParam {
+                                        instance_id: *instance_id,
+                                        name: param_name.clone(),
+                                        value: ParamValue::Choice(v),
+                                    });
+                                }
+                            }
+                        });
+                }
+            });
+        }
+
+        WidgetSpec::Color {
+            instance_id,
+            param_name,
+            value,
+        } => {
+            // sRGB [0..1] round-trip matching `tint.wgsl`'s `srgb_to_linear`
+            // shader contract.
+            let mut color = Color32::from_rgba_unmultiplied(
+                (value[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (value[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (value[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+                (value[3] * 255.0).round().clamp(0.0, 255.0) as u8,
+            );
+            // Tier-1 filter manifests ignore alpha: hide the alpha option.
+            let alpha = if manifest.is_some_and(|m| m.kind == Some(LayerKind::Filter)) {
+                Alpha::Opaque
+            } else {
+                Alpha::OnlyBlend
+            };
+            ui.horizontal(|ui| {
+                ui.label(super::layer_stack::humanize(param_name));
+                if color_edit_button_srgba(ui, &mut color, alpha).changed() {
+                    out.push(UiCommand::SetLayerParam {
+                        instance_id: *instance_id,
+                        name: param_name.clone(),
+                        value: ParamValue::Color([
+                            f32::from(color.r()) / 255.0,
+                            f32::from(color.g()) / 255.0,
+                            f32::from(color.b()) / 255.0,
+                            f32::from(color.a()) / 255.0,
+                        ]),
+                    });
+                }
+            });
+        }
+
+        WidgetSpec::Vec2Rect { .. } | WidgetSpec::FilePicker { .. } => {
+            render_placement_or_file(ui, strings, spec, out);
+        }
+    }
+}
+
+/// Manifest default for a param name (slider reset target), if present.
+fn manifest_default(manifest: Option<&PluginManifest>, param_name: &str) -> Option<f32> {
+    manifest.and_then(|m| {
+        m.params.iter().find_map(|descriptor| match descriptor {
+            ParamDescriptor::Slider { name, default, .. } if name == param_name => Some(*default),
+            _ => None,
+        })
+    })
+}
+
+/// Unified placement controls for paired `position` + `size` `vec2` params,
+/// or the `file` picker (`ui-ux` §4.5).
+fn render_placement_or_file(
+    ui: &mut Ui,
+    strings: &StringTable,
+    spec: &WidgetSpec,
+    out: &mut Vec<UiCommand>,
+) {
+    match spec {
+        WidgetSpec::Vec2Rect {
+            instance_id,
+            pos_param,
+            pos,
+            size_param,
+            size,
+            aspect_locked,
+        } => {
+            let mut pos = *pos;
+            let mut size = *size;
+            let old_size = size;
+            let mut changed = false;
+
+            // Synchronized keyboard-editable X / Y / W / H fields (axis
+            // letters are field identifiers, per the spec's own naming).
+            ui.horizontal(|ui| {
+                ui.label("X");
+                if ui.add(DragValue::new(&mut pos[0])).changed() {
+                    changed = true;
+                }
+                ui.label("Y");
+                if ui.add(DragValue::new(&mut pos[1])).changed() {
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("W");
+                if ui.add(DragValue::new(&mut size[0])).changed() {
+                    changed = true;
+                }
+                ui.label("H");
+                if ui.add(DragValue::new(&mut size[1])).changed() {
+                    changed = true;
+                }
+            });
+
+            // Aspect Lock toggle (persistent lock state is a frozen command).
+            let mut locked = *aspect_locked;
+            if ui
+                .checkbox(&mut locked, strings.get(StrKey::AspectLock))
+                .changed()
+            {
+                out.push(UiCommand::SetGizmoAspectLock {
+                    instance_id: *instance_id,
+                    locked,
+                });
+            }
+
+            // Aspect coupling: when locked, an axis edit scales the other.
+            if locked
+                && size[0] > 0.0
+                && old_size[0] > 0.0
+                && (size[0] - old_size[0]).abs() > f32::EPSILON
+            {
+                size[1] = old_size[1] * (size[0] / old_size[0]);
+                changed = true;
+            } else if locked
+                && size[1] > 0.0
+                && old_size[1] > 0.0
+                && (size[1] - old_size[1]).abs() > f32::EPSILON
+            {
+                size[0] = old_size[0] * (size[1] / old_size[1]);
+                changed = true;
+            }
+
+            if changed {
+                out.push(UiCommand::UpdateLayerRect {
+                    instance_id: *instance_id,
+                    pos_param: pos_param.clone(),
+                    pos,
+                    size_param: size_param.clone(),
+                    size,
+                    dragging: false,
+                });
+            }
+
+            // Synchronized 16:9 mini-preview box + caption.
+            mini_preview(ui, pos, size);
+            ui.weak(strings.get(StrKey::RectPreviewCaption));
+        }
+
+        WidgetSpec::FilePicker {
+            instance_id,
+            param_name,
+            value,
+            warning,
+            ..
+        } => {
+            ui.horizontal(|ui| {
+                ui.label(super::layer_stack::humanize(param_name));
+                match value {
+                    Some(path) => {
+                        let name = path
+                            .file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        ui.weak(name);
+                    }
+                    None => {
+                        ui.weak(strings.get(StrKey::FileBuiltinPlaceholder));
+                    }
+                }
+                if ui.small_button(strings.get(StrKey::FileChoose)).clicked() {
+                    out.push(UiCommand::RequestLayerFilePick {
+                        instance_id: *instance_id,
+                        param_name: param_name.clone(),
+                    });
+                }
+                if value.is_some() && ui.small_button(strings.get(StrKey::FileClear)).clicked() {
+                    out.push(UiCommand::SetLayerParam {
+                        instance_id: *instance_id,
+                        name: param_name.clone(),
+                        value: ParamValue::File(None),
+                    });
+                }
+            });
+            if let Some(warning) = warning {
+                // Controller-provided inline warning (missing file / budget).
+                ui.colored_label(theme::STATE_WARN_TEXT, warning.as_str());
+            }
+        }
+
+        _ => {}
+    }
+}
+
+/// Synchronized 16:9 mini-preview box: the layer rect drawn in output space
+/// (top-left anchor, normalized coords) inside a 16:9 frame.
+fn mini_preview(ui: &mut Ui, pos: [f32; 2], size: [f32; 2]) {
+    let width = ui.available_width().min(160.0);
+    let height = width * 9.0 / 16.0;
+    let (frame_rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_stroke(
+        frame_rect,
+        theme::spacing::XS,
+        Stroke::new(1.0, theme::BORDER_SUBTLE),
+        StrokeKind::Middle,
+    );
+    let inner = Rect::from_min_size(
+        pos2(
+            frame_rect.left() + pos[0] * frame_rect.width(),
+            frame_rect.top() + pos[1] * frame_rect.height(),
+        ),
+        vec2(size[0] * frame_rect.width(), size[1] * frame_rect.height()),
+    );
+    painter.rect_filled(inner, 1.0, theme::ACCENT_SIGNAL);
+}
+
+// ---------------------------------------------------------------------------
+// Global view (no layer selected)
+// ---------------------------------------------------------------------------
+
+/// Global AI Model / Mask-Quality view (ui-ux §4.5): model choice + RVM
+/// folder picker + informational M6 badge, mask quality segments, and the
+/// undoable `Reset All to Defaults` (frozen command).
+fn global_view(
+    ui: &mut Ui,
+    strings: &StringTable,
+    ctrl: &AppController,
+    out: &mut Vec<UiCommand>,
+    actions: &mut Vec<InspectorAction>,
+) {
+    // AI Model section: MODNet (default) vs user-loaded RVM.
+    ui.strong(strings.get(StrKey::AiModelSection));
+    let mut is_rvm = ctrl.prefs().model_id == "rvm";
+    ui.horizontal(|ui| {
+        if ui
+            .radio_value(&mut is_rvm, false, strings.get(StrKey::ModelModnet))
+            .changed()
+        {
+            let mut prefs = ctrl.prefs().clone();
+            prefs.model_id = "modnet".to_owned();
+            actions.push(InspectorAction::ApplyDevicePrefs(prefs));
+        }
+        if ui
+            .radio_value(&mut is_rvm, true, strings.get(StrKey::ModelRvm))
+            .changed()
+        {
+            let mut prefs = ctrl.prefs().clone();
+            prefs.model_id = "rvm".to_owned();
+            actions.push(InspectorAction::ApplyDevicePrefs(prefs));
+        }
+    });
+    if ui
+        .small_button(strings.get(StrKey::ChooseRvmFolder))
+        .clicked()
+    {
+        actions.push(InspectorAction::ChooseRvmFolder);
+    }
+    // Informational M6 badge: inference is not active in M5.
+    ui.weak(strings.get(StrKey::ModelM6Badge));
+
+    // Mask Quality section: Fast 256 vs Detailed 512.
+    ui.add_space(theme::spacing::SM);
+    ui.strong(strings.get(StrKey::MaskQualitySection));
+    let mut input = ctrl.prefs().model_input;
+    ui.horizontal(|ui| {
+        if ui
+            .radio_value(&mut input, 256, strings.get(StrKey::MaskQualityFast))
+            .changed()
+        {
+            let mut prefs = ctrl.prefs().clone();
+            prefs.model_input = 256;
+            actions.push(InspectorAction::ApplyDevicePrefs(prefs));
+        }
+        if ui
+            .radio_value(&mut input, 512, strings.get(StrKey::MaskQualityDetailed))
+            .changed()
+        {
+            let mut prefs = ctrl.prefs().clone();
+            prefs.model_input = 512;
+            actions.push(InspectorAction::ApplyDevicePrefs(prefs));
+        }
+    });
+
+    // Undoable global reset (frozen command; `Cmd/Ctrl+Z` reverts).
+    ui.add_space(theme::spacing::SM);
+    if ui
+        .small_button(strings.get(StrKey::ActionResetAllDefaults))
+        .clicked()
+    {
+        out.push(UiCommand::ResetAllDefaults);
+    }
+}

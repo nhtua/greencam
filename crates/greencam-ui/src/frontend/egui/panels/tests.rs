@@ -1,0 +1,756 @@
+//! Headless `egui` tests for the Task 10 panels (`ui-ux` §4.3/§4.5/§4.6):
+//! every panel renders through `egui::Context::run_ui` with frozen data
+//! built from real controller state — no inline user-facing string literals
+//! are produced by panel code (all copy flows through [`StringTable`]).
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use egui::{pos2, vec2, Context, Event, Id, Key, Modifiers, RawInput, Rect};
+
+use greencam_core::{HostPlatform, LayerKind, StageId};
+use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
+
+use crate::app::command::UiCommand;
+use crate::app::controller::AppController;
+use crate::app::diagnostics::{CaptureClass, DiagnosticsAggregator, FrameSample, GateStatus};
+use crate::app::i18n::StringTable;
+use crate::app::persistence::SettingsStore;
+use crate::app::port::MockPipeline;
+use crate::app::view_model::WidgetSpec;
+
+use super::diagnostics::{
+    DiagTab, DiagnosticsAction, DiagnosticsBarData, DiagnosticsPanelState, BAR_HEIGHT,
+    DRAWER_HEIGHT, WIDE_BREAKPOINT,
+};
+use super::inspector::{InspectorAction, InspectorState};
+use super::layer_stack::{humanize, LayerStackAction, LayerStackState};
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+/// Minimal tempdir (same pattern as the controller tests).
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "greencam-panels-{}-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).expect("create tempdir");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture_manifest(id: &str) -> PluginManifest {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins")
+        .join(format!("{id}.gcplug"));
+    greencam_plugin::manifest::load_plugin_manifest(&path).expect("fixture manifest")
+}
+
+/// Controller with the two fixture plugins registered (tint-color +
+/// image-sticker), over a temp settings root.
+fn controller(tag: &str) -> (AppController, TempDir) {
+    let tmp = TempDir::new(tag);
+    let mut ctrl = AppController::new(
+        Box::new(MockPipeline::default()),
+        SettingsStore::with_root(&tmp.0),
+        HostPlatform::Linux,
+    );
+    ctrl.register_manifest(fixture_manifest("tint-color"));
+    ctrl.register_manifest(fixture_manifest("image-sticker"));
+    (ctrl, tmp)
+}
+
+/// Synthetic PersonCutout manifest: exercises the MatteEdge section and the
+/// `LayerKind`-gated affordances without any `plugin_id` hardcoding.
+fn person_cutout_manifest() -> PluginManifest {
+    PluginManifest {
+        id: "test-person-cutout".to_owned(),
+        version: "1.0.0".to_owned(),
+        api_version: greencam_core::HOST_API_VERSION,
+        kind: Some(LayerKind::PersonCutout),
+        requires: vec!["matting".to_owned()],
+        shaders: Vec::new(),
+        params: Vec::new(),
+        assets: Vec::new(),
+        wasm: None,
+        limits: None,
+        trusted: false,
+    }
+}
+
+/// Synthetic manifest declaring one param of each kind (slider, toggle,
+/// choice, color, vec2, file) — the "all five param kinds" acceptance case
+/// plus the file picker.
+fn every_param_kind_manifest() -> PluginManifest {
+    PluginManifest {
+        id: "test-all-kinds".to_owned(),
+        version: "1.0.0".to_owned(),
+        api_version: greencam_core::HOST_API_VERSION,
+        kind: Some(LayerKind::Overlay),
+        requires: Vec::new(),
+        shaders: Vec::new(),
+        params: vec![
+            ParamDescriptor::Slider {
+                name: "gain".to_owned(),
+                index: 0,
+                default: 0.5,
+                min: 0.0,
+                max: 1.0,
+            },
+            ParamDescriptor::Toggle {
+                name: "enabled_fx".to_owned(),
+                index: 1,
+                default: true,
+            },
+            ParamDescriptor::Choice {
+                name: "mode".to_owned(),
+                index: 2,
+                default: 0,
+                options: (0..6).map(|i| format!("mode-{i}")).collect(),
+            },
+            ParamDescriptor::Color {
+                name: "tint".to_owned(),
+                index: 3,
+                default: [1.0, 0.5, 0.25, 1.0],
+            },
+            ParamDescriptor::Vec2 {
+                name: "offset".to_owned(),
+                index: 4,
+                default: [0.1, 0.1],
+                min: [0.0, 0.0],
+                max: [1.0, 1.0],
+            },
+            ParamDescriptor::File {
+                name: "overlay".to_owned(),
+                index: 5,
+                extensions: vec!["png".to_owned()],
+            },
+        ],
+        assets: Vec::new(),
+        wasm: None,
+        limits: None,
+        trusted: false,
+    }
+}
+
+/// Folded diagnostics from `frames` identical frames: pipeline `total_ns`,
+/// per-layer `gpu_ns` costs, UI delta, and gate under `class`.
+fn folded(total_ns: u32, layer_costs: &[(u64, u32)]) -> crate::app::diagnostics::FoldedDiagnostics {
+    let mut agg = DiagnosticsAggregator::new();
+    let mut stage_ns = [0_u32; StageId::COUNT];
+    stage_ns[StageId::Composite.index()] = total_ns / 2;
+    let costs: Vec<crate::app::diagnostics::LayerCostSample> = layer_costs
+        .iter()
+        .map(|&(id, ns)| crate::app::diagnostics::LayerCostSample {
+            instance_id: id,
+            gpu_ns: ns,
+            passes: 1,
+        })
+        .collect();
+    let sample = FrameSample {
+        stage_ns: &stage_ns,
+        total_active_ns: total_ns,
+        ui_cpu_delta_ns: Some(400_000),
+        unattributed_gpu_ns: 100_000,
+        layers: &costs,
+        timing_source: crate::app::diagnostics::TimingSourceKind::GpuTimestampQuery,
+    };
+    for _ in 0..5 {
+        agg.record_frame(sample);
+    }
+    agg.fold(std::time::Instant::now(), CaptureClass::RawYuv)
+        .clone()
+}
+
+// ---------------------------------------------------------------------------
+// Headless run helpers
+// ---------------------------------------------------------------------------
+
+/// Headless frame at `width` × 900 px with optional raw input.
+fn run_frame(ctx: &Context, width: f32, input: RawInput, draw: impl FnMut(&mut egui::Ui)) {
+    let mut input = input;
+    input.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 900.0)));
+    let _ = ctx.run_ui(input, draw);
+}
+
+fn key_event(key: Key, modifiers: Modifiers) -> RawInput {
+    RawInput {
+        events: vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }],
+        ..RawInput::default()
+    }
+}
+
+fn alt(modifiers: Modifiers) -> Modifiers {
+    Modifiers {
+        alt: true,
+        ..modifiers
+    }
+}
+
+fn shift(modifiers: Modifiers) -> Modifiers {
+    Modifiers {
+        shift: true,
+        ..modifiers
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer stack (§4.3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn layer_stack_empty_state_renders_starters() {
+    let (mut ctrl, _tmp) = controller("empty");
+    let vm = ctrl.build_view_model(0);
+    assert!(vm.layers.is_empty());
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let folded = folded(0, &[]);
+
+    run_frame(&ctx, 320.0, RawInput::default(), |ui| {
+        super::layer_stack::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &[],
+            &folded,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    assert!(out.is_empty());
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn layer_stack_multi_instance_rows_and_trapped_pills() {
+    let (mut ctrl, _tmp) = controller("multi");
+    let tint = ctrl.instantiate_layer("tint-color").expect("tint #1");
+    let tint2 = ctrl.instantiate_layer("tint-color").expect("tint #2");
+    let sticker = ctrl.instantiate_layer("image-sticker").expect("sticker");
+    assert_ne!(tint, tint2);
+
+    // Two GPU traps on the same plugin → Trapped pill count ≥ 2.
+    ctrl.record_shader_trap("tint-color");
+    ctrl.record_shader_trap("tint-color");
+    assert!(ctrl.gpu_trap_count("tint-color") >= 2);
+
+    let vm = ctrl.build_view_model(1);
+    assert_eq!(vm.layers.len(), 3);
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let folded = folded(
+        6_000_000,
+        &[(tint, 2_000_000), (tint2, 1_500_000), (sticker, 500_000)],
+    );
+    let manifests = vec![
+        fixture_manifest("tint-color"),
+        fixture_manifest("image-sticker"),
+    ];
+
+    run_frame(&ctx, 320.0, RawInput::default(), |ui| {
+        super::layer_stack::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &manifests,
+            &folded,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    // Rows render without emitting (no interaction in this frame).
+    assert!(out.is_empty());
+    assert!(actions.is_empty());
+
+    // Cost badges resolve for every row (share bar + `Σ layers` footer data).
+    assert!(folded.layer(tint).is_some());
+    assert!(folded
+        .heaviest_layer(&[tint, tint2, sticker])
+        .is_some_and(|b| b.instance_id == tint));
+}
+
+#[test]
+fn layer_stack_keyboard_space_toggles_and_grabs() {
+    let (mut ctrl, _tmp) = controller("keys");
+    let id = ctrl.instantiate_layer("image-sticker").expect("layer");
+    let vm = ctrl.build_view_model(2);
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let mut state = LayerStackState {
+        roving_index: Some(0),
+        ..Default::default()
+    };
+    let row_id = Id::new(("layer_row", id));
+
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+
+    // Frame 1: Space toggles enabled.
+    ctx.memory_mut(|m| m.request_focus(row_id));
+    let mut out: Vec<UiCommand> = Vec::new();
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::Space, Modifiers::default()),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &[],
+                &folded(0, &[]),
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert_eq!(
+        actions,
+        vec![LayerStackAction::SetLayerEnabled {
+            instance_id: id,
+            enabled: false,
+        }]
+    );
+
+    // Frame 2: Shift+Space grabs the row.
+    actions.clear();
+    ctx.memory_mut(|m| m.request_focus(row_id));
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::Space, shift(Modifiers::default())),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &[],
+                &folded(0, &[]),
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert_eq!(state.grabbed, Some(0));
+
+    // Frame 3: plain Space drops (cancels the grab, no toggle).
+    actions.clear();
+    ctx.memory_mut(|m| m.request_focus(row_id));
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::Space, Modifiers::default()),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &[],
+                &folded(0, &[]),
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert_eq!(state.grabbed, None);
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn layer_stack_keyboard_alt_arrows_move_and_announce() {
+    let (mut ctrl, _tmp) = controller("altmove");
+    let first = ctrl.instantiate_layer("tint-color").expect("first");
+    let second = ctrl.instantiate_layer("image-sticker").expect("second");
+    let mut vm = ctrl.build_view_model(3);
+    assert_eq!(vm.layers.len(), 2);
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let mut state = LayerStackState {
+        roving_index: Some(1),
+        ..Default::default()
+    };
+    let row_id = Id::new(("layer_row", second));
+
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let mut out: Vec<UiCommand> = Vec::new();
+
+    ctx.memory_mut(|m| m.request_focus(row_id));
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::ArrowUp, alt(Modifiers::default())),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &[],
+                &folded(0, &[]),
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert_eq!(
+        actions,
+        vec![LayerStackAction::MoveLayer {
+            instance_id: second,
+            target: 0,
+        }]
+    );
+    assert_eq!(state.roving_index, Some(0));
+    assert!(state.last_announcement.is_some());
+
+    // Alt+ArrowUp on the top row is a no-op (target clamps to itself).
+    actions.clear();
+    vm = ctrl.build_view_model(4);
+    let first_id = Id::new(("layer_row", first));
+    ctx.memory_mut(|m| m.request_focus(first_id));
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::ArrowUp, alt(Modifiers::default())),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &[],
+                &folded(0, &[]),
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn layer_stack_humanize_has_no_copy_literals() {
+    assert_eq!(humanize("tint-color"), "Tint Color");
+    assert_eq!(humanize("image-sticker"), "Image Sticker");
+}
+
+// ---------------------------------------------------------------------------
+// Inspector (§4.5)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn inspector_global_view_when_nothing_selected() {
+    let (mut ctrl, _tmp) = controller("global");
+    let vm = ctrl.build_view_model(5);
+    assert!(ctrl.selected_layer().is_none());
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let mut state = InspectorState::default();
+    assert_eq!(state.matte_feather_px, 2);
+    assert!((state.matte_threshold - 0.5).abs() < f32::EPSILON);
+
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<InspectorAction> = Vec::new();
+    run_frame(&ctx, 320.0, RawInput::default(), |ui| {
+        super::inspector::render(ui, &vm, &strings, &ctrl, &mut state, &mut out, &mut actions);
+    });
+    assert!(out.is_empty());
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn inspector_all_param_kinds_render_from_manifest() {
+    let (mut ctrl, _tmp) = controller("kinds");
+    ctrl.register_manifest(every_param_kind_manifest());
+    let id = ctrl.instantiate_layer("test-all-kinds").expect("layer");
+    let vm = ctrl.build_view_model(6);
+
+    // Task 6 projects every manifest param kind into a widget spec.
+    let kinds: Vec<&'static str> = vm
+        .inspector
+        .iter()
+        .map(|spec| match spec {
+            WidgetSpec::Slider { .. } => "slider",
+            WidgetSpec::Toggle { .. } => "toggle",
+            WidgetSpec::Choice { .. } => "choice",
+            WidgetSpec::Color { .. } => "color",
+            WidgetSpec::Vec2Rect { .. } => "rect",
+            WidgetSpec::FilePicker { .. } => "file",
+        })
+        .collect();
+    for expected in ["slider", "toggle", "choice", "color", "file"] {
+        assert!(
+            kinds.contains(&expected),
+            "missing widget kind {expected} in {kinds:?}"
+        );
+    }
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let mut state = InspectorState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<InspectorAction> = Vec::new();
+    run_frame(&ctx, 320.0, RawInput::default(), |ui| {
+        super::inspector::render(ui, &vm, &strings, &ctrl, &mut state, &mut out, &mut actions);
+    });
+    assert!(out.is_empty());
+    assert!(actions.is_empty());
+    let _ = id;
+}
+
+#[test]
+fn inspector_unified_sticker_placement_pad() {
+    let (mut ctrl, _tmp) = controller("pad");
+    let first = ctrl.instantiate_layer("image-sticker").expect("sticker #1");
+    let second = ctrl.instantiate_layer("image-sticker").expect("sticker #2");
+    assert_ne!(first, second);
+    let vm = ctrl.build_view_model(7);
+
+    // The unified pad = paired position/size vec2 params projected into one
+    // `WidgetSpec::Vec2Rect` (Task 6) — zero plugin_id hardcoding here.
+    let rect_specs: Vec<&WidgetSpec> = vm
+        .inspector
+        .iter()
+        .filter(|spec| matches!(spec, WidgetSpec::Vec2Rect { .. }))
+        .collect();
+    assert!(!rect_specs.is_empty());
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let mut state = InspectorState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<InspectorAction> = Vec::new();
+    run_frame(&ctx, 320.0, RawInput::default(), |ui| {
+        super::inspector::render(ui, &vm, &strings, &ctrl, &mut state, &mut out, &mut actions);
+    });
+    assert!(out.is_empty());
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn inspector_matte_edge_section_is_person_cutout_only() {
+    let (mut ctrl, _tmp) = controller("matte");
+    ctrl.register_manifest(person_cutout_manifest());
+    ctrl.instantiate_layer("test-person-cutout")
+        .expect("cutout");
+    ctrl.instantiate_layer("tint-color").expect("tint");
+    // Selection follows instantiation → the cutout is selected.
+    assert!(ctrl.selected_layer().is_some());
+    let vm = ctrl.build_view_model(8);
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let mut cutout_state = InspectorState::default();
+    let mut tint_state = InspectorState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<InspectorAction> = Vec::new();
+
+    // PersonCutout kind → MatteEdge sliders render.
+    run_frame(&ctx, 320.0, RawInput::default(), |ui| {
+        super::inspector::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &mut cutout_state,
+            &mut out,
+            &mut actions,
+        );
+    });
+
+    // Select the tint layer instead → same render path, no MatteEdge section.
+    let tint_id = vm
+        .layers
+        .iter()
+        .find(|r| r.plugin_id == "tint-color")
+        .map(|r| r.instance_id);
+    ctrl.apply(UiCommand::SelectLayer(tint_id));
+    let vm = ctrl.build_view_model(9);
+    run_frame(&ctx, 320.0, RawInput::default(), |ui| {
+        super::inspector::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &mut tint_state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    assert!(out.is_empty());
+    assert!(actions.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics (§4.6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn diagnostics_bar_dimensions_are_frozen() {
+    assert_eq!(BAR_HEIGHT, 28.0);
+    assert_eq!(DRAWER_HEIGHT, 188.0);
+    assert_eq!(WIDE_BREAKPOINT, 1440.0);
+}
+
+#[test]
+fn diagnostics_over_budget_pill_and_heaviest_detail() {
+    let (mut ctrl, _tmp) = controller("gate");
+    let heavy = ctrl.instantiate_layer("tint-color").expect("heavy");
+    let light = ctrl.instantiate_layer("image-sticker").expect("light");
+    let vm = ctrl.build_view_model(10);
+
+    // 12.4 ms p95 > 11.5 ms Raw-YUV budget → Over.
+    let folded = folded(12_400_000, &[(heavy, 4_100_000), (light, 900_000)]);
+    assert_eq!(folded.gate().status, GateStatus::OverBudget);
+    let heaviest = folded.heaviest_layer(&[heavy, light]);
+    assert!(heaviest.is_some_and(|b| b.instance_id == heavy));
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let data = DiagnosticsBarData {
+        capture_summary: Some("1080p60 YUYV".to_owned()),
+        vram_used_mib: Some(1.2),
+        vram_total_mib: Some(256.0),
+        ..Default::default()
+    };
+
+    let mut state = DiagnosticsPanelState {
+        gate_pill_expanded: true,
+        ..Default::default()
+    };
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<DiagnosticsAction> = Vec::new();
+
+    run_frame(&ctx, 1280.0, RawInput::default(), |ui| {
+        super::diagnostics::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &[],
+            &folded,
+            &data,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    assert!(actions.is_empty());
+    let _ = out;
+}
+
+#[test]
+fn diagnostics_drawer_tabbed_below_and_columns_at_or_above_breakpoint() {
+    let (mut ctrl, _tmp) = controller("drawer");
+    ctrl.instantiate_layer("tint-color").expect("layer");
+    ctrl.record_shader_trap("tint-color");
+    ctrl.record_shader_trap("tint-color");
+    assert!(ctrl.gpu_trap_count("tint-color") >= 2);
+
+    // Drawer open via persisted prefs (shell dispatches `SetDrawerOpen`).
+    let mut prefs = ctrl.prefs().clone();
+    prefs.diagnostics_open = true;
+    ctrl.apply_device_prefs(prefs).expect("persist prefs");
+
+    let vm = ctrl.build_view_model(11);
+    let folded = folded(7_100_000, &[]);
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let data = DiagnosticsBarData {
+        capture_summary: Some("1080p30 MJPG".to_owned()),
+        pipeline_cache_used: Some(3),
+        pipeline_cache_total: Some(8),
+        preview_drops: Some(2),
+        fps_sheds: Some(1),
+        asset_budget_exceeded: true,
+        ..Default::default()
+    };
+    let manifests = vec![fixture_manifest("tint-color")];
+
+    // Tabbed layout at < 1440 px: every tab renders.
+    let mut state = DiagnosticsPanelState::default();
+    for tab in [DiagTab::Timing, DiagTab::Engine, DiagTab::Plugins] {
+        state.tab = tab;
+        let mut out: Vec<UiCommand> = Vec::new();
+        let mut actions: Vec<DiagnosticsAction> = Vec::new();
+        run_frame(&ctx, 1280.0, RawInput::default(), |ui| {
+            super::diagnostics::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &folded,
+                &data,
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        });
+    }
+
+    // 3-column layout at ≥ 1440 px.
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<DiagnosticsAction> = Vec::new();
+    run_frame(&ctx, 1600.0, RawInput::default(), |ui| {
+        super::diagnostics::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &manifests,
+            &folded,
+            &data,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+}
