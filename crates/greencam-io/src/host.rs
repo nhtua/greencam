@@ -173,37 +173,81 @@ fn enumerate_linux_capture_devices() -> Vec<CaptureDeviceInfo> {
     capture_device_infos(&crate::linux::enumerate_devices(), &own_output_nodes)
 }
 
-/// Lists selectable output sinks. `"preview"` (`SinkKind::Preview`,
-/// `SinkState::Ready`) is **always** index 0; platform sinks follow in
-/// [`V4L2LOOPBACK_SINK_ID`] → [`PIPEWIRE_SINK_ID`] order, each `Ready` when
-/// live or `NeedsSystemInstall(V4L2LOOPBACK_REMEDIATION)` when the system
-/// package is missing (spec §6.1B, plan Task 2).
-pub fn enumerate_output_sinks() -> Vec<OutputSinkDescriptor> {
-    #[cfg(all(target_os = "linux", feature = "backend-linux"))]
-    let v4l2loopback_state = Some(if crate::linux::enumerate_output_devices().is_empty() {
+/// Finding 42 (spec §6.1B): pure availability state for the `v4l2loopback`
+/// sink. `Ready` only when a node with the actual `v4l2 loopback` kernel
+/// driver exists; `NeedsSystemInstall` otherwise — including when the only
+/// output nodes belong to unrelated drivers (an output-capable bridge is not a
+/// virtual camera). Pure: unit-testable without `/dev`.
+#[cfg(all(target_os = "linux", feature = "backend-linux"))]
+fn v4l2loopback_sink_state(output_devices: &[crate::linux::LinuxOutputDevice]) -> SinkState {
+    if output_devices
+        .iter()
+        .any(|device| device.driver.eq_ignore_ascii_case(V4L2LOOPBACK_DRIVER))
+    {
+        SinkState::Ready
+    } else {
         SinkState::NeedsSystemInstall {
             remediation: Cow::Borrowed(crate::V4L2LOOPBACK_REMEDIATION),
         }
-    } else {
-        SinkState::Ready
-    });
+    }
+}
+
+/// Finding 42: a cheap PipeWire daemon liveness probe. The daemon exposes its
+/// IPC socket (`pipewire-0`) under `$XDG_RUNTIME_DIR`; no socket means the
+/// daemon is not running, so the sink advertises named remediation instead of
+/// a false `Ready`. The authoritative connection check still runs at
+/// `Output::start`.
+#[cfg(all(target_os = "linux", feature = "sink-pipewire"))]
+fn pipewire_daemon_available() -> bool {
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(runtime_dir) => pipewire_daemon_running_under(Path::new(&runtime_dir)),
+        None => false,
+    }
+}
+
+/// Pure: whether the PipeWire daemon socket exists under `runtime_dir`.
+/// Unit-testable without a real daemon.
+#[cfg(all(target_os = "linux", feature = "sink-pipewire"))]
+fn pipewire_daemon_running_under(runtime_dir: &Path) -> bool {
+    runtime_dir.join("pipewire-0").exists()
+}
+
+/// Lists selectable output sinks. `"preview"` (`SinkKind::Preview`,
+/// `SinkState::Ready`) is **always** index 0; platform sinks follow in
+/// [`V4L2LOOPBACK_SINK_ID`] → [`PIPEWIRE_SINK_ID`] order, each `Ready` when
+/// live or a named remediation state when it is not usable yet (spec §6.1B,
+/// plan Task 2).
+pub fn enumerate_output_sinks() -> Vec<OutputSinkDescriptor> {
+    #[cfg(all(target_os = "linux", feature = "backend-linux"))]
+    let v4l2loopback_state = Some(v4l2loopback_sink_state(
+        &crate::linux::enumerate_output_devices(),
+    ));
     #[cfg(not(all(target_os = "linux", feature = "backend-linux")))]
     let v4l2loopback_state: Option<SinkState> = None;
 
+    // Finding 42: PipeWire is offered whenever the feature is compiled in, but
+    // only `Ready` when the daemon is actually live; an absent daemon surfaces
+    // named remediation, never a false `Ready`.
     #[cfg(all(target_os = "linux", feature = "sink-pipewire"))]
-    let pipewire_available = true;
+    let pipewire_state = Some(if pipewire_daemon_available() {
+        SinkState::Ready
+    } else {
+        SinkState::NeedsSystemInstall {
+            remediation: Cow::Borrowed(crate::PIPEWIRE_DAEMON_REMEDIATION),
+        }
+    });
     #[cfg(not(all(target_os = "linux", feature = "sink-pipewire")))]
-    let pipewire_available = false;
+    let pipewire_state: Option<SinkState> = None;
 
-    output_sink_descriptors(v4l2loopback_state, pipewire_available)
+    output_sink_descriptors(v4l2loopback_state, pipewire_state)
 }
 
 /// Pure ordering/availability core of [`enumerate_output_sinks`]: preview is
-/// always first and `Ready`; `v4l2loopback_state` is `None` when the sink is
-/// not offered on this build, otherwise its live/needs-install state.
+/// always first and `Ready`; each platform sink is `None` when it is not
+/// offered on this build, otherwise its live/needs-install state.
 fn output_sink_descriptors(
     v4l2loopback_state: Option<SinkState>,
-    pipewire_available: bool,
+    pipewire_state: Option<SinkState>,
 ) -> Vec<OutputSinkDescriptor> {
     let mut sinks = vec![OutputSinkDescriptor {
         sink_id: PREVIEW_SINK_ID,
@@ -217,13 +261,11 @@ fn output_sink_descriptors(
             state,
         });
     }
-    if pipewire_available {
+    if let Some(state) = pipewire_state {
         sinks.push(OutputSinkDescriptor {
             sink_id: PIPEWIRE_SINK_ID,
             kind: SinkKind::VirtualCamera,
-            // Daemon liveness is re-checked at `Output::start`; the descriptor
-            // only gates menu availability.
-            state: SinkState::Ready,
+            state,
         });
     }
     sinks
@@ -315,7 +357,22 @@ pub fn create_output_sink(sink_id: &str) -> Result<Box<dyn Output>, HostError> {
 
 #[cfg(all(target_os = "linux", feature = "backend-linux"))]
 fn create_v4l2loopback_sink() -> Result<Box<dyn Output>, HostError> {
-    Ok(Box::new(crate::linux::V4l2LoopbackOutput::new(None)))
+    // Finding 42: pass the exact `v4l2 loopback` node's path. The previous
+    // `None` auto-selected the first `V4L2_CAP_VIDEO_OUTPUT` node, which could
+    // be an unrelated output device rather than the virtual camera; with no
+    // loopback node present, surface the named remediation state.
+    let devices = crate::linux::enumerate_output_devices();
+    match devices
+        .iter()
+        .find(|device| device.driver.eq_ignore_ascii_case(V4L2LOOPBACK_DRIVER))
+    {
+        Some(node) => Ok(Box::new(crate::linux::V4l2LoopbackOutput::new(Some(
+            node.path.clone(),
+        )))),
+        None => Err(HostError::NeedsSystemInstall {
+            remediation: Cow::Borrowed(crate::V4L2LOOPBACK_REMEDIATION),
+        }),
+    }
 }
 
 #[cfg(not(all(target_os = "linux", feature = "backend-linux")))]
@@ -462,7 +519,7 @@ mod tests {
 
     #[test]
     fn output_sink_descriptors_order_preview_first_then_platform_sinks() {
-        let sinks = output_sink_descriptors(Some(SinkState::Ready), true);
+        let sinks = output_sink_descriptors(Some(SinkState::Ready), Some(SinkState::Ready));
         let ids: Vec<&str> = sinks.iter().map(|sink| sink.sink_id).collect();
         assert_eq!(
             ids,
@@ -473,7 +530,7 @@ mod tests {
             .all(|sink| sink.kind == SinkKind::VirtualCamera));
 
         // No platform sinks offered: only preview remains.
-        let sinks = output_sink_descriptors(None, false);
+        let sinks = output_sink_descriptors(None, None);
         assert_eq!(sinks.len(), 1);
         assert_eq!(sinks[0].sink_id, PREVIEW_SINK_ID);
 
@@ -484,7 +541,7 @@ mod tests {
                 Some(SinkState::NeedsSystemInstall {
                     remediation: Cow::Borrowed(crate::V4L2LOOPBACK_REMEDIATION),
                 }),
-                false,
+                None,
             );
             assert_eq!(sinks[1].sink_id, V4L2LOOPBACK_SINK_ID);
             assert_eq!(
@@ -494,6 +551,73 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// Finding 42 (MAJOR, spec §6.1B): the `v4l2loopback` sink is `Ready` only
+    /// when a node with the actual `v4l2 loopback` kernel driver exists — not
+    /// merely any `V4L2_CAP_VIDEO_OUTPUT` node. An unrelated output node (an
+    /// output-capable capture bridge, say) must not advertise a virtual camera
+    /// that is not installed.
+    #[cfg(all(target_os = "linux", feature = "backend-linux"))]
+    #[test]
+    fn v4l2loopback_ready_requires_the_loopback_driver() {
+        // An unrelated output node does NOT make the sink Ready.
+        let non_loopback = vec![crate::linux::LinuxOutputDevice {
+            bus_info: "pci-0000:01:00.0".to_owned(),
+            card: "HDMI Bridge".to_owned(),
+            driver: "somevideo".to_owned(),
+            path: PathBuf::from("/dev/video20"),
+        }];
+        assert!(
+            matches!(
+                v4l2loopback_sink_state(&non_loopback),
+                SinkState::NeedsSystemInstall { .. }
+            ),
+            "a non-loopback output node must not advertise the virtual camera"
+        );
+
+        // The real loopback driver node makes it Ready.
+        let loopback = vec![crate::linux::LinuxOutputDevice {
+            bus_info: "platform:v4l2loopback-010".to_owned(),
+            card: "VirtualCam".to_owned(),
+            driver: "v4l2 loopback".to_owned(),
+            path: PathBuf::from("/dev/video10"),
+        }];
+        assert_eq!(v4l2loopback_sink_state(&loopback), SinkState::Ready);
+
+        // No output nodes at all: needs install.
+        assert!(matches!(
+            v4l2loopback_sink_state(&[]),
+            SinkState::NeedsSystemInstall { .. }
+        ));
+    }
+
+    /// Finding 42 (MAJOR): the PipeWire sink must not advertise `Ready` just
+    /// because the Cargo feature is compiled in. A cheap liveness probe checks
+    /// the daemon's IPC socket under `$XDG_RUNTIME_DIR`; an absent daemon
+    /// surfaces named remediation instead of a false `Ready` (the authoritative
+    /// connection check still runs at `Output::start`).
+    #[cfg(all(target_os = "linux", feature = "sink-pipewire"))]
+    #[test]
+    fn pipewire_ready_requires_a_live_daemon_socket() {
+        let dir = std::env::temp_dir().join("greencam-f42-pipewire-probe");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+
+        // No daemon socket present: the daemon is not available.
+        assert!(
+            !pipewire_daemon_running_under(&dir),
+            "an absent daemon socket must not report Ready"
+        );
+
+        // The daemon socket present: available.
+        std::fs::write(dir.join("pipewire-0"), []).expect("create socket file");
+        assert!(
+            pipewire_daemon_running_under(&dir),
+            "a present daemon socket reports the sink available"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
