@@ -342,6 +342,13 @@ impl StringTable {
         format!("Loaded '{look_name}' — Undo")
     }
 
+    /// One-shot notice toast when Add Layer cannot instantiate the plugin
+    /// (final-review finding 2: the failure surfaces, never vanishes).
+    #[must_use]
+    pub fn layer_add_failed(&self, plugin_id: &str) -> String {
+        format!("Could not add layer '{plugin_id}' — plugin is not registered")
+    }
+
     /// Unsaved-Look quit prompt (ui-ux §5: `"You have N unsaved changes in
     /// '<Look>'"`).
     #[must_use]

@@ -285,7 +285,9 @@ use crate::app::port::OutputCmd;
 use crate::app::view_model::UiViewModel;
 use crate::app::AppEffect;
 use egui::{Rect, UiBuilder, Vec2};
-use greencam_core::{CaptureReq, FrameFormat, FrameLayout, HostPlatform, MatteEdge, SinkState};
+use greencam_core::{
+    CaptureReq, FrameFormat, FrameLayout, HostPlatform, MatteEdge, OutputPreset, SinkState,
+};
 use greencam_plugin::manifest::PluginManifest;
 
 /// The five navigable studio regions (ui-ux §2 region navigation), in F6
@@ -384,8 +386,8 @@ pub struct ShellData {
     pub preview: Option<viewport::ViewportPreview>,
     /// `true` when a camera is selected (decides Connecting vs NoCamera).
     pub camera_selected: bool,
-    /// Negotiated capture dimensions (drive `ReconfigureCapture` + the
-    /// output layout of `CtaStart`).
+    /// Negotiated capture dimensions (the capture-request builder reads
+    /// these; `CtaStart` carries OutputPreset geometry instead).
     pub capture_dims: (u32, u32),
     /// Cadence pill state for the viewport toolbar.
     pub cadence: viewport::CadencePill,
@@ -448,6 +450,11 @@ pub struct StudioShell {
     pub rails_open: bool,
     /// `✓ Copied` feedback deadline (2 s, ui-ux §4.2).
     pub copied_until: Option<std::time::Instant>,
+    /// Plugin id whose Add Layer failed to instantiate (final-review
+    /// finding 2: the failure surfaces as a notice toast, never vanishes).
+    add_failed_plugin: Option<String>,
+    /// Expiry deadline for the add-failed notice toast (4 s).
+    notice_until: Option<std::time::Instant>,
     /// One-time browser-cache advisory currently shown.
     pub browser_advisory: bool,
     /// Close requested (winit `CloseRequested` on a dirty draft): the quit
@@ -457,8 +464,8 @@ pub struct StudioShell {
     /// Handler drains this to re-enumerate output sinks (`CheckAgain`,
     /// focus regain, periodic 2 s probe).
     want_reprobe: bool,
-    /// Negotiated capture dims from the last render pass (dispatch reads
-    /// them for the `CtaStart` output layout).
+    /// Negotiated capture dims from the last render pass (the
+    /// capture-request builder reads them).
     capture_dims: (u32, u32),
     /// Sink ids from the last render pass (dispatch picks the first
     /// virtual-camera sink for `CtaStart`).
@@ -490,6 +497,8 @@ impl StudioShell {
             compare_hold: false,
             rails_open: false,
             copied_until: None,
+            add_failed_plugin: None,
+            notice_until: None,
             browser_advisory: false,
             close_requested: false,
             want_reprobe: false,
@@ -594,6 +603,12 @@ impl StudioShell {
                 Vec2::new(screen.width(), (screen.height() - IO_BAR_HEIGHT).max(0.0)),
             )));
             let copied = copied_until.is_some_and(|until| std::time::Instant::now() < until);
+            let notice_text = match (self.add_failed_plugin.as_ref(), self.notice_until) {
+                (Some(plugin), Some(until)) if std::time::Instant::now() < until => {
+                    Some(strings.layer_add_failed(plugin))
+                }
+                _ => None,
+            };
             let banner_ctx = host_banner::HostBannerCtx {
                 camera_state: data.camera_state.as_ref(),
                 sink_state: Some(&data.sink_state),
@@ -601,6 +616,7 @@ impl StudioShell {
                 vcam_helper_available: data.vcam_helper_available,
                 browser_advisory: *browser_advisory,
                 undo_toast: None,
+                notice: notice_text.as_deref(),
                 copied_feedback: copied,
                 now_ms: data.now_ms,
             };
@@ -1270,15 +1286,24 @@ impl StudioShell {
                 let sink_id = vcam.unwrap_or_else(|| greencam_io::host::PREVIEW_SINK_ID.to_owned());
                 let mut prefs = ctrl.prefs().clone();
                 prefs.sink_id = Some(sink_id.clone());
+                let resolution = prefs.output_resolution;
                 let _ = ctrl.apply_device_prefs(prefs);
-                let (width, height) = self.capture_dims;
+                // Final-review finding 3: the output Start carries the
+                // OutputPreset geometry in a packable format (V4L2 has no
+                // Bgra8Unorm FourCC; the packer only packs YUYV/NV12) — never
+                // capture-sized RGBA.
+                let (width, height) = match resolution {
+                    360 => OutputPreset::P360.dimensions(),
+                    720 => OutputPreset::P720.dimensions(),
+                    _ => OutputPreset::P1080.dimensions(),
+                };
                 effects.push(AppEffect::SendOutputCmd(OutputCmd::Start {
                     sink_id,
                     layout: FrameLayout {
                         width,
                         height,
-                        stride_bytes: width.saturating_mul(4),
-                        format: FrameFormat::Bgra8Unorm,
+                        stride_bytes: width.saturating_mul(2), // YUYV: 2 bytes/px
+                        format: FrameFormat::Yuyv,
                     },
                 }));
             }
@@ -1328,7 +1353,16 @@ impl StudioShell {
     ) {
         match action {
             layer_stack::LayerStackAction::AddLayer { plugin_id } => {
-                let _ = ctrl.instantiate_layer(&plugin_id);
+                // Final-review finding 2: a failed instantiation surfaces as
+                // a notice toast instead of being silently discarded.
+                if ctrl.instantiate_layer(&plugin_id).is_none() {
+                    self.add_failed_plugin = Some(plugin_id);
+                    self.notice_until =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+                } else {
+                    self.add_failed_plugin = None;
+                    self.notice_until = None;
+                }
             }
             layer_stack::LayerStackAction::RemoveLayer { instance_id } => {
                 let _ = ctrl.remove_layer(instance_id);
@@ -1567,6 +1601,61 @@ mod shell_tests {
         ctrl.register_manifest(fixture_manifest("tint-color"));
         ctrl.register_manifest(fixture_manifest("image-sticker"));
         (dir, ctrl)
+    }
+
+    /// Add Layer against an unregistered plugin surfaces a notice toast
+    /// (final-review finding 2: the failure never vanishes); a successful
+    /// add clears it.
+    #[test]
+    fn add_layer_failure_surfaces_a_notice() {
+        use layer_stack::LayerStackAction;
+        let (_dir, mut ctrl) = controller_with_manifests();
+        let mut shell = StudioShell::new();
+
+        let mut pass = ShellPass::default();
+        pass.layer_actions.push(LayerStackAction::AddLayer {
+            plugin_id: "no-such-plugin".to_owned(),
+        });
+        shell.dispatch(&mut ctrl, &mut pass);
+        assert_eq!(shell.add_failed_plugin.as_deref(), Some("no-such-plugin"));
+        assert!(shell.notice_until.is_some());
+
+        let mut pass = ShellPass::default();
+        pass.layer_actions.push(LayerStackAction::AddLayer {
+            plugin_id: "tint-color".to_owned(),
+        });
+        shell.dispatch(&mut ctrl, &mut pass);
+        assert_eq!(shell.add_failed_plugin, None);
+        assert!(shell.notice_until.is_none());
+        let cfg = ctrl.flush_frame_boundary().expect("add publishes");
+        assert_eq!(cfg.layers.len(), 1);
+    }
+
+    /// `CtaStart` carries OutputPreset geometry in a packable format
+    /// (final-review finding 3: never capture-sized Bgra8Unorm — V4L2 has
+    /// no FourCC for it and the packer only packs YUYV/NV12).
+    #[test]
+    fn cta_start_uses_output_preset_geometry() {
+        let (_dir, mut ctrl) = controller_with_manifests();
+        let mut shell = StudioShell::new();
+        shell.sink_ids = vec!["vcam-0".to_owned()];
+        let mut prefs = ctrl.prefs().clone();
+        prefs.output_resolution = 720;
+        let _ = ctrl.apply_device_prefs(prefs);
+
+        let mut pass = ShellPass::default();
+        pass.out.intent(PanelIntent::CtaStart);
+        let effects = shell.dispatch(&mut ctrl, &mut pass);
+        let layout = effects
+            .iter()
+            .find_map(|e| match e {
+                AppEffect::SendOutputCmd(OutputCmd::Start { layout, .. }) => Some(*layout),
+                _ => None,
+            })
+            .expect("Start effect");
+        assert_eq!((layout.width, layout.height), (1280, 720));
+        assert_eq!(layout.format, FrameFormat::Yuyv);
+        assert_eq!(layout.stride_bytes, 1280 * 2);
     }
 
     /// Move/Duplicate/Rename/Measure Δ from the layer rail reach the

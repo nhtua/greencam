@@ -51,6 +51,10 @@ pub struct HostBannerCtx<'a> {
     /// Pre-formatted undo toast text
     /// ([`StringTable::undo_loaded_toast`]), `None` when no toast is due.
     pub undo_toast: Option<&'a str>,
+    /// One-shot notice toast text (e.g. Add Layer failure —
+    /// [`StringTable::layer_add_failed`]), `None` when no notice is due. The
+    /// shell owns the lifetime (expiry), the toast has no action button.
+    pub notice: Option<&'a str>,
     /// `true` → the Copy button shows the 2 s `✓ Copied` feedback (the
     /// shell owns the timer and re-renders).
     pub copied_feedback: bool,
@@ -88,6 +92,9 @@ pub fn host_banner(
     }
     if let Some(text) = ctx.undo_toast {
         undo_toast(ui, strings, text, out);
+    }
+    if let Some(text) = ctx.notice {
+        notice_toast(ui, text);
     }
 }
 
@@ -313,6 +320,18 @@ fn browser_advisory_toast(ui: &mut egui::Ui, strings: &StringTable, out: &mut Pa
     });
 }
 
+/// One-shot notice toast with no action button (final-review finding 2:
+/// the shell owns expiry and re-renders until it lapses).
+fn notice_toast(ui: &mut egui::Ui, text: &str) {
+    let frame = egui::Frame::default()
+        .fill(theme::BG_SURFACE)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+        .inner_margin(theme::spacing::SM);
+    frame.show(ui, |ui| {
+        ui.colored_label(theme::TEXT_PRIMARY, text);
+    });
+}
+
 /// Inline undo toast after `LoadLook`/`Revert` (ui-ux §4.3: `"Loaded
 /// 'Studio' — Undo"`; the shell owns the toast lifetime and the Undo
 /// translation).
@@ -353,6 +372,7 @@ mod tests {
             vcam_helper_available: false,
             browser_advisory: false,
             undo_toast: None,
+            notice: None,
             copied_feedback: false,
             now_ms: 1_000,
         }
