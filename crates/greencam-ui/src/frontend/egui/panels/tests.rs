@@ -522,19 +522,25 @@ fn layer_stack_keyboard_alt_arrows_move_and_announce() {
     let second = ctrl.instantiate_layer("image-sticker").expect("second");
     let mut vm = ctrl.build_view_model(3);
     assert_eq!(vm.layers.len(), 2);
+    // Finding 22: the rail is foreground-first — vm.layers[0] = second
+    // (frontmost, top), vm.layers[1] = first (background, bottom).
+    assert_eq!(vm.layers[0].instance_id, second);
+    assert_eq!(vm.layers[1].instance_id, first);
 
     let ctx = Context::default();
     let strings = StringTable::new();
+    // Focus the bottom row (rail 1 = `first`); Alt+ArrowUp quick-moves it to
+    // the top (rail 0 = foreground).
     let mut state = LayerStackState {
         roving_index: Some(1),
         ..Default::default()
     };
-    let row_id = Id::new(("layer_row", second));
+    let bottom_id = Id::new(("layer_row", first));
 
     let mut actions: Vec<LayerStackAction> = Vec::new();
     let mut out: Vec<UiCommand> = Vec::new();
 
-    ctx.memory_mut(|m| m.request_focus(row_id));
+    ctx.memory_mut(|m| m.request_focus(bottom_id));
     run_frame(
         &ctx,
         320.0,
@@ -556,18 +562,21 @@ fn layer_stack_keyboard_alt_arrows_move_and_announce() {
     assert_eq!(
         actions,
         vec![LayerStackAction::MoveLayer {
-            instance_id: second,
+            instance_id: first,
             target: 0,
         }]
     );
     assert_eq!(state.roving_index, Some(0));
     assert!(state.last_announcement.is_some());
 
-    // Alt+ArrowUp on the top row is a no-op (target clamps to itself).
+    // Alt+ArrowUp on the top row (rail 0 = `second`) is a no-op (target
+    // clamps to itself). The move above was only emitted, not applied, so the
+    // rebuilt VM keeps the same order.
     actions.clear();
     vm = ctrl.build_view_model(4);
-    let first_id = Id::new(("layer_row", first));
-    ctx.memory_mut(|m| m.request_focus(first_id));
+    let top_id = Id::new(("layer_row", second));
+    state.roving_index = Some(0);
+    ctx.memory_mut(|m| m.request_focus(top_id));
     run_frame(
         &ctx,
         320.0,

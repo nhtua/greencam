@@ -1805,10 +1805,11 @@ mod shell_tests {
         let mut shell = StudioShell::new();
 
         // MoveLayer reorders the draft; the frame boundary publishes it.
+        // Rail position 0 = foreground (top); `a` (config 0) moves there.
         let mut pass = ShellPass::default();
         pass.layer_actions.push(LayerStackAction::MoveLayer {
             instance_id: a,
-            target: 1,
+            target: 0,
         });
         let effects = shell.dispatch(&mut ctrl, &mut pass);
         assert!(effects.is_empty());

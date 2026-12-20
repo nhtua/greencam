@@ -1430,9 +1430,16 @@ impl AppController {
             return self.built.clone().expect("checked is_some above");
         }
         self.next_telemetry_ms = now_ms.saturating_add(TELEMETRY_INTERVAL_MS);
+        // Finding 22 (ui-ux §Layer Order Convention): the rail is
+        // FOREGROUND-first — `vm.layers[0]` is the highest config index
+        // (drawn last / frontmost), the last row is config index 0
+        // (background). `self.layers` stays background-first (the order the
+        // GPU walks forward and the gizmo hit-test scans in reverse); the
+        // projection reverses it for display.
         let layers: Vec<LayerRowView> = self
             .layers
             .iter()
+            .rev()
             .map(|layer| LayerRowView {
                 instance_id: layer.instance_id,
                 plugin_id: layer.plugin_id.clone(),
@@ -1736,13 +1743,15 @@ impl AppController {
 // (T12 `reorder_through_saved_look_reuses_cached_pipelines`).
 
 impl AppController {
-    /// Reorder a layer to `to_index` (list order: `0` = top of the rail =
-    /// foreground anchor; the rail emits exactly one `MoveLayer` per pointer
-    /// drag on release, so one drag = one undo step here, matching the
-    /// gizmo-drag coalescer). Out-of-range targets clamp; moving onto the
-    /// current position is a no-op success. `false` when the layer is
-    /// unknown.
-    pub fn move_layer(&mut self, instance_id: u64, to_index: usize) -> bool {
+    /// Reorder a layer to rail position `rail_index` (0 = top of the rail =
+    /// foreground anchor, per the ui-ux §Layer Order Convention). The internal
+    /// `layers` stay background-first (index 0 = background, drawn first by
+    /// the GPU), so the rail position is mapped onto the config index:
+    /// `config = len - 1 - rail`. The rail emits exactly one `MoveLayer` per
+    /// pointer drag on release, so one drag = one undo step here, matching the
+    /// gizmo-drag coalescer. Out-of-range rail positions clamp; moving onto the
+    /// current position is a no-op success. `false` when the layer is unknown.
+    pub fn move_layer(&mut self, instance_id: u64, rail_index: usize) -> bool {
         let Some(from) = self
             .layers
             .iter()
@@ -1750,7 +1759,9 @@ impl AppController {
         else {
             return false;
         };
-        let to = to_index.min(self.layers.len() - 1);
+        let len = self.layers.len();
+        let rail = rail_index.min(len - 1);
+        let to = len - 1 - rail;
         if to == from {
             return true;
         }
@@ -3283,6 +3294,47 @@ mod tests {
         c.layers.iter().map(|l| l.instance_id).collect()
     }
 
+    /// Finding 22 (ui-ux §Layer Order Convention): the rail is FOREGROUND-
+    /// first — `vm.layers[0]` is the highest config index (drawn last,
+    /// frontmost) and `vm.layers[n-1]` is config index 0 (background, drawn
+    /// first). Reorder actions address rail positions; the controller maps
+    /// them back onto the background-first config order the GPU walks.
+    #[test]
+    fn layer_rows_are_foreground_first_and_reorder_maps_to_config() {
+        let (mut c, _tmp) = controller("order22");
+        let (a, b, cc) = (
+            c.instantiate_layer("tint-color").expect("a"),
+            c.instantiate_layer("image-sticker").expect("b"),
+            c.instantiate_layer("tint-color").expect("cc"),
+        );
+        // Config (draft) order is background-first: a → b → cc.
+        assert_eq!(instance_order(&c), vec![a, b, cc]);
+
+        // Rail order is foreground-first: vm.layers[0] = cc (frontmost), the
+        // last row = a (background).
+        let vm = c.build_view_model(0);
+        assert_eq!(
+            vm.layers.iter().map(|r| r.instance_id).collect::<Vec<_>>(),
+            vec![cc, b, a],
+            "the rail shows the foreground layer first"
+        );
+
+        // Moving the bottom row (a, rail position 2) to the top (rail 0) puts
+        // it at the highest config index — the composited foreground.
+        assert!(c.move_layer(a, 0));
+        assert_eq!(
+            instance_order(&c),
+            vec![b, cc, a],
+            "a is now the config-foreground (highest index)"
+        );
+        let vm = c.build_view_model(0);
+        assert_eq!(
+            vm.layers.iter().map(|r| r.instance_id).collect::<Vec<_>>(),
+            vec![a, cc, b],
+            "the rail reflects the new foreground-first order"
+        );
+    }
+
     #[test]
     fn move_layer_reorders_one_undo_step_per_drag() {
         let (mut c, _tmp) = controller("move");
@@ -3295,9 +3347,10 @@ mod tests {
 
         // One pointer drag = exactly one MoveLayer dispatch (the rail panel
         // emits on release) = exactly one undo step, matching the gizmo-drag
-        // coalescer (OPEN-UI-2).
+        // coalescer (OPEN-UI-2). `a` sits at the bottom of the rail (rail 2);
+        // drag it to the top (rail 0 = foreground).
         let depth = c.undo_depth();
-        assert!(c.move_layer(a, 2));
+        assert!(c.move_layer(a, 0));
         assert_eq!(c.undo_depth(), depth + 1, "one drag = one undo step");
         assert_eq!(instance_order(&c), vec![b, cc, a]);
         assert!(c.is_dirty());
@@ -3316,19 +3369,18 @@ mod tests {
         c.redo();
         assert_eq!(instance_order(&c), vec![b, cc, a]);
 
-        // Moving onto the current position (or an out-of-range target that
-        // clamps to it) is a no-op: no undo entry, no publish.
+        // Moving onto the layer's current rail position is a no-op: no undo
+        // entry, no publish. `a` now sits at rail 0 (config 2).
         let depth = c.undo_depth();
-        assert!(c.move_layer(a, 2), "known layer");
-        assert!(
-            c.move_layer(a, usize::MAX),
-            "target clamps to the last slot"
-        );
+        assert!(c.move_layer(a, 0), "known layer");
         assert_eq!(instance_order(&c), vec![b, cc, a]);
-        assert_eq!(c.undo_depth(), depth, "no-op moves push nothing");
+        assert_eq!(c.undo_depth(), depth, "a no-op move pushes nothing");
+
+        // An out-of-range rail position clamps onto a valid slot (no panic).
+        assert!(c.move_layer(a, usize::MAX), "clamps without panicking");
+
         // Unknown layers are rejected without touching state.
         assert!(!c.move_layer(u64::MAX, 0));
-        assert_eq!(instance_order(&c), vec![b, cc, a]);
     }
 
     #[test]

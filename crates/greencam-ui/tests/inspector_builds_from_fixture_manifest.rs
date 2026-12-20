@@ -278,12 +278,15 @@ fn inspector_builds_from_fixture_manifest() {
         "telemetry rebuild keeps the revision"
     );
 
-    // ---- Layer rows mirror the draft (order + enabled flags).
+    // ---- Layer rows mirror the draft, foreground-first (finding 22: the
+    // LAST-instantiated layer is frontmost → top of the rail). tint-color was
+    // instantiated first (config 0 = background), image-sticker last
+    // (config 1 = foreground), so the rail leads with image-sticker.
     let vm = controller.build_view_model(0);
     assert_eq!(vm.layers.len(), 2);
     assert!(vm.layers.iter().all(|row| row.enabled));
-    assert_eq!(vm.layers[0].plugin_id, "tint-color");
-    assert_eq!(vm.layers[1].plugin_id, "image-sticker");
+    assert_eq!(vm.layers[0].plugin_id, "image-sticker");
+    assert_eq!(vm.layers[1].plugin_id, "tint-color");
 }
 
 // ---------------------------------------------------------------------------
