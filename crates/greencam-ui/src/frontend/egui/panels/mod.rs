@@ -459,6 +459,15 @@ pub struct StudioShell {
     add_failed_plugin: Option<String>,
     /// Expiry deadline for the add-failed notice toast (4 s).
     notice_until: Option<std::time::Instant>,
+    /// Finding 35: display name of the last successfully loaded/reverted
+    /// Look (payload from [`AppController::take_look_toast`]).
+    undo_toast_name: Option<String>,
+    /// Finding 35: expiry deadline for the undo toast (4 s, same pattern as
+    /// [`Self::notice_until`]).
+    undo_toast_until: Option<std::time::Instant>,
+    /// Finding 35: previous pass's sink state — the browser-cache advisory
+    /// fires on the first transition INTO `Ready` with a live virtual camera.
+    prev_sink_state: Option<SinkState>,
     /// One-time browser-cache advisory currently shown.
     pub browser_advisory: bool,
     /// Close requested (winit `CloseRequested` on a dirty draft): the quit
@@ -507,6 +516,9 @@ impl StudioShell {
             copied_until: None,
             add_failed_plugin: None,
             notice_until: None,
+            undo_toast_name: None,
+            undo_toast_until: None,
+            prev_sink_state: None,
             browser_advisory: false,
             close_requested: false,
             want_reprobe: false,
@@ -637,13 +649,39 @@ impl StudioShell {
                 }
                 _ => None,
             };
+            // Finding 35: the browser-cache advisory fires on the first
+            // transition INTO `Ready` with a live virtual camera while the
+            // user has not dismissed it yet (ui-ux §4.2; Dismiss persists
+            // `browser_advisory_seen`, so it shows once per install).
+            if data.sink_state == SinkState::Ready
+                && self.prev_sink_state != Some(SinkState::Ready)
+                && data.virtual_camera_live
+                && !ctrl.prefs().browser_advisory_seen
+            {
+                *browser_advisory = true;
+            }
+            self.prev_sink_state = Some(data.sink_state.clone());
+            // Finding 35: the undo toast ("Loaded 'X' — Undo") is armed by
+            // a successful Load/Revert (dispatch arms it via the controller);
+            // the shell owns the 4 s expiry, the Undo button routes through
+            // [`PanelIntent::UndoLastEdit`].
+            let undo_text = if self
+                .undo_toast_until
+                .is_some_and(|until| std::time::Instant::now() < until)
+            {
+                self.undo_toast_name
+                    .as_deref()
+                    .map(|name| strings.undo_loaded_toast(name))
+            } else {
+                None
+            };
             let banner_ctx = host_banner::HostBannerCtx {
                 camera_state: data.camera_state.as_ref(),
                 sink_state: Some(&data.sink_state),
                 platform: data.platform,
                 vcam_helper_available: data.vcam_helper_available,
                 browser_advisory: *browser_advisory,
-                undo_toast: None,
+                undo_toast: undo_text.as_deref(),
                 notice: notice_text.as_deref(),
                 copied_feedback: copied,
                 now_ms: data.now_ms,
@@ -1250,6 +1288,13 @@ impl StudioShell {
             self.close_requested = false;
         }
         effects.extend(ctrl.apply(cmd));
+        // Finding 35: a successful Load/Revert arms the undo toast — the
+        // shell owns the 4 s lifetime, the controller owns the payload.
+        if let Some(name) = ctrl.take_look_toast() {
+            self.undo_toast_name = Some(name);
+            self.undo_toast_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1853,5 +1898,97 @@ mod shell_tests {
             },
         );
         assert_eq!(shell.region, held, "F6 is suppressed behind the quit modal");
+    }
+
+    /// Finding 35: a successful Look Load arms the undo toast (name + 4 s
+    /// deadline); an unknown-name load arms nothing; Revert arms with the
+    /// current Look name.
+    #[test]
+    fn undo_toast_arms_on_successful_look_load_and_revert() {
+        let (_dir, mut ctrl) = controller_with_manifests();
+        let look = crate::app::persistence::LookFile {
+            name: "Studio".to_owned(),
+            ..Default::default()
+        };
+        ctrl.store().save_look(&look).expect("save look");
+
+        let mut shell = StudioShell::new();
+        let mut pass = ShellPass::default();
+        pass.out.command(UiCommand::Look(LookAction::Load {
+            name: "Studio".to_owned(),
+        }));
+        shell.dispatch(&mut ctrl, &mut pass);
+        assert_eq!(shell.undo_toast_name.as_deref(), Some("Studio"));
+        assert!(shell.undo_toast_until.is_some());
+
+        // Unknown name → the load fails → no toast.
+        let mut other = StudioShell::new();
+        let mut pass = ShellPass::default();
+        pass.out.command(UiCommand::Look(LookAction::Load {
+            name: "Nope".to_owned(),
+        }));
+        other.dispatch(&mut ctrl, &mut pass);
+        assert!(other.undo_toast_name.is_none());
+
+        // Revert reloads the current Look — toast carries that name.
+        let mut pass = ShellPass::default();
+        pass.out.command(UiCommand::Look(LookAction::Revert));
+        shell.dispatch(&mut ctrl, &mut pass);
+        assert_eq!(shell.undo_toast_name.as_deref(), Some(ctrl.look_name()));
+    }
+
+    /// Finding 35: the browser-cache advisory fires on the first transition
+    /// into `Ready` with a live virtual camera while unseen; once dismissed
+    /// (`browser_advisory_seen` persisted) later transitions never refire.
+    #[test]
+    fn browser_advisory_fires_once_per_install() {
+        let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::DeviceBusy);
+        let vm = ctrl.build_view_model(0);
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                Vec2::new(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut data = shell_data();
+        data.sink_state = SinkState::DeviceBusy;
+        data.virtual_camera_live = false;
+        let mut shell = StudioShell::new();
+
+        // Pass 1: not Ready — no advisory.
+        let mut pass = ShellPass::default();
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        assert!(!shell.browser_advisory);
+
+        // Pass 2: first Ready transition, live virtual camera, unseen → fires.
+        data.sink_state = SinkState::Ready;
+        data.virtual_camera_live = true;
+        let mut pass = ShellPass::default();
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        assert!(shell.browser_advisory);
+
+        // Pass 3: dismissed (seen persisted) — a later transition never refires.
+        shell.browser_advisory = false;
+        let mut prefs = ctrl.prefs().clone();
+        prefs.browser_advisory_seen = true;
+        let _ = ctrl.apply_device_prefs(prefs);
+        data.sink_state = SinkState::DeviceBusy;
+        let mut pass = ShellPass::default();
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        data.sink_state = SinkState::Ready;
+        let mut pass = ShellPass::default();
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        assert!(!shell.browser_advisory);
     }
 }

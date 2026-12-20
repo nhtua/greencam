@@ -218,6 +218,10 @@ pub struct AppController {
     /// modal shows it and stays open. Cleared by `Cancel` / a successful
     /// save / a clean `SaveAndQuit`.
     quit_save_failure: Option<QuitSaveFailure>,
+    /// Finding 35: display name of the most recent successful Load/Revert —
+    /// consumed by the shell via [`Self::take_look_toast`] to show the
+    /// `"Loaded 'X' — Undo"` toast (ui-ux §4.3).
+    look_toast: Option<String>,
     /// Layers dropped by [`Self::apply_look_file`] because a Look file
     /// exceeded [`MAX_LAYERS`] (finding 23 diagnostics): the explicit cap is
     /// applied here rather than letting excess layers silently vanish
@@ -278,6 +282,7 @@ impl AppController {
             quit_save_failure: None,
             look_truncated_count: 0,
             pending_load_issue: None,
+            look_toast: None,
         };
         controller.publish();
         controller
@@ -485,6 +490,14 @@ impl AppController {
     #[must_use]
     pub fn look_name(&self) -> &str {
         &self.look_name
+    }
+
+    /// Finding 35: consume the pending undo-toast payload — the display name
+    /// of the most recently successfully loaded/reverted Look. The shell
+    /// renders `"Loaded 'X' — Undo"` and owns the toast lifetime; `None` when
+    /// no Look event is pending.
+    pub fn take_look_toast(&mut self) -> Option<String> {
+        self.look_toast.take()
     }
 
     /// All saved Look display names (`"Default"` first).
@@ -937,6 +950,9 @@ impl AppController {
                                 self.publish_pending = true;
                                 self.look_unsaved = false;
                                 self.pending_load_issue = None;
+                                // Finding 35: the placeholder load is a real
+                                // draft replacement — the undo toast fires.
+                                self.look_toast = Some(name.clone());
                                 self.bump_revision();
                             } else {
                                 self.pending_load_issue = Some((name, issue));
@@ -953,6 +969,8 @@ impl AppController {
                             self.publish_pending = true;
                             self.look_unsaved = false;
                             self.pending_load_issue = None;
+                            // Finding 35: undo-toast payload (ui-ux §4.3).
+                            self.look_toast = Some(name.clone());
                             self.bump_revision();
                         }
                     }
@@ -981,6 +999,8 @@ impl AppController {
                 // but nothing is left unsaved.
                 self.publish_pending = true;
                 self.look_unsaved = false;
+                // Finding 35: Revert reloads the current Look — same toast.
+                self.look_toast = Some(self.look_name.clone());
                 self.bump_revision();
                 Vec::new()
             }
