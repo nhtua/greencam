@@ -603,6 +603,7 @@ fn refresh_shell_data(
     data: &mut ShellData,
     camera_selected: bool,
     active_sink: Option<&ActiveSink>,
+    compare_hold: bool,
     tick: &TickContext,
     cells: &DiagCells,
     input: FrameInput,
@@ -612,12 +613,20 @@ fn refresh_shell_data(
     // a virtual-camera primary that is actually started and Ready — never a
     // preference plus a bare `Ready` state.
     data.virtual_camera_live = active_sink.is_some_and(|sink| sink.kind == SinkKind::VirtualCamera);
+    // Finding 35: Compare holds the well on the CameraBase slot (the raw
+    // capture before compositing); otherwise the well follows the engine's
+    // reported composite target (ping-pong A/B).
+    let well_slot = if compare_hold {
+        PreviewSlot::CameraBase
+    } else {
+        tick.preview_slot
+    };
     // Finding 8: preview visibility follows ACTUAL capture state — a frame
     // has rendered — not whether a camera id is persisted. Default and
     // `--mock` open capture with `camera_id = None`, so gating on
     // `camera_selected` hid a live preview.
     data.preview = tick.first_frame.then(|| ViewportPreview {
-        texture_id: preview_texture_id(tick.preview_slot),
+        texture_id: preview_texture_id(well_slot),
         width: tick.capture_dims.0,
         height: tick.capture_dims.1,
     });
@@ -674,6 +683,7 @@ impl UiFrontend for EguiFrontend {
             &mut self.shell_data,
             camera_selected,
             self.controller.active_sink(),
+            self.shell.compare_hold,
             &self.tick,
             &self.diag_cells,
             input,
@@ -1343,10 +1353,27 @@ impl Studio {
         // Finding F14: UI CPU delta = view-model build + egui pass +
         // tessellation (`05` §9), measured around the UI boundary.
         let ui_start = Instant::now();
-        let (vm, ui_scale) = self
-            .frontend
-            .with_controller(|ctrl| (ctrl.build_view_model(now_ms), ctrl.prefs().ui_scale));
+        let (vm, ui_scale, mirror_preview) = self.frontend.with_controller(|ctrl| {
+            (
+                ctrl.build_view_model(now_ms),
+                ctrl.prefs().ui_scale,
+                ctrl.prefs().mirror_preview,
+            )
+        });
         self.ctx.set_zoom_factor(ui_scale);
+        // Finding 35: Mirror Preview is wired into the renderer's per-draw
+        // UV mirror state for the slot the well shows — Compare holds the
+        // well on CameraBase, otherwise the engine-reported composite
+        // target. Pure CPU state: the draw picks the `vs_main_mirrored`
+        // pipeline variant; nothing GPU-side, no allocation.
+        let well_slot = if self.frontend.shell.compare_hold {
+            PreviewSlot::CameraBase
+        } else {
+            self.preview_slot
+        };
+        self.backend
+            .renderer
+            .set_preview_mirror(well_slot, mirror_preview);
         self.frontend.set_tick_context(TickContext {
             sink_state,
             preview_slot: self.preview_slot,
@@ -2008,6 +2035,7 @@ mod tests {
             &mut data,
             true,
             None,
+            false,
             &tick,
             &DiagCells::default(),
             FrameInput {
@@ -2044,6 +2072,7 @@ mod tests {
             &mut data,
             true,
             Some(&vcam),
+            false,
             &tick,
             &DiagCells::default(),
             FrameInput {
@@ -2062,6 +2091,7 @@ mod tests {
             &mut data,
             true,
             Some(&preview),
+            false,
             &tick,
             &DiagCells::default(),
             FrameInput {
@@ -2071,6 +2101,69 @@ mod tests {
             },
         );
         assert!(!data.virtual_camera_live);
+    }
+
+    /// Finding 35: Compare holds the well on the CameraBase slot; without it
+    /// the well follows the engine-reported composite target (ping-pong).
+    #[test]
+    fn compare_hold_selects_the_camera_base_slot() {
+        let mut data = ShellData {
+            cameras: Vec::new(),
+            capture_modes: capture_mode_ladder(),
+            sinks: Vec::new(),
+            platform: HostPlatform::Linux,
+            vcam_helper_available: false,
+            camera_state: None,
+            sink_state: SinkState::ProducerNotConnected,
+            virtual_camera_live: false,
+            preview: None,
+            camera_selected: false,
+            capture_dims: (1920, 1080),
+            cadence: CadencePill::Idle,
+            now_ms: 0,
+            diag_data: DiagnosticsBarData::default(),
+        };
+        let tick = TickContext {
+            capture_dims: (640, 480),
+            first_frame: true,
+            preview_slot: PreviewSlot::TargetB,
+            ..TickContext::default()
+        };
+        let input = FrameInput {
+            surface_width: 640,
+            surface_height: 480,
+            now_ms: 0,
+        };
+
+        // No compare: the well follows the reported target.
+        refresh_shell_data(
+            &mut data,
+            false,
+            None,
+            false,
+            &tick,
+            &DiagCells::default(),
+            input,
+        );
+        assert_eq!(
+            data.preview.map(|preview| preview.texture_id),
+            Some(preview_texture_id(PreviewSlot::TargetB))
+        );
+
+        // Compare hold: the well switches to CameraBase (raw capture).
+        refresh_shell_data(
+            &mut data,
+            false,
+            None,
+            true,
+            &tick,
+            &DiagCells::default(),
+            input,
+        );
+        assert_eq!(
+            data.preview.map(|preview| preview.texture_id),
+            Some(preview_texture_id(PreviewSlot::CameraBase))
+        );
     }
 
     /// F14: the engine-state diag cells land in `diag_data` — the strip shows
@@ -2110,6 +2203,7 @@ mod tests {
             &mut data,
             false,
             None,
+            false,
             &tick,
             &cells,
             FrameInput {
