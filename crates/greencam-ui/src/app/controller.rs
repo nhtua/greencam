@@ -87,24 +87,33 @@ pub enum PermissionGate {
 pub enum Cta {
     /// `"Start"` — nothing running and no retry armed.
     Start,
+    /// `"Starting…"` — activation requested, sink not yet confirmed live
+    /// (M5 UX remediation Task 2 / UX-01). A transient progress state: it
+    /// resolves to [`Cta::Stop`] once [`PipelinePort::active_sink`] reports
+    /// the sink live, or to the matrix state when activation fails. Never
+    /// the healthy green [`Cta::Start`].
+    Starting,
     /// `"Stop"` — capture/sink running normally.
     Stop,
     /// `"Stop retrying"` — a sink retry backoff is armed
     /// ([`SinkRetryTimer::is_active`]); `UiCommand::StopRetrying` cancels.
     StopRetrying,
-    /// No CTA: `PermissionDenied` / `GpuDeviceLost` are remediation-only
-    /// states (the banner + copy carry the user action instead).
+    /// No CTA button: `PermissionDenied` / `GpuDeviceLost` are
+    /// remediation-only states — the remediation row / GPU banner carries
+    /// the labelled action instead. The bar renders NO button for this
+    /// state (UX-01 dead end removed: never a blank disabled button).
     None,
 }
 
 impl Cta {
     /// The frozen string key for this CTA ([`StrKey::CtaStart`]/
-    /// [`StrKey::CtaStop`]/[`StrKey::CtaStopRetrying`]); `None` for
-    /// [`Cta::None`].
+    /// [`StrKey::CtaStarting`]/[`StrKey::CtaStop`]/
+    /// [`StrKey::CtaStopRetrying`]); `None` for [`Cta::None`].
     #[must_use]
     pub const fn label_key(self) -> Option<StrKey> {
         match self {
             Self::Start => Some(StrKey::CtaStart),
+            Self::Starting => Some(StrKey::CtaStarting),
             Self::Stop => Some(StrKey::CtaStop),
             Self::StopRetrying => Some(StrKey::CtaStopRetrying),
             Self::None => None,
@@ -192,6 +201,12 @@ pub struct AppController {
     /// [`PipelinePort::active_sink`] on every status poll — the Stop CTA
     /// derives from this, never from prefs + `Ready`.
     active_sink: Option<ActiveSink>,
+    /// M5 UX remediation Task 2 (UX-01): activation requested (the shell
+    /// noted it when it handled the Start CTA) but the sink is not yet
+    /// confirmed live. Drives the transient [`Cta::Starting`] presentation;
+    /// cleared on the next status poll once [`PipelinePort::active_sink`]
+    /// reports the sink live or the sink state degrades (activation failed).
+    activation_pending: bool,
     /// Finding 17: the wire codec the capture device ACTUALLY negotiated,
     /// cached from [`PipelinePort::negotiated_wire_format`] on every status
     /// poll — the negotiated-mode display source, never the requested codec.
@@ -280,6 +295,7 @@ impl AppController {
             retry: SinkRetryTimer::new(),
             last_sink: None,
             active_sink: None,
+            activation_pending: false,
             negotiated_codec: None,
             last_warnings: None,
             permission: PermissionState::Unknown,
@@ -590,15 +606,31 @@ impl AppController {
     /// (ui-ux §4.1): `StopRetrying` whenever a backoff is armed, `None` for
     /// the two remediation-only states, `Stop` while a real output sink is
     /// live (finding 12 — derived from [`PipelinePort::active_sink`], never
-    /// from prefs + `Ready`), otherwise [`Cta::Start`].
+    /// from prefs + `Ready`), `Starting` while an activation is in flight
+    /// (M5 UX remediation Task 2 / UX-01), otherwise [`Cta::Start`].
     #[must_use]
     pub fn cta(&self) -> Cta {
         match self.last_sink {
             Some(SinkState::PermissionDenied { .. }) | Some(SinkState::GpuDeviceLost) => Cta::None,
             _ if self.retry.is_active() => Cta::StopRetrying,
             _ if self.active_sink.is_some() => Cta::Stop,
+            _ if self.activation_pending => Cta::Starting,
             _ => Cta::Start,
         }
+    }
+
+    /// M5 UX remediation Task 2 (UX-01): note that sink activation has been
+    /// requested (the shell calls this when it handles the Start CTA and
+    /// pushes `OutputCmd::Start`). The CTA shows [`Cta::Starting`] until
+    /// [`PipelinePort::active_sink`] reports the sink live or the sink state
+    /// degrades (activation failed) — both cleared on the next status poll.
+    /// Idempotent: a second request while one is in flight changes nothing.
+    pub fn note_activation_requested(&mut self) {
+        if self.activation_pending {
+            return;
+        }
+        self.activation_pending = true;
+        self.bump_revision();
     }
 
     /// The output sink actually live right now (finding 12), cached from the
@@ -1385,6 +1417,16 @@ impl AppController {
         // Finding 12: cache the pipeline's real active-sink identity (the
         // Stop CTA derives from it, never from prefs + `Ready`).
         let active = self.pipeline.active_sink();
+        // M5 UX remediation Task 2 (UX-01): an in-flight activation resolves
+        // either way — sink confirmed live (`Starting` → `Stop` + live tally)
+        // or the sink state degraded (activation failed → the matrix state).
+        // The pending flag never survives resolution, so a healthy green
+        // `Start` is never retained over a failed activation. (Checked before
+        // the cache move below — `active` is not `Copy`.)
+        if self.activation_pending && (active.is_some() || !matches!(state, SinkState::Ready)) {
+            self.activation_pending = false;
+            self.bump_revision();
+        }
         if active != self.active_sink {
             self.active_sink = active;
             self.bump_revision();

@@ -41,15 +41,17 @@ use greencam_core::{
 };
 use greencam_io::{
     create_output_sink, enumerate_capture_devices, enumerate_output_sinks, open_capture,
-    probe_capture_permission, vcam_setup_helper_available, MOCK_DEVICE_ID, PREVIEW_SINK_ID,
+    probe_capture_permission, vcam_setup_helper_available, RawCaptureFormat, MOCK_DEVICE_ID,
+    PREVIEW_SINK_ID,
 };
 use greencam_ui::app::command::UiCommand;
 use greencam_ui::app::controller::{AppController, Cta, GpuBannerPhase, PermissionGate};
 use greencam_ui::app::effect::AppEffect;
 use greencam_ui::app::i18n::{extract_copyable_command, StringTable};
 use greencam_ui::app::persistence::SettingsStore;
-use greencam_ui::app::port::MockPipeline;
+use greencam_ui::app::port::{ActiveSink, MockPipeline};
 use greencam_ui::app::retry::SinkRetryTimer;
+use greencam_ui::app::StrKey;
 use greencam_ui::surface::PortHandle;
 
 // ---------------------------------------------------------------------------
@@ -534,6 +536,193 @@ fn seven_state_machine_ctas_degrade_and_recover() {
     now += 100;
     feed(&mut c, &handle, state_named("DeviceBusy"), now);
     assert_eq!(c.cta(), Cta::StopRetrying);
+}
+
+// ---------------------------------------------------------------------------
+// 3b. UX-01: liveness crosses the PRODUCTION wrapper (M5 UX remediation
+//     Task 2). The production wiring boxes the pipeline as a [`PortHandle`]
+//     (`window.rs` startup / `surface::build_runtime`), and every pre-existing
+//     liveness test drove a bare mock straight into the controller — so the
+//     wrapper swallowing `active_sink()` / `negotiated_wire_format()` (both
+//     fell through to the trait defaults `None`) went unnoticed. These tests
+//     drive the exact production shape: `PortHandle` wrapping the pipeline,
+//     boxed as `Box<dyn PipelinePort>` into the controller.
+// ---------------------------------------------------------------------------
+
+/// UX-01 root cause: a live sink identity and the negotiated wire format must
+/// survive [`PortHandle`] — the wrapper forwards every [`PipelinePort`]
+/// method, so the controller sees the real liveness (finding 12) and the real
+/// negotiated codec (finding 17), never the trait-default `None`.
+#[test]
+fn port_handle_forwards_active_sink_and_negotiated_codec() {
+    let tmp = TempDir::new("porthandle-forward");
+    let handle = PortHandle::new(MockPipeline {
+        active_sink: Some(ActiveSink {
+            id: "v4l2loopback".to_owned(),
+            kind: SinkKind::VirtualCamera,
+            generation: 1,
+        }),
+        negotiated_codec: Some(RawCaptureFormat::Mjpg),
+        ..MockPipeline::default()
+    });
+    let mut c = AppController::new(
+        Box::new(handle.clone()),
+        SettingsStore::with_root(tmp.path()),
+        HostPlatform::Linux,
+    );
+    let _ = c.build_view_model(0);
+    assert!(
+        c.active_sink().is_some(),
+        "PortHandle must forward the pipeline's real sink identity (finding 12)"
+    );
+    assert_eq!(
+        c.cta(),
+        Cta::Stop,
+        "a live sink never keeps the green Start CTA (UX-01)"
+    );
+    assert_eq!(
+        c.negotiated_codec(),
+        Some(RawCaptureFormat::Mjpg),
+        "PortHandle must forward the negotiated wire format (finding 17)"
+    );
+}
+
+/// UX-01 acceptance: the full Starting state machine through the controller
+/// over the production wrapper — Preview → `Start`; activation →
+/// `Starting…`; sink live → `Stop` + the live identity; the identity survives
+/// repaints with no new frame; Stop → `Start` / preview tally.
+#[test]
+fn cta_starting_state_machine_liveness_through_port_handle() {
+    let (mut c, handle, _tmp) = controller("cta-starting", HostPlatform::Linux);
+
+    // Fresh session: Preview → green Start, nothing live.
+    let _ = c.build_view_model(0);
+    assert_eq!(c.cta(), Cta::Start);
+    assert!(c.active_sink().is_none());
+
+    // Activation requested → transient Starting… (frozen label).
+    c.note_activation_requested();
+    assert_eq!(c.cta(), Cta::Starting);
+    assert_eq!(c.cta().label_key(), Some(StrKey::CtaStarting));
+
+    // The transient state survives repaints with no new frame: repeated
+    // view-model builds (status polls over an unchanged pipeline) never drop
+    // it, and a second request is idempotent.
+    let _ = c.build_view_model(100);
+    let _ = c.build_view_model(200);
+    c.note_activation_requested();
+    assert_eq!(c.cta(), Cta::Starting);
+
+    // Sink confirmed live → Stop + the live identity; the frozen tally
+    // formatter names the sink ("Virtual camera on — <sink>").
+    handle.with(|m| {
+        m.active_sink = Some(ActiveSink {
+            id: "v4l2loopback".to_owned(),
+            kind: SinkKind::VirtualCamera,
+            generation: 1,
+        });
+    });
+    let _ = c.build_view_model(300);
+    assert_eq!(c.cta(), Cta::Stop, "a live sink flips Starting to Stop");
+    let sink = c.active_sink().expect("live sink identity");
+    assert_eq!(sink.id, "v4l2loopback");
+    assert_eq!(sink.kind, SinkKind::VirtualCamera);
+    assert_eq!(sink.generation, 1);
+    let strings = StringTable::new();
+    assert_eq!(
+        strings.tally_virtual_camera_on_sink(&sink.id),
+        "Virtual camera on — v4l2loopback"
+    );
+
+    // Identity survives repaints with no new frame (the mock is unchanged;
+    // every build re-polls the same live identity).
+    let _ = c.build_view_model(400);
+    let _ = c.build_view_model(500);
+    assert_eq!(c.cta(), Cta::Stop);
+    assert_eq!(c.active_sink().map(|s| s.id.as_str()), Some("v4l2loopback"));
+
+    // Stop: the sink detaches → Start / preview tally again.
+    handle.with(|m| {
+        m.active_sink = None;
+    });
+    let _ = c.build_view_model(600);
+    assert_eq!(c.cta(), Cta::Start);
+    assert!(c.active_sink().is_none());
+    assert_eq!(strings.get(StrKey::TallyPreviewOnly), "Preview only");
+}
+
+/// UX-01 acceptance (dead-end removal): every denied/install/retry state
+/// exposes a labelled next action and NEVER the healthy green Start — the
+/// remediation-only states render no CTA button at all (`label_key() ==
+/// None`), and the retry class renders the labelled, warn-styled
+/// `"Stop retrying"` with a live countdown. The labelled actions live in the
+/// Remediation Sub-Row / GPU banner (verbatim remediation + Copy,
+/// `Check again`, `Re-enable all`).
+#[test]
+fn failure_states_expose_labelled_actions_never_green_start() {
+    let (mut c, handle, _tmp) = controller("cta-failure", HostPlatform::Linux);
+    let mut now = 0u64;
+    let feed =
+        |c: &mut AppController, handle: &PortHandle<MockPipeline>, state: SinkState, now: u64| {
+            handle.with(|m| m.status.sink_state = state);
+            let _ = c.build_view_model(now);
+        };
+
+    // PermissionDenied: no CTA button (never a blank disabled one); the
+    // remediation row carries the verbatim text + Copy action.
+    let denied = SinkState::PermissionDenied {
+        denied_by: DeniedBy::Policy,
+        remediation: Cow::Borrowed("policy"),
+    };
+    feed(&mut c, &handle, denied.clone(), now);
+    now += 100;
+    assert_eq!(c.cta(), Cta::None);
+    assert!(
+        c.cta().label_key().is_none(),
+        "no CTA label → no button rendered (UX-01 dead end)"
+    );
+    assert!(
+        c.remediation(&denied).is_some(),
+        "PermissionDenied carries verbatim remediation copy"
+    );
+
+    // GpuDeviceLost: no CTA button; the two-phase banner carries recovery.
+    feed(&mut c, &handle, SinkState::GpuDeviceLost, now);
+    now += 100;
+    assert_eq!(c.cta(), Cta::None);
+    assert!(c.cta().label_key().is_none());
+    assert_eq!(
+        c.gpu_banner_phase(),
+        GpuBannerPhase::Recovering,
+        "GpuDeviceLost carries the labelled recovery banner"
+    );
+
+    // Install/retry class: labelled "Stop retrying" + countdown — never Start.
+    let retry_states = [
+        SinkState::NeedsSystemInstall {
+            remediation: Cow::Borrowed("install"),
+        },
+        SinkState::DeviceBusy,
+        SinkState::DeviceLost,
+        SinkState::ProducerNotConnected,
+    ];
+    for state in &retry_states {
+        feed(&mut c, &handle, state.clone(), now);
+        now += 100;
+        assert_eq!(c.cta(), Cta::StopRetrying, "{state:?}");
+        assert_eq!(c.cta().label_key(), Some(StrKey::CtaStopRetrying));
+        assert!(
+            c.retry_countdown(now).is_some(),
+            "{state:?} shows the retry countdown"
+        );
+    }
+    assert!(
+        c.remediation(&SinkState::NeedsSystemInstall {
+            remediation: Cow::Borrowed("install"),
+        })
+        .is_some(),
+        "Linux NeedsSystemInstall carries verbatim remediation (Check again)"
+    );
 }
 
 #[test]

@@ -1482,6 +1482,10 @@ impl StudioShell {
                     sink_id,
                     layout: Self::output_preset_layout(resolution),
                 }));
+                // M5 UX remediation Task 2 (UX-01): note the activation request
+                // so the CTA shows the transient "Starting…" until the sink is
+                // confirmed live (cleared in the controller's status poll).
+                ctrl.note_activation_requested();
             }
             PanelIntent::CtaStop => {
                 effects.push(AppEffect::SendOutputCmd(OutputCmd::Stop));

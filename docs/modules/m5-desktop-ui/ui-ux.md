@@ -2,7 +2,7 @@
 type: ui-ux
 summary: Visual design system, studio layout, interaction patterns, host-state UX, and WCAG 2.1 AA accessibility specification for M5 (greencam-ui)
 status: approved
-date: 2026-12-19
+date: 2026-12-20
 ---
 
 # UI/UX Design Spec: M5 — GreenCam Desktop Studio (`greencam-ui`)
@@ -146,19 +146,20 @@ Contains strictly 4 compact groups (~580–620 px total, guaranteeing zero overf
    * **UI Scale:** `100% \| 125% \| 150% \| 200%`.
 3. **Output Sink Dropdown:** Always lists `Preview (In-App)` first (`SinkKind::Preview`), followed by platform virtual cameras (`v4l2loopback`, `PipeWire` when built, future CMIO / MF). Unready sinks remain selectable so the user sees why they are unavailable (`05` §5).
 4. **Unified Primary CTA (`action.vcam.start` = `"Start"`) + Status Tally:**
-   * Always enabled — never a dead-end disabled button when `Preview` is active (clicking **Start** while `Preview` is selected automatically switches to the first virtual camera sink and starts it, surfacing the Remediation Sub-Row if system setup is required).
+   * Always enabled — never a dead-end disabled button when `Preview` is active (clicking **Start** while `Preview` is selected automatically switches to the first virtual camera sink and starts it, surfacing the Remediation Sub-Row if system setup is required). No state renders a blank disabled button: the remediation-only states below render **no CTA button at all** — the Remediation Sub-Row / GPU banner carries the labelled action instead.
+   * **Transient activation** (not a `SinkState`): between the **Start** click and the sink confirming live, the CTA shows `↻ Starting…` (`bg.surface` fill / `border.strong` stroke, non-interactive) and the tally stays `○ Preview only`. It resolves on the next status poll — to `■ Stop` + the live tally once `PipelinePort::active_sink()` reports the sink live, or to the failed state's row below. The healthy green `Start` presentation is never kept over a failed activation.
    * Complete **7-State CTA, Severity, Glyph & AccessKit Live-Region Matrix**:
 
 | `SinkState` | CTA Label & Style | Status Tally / Strip Badge | AccessKit Live Announcement |
 | :--- | :--- | :--- | :--- |
 | `Ready` *(Preview only)* | `▶ Start` (`accent.signal` fill / `#051A10` text) | `○ Preview only` (`text.secondary`) | Polite on transition: `"Virtual camera stopped, preview active"` |
-| `Ready` *(VirtualCamera live)* | `■ Stop` (`bg.surface` / `border.strong` stroke) | `● Virtual camera on` (`accent.signal.text`) | Polite on transition: `"Virtual camera is live"` |
-| `NeedsSystemInstall` | `▶ Start` (`accent.signal` — triggers re-check) | `▲ Needs System Install` (`state.warn.text`) | Assertive on transition: verbatim remediation |
-| `PermissionDenied` | `▶ Start` (`accent.signal` — retries after grant) | `⊘ Permission Denied (<denied_by>)` (`state.error.text`) | Assertive on transition: verbatim remediation |
+| `Ready` *(VirtualCamera live)* | `■ Stop` (`bg.surface` / `border.strong` stroke) | `● Virtual camera on — <sink>` (`accent.signal.text`; the frozen formatter names the live sink id) | Polite on transition: `"Virtual camera is live"` |
+| `NeedsSystemInstall` | `✕ Stop retrying` (`state.warn` fill; the fixed 2 s re-probe ladder is armed; the Remediation Sub-Row carries **Check again**) | `▲ Needs System Install` (`state.warn.text`) | Assertive on transition: verbatim remediation |
+| `PermissionDenied` | — none (no button; the Remediation Sub-Row carries the verbatim remediation + Copy action; **Start** retries once access is granted) | `⊘ Permission Denied (<denied_by>)` (`state.error.text`) | Assertive on transition: verbatim remediation |
 | `DeviceBusy` | `✕ Stop retrying` (`state.warn` fill / `#051A10`) | `▲ Camera Busy` (`state.warn.text`) | Polite on transition (never on countdown ticks!) |
 | `DeviceLost` | `✕ Stop retrying` (`state.warn` fill / `#051A10`) | `▲ Disconnected` (`state.warn.text`) | Polite on transition (never on countdown ticks!) |
-| `ProducerNotConnected` | `✕ Stop retrying` (macOS) / `▶ Start` (Windows) | `↻ Connecting` (`state.info.text`) | Polite on transition (never on countdown ticks!) |
-| `GpuDeviceLost` | Unchanged (reflects sink) | Phase 1: `↻ Recovering GPU…` → Phase 2: `⚠ GPU Recovered` (auto-dismiss 10 s) | Assertive on Phase 1 & Phase 2 transitions |
+| `ProducerNotConnected` | `✕ Stop retrying` (fixed 2 s re-probe cadence, every platform) | `↻ Connecting` (`state.info.text`) | Polite on transition (never on countdown ticks!) |
+| `GpuDeviceLost` | — none while recovering (the two-phase GPU banner carries the action); resumes reflecting the sink after recovery | Phase 1: `↻ Recovering GPU…` → Phase 2: `⚠ GPU Recovered` (auto-dismiss 10 s) | Assertive on Phase 1 & Phase 2 transitions |
 
 ### 4.2 Inline I/O Remediation Sub-Row (`05` §5, `01` §6)
 

@@ -92,12 +92,13 @@ pub struct IoBarCtx<'a> {
 /// The frozen-command mapping for the unified CTA (ui-ux §4.1 matrix):
 /// only `"Stop retrying"` maps to a frozen [`UiCommand`]
 /// ([`UiCommand::StopRetrying`]); Start/Stop are [`PanelIntent`]s the shell
-/// translates into capture/output effects.
+/// translates into capture/output effects. `Starting…` is a transient
+/// progress state (non-interactive) and `None` renders no button at all.
 #[must_use]
 pub fn cta_command(cta: Cta) -> Option<UiCommand> {
     match cta {
         Cta::StopRetrying => Some(UiCommand::StopRetrying),
-        Cta::Start | Cta::Stop | Cta::None => None,
+        Cta::Start | Cta::Stop | Cta::Starting | Cta::None => None,
     }
 }
 
@@ -328,10 +329,12 @@ fn sink_selector(
         });
 }
 
-/// The unified primary CTA (ui-ux §4.1): one button, three labels, state
+/// The unified primary CTA (ui-ux §4.1): one button, four labels, state
 /// driven by [`AppController::cta`]. `Cta::None` (the remediation-only
-/// `PermissionDenied` / `GpuDeviceLost` states) renders a disabled
-/// placeholder so the bar geometry stays stable.
+/// `PermissionDenied` / `GpuDeviceLost` states) renders NO button — the
+/// remediation row / GPU banner carries the labelled action (UX-01 dead end
+/// removed: never a blank disabled placeholder). `Cta::Starting` renders the
+/// frozen `"Starting…"` label as a neutral, non-interactive progress state.
 fn cta_button(
     ui: &mut egui::Ui,
     controller: &AppController,
@@ -340,7 +343,8 @@ fn cta_button(
 ) {
     let cta = controller.cta();
     let Some(key) = cta.label_key() else {
-        ui.add_enabled(false, egui::Button::new(String::new()));
+        // UX-01: no label → no button at all (was: a blank disabled
+        // placeholder). The Remediation Sub-Row / GPU banner owns the action.
         return;
     };
     let button = match cta {
@@ -369,15 +373,31 @@ fn cta_button(
             .color(theme::STATE_WARN_ON),
         )
         .fill(theme::STATE_WARN),
+        Cta::Starting => egui::Button::new(format!(
+            "{} {}",
+            strings.get(StrKey::GlyphSpinner),
+            strings.get(key)
+        ))
+        .fill(theme::BG_SURFACE)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG)),
         Cta::None => return,
     };
+    if cta == Cta::Starting {
+        // Transient activation progress (UX-01): labelled, neutral, and
+        // non-interactive — the next status poll resolves it to `Stop` (sink
+        // live) or the failed state's presentation, so it is never a dead
+        // end. Non-clickable keeps no Stop/Start command racing the
+        // in-flight activation.
+        ui.add_enabled(false, button);
+        return;
+    }
     if ui.add(button).clicked() {
         match cta_command(cta) {
             Some(command) => out.command(command),
             None => match cta {
                 Cta::Start => out.intent(PanelIntent::CtaStart),
                 Cta::Stop => out.intent(PanelIntent::CtaStop),
-                Cta::StopRetrying | Cta::None => {}
+                Cta::StopRetrying | Cta::Starting | Cta::None => {}
             },
         }
     }
@@ -421,11 +441,15 @@ pub fn tally_for(
     match ctx.sink_state {
         SinkState::Ready => {
             if ctx.virtual_camera_live {
-                (
-                    StrKey::GlyphDot,
-                    strings.get(StrKey::TallyVirtualCameraOn).to_owned(),
-                    theme::ACCENT_SIGNAL_TEXT,
-                )
+                // UX-01 / M5 UX remediation Task 2: the live tally names the
+                // sink through the frozen formatter (`"Virtual camera on —
+                // <sink>"`); the plain key is the fallback when no live
+                // identity is cached (headless fixtures drive `ctx` directly).
+                let label = match controller.active_sink() {
+                    Some(sink) => strings.tally_virtual_camera_on_sink(&sink.id),
+                    None => strings.get(StrKey::TallyVirtualCameraOn).to_owned(),
+                };
+                (StrKey::GlyphDot, label, theme::ACCENT_SIGNAL_TEXT)
             } else {
                 (
                     StrKey::GlyphCircle,
@@ -498,8 +522,11 @@ fn denied_by_label(denied_by: DeniedBy) -> String {
 mod tests {
     use super::*;
     use crate::app::i18n::StringTable;
+    use crate::app::persistence::SettingsStore;
+    use crate::app::port::{ActiveSink, MockPipeline};
     use crate::frontend::egui::panels::testutil;
-    use greencam_core::SinkState;
+    use crate::surface::PortHandle;
+    use greencam_core::{HostPlatform, SinkKind, SinkState};
 
     fn options() -> (Vec<CameraOption>, Vec<CaptureModeOption>, Vec<SinkOption>) {
         (
@@ -652,7 +679,8 @@ mod tests {
     }
 
     /// Only `StopRetrying` maps to a frozen UiCommand; Start/Stop are
-    /// shell-translated intents.
+    /// shell-translated intents; `Starting…` is a transient non-interactive
+    /// progress state (M5 UX remediation Task 2 / UX-01).
     #[test]
     fn cta_command_mapping() {
         assert!(matches!(
@@ -661,7 +689,42 @@ mod tests {
         ));
         assert!(cta_command(Cta::Start).is_none());
         assert!(cta_command(Cta::Stop).is_none());
+        assert!(cta_command(Cta::Starting).is_none());
         assert!(cta_command(Cta::None).is_none());
+        assert_eq!(Cta::Starting.label_key(), Some(StrKey::CtaStarting));
+    }
+
+    /// UX-01 / M5 UX remediation Task 2: while a virtual camera is live, the
+    /// tally names the sink through the frozen formatter
+    /// (`"Virtual camera on — <sink>"`), driven by the controller's cached
+    /// `active_sink()` identity — never the bare `"Virtual camera on"`.
+    #[test]
+    fn live_tally_names_the_sink() {
+        let strings = StringTable::new();
+        let (cameras, modes, sinks) = options();
+        let tmp = testutil::TempDir::new("tally-live-sink");
+        let handle = PortHandle::new(MockPipeline {
+            active_sink: Some(ActiveSink {
+                id: "v4l2loopback".into(),
+                kind: SinkKind::VirtualCamera,
+                generation: 1,
+            }),
+            ..MockPipeline::default()
+        });
+        let mut controller = AppController::new(
+            Box::new(handle),
+            SettingsStore::with_root(tmp.path()),
+            HostPlatform::Linux,
+        );
+        let _ = controller.build_view_model(1_000);
+        assert_eq!(controller.cta(), Cta::Stop);
+
+        let mut c = ctx(&cameras, &modes, &sinks, &SinkState::Ready);
+        c.virtual_camera_live = true;
+        let (glyph, label, _color) = tally_for(&controller, &strings, &c);
+        assert_eq!(glyph, StrKey::GlyphDot);
+        assert_eq!(label, strings.tally_virtual_camera_on_sink("v4l2loopback"));
+        assert_eq!(label, "Virtual camera on — v4l2loopback");
     }
 
     /// A `DeviceBusy` status arms the retry backoff → the CTA becomes

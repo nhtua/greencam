@@ -15,12 +15,15 @@ use std::time::Instant;
 
 use greencam_core::{CaptureReq, PipelineConfig};
 use greencam_gpu::compositor::PreviewSlot;
+use greencam_io::RawCaptureFormat;
 use wgpu::{Device, Queue, TextureView};
 
 use crate::app::controller::AppController;
 use crate::app::effect::AppEffect;
 use crate::app::pipeline::PipelineSession;
-use crate::app::port::{OutputCmd, PipelinePort, RenderError, RenderTickOutcome, StatusSnapshot};
+use crate::app::port::{
+    ActiveSink, OutputCmd, PipelinePort, RenderError, RenderTickOutcome, StatusSnapshot,
+};
 use crate::app::UiCommand;
 use crate::surface::{
     FrameInput, PresenterPort, PresenterSync, PreviewCadence, PreviewCadenceGovernor,
@@ -93,6 +96,20 @@ impl<P: PipelinePort> PipelinePort for PortHandle<P> {
 
     fn tick_render(&mut self) -> Result<RenderTickOutcome, RenderError> {
         self.with(|p| p.tick_render())
+    }
+
+    // UX-01 root cause (M5 UX remediation Task 2): the wrapper used to omit
+    // these two methods, so they fell through to the trait defaults `None` —
+    // the controller could never see a live sink (the CTA stayed on the green
+    // Start while the pipeline streamed) nor the negotiated codec (finding
+    // 17's row always fell back). Every `PipelinePort` method forwards; the
+    // frozen `UiFrontend::run` seam (F32) is untouched.
+    fn active_sink(&self) -> Option<ActiveSink> {
+        self.with(|p| p.active_sink())
+    }
+
+    fn negotiated_wire_format(&self) -> Option<RawCaptureFormat> {
+        self.with(|p| p.negotiated_wire_format())
     }
 }
 
@@ -471,7 +488,7 @@ mod tests {
 
     use crate::app::command::QuitChoice;
     use crate::app::persistence::SettingsStore;
-    use crate::app::port::{MockPipeline, RenderTickOutcome};
+    use crate::app::port::{ActiveSink, MockPipeline, RenderTickOutcome};
     use crate::app::UiViewModel;
     use crate::surface::PaintOutput;
     use greencam_gpu::{create_camera_base_texture, GpuContext};
@@ -730,6 +747,36 @@ mod tests {
             tick_outcome: outcome,
             ..MockPipeline::default()
         }
+    }
+
+    /// UX-01 root cause (M5 UX remediation Task 2): [`PortHandle`] forwards
+    /// the liveness + negotiated-codec reads instead of letting them fall
+    /// through to the trait defaults `None` — the production box is
+    /// `PortHandle<PipelineSession>`; the forwarding semantics are identical
+    /// for any [`PipelinePort`], proven here with a canned mock. The full
+    /// cycle on a real `PipelineSession` lives in the ignored hardware test
+    /// `tests/vcam_cta_full_cycle.rs`.
+    #[test]
+    fn port_handle_forwards_liveness_and_negotiated_codec() {
+        let handle = PortHandle::new(MockPipeline {
+            active_sink: Some(ActiveSink {
+                id: "v4l2loopback".to_owned(),
+                kind: greencam_core::SinkKind::VirtualCamera,
+                generation: 3,
+            }),
+            negotiated_codec: Some(RawCaptureFormat::Nv12),
+            ..MockPipeline::default()
+        });
+        assert_eq!(
+            PipelinePort::active_sink(&handle).map(|s| s.generation),
+            Some(3),
+            "PortHandle must forward active_sink(), never the trait-default None"
+        );
+        assert_eq!(
+            PipelinePort::negotiated_wire_format(&handle),
+            Some(RawCaptureFormat::Nv12),
+            "PortHandle must forward negotiated_wire_format() (finding 17)"
+        );
     }
 
     // ------------------------------------------------------------------
