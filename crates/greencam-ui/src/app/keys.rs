@@ -339,4 +339,76 @@ pub enum StrKey {
     FpsShedsLabel,
     /// Engine inline warning: `"Asset budget exceeded"`.
     AssetBudgetExceededLabel,
+
+    // ---- M5 Task 9 (additive; panel labels the Task 1/4 vocabulary missed) ----
+    //
+    // Kept strictly additive at the END of the enum — never reorder or remove
+    // the variants above (Task 4 contract).
+    /// I/O-bar popover button: `"Camera & Output"` (gear glyph drawn via
+    /// [`StrKey::GlyphSettings`], ui-ux §4.1).
+    IoBarCameraOutput,
+    /// Popover section: `"Capture Mode & FPS"` (ui-ux §4.1).
+    CaptureModeLabel,
+    /// Popover section: `"Resolution"` (ui-ux §4.1).
+    ResolutionLabel,
+    /// Aspect segment: `"Fit"` (ui-ux §4.1).
+    SegmentFit,
+    /// Aspect segment: `"Fill"` (ui-ux §4.1).
+    SegmentFill,
+    /// Popover toggle: `"Mirror Preview (self-view only)"` (ui-ux §4.1).
+    MirrorPreviewToggle,
+    /// Popover toggle: `"Mirror Output (virtual camera)"` (ui-ux §4.1).
+    MirrorOutputToggle,
+    /// Popover section: `"UI Scale"` (ui-ux §4.1; percentages are numeric
+    /// `format!` masks `100% | 125% | 150% | 200%`).
+    UiScaleLabel,
+    /// Capture codec label: `"Raw YUYV"` (ui-ux §4.1 mode examples).
+    CaptureCodecRaw,
+    /// Capture codec label: `"MJPG"` (ui-ux §4.1 mode examples).
+    CaptureCodecMjpg,
+    /// Linux troubleshooting disclosure header: `"Command failed?"`
+    /// (`▸` drawn by the panel, ui-ux §4.2).
+    CommandFailedHeader,
+    /// Cadence pill shed suffix: `"shed"` (`ui-ux` §4.4 `30 fps (shed)`;
+    /// the fps number is a `format!` mask).
+    CadenceShedSuffix,
+    /// Cadence pill idle suffix: `"idle"` (ui-ux §4.4 `1 fps (idle)`).
+    CadenceIdleSuffix,
+    /// AccessKit name base for the video well: `"Live camera preview"`
+    /// (ui-ux §4.4; resolution + mirror suffix composed by the panel).
+    A11yLivePreview,
+    /// AccessKit mirror suffix: `"mirrored"` (ui-ux §4.4).
+    A11yMirroredSuffix,
+    /// Undo-toast button: `"Undo"`.
+    ActionUndo,
+    /// Divergent-mirror caption, preview-normal direction:
+    /// `"Preview normal · Output mirrored"` (the mirror counterpart of the
+    /// frozen [`StrKey::MirrorDivergentCaption`], ui-ux §4.4 "or vice versa").
+    MirrorDivergentCaptionReversed,
+
+    // ---- Glyphs (non-communicative symbols kept out of panel literals so
+    // `string_table_lint` stays a clean pass; ui-ux §4.1/§4.2/§4.4 matrices) ----
+    /// `"⚙"` — settings popover gear.
+    GlyphSettings,
+    /// `"▶"` — Start CTA.
+    GlyphPlay,
+    /// `"■"` — Stop CTA.
+    GlyphStopSquare,
+    /// `"✕"` — Stop-retrying CTA / toast dismiss.
+    GlyphCross,
+    /// `"○"` — `Preview only` tally.
+    GlyphCircle,
+    /// `"●"` — `Virtual camera on` tally.
+    GlyphDot,
+    /// `"▲"` — warn tally (`Needs System Install` / `Camera Busy` /
+    /// `Disconnected`, cadence shed).
+    GlyphWarn,
+    /// `"⊘"` — `Permission Denied` tally.
+    GlyphDenied,
+    /// `"↻"` — `Connecting` tally / `Recovering GPU…`.
+    GlyphSpinner,
+    /// `"⚠"` — `GPU Recovered` tally / banner.
+    GlyphAlert,
+    /// `"✓"` — Copy feedback prefix.
+    GlyphCheck,
 }

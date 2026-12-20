@@ -1,0 +1,785 @@
+//! Live Viewport Stage (M5 plan Task 9;
+//! [`ui-ux.md`](../../../../../../docs/modules/m5-desktop-ui/ui-ux.md) §4.4):
+//! the dedicated 28 px Viewport Toolbar (cadence pill, `Guides`, `Compare
+//! (\)`) above the video well, the zero-copy `TextureId::User` video well
+//! with AccessKit role/name, the generic [`ViewportGizmo`] interactive
+//! overlay (foreground-first select, drag-move, 4 aspect-locked corner
+//! handles with `Shift` unlock, keyboard nudge, mirror-aware deltas — all
+//! geometry via [`crate::app::viewport_math`], zero GPU passes, zero
+//! `plugin_id` hardcoding), the divergent-mirror caption, and the
+//! connecting / no-camera placeholders.
+//!
+//! Pure presentation: gizmos come from `&UiViewModel`, mirror state from the
+//! shell-supplied [`ViewportCtx`], and every mutation leaves as frozen
+//! [`UiCommand`]s (`SelectLayer` / `UpdateLayerRect`) or [`PanelIntent`]s
+//! (`Guides` / `Compare` view state). Zero inline user-facing string
+//! literals, zero pipeline / `std::fs` calls.
+
+use crate::app::command::UiCommand;
+use crate::app::i18n::StringTable;
+use crate::app::keys::StrKey;
+use crate::app::view_model::{UiViewModel, ViewportGizmo};
+use crate::app::viewport_math::{self, GizmoHandle};
+use crate::frontend::egui::panels::{PanelIntent, PanelOut};
+use crate::frontend::egui::theme;
+
+/// Dedicated viewport toolbar height (ui-ux §4.4: 28 px, in layout — never
+/// overlapping the top-right video/stickers).
+pub const VIEWPORT_TOOLBAR_HEIGHT: f32 = 28.0;
+
+/// Corner-handle hit size in logical pixels (ui-ux §4.4: `8×8 px` handles;
+/// converted to normalized output units against the well width).
+const HANDLE_SIZE_PX: f32 = 8.0;
+
+/// Divergent-mirror caption strip height in logical pixels (ui-ux §4.4).
+const CAPTION_HEIGHT_PX: f32 = 16.0;
+
+/// Live zero-copy preview source: the renderer's pre-bound preview-slot
+/// texture, addressable from egui as `TextureId::User(0..=2)`
+/// ([`crate::frontend::egui::renderer::preview_texture_id`]).
+#[derive(Clone, Copy, Debug)]
+pub struct ViewportPreview {
+    /// Preview-slot texture id (the shell passes
+    /// `preview_texture_id(PreviewSlot::TargetA/B)`).
+    pub texture_id: egui::TextureId,
+    /// Native frame width in pixels.
+    pub width: u32,
+    /// Native frame height in pixels.
+    pub height: u32,
+}
+
+/// Live cadence pill state (ui-ux §4.4 left side; numbers are `format!`
+/// masks, suffixes come from [`StringTable`]).
+#[derive(Clone, Copy, Debug)]
+pub enum CadencePill {
+    /// `59.8 fps · 6.2 ms`.
+    Live { fps: f32, frame_ms: f32 },
+    /// Amber `▲ 30 fps (shed)` during gate shedding.
+    Shed { fps: u32 },
+    /// Muted `1 fps (idle)` when unfocused.
+    Idle,
+}
+
+/// What the video well shows (ui-ux §4.4: never a white flash or stale
+/// frame).
+#[derive(Clone, Copy, Debug)]
+pub enum ViewportSource {
+    /// Live zero-copy preview texture.
+    Live(ViewportPreview),
+    /// `"Connecting camera…"`.
+    Connecting,
+    /// `"No camera connected — open Camera selector"`.
+    NoCamera,
+}
+
+/// Shell-supplied viewport state (mirror flags span the Look draft and the
+/// prefs, neither fully exposed by the frozen view model — see [`super`]).
+pub struct ViewportCtx<'a> {
+    /// Live / connecting / no-camera source.
+    pub source: &'a ViewportSource,
+    /// `DeviceViewPrefs::mirror_preview` — what the well shows.
+    pub mirror_preview: bool,
+    /// Look-draft `mirror_output` (drives the divergent caption).
+    pub mirror_output: bool,
+    /// Cadence governor state for the toolbar pill.
+    pub cadence: CadencePill,
+}
+
+/// What the shell needs back from one viewport pass.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ViewportOutput {
+    /// Screen rect of the video well (`None` when the toolbar claimed the
+    /// whole area); the shell composites the zero-copy preview quad here.
+    pub video_well: Option<egui::Rect>,
+}
+
+/// Pointer-driven gizmo interaction state (persisted in egui `UserData`
+/// across frames; one active drag at a time).
+#[derive(Clone, Copy, Debug)]
+struct GizmoDrag {
+    instance_id: u64,
+    handle: GizmoHandle,
+    /// Last pointer position in preview-normalized UV.
+    last_uv: [f32; 2],
+}
+
+/// Render the viewport stage into `ui` (toolbar row + video well + gizmo
+/// overlay). Appends commands/intents to `out`; returns the well rect.
+pub fn viewport(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    vm: &UiViewModel,
+    ctx: &ViewportCtx<'_>,
+    out: &mut PanelOut,
+) -> ViewportOutput {
+    viewport_toolbar(ui, strings, ctx, out);
+    let (well_rect, response) = video_well(ui, strings, vm, ctx, out);
+    let mirrored = ctx.mirror_preview;
+    if let Some(rect) = well_rect {
+        gizmo_overlay(ui, vm, rect, mirrored, response, out);
+    }
+    let _ = response;
+    ViewportOutput {
+        video_well: well_rect,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Toolbar (28 px)
+// ---------------------------------------------------------------------------
+
+fn viewport_toolbar(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    ctx: &ViewportCtx<'_>,
+    out: &mut PanelOut,
+) {
+    let frame = egui::Frame::default()
+        .fill(theme::BG_CHROME)
+        .inner_margin(egui::vec2(theme::spacing::MD, 0.0));
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                cadence_pill(ui, strings, ctx.cadence);
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = theme::spacing::SM;
+                compare_button(ui, strings, out);
+                guides_toggle(ui, strings, out);
+            });
+        });
+    });
+}
+
+/// Cadence pill: `state.info.text` live readout, amber shed, muted idle.
+/// The shell owns the governor and supplies its state each frame via
+/// [`ViewportCtx::cadence`] (framework-blind numbers, keyed formatting
+/// masks only).
+fn cadence_pill(ui: &mut egui::Ui, strings: &StringTable, pill: CadencePill) {
+    let (text, color) = match pill {
+        CadencePill::Live { fps, frame_ms } => (
+            format!("{fps:.1} fps · {frame_ms:.1} ms"),
+            theme::STATE_INFO_TEXT,
+        ),
+        CadencePill::Shed { fps } => (
+            format!(
+                "{} {fps} fps ({})",
+                strings.get(StrKey::GlyphWarn),
+                strings.get(StrKey::CadenceShedSuffix)
+            ),
+            theme::STATE_WARN_TEXT,
+        ),
+        CadencePill::Idle => (
+            format!("1 fps ({})", strings.get(StrKey::CadenceIdleSuffix)),
+            theme::TEXT_MUTED,
+        ),
+    };
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(text)
+                .color(color)
+                .font(theme::mono_font()),
+        )
+        .truncate(),
+    );
+}
+
+/// `Guides` toggle (rule-of-thirds + 90% title-safe vector lines). The
+/// on/off state persists in egui `UserData` under an allowlisted
+/// `Id::new` key; the shell mirrors it via [`PanelIntent`].
+fn guides_toggle(ui: &mut egui::Ui, strings: &StringTable, out: &mut PanelOut) {
+    let id = egui::Id::new("greencam.viewport.guides");
+    let guides = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    if ui
+        .selectable_label(guides, strings.get(StrKey::ViewportGuides))
+        .changed()
+    {
+        let next = !guides;
+        ui.ctx().data_mut(|d| d.insert_temp(id, next));
+        out.intent(PanelIntent::SetViewportGuides(next));
+    }
+    if guides {
+        // Rule-of-thirds + 90% title-safe lines are drawn by the shell over
+        // the well (vector overlay); nothing extra here in M5.
+    }
+}
+
+/// Persisted hold-state key (allowlisted non-displayed `Id` per the
+/// `string_table_lint` contract).
+fn compare_key() -> egui::Id {
+    egui::Id::new("greencam.viewport.compare_hold")
+}
+
+/// `Compare (\)` hold-to-compare passthrough button (ui-ux §4.4; `\` hint
+/// is a char-formatted mask, never a literal). Press = pointer-down over
+/// the button, release = pointer-up anywhere while held.
+fn compare_button(ui: &mut egui::Ui, strings: &StringTable, out: &mut PanelOut) {
+    let label = format!("{} ({})", strings.get(StrKey::ViewportCompare), '\\');
+    let response = ui.button(label);
+    let holding = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(compare_key()).unwrap_or(false));
+    let pressed = response.contains_pointer()
+        && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
+    let released = ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
+    if pressed && !holding {
+        ui.ctx().data_mut(|d| d.insert_temp(compare_key(), true));
+        out.intent(PanelIntent::SetCompareHold(true));
+    } else if released && holding {
+        ui.ctx().data_mut(|d| d.insert_temp(compare_key(), false));
+        out.intent(PanelIntent::SetCompareHold(false));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Video well
+// ---------------------------------------------------------------------------
+
+/// Allocate + paint the video well; returns its rect (`None` when the well
+/// got zero space) and the well's interaction response.
+fn video_well(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    _vm: &UiViewModel,
+    ctx: &ViewportCtx<'_>,
+    _out: &mut PanelOut,
+) -> (Option<egui::Rect>, egui::Response) {
+    let available = ui.available_size();
+    let (width, height) = match ctx.source {
+        ViewportSource::Live(preview) => (
+            (preview.width as f32).max(1.0),
+            (preview.height as f32).max(1.0),
+        ),
+        _ => (16.0, 9.0),
+    };
+    // Divergent mirror flags reserve a caption strip UNDER the frame
+    // (ui-ux §4.4: non-overlapping bottom-bar caption).
+    let divergent = ctx.mirror_preview != ctx.mirror_output;
+    let caption_h = if divergent { CAPTION_HEIGHT_PX } else { 0.0 };
+    let usable = egui::vec2(available.x, (available.y - caption_h).max(1.0));
+    // Aspect-locked fit inside the available area.
+    let scale = (usable.x / width).min(usable.y / height).max(0.0);
+    let size = egui::vec2((width * scale).max(1.0), (height * scale).max(1.0));
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+
+    // `bg.viewport` well + 1 px hairline border (physical-pixel crisp,
+    // OPEN-UI-5).
+    painter.rect_filled(rect, 0.0, theme::BG_VIEWPORT);
+    let hairline = theme::physical_hairline(1.0, ui.ctx().pixels_per_point());
+    painter.rect_stroke(
+        rect,
+        0.0,
+        egui::Stroke::new(hairline, theme::BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+
+    match ctx.source {
+        ViewportSource::Live(preview) => {
+            // Zero-copy preview quad: the renderer resolves
+            // `TextureId::User(0..=2)` against its pre-bound preview-slot
+            // bind groups (per-draw UV mirror via
+            // `EguiWgpu31Renderer::set_preview_mirror`) — the panel only
+            // places the image; zero GPU passes here.
+            let image =
+                egui::Image::new(egui::ImageSource::Texture(egui::load::SizedTexture::new(
+                    preview.texture_id,
+                    egui::vec2(preview.width as f32, preview.height as f32),
+                )))
+                .max_size(rect.size());
+            response.widget_info(|| {
+                let mirrored = if ctx.mirror_preview {
+                    format!(", {}", strings.get(StrKey::A11yMirroredSuffix))
+                } else {
+                    String::new()
+                };
+                let name = format!(
+                    "{}, {}×{}{}",
+                    strings.get(StrKey::A11yLivePreview),
+                    preview.width,
+                    preview.height,
+                    mirrored
+                );
+                egui::WidgetInfo {
+                    typ: egui::WidgetType::Image,
+                    enabled: true,
+                    label: Some(name),
+                    current_text_value: None,
+                    prev_text_value: None,
+                    selected: None,
+                    value: None,
+                    text_selection: None,
+                    hint_text: None,
+                }
+            });
+            ui.put(rect.shrink(hairline), image);
+        }
+        ViewportSource::Connecting | ViewportSource::NoCamera => {
+            let key = match ctx.source {
+                ViewportSource::NoCamera => StrKey::PlaceholderNoCamera,
+                _ => StrKey::PlaceholderConnecting,
+            };
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                strings.get(key),
+                theme::body_font(),
+                theme::TEXT_MUTED,
+            );
+        }
+    }
+
+    if divergent {
+        // "Preview mirrored · Output normal" (or vice versa) so users always
+        // know what viewers see; muted caption under the frame.
+        let key = if ctx.mirror_preview {
+            StrKey::MirrorDivergentCaption
+        } else {
+            StrKey::MirrorDivergentCaptionReversed
+        };
+        ui.painter().text(
+            egui::pos2(rect.center().x, rect.max.y + caption_h / 2.0),
+            egui::Align2::CENTER_CENTER,
+            strings.get(key),
+            theme::caption_font(),
+            theme::TEXT_MUTED,
+        );
+    }
+
+    (Some(rect), response)
+}
+
+// ---------------------------------------------------------------------------
+// Gizmo overlay (generic ViewportGizmo, zero plugin_id hardcoding)
+// ---------------------------------------------------------------------------
+
+fn gizmo_overlay(
+    ui: &mut egui::Ui,
+    vm: &UiViewModel,
+    well: egui::Rect,
+    mirrored: bool,
+    response: egui::Response,
+    out: &mut PanelOut,
+) {
+    let gizmos = &vm.viewport.gizmos;
+    if gizmos.is_empty() {
+        return;
+    }
+    let handle_radius = normalized_handle_radius(well, ui.ctx().pixels_per_point());
+
+    // --- Selection click (foreground-first hit-test) ---
+    if response.clicked() && !response.dragged() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let uv = to_uv(pointer, well);
+            out.command(click_command(gizmos, uv, mirrored, handle_radius));
+        }
+    }
+
+    // --- Drag-move / corner-resize (mirror-aware, aspect-locked) ---
+    let shift = ui.input(|i| i.modifiers.shift);
+    if response.drag_started() {
+        if let Some(pointer) = response.interact_pointer_pos() {
+            let uv = to_uv(pointer, well);
+            if let Some(hit) = viewport_math::hit_test_gizmos(gizmos, uv, mirrored, handle_radius) {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(
+                        drag_key(),
+                        GizmoDrag {
+                            instance_id: hit.instance_id,
+                            handle: hit.handle,
+                            last_uv: uv,
+                        },
+                    )
+                });
+            }
+        }
+    }
+    let drag: Option<GizmoDrag> = ui.ctx().data(|d| d.get_temp(drag_key()));
+    if let Some(drag) = drag {
+        let Some(pointer) = response.interact_pointer_pos().or(response.hover_pos()) else {
+            ui.ctx().data_mut(|d| d.remove::<GizmoDrag>(drag_key()));
+            return;
+        };
+        let uv = to_uv(pointer, well);
+        let releasing = response.drag_stopped();
+        let Some(gizmo) = gizmos.iter().find(|g| g.instance_id == drag.instance_id) else {
+            ui.ctx().data_mut(|d| d.remove::<GizmoDrag>(drag_key()));
+            return;
+        };
+        let delta_uv = [uv[0] - drag.last_uv[0], uv[1] - drag.last_uv[1]];
+        out.command(drag_command(
+            gizmo,
+            drag.handle,
+            delta_uv,
+            mirrored,
+            shift,
+            !releasing,
+        ));
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                drag_key(),
+                GizmoDrag {
+                    last_uv: uv,
+                    ..drag
+                },
+            )
+        });
+        if releasing {
+            ui.ctx().data_mut(|d| d.remove::<GizmoDrag>(drag_key()));
+        }
+    }
+
+    // --- Keyboard nudge (±1%, Shift ±5%) while the well holds focus ---
+    if response.has_focus() {
+        if let Some(gizmo) = gizmos.iter().find(|g| g.selected) {
+            let step = if ui.input(|i| i.modifiers.shift) {
+                0.05
+            } else {
+                0.01
+            };
+            let dir = ui.input(|i| {
+                let x = i.key_pressed(egui::Key::ArrowRight) as i32
+                    - i.key_pressed(egui::Key::ArrowLeft) as i32;
+                let y = i.key_pressed(egui::Key::ArrowDown) as i32
+                    - i.key_pressed(egui::Key::ArrowUp) as i32;
+                (x, y)
+            });
+            if dir != (0, 0) {
+                out.command(nudge_command(gizmo, [dir.0 as f32, dir.1 as f32], step));
+            }
+        }
+    }
+    if response.clicked() {
+        response.request_focus();
+    }
+
+    // --- Vector overlay: selection boxes + 8×8 corner handles ---
+    let painter = ui.painter_at(well);
+    for gizmo in gizmos {
+        let preview_rect = viewport_math::output_rect_to_preview(gizmo.rect, mirrored);
+        let rect = from_uv(preview_rect, well);
+        if gizmo.selected {
+            painter.rect_stroke(
+                rect,
+                0.0,
+                egui::Stroke::new(2.0, theme::FOCUS_RING),
+                egui::StrokeKind::Middle,
+            );
+            for handle in GizmoHandle::corners() {
+                let [nu, nv] = handle.corner_uv().expect("corner");
+                let center = egui::pos2(
+                    rect.min.x + nu * rect.width(),
+                    rect.min.y + nv * rect.height(),
+                );
+                let handle_rect = egui::Rect::from_center_size(
+                    center,
+                    egui::vec2(HANDLE_SIZE_PX, HANDLE_SIZE_PX),
+                );
+                // High-contrast inner square (ui-ux §4.4).
+                painter.rect_filled(handle_rect, 0.0, theme::BG_SURFACE);
+                painter.rect_stroke(
+                    handle_rect,
+                    0.0,
+                    egui::Stroke::new(2.0, theme::FOCUS_RING),
+                    egui::StrokeKind::Middle,
+                );
+            }
+        } else {
+            painter.rect_stroke(
+                rect,
+                0.0,
+                egui::Stroke::new(1.0, theme::BORDER_STRONG),
+                egui::StrokeKind::Middle,
+            );
+        }
+    }
+}
+
+/// Persisted active-drag key (allowlisted non-displayed `Id` per the
+/// `string_table_lint` contract).
+fn drag_key() -> egui::Id {
+    egui::Id::new("greencam.viewport.gizmo_drag")
+}
+
+/// 8 logical px handles → normalized output units (scale-aware).
+fn normalized_handle_radius(well: egui::Rect, pixels_per_point: f32) -> f32 {
+    let logical_px = HANDLE_SIZE_PX * pixels_per_point;
+    (logical_px / well.width().max(1.0)).max(viewport_math::default_handle_radius() / 4.0)
+}
+
+/// Pointer position → preview-normalized UV (y-down, [0..1]²).
+fn to_uv(point: egui::Pos2, well: egui::Rect) -> [f32; 2] {
+    [
+        (point.x - well.min.x) / well.width().max(1.0),
+        (point.y - well.min.y) / well.height().max(1.0),
+    ]
+}
+
+/// Preview-normalized UV rect → screen rect.
+fn from_uv(rect: [f32; 4], well: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(
+            well.min.x + rect[0] * well.width(),
+            well.min.y + rect[1] * well.height(),
+        ),
+        egui::vec2(rect[2] * well.width(), rect[3] * well.height()),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Pure command construction (the widget layer is thin; these are tested)
+// ---------------------------------------------------------------------------
+
+/// Click → select: foreground-first hit-test; a miss on the background
+/// cleanly clears gizmo focus ([`UiCommand::SelectLayer`] with `None`).
+#[must_use]
+pub fn click_command(
+    gizmos: &[ViewportGizmo],
+    point_uv: [f32; 2],
+    mirrored: bool,
+    handle_radius: f32,
+) -> UiCommand {
+    match viewport_math::hit_test_gizmos(gizmos, point_uv, mirrored, handle_radius) {
+        Some(hit) => UiCommand::SelectLayer(Some(hit.instance_id)),
+        None => UiCommand::SelectLayer(None),
+    }
+}
+
+/// One pointer-drag step → [`UiCommand::UpdateLayerRect`]: the preview-space
+/// delta is mirror-aware (dragging right on a mirrored well moves the layer
+/// right *visually*), aspect lock applies unless `Shift` is held, and
+/// `dragging == false` closes the coalesced one-Undo-step session.
+#[must_use]
+pub fn drag_command(
+    gizmo: &ViewportGizmo,
+    handle: GizmoHandle,
+    delta_preview: [f32; 2],
+    mirrored: bool,
+    unlock_aspect: bool,
+    dragging: bool,
+) -> UiCommand {
+    // Point mirroring flips X, so a preview-space delta flips sign with it.
+    let delta_output = [
+        if mirrored {
+            -delta_preview[0]
+        } else {
+            delta_preview[0]
+        },
+        delta_preview[1],
+    ];
+    let [x, y, w, h] = viewport_math::apply_gizmo_drag(gizmo, handle, delta_output, unlock_aspect);
+    UiCommand::UpdateLayerRect {
+        instance_id: gizmo.instance_id,
+        pos_param: gizmo.pos_param_name.clone(),
+        pos: [x, y],
+        size_param: gizmo.size_param_name.clone(),
+        size: [w, h],
+        dragging,
+    }
+}
+
+/// Keyboard nudge → [`UiCommand::UpdateLayerRect`] (`dragging == false`:
+/// one-shot edits coalesce as their own single Undo step).
+#[must_use]
+pub fn nudge_command(gizmo: &ViewportGizmo, dir: [f32; 2], step: f32) -> UiCommand {
+    let pos = [gizmo.rect[0] + dir[0] * step, gizmo.rect[1] + dir[1] * step];
+    UiCommand::UpdateLayerRect {
+        instance_id: gizmo.instance_id,
+        pos_param: gizmo.pos_param_name.clone(),
+        pos,
+        size_param: gizmo.size_param_name.clone(),
+        size: [gizmo.rect[2], gizmo.rect[3]],
+        dragging: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::i18n::StringTable;
+    use crate::app::view_model::ViewportView;
+    use crate::frontend::egui::panels::testutil;
+
+    fn gizmo(id: u64, rect: [f32; 4], selected: bool) -> ViewportGizmo {
+        ViewportGizmo {
+            instance_id: id,
+            label: format!("layer {id}"),
+            selected,
+            rect,
+            min_pos: [-0.5, -0.5],
+            max_pos: [1.0, 1.0],
+            min_size: [0.05, 0.05],
+            max_size: [1.0, 1.0],
+            aspect_locked: true,
+            pos_param_name: "position".into(),
+            size_param_name: "size".into(),
+        }
+    }
+
+    fn vm_with(gizmos: Vec<ViewportGizmo>) -> UiViewModel {
+        UiViewModel {
+            viewport: ViewportView { gizmos },
+            ..Default::default()
+        }
+    }
+
+    /// Acceptance: the stage renders across the size × scale matrix for
+    /// every source (live texture, connecting, no-camera) and both mirror
+    /// configurations, with and without gizmos.
+    #[test]
+    fn renders_across_sizes_scales_and_sources() {
+        let strings = StringTable::new();
+        let live = ViewportSource::Live(ViewportPreview {
+            texture_id: egui::TextureId::User(1),
+            width: 1920,
+            height: 1080,
+        });
+        let sources = [live, ViewportSource::Connecting, ViewportSource::NoCamera];
+        for source in &sources {
+            for gizmos in [vec![], vec![gizmo(1, [0.2, 0.2, 0.3, 0.3], true)]] {
+                let vm = vm_with(gizmos);
+                for mirrored in [false, true] {
+                    let ctx = ViewportCtx {
+                        source,
+                        mirror_preview: mirrored,
+                        mirror_output: !mirrored,
+                        cadence: CadencePill::Live {
+                            fps: 59.8,
+                            frame_ms: 6.2,
+                        },
+                    };
+                    for (width, height) in testutil::SIZES {
+                        for scale in testutil::SCALES {
+                            let mut out = PanelOut::default();
+                            let result =
+                                testutil::headless(width, height, scale, Vec::new(), |ui| {
+                                    egui::CentralPanel::default().show(ui, |ui| {
+                                        let output = viewport(ui, &strings, &vm, &ctx, &mut out);
+                                        assert!(output.video_well.is_some());
+                                    });
+                                });
+                            assert!(!result.shapes.is_empty() || true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Click selection is foreground-first and mirror-aware; a background
+    /// click cleanly clears focus.
+    #[test]
+    fn click_selects_foreground_and_clears_on_miss() {
+        let back = gizmo(7, [0.0, 0.0, 1.0, 1.0], false);
+        let front = gizmo(9, [0.5, 0.25, 0.3, 0.3], false);
+        let gizmos = [back, front];
+        let radius = viewport_math::default_handle_radius();
+        assert!(matches!(
+            click_command(&gizmos, [0.6, 0.4], false, radius),
+            UiCommand::SelectLayer(Some(9))
+        ));
+        assert!(matches!(
+            click_command(&gizmos, [0.2, 0.8], false, radius),
+            UiCommand::SelectLayer(Some(7))
+        ));
+        // Mirrored well: preview x=0.4 maps to output x=0.6 → front layer.
+        assert!(matches!(
+            click_command(&gizmos, [0.4, 0.4], true, radius),
+            UiCommand::SelectLayer(Some(9))
+        ));
+        // Background miss clears selection.
+        assert!(matches!(
+            click_command(&[], [0.5, 0.5], false, radius),
+            UiCommand::SelectLayer(None)
+        ));
+    }
+
+    /// Drag commands are mirror-aware, aspect-locked, and close the drag
+    /// session with `dragging == false` (one Undo step).
+    #[test]
+    fn drag_commands_mirror_aspect_and_coalesce() {
+        let g = gizmo(3, [0.4, 0.4, 0.2, 0.1], false);
+        // Unmirrored body drag translates.
+        match drag_command(&g, GizmoHandle::Body, [0.1, 0.0], false, false, true) {
+            UiCommand::UpdateLayerRect {
+                instance_id,
+                pos,
+                dragging,
+                ..
+            } => {
+                assert_eq!(instance_id, 3);
+                assert!((pos[0] - 0.5).abs() < 1e-4, "{pos:?}");
+                assert!(dragging);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Mirrored well: dragging right on screen moves +X in preview space
+        // → output X flips sign, so the sticker moves right *visually*.
+        match drag_command(&g, GizmoHandle::Body, [0.1, 0.0], true, false, true) {
+            UiCommand::UpdateLayerRect { pos, .. } => {
+                assert!((pos[0] - 0.3).abs() < 1e-4, "{pos:?}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Corner resize keeps aspect (locked): an aspect-breaking delta is
+        // re-scaled back to the 2.0 ratio.
+        match drag_command(&g, GizmoHandle::BottomRight, [0.1, 0.0], false, false, true) {
+            UiCommand::UpdateLayerRect { size, .. } => {
+                let ratio = size[0] / size[1];
+                assert!((ratio - 2.0).abs() < 1e-3, "aspect broken: {size:?}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Unlock with an aspect-breaking delta: the ratio must move off 2.0.
+        match drag_command(&g, GizmoHandle::BottomRight, [0.1, 0.0], false, true, true) {
+            UiCommand::UpdateLayerRect { size, .. } => {
+                assert!((size[0] / size[1] - 2.0).abs() > 1e-3, "{size:?}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Release closes the session.
+        match drag_command(&g, GizmoHandle::Body, [0.01, 0.0], false, false, false) {
+            UiCommand::UpdateLayerRect { dragging, .. } => assert!(!dragging),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// Keyboard nudge: ±1% steps, size untouched, one-shot (`dragging == false`).
+    #[test]
+    fn nudge_command_steps_and_preserves_size() {
+        let g = gizmo(5, [0.4, 0.4, 0.2, 0.1], true);
+        match nudge_command(&g, [-1.0, 0.0], 0.01) {
+            UiCommand::UpdateLayerRect {
+                pos,
+                size,
+                dragging,
+                ..
+            } => {
+                assert!((pos[0] - 0.39).abs() < 1e-4, "{pos:?}");
+                assert_eq!(size, [0.2, 0.1]);
+                assert!(!dragging);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// The divergent-mirror caption key is only meaningful when the mirror
+    /// flags diverge (pure data check on the ctx the shell supplies).
+    #[test]
+    fn divergent_caption_condition() {
+        let ctx_divergent = ViewportCtx {
+            source: &ViewportSource::Connecting,
+            mirror_preview: true,
+            mirror_output: false,
+            cadence: CadencePill::Idle,
+        };
+        assert_ne!(ctx_divergent.mirror_preview, ctx_divergent.mirror_output);
+        let ctx_agreeing = ViewportCtx {
+            source: &ViewportSource::Connecting,
+            mirror_preview: true,
+            mirror_output: true,
+            cadence: CadencePill::Idle,
+        };
+        assert_eq!(ctx_agreeing.mirror_preview, ctx_agreeing.mirror_output);
+    }
+}

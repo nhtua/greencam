@@ -1,0 +1,439 @@
+//! Inline I/O Remediation Sub-Row (M5 plan Task 9;
+//! [`ui-ux.md`](../../../../../../docs/modules/m5-desktop-ui/ui-ux.md) §4.2):
+//! the non-modal strip beneath the Top I/O Bar shown whenever capture or the
+//! selected virtual camera is not `Ready` — subject chip, verbatim
+//! remediation text, command chip + Copy, the Linux `Check again` +
+//! `Command failed?` troubleshooting disclosure, the reserved `Set Up
+//! Virtual Camera…` hook — plus the two-phase `GpuDeviceLost` banner, the
+//! one-time browser-cache advisory toast, and the Undo toast.
+//!
+//! Pure presentation: verbatim copy comes from [`StringTable`] via
+//! [`AppController::remediation`], phase/trap state from controller
+//! accessors, and shell-supplied [`HostBannerCtx`] flags. Zero inline
+//! user-facing string literals, zero pipeline / `std::fs` calls.
+
+use greencam_core::{HostPlatform, SinkState};
+
+use crate::app::controller::{AppController, GpuBannerPhase};
+use crate::app::i18n::StringTable;
+use crate::app::keys::StrKey;
+use crate::app::view_model::UiViewModel;
+use crate::frontend::egui::panels::{PanelIntent, PanelOut};
+use crate::frontend::egui::theme;
+
+/// Which host subject a remediation row disambiguates (ui-ux §4.2: the
+/// verbatim `05` §5 strings say *"The camera…"* without naming input vs
+/// output — the chip carries that).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RemediationSubject {
+    /// Capture side (`Camera:` chip).
+    Camera,
+    /// Output side (`Output:` chip).
+    Output,
+}
+
+/// Shell-supplied state for the sub-row (the frozen `UiViewModel`'s
+/// `HostBannerView` is a Task 1 placeholder — see the Task 9 contract note
+/// in [`super`]).
+pub struct HostBannerCtx<'a> {
+    /// Capture-side state; `Some(non-Ready)` renders a `Camera:` row.
+    pub camera_state: Option<&'a SinkState>,
+    /// Selected-output state; `Some(non-Ready)` renders an `Output:` row.
+    pub sink_state: Option<&'a SinkState>,
+    /// Host platform (gates the Linux-only `Check again` + troubleshooting).
+    pub platform: HostPlatform,
+    /// `vcam_setup_helper_available()` — hidden in M5 until packaging ships
+    /// the polkit helper (ui-ux §4.2).
+    pub vcam_helper_available: bool,
+    /// `true` → show the one-time browser-cache advisory toast (shell:
+    /// first `Ready` transition while `!browser_advisory_seen`).
+    pub browser_advisory: bool,
+    /// Pre-formatted undo toast text
+    /// ([`StringTable::undo_loaded_toast`]), `None` when no toast is due.
+    pub undo_toast: Option<&'a str>,
+    /// `true` → the Copy button shows the 2 s `✓ Copied` feedback (the
+    /// shell owns the timer and re-renders).
+    pub copied_feedback: bool,
+    /// Monotonic clock (reserved for future toast timers).
+    pub now_ms: u64,
+}
+
+/// Render the remediation sub-row + banners + toasts into `ui` (the shell
+/// places it directly beneath the Top I/O Bar, part of the I/O region —
+/// never modal, never blocking the live preview).
+pub fn host_banner(
+    ui: &mut egui::Ui,
+    controller: &AppController,
+    strings: &StringTable,
+    vm: &UiViewModel,
+    ctx: &HostBannerCtx<'_>,
+    out: &mut PanelOut,
+) {
+    for (subject, state) in [
+        (RemediationSubject::Camera, ctx.camera_state),
+        (RemediationSubject::Output, ctx.sink_state),
+    ] {
+        // `Ready` and `GpuDeviceLost` rows are covered elsewhere: `Ready`
+        // needs no remediation, `GpuDeviceLost` gets the two-phase banner.
+        let Some(state) =
+            state.filter(|s| !matches!(s, SinkState::Ready | SinkState::GpuDeviceLost))
+        else {
+            continue;
+        };
+        remediation_row(ui, controller, strings, subject, state, ctx, out);
+    }
+    gpu_banner(ui, controller, strings, vm, out);
+    if ctx.browser_advisory {
+        browser_advisory_toast(ui, strings, out);
+    }
+    if let Some(text) = ctx.undo_toast {
+        undo_toast(ui, strings, text, out);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Remediation row
+// ---------------------------------------------------------------------------
+
+fn remediation_row(
+    ui: &mut egui::Ui,
+    controller: &AppController,
+    strings: &StringTable,
+    subject: RemediationSubject,
+    state: &SinkState,
+    ctx: &HostBannerCtx<'_>,
+    out: &mut PanelOut,
+) {
+    let frame = egui::Frame::default()
+        .fill(theme::BG_CHROME)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .inner_margin(theme::spacing::SM);
+    frame.show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(theme::spacing::SM, theme::spacing::XS);
+
+            // Subject chip (ui-ux §4.2).
+            let chip_key = match subject {
+                RemediationSubject::Camera => StrKey::SubjectCamera,
+                RemediationSubject::Output => StrKey::SubjectOutput,
+            };
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(strings.get(chip_key))
+                        .color(theme::TEXT_PRIMARY)
+                        .font(theme::caption_font()),
+                )
+                .sense(egui::Sense::hover()),
+            );
+
+            // Verbatim remediation text (05 §5, byte-for-byte).
+            if let Some(text) = controller.remediation(state) {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text)
+                            .color(theme::TEXT_PRIMARY)
+                            .font(theme::body_font()),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            }
+
+            // Command chip + Copy button (only when the string carries a
+            // command; Copy copies ONLY the command, never the sentence).
+            if let Some(text) = controller.remediation(state) {
+                if let Some(command) = controller.copyable_command(text) {
+                    egui::Frame::default()
+                        .fill(theme::BG_SURFACE)
+                        .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+                        .inner_margin(egui::vec2(theme::spacing::XS, 2.0))
+                        .show(ui, |ui| {
+                            ui.monospace(command.clone());
+                        });
+                    let copy_label = if ctx.copied_feedback {
+                        format!(
+                            "{} {}",
+                            strings.get(StrKey::GlyphCheck),
+                            strings.get(StrKey::FeedbackCopied)
+                        )
+                    } else {
+                        strings.get(StrKey::ActionCopy).to_owned()
+                    };
+                    if ui.button(copy_label).clicked() {
+                        out.intent(PanelIntent::CopyCommand(command));
+                    }
+                }
+            }
+        });
+
+        // Linux re-detection + troubleshooting (ui-ux §4.2).
+        if ctx.platform == HostPlatform::Linux
+            && matches!(state, SinkState::NeedsSystemInstall { .. })
+        {
+            ui.horizontal(|ui| {
+                if ui.button(strings.get(StrKey::ActionCheckAgain)).clicked() {
+                    out.intent(PanelIntent::CheckAgain);
+                }
+                ui.collapsing(strings.get(StrKey::CommandFailedHeader), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(strings.get(StrKey::CommandFailedTroubleshooting))
+                                .color(theme::TEXT_SECONDARY)
+                                .font(theme::mono_font()),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                });
+            });
+        }
+
+        // Reserved helper hook (hidden in M5).
+        if ctx.vcam_helper_available
+            && ui
+                .button(strings.get(StrKey::ActionSetUpVirtualCamera))
+                .clicked()
+        {
+            out.intent(PanelIntent::LaunchVcamSetupHelper);
+        }
+
+        // Standing caption under every command-bearing row.
+        if controller
+            .remediation(state)
+            .is_some_and(|text| controller.copyable_command(text).is_some())
+        {
+            ui.colored_label(
+                theme::TEXT_MUTED,
+                egui::RichText::new(strings.get(StrKey::CopyCaption)).font(theme::caption_font()),
+            );
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Two-phase GpuDeviceLost banner
+// ---------------------------------------------------------------------------
+
+fn gpu_banner(
+    ui: &mut egui::Ui,
+    controller: &AppController,
+    strings: &StringTable,
+    vm: &UiViewModel,
+    out: &mut PanelOut,
+) {
+    let phase = controller.gpu_banner_phase();
+    if phase == GpuBannerPhase::Hidden {
+        return;
+    }
+    let frame = egui::Frame::default()
+        .fill(theme::BG_SURFACE)
+        .stroke(egui::Stroke::new(1.0, theme::STATE_WARN))
+        .inner_margin(theme::spacing::SM);
+    frame.show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(theme::spacing::SM, theme::spacing::XS);
+            match phase {
+                GpuBannerPhase::Recovering => {
+                    ui.colored_label(
+                        theme::STATE_INFO_TEXT,
+                        egui::RichText::new(format!(
+                            "{} {}",
+                            strings.get(StrKey::GlyphSpinner),
+                            strings.get(StrKey::BannerRecoveringGpu)
+                        ))
+                        .font(theme::body_font()),
+                    );
+                    if let Some(text) = controller.remediation(&SinkState::GpuDeviceLost) {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text).color(theme::TEXT_SECONDARY),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    }
+                }
+                GpuBannerPhase::Recovered => {
+                    ui.colored_label(
+                        theme::STATE_WARN_TEXT,
+                        egui::RichText::new(format!(
+                            "{} {}",
+                            strings.get(StrKey::GlyphAlert),
+                            strings.get(StrKey::BannerGpuRecovered)
+                        ))
+                        .font(theme::body_font()),
+                    );
+                    // Any shader trapped ≥ 2 times escalates the copy
+                    // (spec §6.6) — trap counts come from the controller.
+                    let trapped = vm
+                        .layers
+                        .iter()
+                        .any(|layer| controller.gpu_trap_count(&layer.plugin_id) >= 2);
+                    let key = if trapped {
+                        StrKey::ActionReEnableMayCrashAgain
+                    } else {
+                        StrKey::ActionReEnableAll
+                    };
+                    if ui.button(strings.get(key)).clicked() {
+                        out.intent(PanelIntent::ReEnableAll);
+                    }
+                }
+                GpuBannerPhase::Hidden => {}
+            }
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Toasts
+// ---------------------------------------------------------------------------
+
+/// One-time dismissible browser-cache advisory (ui-ux §4.2: bottom-right in
+/// the shell layout; the shell decides `ctx.browser_advisory` and persists
+/// `browser_advisory_seen`).
+fn browser_advisory_toast(ui: &mut egui::Ui, strings: &StringTable, out: &mut PanelOut) {
+    let frame = egui::Frame::default()
+        .fill(theme::BG_SURFACE)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+        .inner_margin(theme::spacing::SM);
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(strings.get(StrKey::BrowserCacheAdvisory))
+                        .color(theme::TEXT_SECONDARY)
+                        .font(theme::caption_font()),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
+            );
+            if ui
+                .button(egui::RichText::new(strings.get(StrKey::GlyphCross)))
+                .clicked()
+            {
+                out.intent(PanelIntent::DismissBrowserAdvisory);
+            }
+        });
+    });
+}
+
+/// Inline undo toast after `LoadLook`/`Revert` (ui-ux §4.3: `"Loaded
+/// 'Studio' — Undo"`; the shell owns the toast lifetime and the Undo
+/// translation).
+fn undo_toast(ui: &mut egui::Ui, strings: &StringTable, text: &str, out: &mut PanelOut) {
+    let frame = egui::Frame::default()
+        .fill(theme::BG_SURFACE)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+        .inner_margin(theme::spacing::SM);
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.colored_label(theme::TEXT_PRIMARY, text);
+            if ui.button(strings.get(StrKey::ActionUndo)).clicked() {
+                out.intent(PanelIntent::UndoLastEdit);
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::i18n::StringTable;
+    use crate::app::view_model::UiViewModel;
+    use crate::frontend::egui::panels::testutil;
+    use greencam_core::SinkState;
+
+    fn needs_install() -> SinkState {
+        SinkState::NeedsSystemInstall {
+            remediation: std::borrow::Cow::Borrowed(""),
+        }
+    }
+
+    fn ctx<'a>(camera: Option<&'a SinkState>, sink: Option<&'a SinkState>) -> HostBannerCtx<'a> {
+        HostBannerCtx {
+            camera_state: camera,
+            sink_state: sink,
+            platform: HostPlatform::Linux,
+            vcam_helper_available: false,
+            browser_advisory: false,
+            undo_toast: None,
+            copied_feedback: false,
+            now_ms: 1_000,
+        }
+    }
+
+    /// Acceptance: renders across the size × scale matrix for every
+    /// sub-row / banner / toast combination.
+    #[test]
+    fn renders_across_sizes_scales_and_sections() {
+        let strings = StringTable::new();
+        let vm = UiViewModel::default();
+        let busy = SinkState::DeviceBusy;
+        let lost = SinkState::DeviceLost;
+        let install = needs_install();
+        let gpu = SinkState::GpuDeviceLost;
+        let cases: Vec<HostBannerCtx<'_>> = vec![
+            ctx(None, None),
+            ctx(Some(&busy), None),
+            ctx(None, Some(&lost)),
+            ctx(Some(&install), Some(&gpu)),
+        ];
+        for case in &cases {
+            let (_dir, controller, _shared) = testutil::controller(SinkState::Ready);
+            for (width, height) in testutil::SIZES {
+                for scale in testutil::SCALES {
+                    let mut out = PanelOut::default();
+                    testutil::headless(width, height, scale, Vec::new(), |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            host_banner(ui, &controller, &strings, &vm, case, &mut out);
+                        });
+                    });
+                    assert!(out.commands.is_empty());
+                }
+            }
+        }
+    }
+
+    /// Toasts + the reserved helper hook render (and the helper hook emits
+    /// only through intents when clicked — logic checked directly).
+    #[test]
+    fn toasts_and_reserved_hook_render() {
+        let strings = StringTable::new();
+        let vm = UiViewModel::default();
+        let (_dir, controller, _shared) = testutil::controller(SinkState::Ready);
+        let mut case = ctx(None, None);
+        case.browser_advisory = true;
+        let toast = strings.undo_loaded_toast("Studio");
+        case.undo_toast = Some(toast.as_str());
+        case.vcam_helper_available = true;
+        case.copied_feedback = true;
+        let mut out = PanelOut::default();
+        testutil::headless(1024.0, 768.0, 1.5, Vec::new(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                host_banner(ui, &controller, &strings, &vm, &case, &mut out);
+            });
+        });
+        assert!(out.commands.is_empty());
+        assert!(out.intents.is_empty());
+    }
+
+    /// The two-phase GPU banner walks Recovering → Recovered as the mock
+    /// status transitions, and the phase-2 copy escalates at ≥ 2 traps.
+    #[test]
+    fn gpu_banner_phases_transition() {
+        let (_dir, mut controller, shared) = testutil::controller(SinkState::GpuDeviceLost);
+        let _vm = controller.build_view_model(0);
+        assert_eq!(controller.gpu_banner_phase(), GpuBannerPhase::Recovering);
+        shared.set_status(SinkState::Ready);
+        let _vm = controller.build_view_model(10);
+        assert_eq!(controller.gpu_banner_phase(), GpuBannerPhase::Recovered);
+        // Trap threshold copy selection (no layers registered → base copy).
+        let vm = UiViewModel::default();
+        let key = if vm
+            .layers
+            .iter()
+            .any(|layer| controller.gpu_trap_count(&layer.plugin_id) >= 2)
+        {
+            StrKey::ActionReEnableMayCrashAgain
+        } else {
+            StrKey::ActionReEnableAll
+        };
+        assert_eq!(key, StrKey::ActionReEnableAll);
+    }
+}

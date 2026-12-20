@@ -1,0 +1,624 @@
+//! Top I/O Bar (M5 plan Task 9;
+//! [`ui-ux.md`](../../../../../../docs/modules/m5-desktop-ui/ui-ux.md) §4.1):
+//! the slim 48 px bar — Camera selector, `[⚙ Camera & Output]` popover
+//! (capture mode/FPS, Resolution, Fit/Fill, Mirror toggles, UI Scale), Sink
+//! selector, the unified Start/Stop/Stop-retrying CTA, the status tally
+//! pill, and the retry countdown.
+//!
+//! Pure presentation: reads state from [`AppController`] accessors
+//! ([`AppController::cta`], [`AppController::prefs`],
+//! [`AppController::retry_countdown`], [`AppController::gpu_banner_phase`])
+//! plus the shell-supplied [`IoBarCtx`] enumerations, and appends
+//! [`UiCommand`]s / [`PanelIntent`]s to [`PanelOut`]. Zero inline
+//! user-facing string literals (all copy via [`StringTable`]), zero
+//! pipeline / `std::fs` calls.
+
+use greencam_core::{DeniedBy, SinkState};
+
+use crate::app::command::UiCommand;
+use crate::app::controller::{AppController, Cta, GpuBannerPhase};
+use crate::app::i18n::StringTable;
+use crate::app::keys::StrKey;
+use crate::frontend::egui::panels::{PanelIntent, PanelOut};
+use crate::frontend::egui::theme;
+
+/// Fixed Top I/O Bar height (ui-ux §4.1: 48 px).
+pub const IO_BAR_HEIGHT: f32 = 48.0;
+
+/// One enumerated capture device for the Camera dropdown. The shell filters
+/// GreenCam's own `v4l2loopback` output node (self-capture loopback guard,
+/// ui-ux §4.1) and appends `Mock Camera (Synthetic)` — names arrive as data,
+/// never panel literals.
+#[derive(Clone, Debug)]
+pub struct CameraOption {
+    /// Stable device id (stored in `DeviceViewPrefs::camera_id`).
+    pub id: String,
+    /// Friendly name shown in the dropdown.
+    pub name: String,
+}
+
+/// One enumerated output sink for the Sink dropdown; the shell lists
+/// `Preview (In-App)` first, then platform virtual cameras (unready sinks
+/// stay selectable, ui-ux §4.1).
+#[derive(Clone, Debug)]
+pub struct SinkOption {
+    /// Stable sink id (stored in `DeviceViewPrefs::sink_id`).
+    pub id: String,
+    /// Friendly name shown in the dropdown.
+    pub name: String,
+}
+
+/// One negotiated/requested capture format for the `Capture Mode & FPS`
+/// popover section (ui-ux §4.1; e.g. 1080p60 Raw YUYV vs 1080p30 MJPG).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CaptureModeOption {
+    /// Requested frame rate.
+    pub fps: u32,
+    /// `true` = MJPG-compressed capture, `false` = raw YUYV.
+    pub mjpg: bool,
+}
+
+/// Shell-supplied state the bar cannot derive from the view model alone
+/// (device/sink enumeration lives in `greencam-io`; the frozen
+/// `UiViewModel` carries none of it — see the Task 9 contract note in
+/// [`super`]).
+pub struct IoBarCtx<'a> {
+    /// Enumerated capture devices (loopback-filtered by the shell).
+    pub cameras: &'a [CameraOption],
+    /// Negotiated/requested capture formats.
+    pub capture_modes: &'a [CaptureModeOption],
+    /// Output sinks, `Preview (In-App)` first.
+    pub sinks: &'a [SinkOption],
+    /// Current UI-facing sink state (drives the tally pill).
+    pub sink_state: &'a SinkState,
+    /// `true` while a virtual camera sink is actually live (drives the
+    /// `● Virtual camera on` vs `○ Preview only` tally, ui-ux §4.1).
+    pub virtual_camera_live: bool,
+    /// Current `mirror_output` Look-draft value (the Look draft's mirror
+    /// flag has no controller accessor yet — the shell supplies it).
+    pub mirror_output: bool,
+    /// Monotonic clock for the retry countdown.
+    pub now_ms: u64,
+}
+
+/// The frozen-command mapping for the unified CTA (ui-ux §4.1 matrix):
+/// only `"Stop retrying"` maps to a frozen [`UiCommand`]
+/// ([`UiCommand::StopRetrying`]); Start/Stop are [`PanelIntent`]s the shell
+/// translates into capture/output effects.
+#[must_use]
+pub fn cta_command(cta: Cta) -> Option<UiCommand> {
+    match cta {
+        Cta::StopRetrying => Some(UiCommand::StopRetrying),
+        Cta::Start | Cta::Stop | Cta::None => None,
+    }
+}
+
+/// Render the Top I/O Bar into `ui` (the shell places it as the first row
+/// of the I/O region). Appends commands/intents to `out`.
+pub fn io_bar(
+    ui: &mut egui::Ui,
+    controller: &AppController,
+    strings: &StringTable,
+    ctx: &IoBarCtx<'_>,
+    out: &mut PanelOut,
+) {
+    let frame = egui::Frame::default()
+        .fill(theme::BG_CHROME)
+        .inner_margin(egui::vec2(theme::spacing::MD, 0.0));
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = theme::spacing::SM;
+            camera_selector(ui, controller, ctx, out);
+            camera_output_popover(ui, controller, strings, ctx, out);
+            sink_selector(ui, controller, ctx, out);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                tally_pill(ui, controller, strings, ctx);
+                cta_button(ui, controller, strings, out);
+            });
+        });
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Groups
+// ---------------------------------------------------------------------------
+
+fn camera_selector(
+    ui: &mut egui::Ui,
+    controller: &AppController,
+    ctx: &IoBarCtx<'_>,
+    out: &mut PanelOut,
+) {
+    let selected = controller.prefs().camera_id.as_deref();
+    let current = ctx
+        .cameras
+        .iter()
+        .find(|c| Some(c.id.as_str()) == selected)
+        .map_or_else(String::new, |c| c.name.clone());
+    egui::ComboBox::from_id_salt("greencam.camera")
+        .selected_text(current)
+        .wrap_mode(egui::TextWrapMode::Truncate)
+        .width(150.0)
+        .show_ui(ui, |ui| {
+            for camera in ctx.cameras {
+                let is_selected = Some(camera.id.as_str()) == selected;
+                if ui
+                    .selectable_label(is_selected, camera.name.clone())
+                    .clicked()
+                    && !is_selected
+                {
+                    out.intent(PanelIntent::SelectCamera(Some(camera.id.clone())));
+                }
+            }
+        });
+}
+
+fn camera_output_popover(
+    ui: &mut egui::Ui,
+    controller: &AppController,
+    strings: &StringTable,
+    ctx: &IoBarCtx<'_>,
+    out: &mut PanelOut,
+) {
+    let label = format!(
+        "{} {}",
+        strings.get(StrKey::GlyphSettings),
+        strings.get(StrKey::IoBarCameraOutput)
+    );
+    ui.menu_button(label, |ui| {
+        ui.spacing_mut().item_spacing.y = theme::spacing::XS;
+
+        // Capture Mode & FPS (ui-ux §4.1, `05` §3).
+        ui.small(egui::RichText::new(strings.get(StrKey::CaptureModeLabel)).weak());
+        for mode in ctx.capture_modes {
+            let codec = if mode.mjpg {
+                strings.get(StrKey::CaptureCodecMjpg)
+            } else {
+                strings.get(StrKey::CaptureCodecRaw)
+            };
+            let mode_label = format!("{codec} · {} fps", mode.fps);
+            let active = controller.prefs().capture_fps == mode.fps
+                && controller.prefs().capture_mjpg == mode.mjpg;
+            let mut selected = active;
+            if ui.radio_value(&mut selected, true, mode_label).clicked() && !active {
+                out.intent(PanelIntent::SetCaptureMode {
+                    fps: mode.fps,
+                    mjpg: mode.mjpg,
+                });
+            }
+        }
+
+        ui.separator();
+
+        // Output Resolution segmented 360p | 720p | 1080p.
+        ui.small(egui::RichText::new(strings.get(StrKey::ResolutionLabel)).weak());
+        ui.horizontal(|ui| {
+            for resolution in [360_u32, 720, 1080] {
+                let segment = format!("{resolution}p");
+                let active = controller.prefs().output_resolution == resolution;
+                let mut selected = active;
+                if ui.radio_value(&mut selected, true, segment).clicked() && !active {
+                    out.intent(PanelIntent::SetOutputResolution(resolution));
+                }
+            }
+        });
+
+        // Aspect Fit | Fill.
+        ui.horizontal(|ui| {
+            for (fill, key) in [(false, StrKey::SegmentFit), (true, StrKey::SegmentFill)] {
+                let active = controller.prefs().aspect_fill == fill;
+                let mut selected = active;
+                if ui
+                    .radio_value(&mut selected, true, strings.get(key))
+                    .clicked()
+                    && !active
+                {
+                    out.intent(PanelIntent::SetAspectFill(fill));
+                }
+            }
+        });
+
+        ui.separator();
+
+        // Mirroring — the single canonical home (no duplicate in the bar).
+        let mut mirror_preview = controller.prefs().mirror_preview;
+        if ui
+            .checkbox(
+                &mut mirror_preview,
+                strings.get(StrKey::MirrorPreviewToggle),
+            )
+            .changed()
+            && mirror_preview != controller.prefs().mirror_preview
+        {
+            out.intent(PanelIntent::SetMirrorPreview(mirror_preview));
+        }
+        let mut mirror_output = ctx.mirror_output;
+        if ui
+            .checkbox(&mut mirror_output, strings.get(StrKey::MirrorOutputToggle))
+            .changed()
+            && mirror_output != ctx.mirror_output
+        {
+            out.intent(PanelIntent::SetMirrorOutput(mirror_output));
+        }
+
+        ui.separator();
+
+        // UI Scale 100% | 125% | 150% | 200%.
+        ui.small(egui::RichText::new(strings.get(StrKey::UiScaleLabel)).weak());
+        ui.horizontal(|ui| {
+            for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+                let percent = (scale * 100.0).round() as u32;
+                let segment = format!("{percent}%");
+                let active = (controller.prefs().ui_scale - scale).abs() < f32::EPSILON;
+                let mut selected = active;
+                if ui.radio_value(&mut selected, true, segment).clicked() && !active {
+                    out.intent(PanelIntent::SetUiScale(scale));
+                }
+            }
+        });
+    });
+}
+
+fn sink_selector(
+    ui: &mut egui::Ui,
+    controller: &AppController,
+    ctx: &IoBarCtx<'_>,
+    out: &mut PanelOut,
+) {
+    let selected = controller.prefs().sink_id.as_deref();
+    let current = ctx
+        .sinks
+        .iter()
+        .find(|s| Some(s.id.as_str()) == selected)
+        .map_or_else(String::new, |s| s.name.clone());
+    egui::ComboBox::from_id_salt("greencam.sink")
+        .selected_text(current)
+        .wrap_mode(egui::TextWrapMode::Truncate)
+        .width(150.0)
+        .show_ui(ui, |ui| {
+            for sink in ctx.sinks {
+                let is_selected = Some(sink.id.as_str()) == selected;
+                if ui
+                    .selectable_label(is_selected, sink.name.clone())
+                    .clicked()
+                    && !is_selected
+                {
+                    out.intent(PanelIntent::SelectSink(Some(sink.id.clone())));
+                }
+            }
+        });
+}
+
+/// The unified primary CTA (ui-ux §4.1): one button, three labels, state
+/// driven by [`AppController::cta`]. `Cta::None` (the remediation-only
+/// `PermissionDenied` / `GpuDeviceLost` states) renders a disabled
+/// placeholder so the bar geometry stays stable.
+fn cta_button(
+    ui: &mut egui::Ui,
+    controller: &AppController,
+    strings: &StringTable,
+    out: &mut PanelOut,
+) {
+    let cta = controller.cta();
+    let Some(key) = cta.label_key() else {
+        ui.add_enabled(false, egui::Button::new(String::new()));
+        return;
+    };
+    let button = match cta {
+        Cta::Start => egui::Button::new(
+            egui::RichText::new(format!(
+                "{} {}",
+                strings.get(StrKey::GlyphPlay),
+                strings.get(key)
+            ))
+            .color(theme::ACCENT_SIGNAL_ON),
+        )
+        .fill(theme::ACCENT_SIGNAL),
+        Cta::Stop => egui::Button::new(format!(
+            "{} {}",
+            strings.get(StrKey::GlyphStopSquare),
+            strings.get(key)
+        ))
+        .fill(theme::BG_SURFACE)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG)),
+        Cta::StopRetrying => egui::Button::new(
+            egui::RichText::new(format!(
+                "{} {}",
+                strings.get(StrKey::GlyphCross),
+                strings.get(key)
+            ))
+            .color(theme::STATE_WARN_ON),
+        )
+        .fill(theme::STATE_WARN),
+        Cta::None => return,
+    };
+    if ui.add(button).clicked() {
+        match cta_command(cta) {
+            Some(command) => out.command(command),
+            None => match cta {
+                Cta::Start => out.intent(PanelIntent::CtaStart),
+                Cta::Stop => out.intent(PanelIntent::CtaStop),
+                Cta::StopRetrying | Cta::None => {}
+            },
+        }
+    }
+}
+
+/// The status tally pill (ui-ux §4.1 7-state matrix) + the retry countdown
+/// (`state.info.text`; countdown ticks are never AccessKit-announced,
+/// ui-ux §5).
+fn tally_pill(
+    ui: &mut egui::Ui,
+    controller: &AppController,
+    strings: &StringTable,
+    ctx: &IoBarCtx<'_>,
+) {
+    let (glyph_key, label, color) = tally_for(controller, strings, ctx);
+    let text = format!("{} {}", strings.get(glyph_key), label);
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(text)
+                .color(color)
+                .font(theme::caption_font()),
+        )
+        .truncate(),
+    );
+    if let Some(seconds) = controller.retry_countdown(ctx.now_ms) {
+        ui.small(
+            egui::RichText::new(strings.retry_countdown(seconds)).color(theme::STATE_INFO_TEXT),
+        );
+    }
+}
+
+/// Pure tally-pill decision (ui-ux §4.1 matrix): `(glyph key, label, color)`
+/// for the current sink state, virtual-camera liveness, and GPU banner
+/// phase. Split out so the 7-state matrix is unit-testable headless.
+#[must_use]
+pub fn tally_for(
+    controller: &AppController,
+    strings: &StringTable,
+    ctx: &IoBarCtx<'_>,
+) -> (StrKey, String, egui::Color32) {
+    match ctx.sink_state {
+        SinkState::Ready => {
+            if ctx.virtual_camera_live {
+                (
+                    StrKey::GlyphDot,
+                    strings.get(StrKey::TallyVirtualCameraOn).to_owned(),
+                    theme::ACCENT_SIGNAL_TEXT,
+                )
+            } else {
+                (
+                    StrKey::GlyphCircle,
+                    strings.get(StrKey::TallyPreviewOnly).to_owned(),
+                    theme::TEXT_SECONDARY,
+                )
+            }
+        }
+        SinkState::PermissionDenied { denied_by, .. } => (
+            StrKey::GlyphDenied,
+            format!(
+                "{} ({})",
+                strings.get(StrKey::TallyPermissionDenied),
+                denied_by_label(*denied_by)
+            ),
+            theme::STATE_ERROR_TEXT,
+        ),
+        SinkState::NeedsSystemInstall { .. } => (
+            StrKey::GlyphWarn,
+            strings.get(StrKey::TallyNeedsSystemInstall).to_owned(),
+            theme::STATE_WARN_TEXT,
+        ),
+        SinkState::DeviceBusy => (
+            StrKey::GlyphWarn,
+            strings.get(StrKey::TallyCameraBusy).to_owned(),
+            theme::STATE_WARN_TEXT,
+        ),
+        SinkState::DeviceLost => (
+            StrKey::GlyphWarn,
+            strings.get(StrKey::TallyDisconnected).to_owned(),
+            theme::STATE_WARN_TEXT,
+        ),
+        SinkState::ProducerNotConnected => (
+            StrKey::GlyphSpinner,
+            strings.get(StrKey::TallyConnecting).to_owned(),
+            theme::STATE_INFO_TEXT,
+        ),
+        SinkState::GpuDeviceLost => match controller.gpu_banner_phase() {
+            GpuBannerPhase::Recovering => (
+                StrKey::GlyphSpinner,
+                strings.get(StrKey::BannerRecoveringGpu).to_owned(),
+                theme::STATE_INFO_TEXT,
+            ),
+            GpuBannerPhase::Recovered => (
+                StrKey::GlyphAlert,
+                strings.get(StrKey::BannerGpuRecovered).to_owned(),
+                theme::STATE_WARN_TEXT,
+            ),
+            GpuBannerPhase::Hidden => (
+                StrKey::GlyphSpinner,
+                strings.get(StrKey::TallyConnecting).to_owned(),
+                theme::STATE_INFO_TEXT,
+            ),
+        },
+    }
+}
+
+/// The machine-readable `DeniedBy` detail printed beside the tally
+/// (`05` §5: beside the string, never inside it). Data, not copy.
+fn denied_by_label(denied_by: DeniedBy) -> String {
+    match denied_by {
+        DeniedBy::Policy => "policy".to_owned(),
+        DeniedBy::Tcc => "tcc".to_owned(),
+        DeniedBy::Consent => "consent".to_owned(),
+        DeniedBy::Portal => "portal".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::i18n::StringTable;
+    use crate::frontend::egui::panels::testutil;
+    use greencam_core::SinkState;
+
+    fn options() -> (Vec<CameraOption>, Vec<CaptureModeOption>, Vec<SinkOption>) {
+        (
+            vec![
+                CameraOption {
+                    id: "cam-0".into(),
+                    name: "FaceTime HD Camera".into(),
+                },
+                CameraOption {
+                    id: "mock".into(),
+                    name: "Mock Camera (Synthetic)".into(),
+                },
+            ],
+            vec![
+                CaptureModeOption {
+                    fps: 60,
+                    mjpg: false,
+                },
+                CaptureModeOption {
+                    fps: 30,
+                    mjpg: true,
+                },
+            ],
+            vec![
+                SinkOption {
+                    id: "preview".into(),
+                    name: "Preview (In-App)".into(),
+                },
+                SinkOption {
+                    id: "v4l2loopback".into(),
+                    name: "v4l2loopback".into(),
+                },
+            ],
+        )
+    }
+
+    fn ctx<'a>(
+        cameras: &'a [CameraOption],
+        modes: &'a [CaptureModeOption],
+        sinks: &'a [SinkOption],
+        state: &'a SinkState,
+    ) -> IoBarCtx<'a> {
+        IoBarCtx {
+            cameras,
+            capture_modes: modes,
+            sinks,
+            sink_state: state,
+            virtual_camera_live: false,
+            mirror_output: false,
+            now_ms: 1_000,
+        }
+    }
+
+    /// Acceptance: the bar renders across the full size × scale matrix for
+    /// every state in the 7-state matrix.
+    #[test]
+    fn renders_across_sizes_scales_and_states() {
+        let strings = StringTable::new();
+        let (cameras, modes, sinks) = options();
+        let states = [
+            SinkState::Ready,
+            SinkState::PermissionDenied {
+                denied_by: DeniedBy::Policy,
+                remediation: std::borrow::Cow::Borrowed(""),
+            },
+            SinkState::NeedsSystemInstall {
+                remediation: std::borrow::Cow::Borrowed(""),
+            },
+            SinkState::DeviceBusy,
+            SinkState::DeviceLost,
+            SinkState::ProducerNotConnected,
+            SinkState::GpuDeviceLost,
+        ];
+        for state in &states {
+            let (_dir, controller, _shared) = testutil::controller(state.clone());
+            let c = ctx(&cameras, &modes, &sinks, state);
+            for (width, height) in testutil::SIZES {
+                for scale in testutil::SCALES {
+                    let mut out = PanelOut::default();
+                    testutil::headless(width, height, scale, Vec::new(), |ui| {
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            io_bar(ui, &controller, &strings, &c, &mut out);
+                        });
+                    });
+                    // No commands yet: nothing was clicked.
+                    assert!(out.commands.is_empty());
+                }
+            }
+        }
+    }
+
+    /// The 7-state CTA/tally matrix is decided correctly (pure logic).
+    #[test]
+    fn tally_matrix_matches_ui_ux() {
+        let strings = StringTable::new();
+        let (cameras, modes, sinks) = options();
+        let cases: Vec<(SinkState, StrKey)> = vec![
+            (SinkState::Ready, StrKey::GlyphCircle),
+            (
+                SinkState::PermissionDenied {
+                    denied_by: DeniedBy::Consent,
+                    remediation: std::borrow::Cow::Borrowed(""),
+                },
+                StrKey::GlyphDenied,
+            ),
+            (
+                SinkState::NeedsSystemInstall {
+                    remediation: std::borrow::Cow::Borrowed(""),
+                },
+                StrKey::GlyphWarn,
+            ),
+            (SinkState::DeviceBusy, StrKey::GlyphWarn),
+            (SinkState::DeviceLost, StrKey::GlyphWarn),
+            (SinkState::ProducerNotConnected, StrKey::GlyphSpinner),
+            (SinkState::GpuDeviceLost, StrKey::GlyphSpinner),
+        ];
+        for (state, glyph) in &cases {
+            let (_dir, controller, _shared) = testutil::controller(state.clone());
+            let c = ctx(&cameras, &modes, &sinks, state);
+            let (got_glyph, label, _color) = tally_for(&controller, &strings, &c);
+            assert_eq!(&got_glyph, glyph, "{state:?}");
+            assert!(!label.is_empty(), "{state:?}");
+        }
+        // Virtual-camera liveness flips Ready to the ● tally.
+        let (_dir, controller, _shared) = testutil::controller(SinkState::Ready);
+        let mut c = ctx(&cameras, &modes, &sinks, &SinkState::Ready);
+        c.virtual_camera_live = true;
+        let (glyph, label, _color) = tally_for(&controller, &strings, &c);
+        assert_eq!(glyph, StrKey::GlyphDot);
+        assert_eq!(label, strings.get(StrKey::TallyVirtualCameraOn));
+    }
+
+    /// Only `StopRetrying` maps to a frozen UiCommand; Start/Stop are
+    /// shell-translated intents.
+    #[test]
+    fn cta_command_mapping() {
+        assert!(matches!(
+            cta_command(Cta::StopRetrying),
+            Some(UiCommand::StopRetrying)
+        ));
+        assert!(cta_command(Cta::Start).is_none());
+        assert!(cta_command(Cta::Stop).is_none());
+        assert!(cta_command(Cta::None).is_none());
+    }
+
+    /// A `DeviceBusy` status arms the retry backoff → the CTA becomes
+    /// `"Stop retrying"`, whose click path emits the frozen command.
+    #[test]
+    fn busy_status_arms_stop_retrying_cta() {
+        let busy = SinkState::DeviceBusy;
+        let (_dir, mut controller, _shared) = testutil::controller(busy.clone());
+        let _vm = controller.build_view_model(1_000);
+        assert_eq!(controller.cta(), Cta::StopRetrying);
+        assert!(matches!(
+            cta_command(controller.cta()),
+            Some(UiCommand::StopRetrying)
+        ));
+        // The countdown line is live while the backoff is armed.
+        assert!(controller.retry_countdown(1_000).is_some());
+    }
+}
