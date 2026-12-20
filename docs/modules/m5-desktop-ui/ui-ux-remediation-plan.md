@@ -144,15 +144,48 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
      control AccessKit names (`Drag`, `Layer menu`, `Expand`, `Collapse`, `Close`). Update
      `string_table_lint` and the i18n unit tests for the new keys. No panel file changes in this task.
 * **Acceptance criteria:**
-  - [ ] UX-01 reproduction recorded: healthy-path CTA/tally behavior on a real sink, plus the exact
+  - [x] UX-01 reproduction recorded: healthy-path CTA/tally behavior on a real sink, plus the exact
         post-activation gap and dead-end states.
-  - [ ] UX-02 reproduction recorded: custom-file transparent regions vs camera visibility.
-  - [ ] `cargo test -p greencam-ui --no-default-features` passes with the new frozen keys;
+  - [x] UX-02 reproduction recorded: custom-file transparent regions vs camera visibility.
+  - [x] `cargo test -p greencam-ui --no-default-features` passes with the new frozen keys;
         `string_table_lint` green.
 * **Verification:** `cargo build -p greencam-ui` · reproduction runs (setup command above) ·
   `cargo test -p greencam-ui --no-default-features`
 * **Files touched:** `crates/greencam-ui/src/app/{keys.rs,i18n.rs}` + i18n tests
 * **Estimated scope:** S (2 files + reproduction runs)
+
+**Task 1 results (2026-12-20, HEAD `e9b3214`):**
+
+* **UX-01 reproduced** — headless `MockPipeline` probe of `AppController::cta()` plus a real-sink
+  run. Fresh session shows `Cta::Start` with `active_sink` = `None`; activation is fire-and-forget
+  (the shell pushes `OutputCmd::Start` as an `AppEffect` — `panels/mod.rs` CtaStart handler) and the
+  controller tracks no activation-requested state, so the CTA stays `Start` until `active_sink()`
+  reports live: the post-activation gap (`Cta` has no `Starting` variant,
+  `app/controller.rs:87-98`). A live sink flips it to `Cta::Stop` (`CtaStop`). `PermissionDenied`
+  and `GpuDeviceLost` both give `Cta::None` with `label_key() == None` (`app/controller.rs:595-602`),
+  which `panels/io_bar.rs` `cta_button` renders as a disabled empty button — the dead end. Tally on
+  HEAD: `○ Preview only` / `● Virtual camera on` (no `<sink>` name) / `⛔ Permission Denied
+  (policy)`. Real-sink record: the ignored `vcam_attach_after_ready` test passes on this machine
+  (`v4l2loopback` loaded, `/dev/video10` present); the real binary launches clean. Unrun gaps:
+  `sudo modprobe` (sudo needs a password — module already loaded, sink present) and GUI
+  click-through (no click automation on this host, so state transitions are recorded headlessly).
+* **UX-02 did not reproduce as a defect on HEAD** — a custom-file 32×32 RGBA PNG (alpha-0 /
+  alpha-128 / alpha-255 regions) through the exact `AssetSource::PngFile` decode + overlay-composite
+  path the Image Sticker `Choose File…` route uses composites correctly: alpha-0 passes the camera
+  through exactly, alpha-128 blends with no dark fringe (computed linear OVER match), alpha-255 stays
+  opaque. Per item 3, UX-02 narrows to the residual custom-file regression coverage the built-in
+  fixture test misses (it covers an alpha-0 border and an opaque block, but no alpha-128 region and
+  no custom-file path).
+* **Frozen copy surface:** 15 new `StrKey` variants — `CtaStarting`, `SelectCamera`,
+  `SelectOutput`, `StudioPanels`, `DefaultReadOnlySaveCopy`, `AiMattingM6Notice`, `OutputFitLabel`,
+  `OutputFitContain`, `OutputFitCover`, `FitWindowToPreview`, `A11yDrag`, `A11yLayerMenu`,
+  `A11yExpand`, `A11yCollapse`, `A11yClose` — plus 2 formatter methods. The two masked strings are
+  formatters, not keys: `StringTable::get()` is total over `&'static str`, so no key may carry a
+  runtime mask. `tally_virtual_camera_on_sink` renders "Virtual camera on — \<sink\>" reusing
+  `TallyVirtualCameraOn`, and `unsaved_changes_to` renders "Unsaved changes to '\<Look\>'" (replaces
+  the undo-depth prompt). `string_table_lint` needed no update — it scans `panels/*.rs` literals only
+  (`tests/host_state_and_boundary_gates.rs:1102`) and Task 1 touches no panel file; verified green.
+  The i18n unit tests are updated: a frozen-copy verbatim test plus the `all_keys()` non-empty sweep.
 
 ### Phase 1: P0 Correctness (Wave A)
 

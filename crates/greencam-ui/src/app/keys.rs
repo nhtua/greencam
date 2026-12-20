@@ -453,4 +453,45 @@ pub enum StrKey {
     /// Finding 26: one-time notice when `settings.toml` could not be read —
     /// defaults were applied and the file is left in place.
     SettingsLoadFailed,
+
+    // ---- M5 UX remediation Task 1 (additive; frozen copy surface for
+    // ---- Tasks 2–14 — plan item 4, exact strings the review pins). ----
+    /// `"Starting…"` — CTA label while activation is in flight, before the
+    /// sink reports live (UX-01; Task 2 adds the controller state).
+    CtaStarting,
+    /// `"Select camera"` — camera dropdown placeholder when nothing is
+    /// selected (UX-01; review :120).
+    SelectCamera,
+    /// `"Select output"` — output dropdown placeholder when nothing is
+    /// selected (UX-01; review :120).
+    SelectOutput,
+    /// `"Studio panels"` — label for the collapsed studio-panel disclosure
+    /// (review :158).
+    StudioPanels,
+    /// `"Default is read-only. Enter a name to save a copy."` — replaces the
+    /// undo-depth prompt on the read-only Default Look (review :202).
+    DefaultReadOnlySaveCopy,
+    /// `"AI matting arrives in M6"` — collapsed disclosure label where the
+    /// AI matting controls will land (review :300).
+    AiMattingM6Notice,
+    /// `"Output fit"` — label beside Guides/Compare for the output-fit
+    /// segment (review :242).
+    OutputFitLabel,
+    /// `"Fit (whole frame)"` — letterbox output-fit option (review :242).
+    OutputFitContain,
+    /// `"Fill (center-crop)"` — crop-to-fill output-fit option (review :242).
+    OutputFitCover,
+    /// `"Fit window to preview"` — explicit auto-fit action in the viewport
+    /// toolbar/overflow menu (review :246).
+    FitWindowToPreview,
+    /// `"Drag"` — AccessKit name for the icon-only layer drag handle.
+    A11yDrag,
+    /// `"Layer menu"` — AccessKit name for the icon-only layer menu button.
+    A11yLayerMenu,
+    /// `"Expand"` — AccessKit name for the icon-only expand control.
+    A11yExpand,
+    /// `"Collapse"` — AccessKit name for the icon-only collapse control.
+    A11yCollapse,
+    /// `"Close"` — AccessKit name for the icon-only close control.
+    A11yClose,
 }

@@ -276,6 +276,25 @@ impl StringTable {
             StrKey::SettingsLoadFailed => {
                 "Settings could not be read — defaults applied. Your settings file was left untouched."
             }
+
+            // ---- M5 UX remediation Task 1 frozen copy (additive) ----
+            StrKey::CtaStarting => "Starting…",
+            StrKey::SelectCamera => "Select camera",
+            StrKey::SelectOutput => "Select output",
+            StrKey::StudioPanels => "Studio panels",
+            StrKey::DefaultReadOnlySaveCopy => {
+                "Default is read-only. Enter a name to save a copy."
+            }
+            StrKey::AiMattingM6Notice => "AI matting arrives in M6",
+            StrKey::OutputFitLabel => "Output fit",
+            StrKey::OutputFitContain => "Fit (whole frame)",
+            StrKey::OutputFitCover => "Fill (center-crop)",
+            StrKey::FitWindowToPreview => "Fit window to preview",
+            StrKey::A11yDrag => "Drag",
+            StrKey::A11yLayerMenu => "Layer menu",
+            StrKey::A11yExpand => "Expand",
+            StrKey::A11yCollapse => "Collapse",
+            StrKey::A11yClose => "Close",
         }
     }
 
@@ -376,6 +395,24 @@ impl StringTable {
     #[must_use]
     pub fn unsaved_changes_prompt(&self, count: usize, look_name: &str) -> String {
         format!("You have {count} unsaved changes in '{look_name}'")
+    }
+
+    /// M5 UX remediation Task 1 frozen variant (plan item 4): the
+    /// undo-depth prompt replaced by the review's preferred copy (review
+    /// :200: `"Unsaved changes to '<Look>'."`). Masked at runtime, so it is
+    /// a formatter — `get()` stays total over `&'static str`.
+    #[must_use]
+    pub fn unsaved_changes_to(&self, look_name: &str) -> String {
+        format!("Unsaved changes to '{look_name}'")
+    }
+
+    /// M5 UX remediation Task 1 frozen tally variant (plan item 4 / review
+    /// :55): `"Virtual camera on — <sink>"` shown only when that sink is
+    /// actually live. Reuses [`StrKey::TallyVirtualCameraOn`] for the static
+    /// prefix; the sink name is data, so this is a formatter.
+    #[must_use]
+    pub fn tally_virtual_camera_on_sink(&self, sink_name: &str) -> String {
+        format!("{} — {sink_name}", self.get(StrKey::TallyVirtualCameraOn))
     }
 
     /// One-time Load notice for a corrupt / schema-drifted / unreadable
@@ -817,6 +854,48 @@ mod tests {
         }
     }
 
+    /// M5 UX remediation Task 1: the frozen copy surface for Tasks 2–14
+    /// (plan Task 1 item 4 — exact strings the review pins).
+    #[test]
+    fn m5_ux_remediation_frozen_copy_surface() {
+        let table = StringTable::new();
+        assert_eq!(table.get(StrKey::CtaStarting), "Starting…");
+        assert_eq!(table.get(StrKey::SelectCamera), "Select camera");
+        assert_eq!(table.get(StrKey::SelectOutput), "Select output");
+        assert_eq!(table.get(StrKey::StudioPanels), "Studio panels");
+        assert_eq!(
+            table.get(StrKey::DefaultReadOnlySaveCopy),
+            "Default is read-only. Enter a name to save a copy."
+        );
+        assert_eq!(
+            table.get(StrKey::AiMattingM6Notice),
+            "AI matting arrives in M6"
+        );
+        assert_eq!(table.get(StrKey::OutputFitLabel), "Output fit");
+        assert_eq!(table.get(StrKey::OutputFitContain), "Fit (whole frame)");
+        assert_eq!(table.get(StrKey::OutputFitCover), "Fill (center-crop)");
+        assert_eq!(
+            table.get(StrKey::FitWindowToPreview),
+            "Fit window to preview"
+        );
+        // Icon-only control AccessKit names (ui-ux review §accessibility).
+        assert_eq!(table.get(StrKey::A11yDrag), "Drag");
+        assert_eq!(table.get(StrKey::A11yLayerMenu), "Layer menu");
+        assert_eq!(table.get(StrKey::A11yExpand), "Expand");
+        assert_eq!(table.get(StrKey::A11yCollapse), "Collapse");
+        assert_eq!(table.get(StrKey::A11yClose), "Close");
+        // Masked strings are formatter methods — `get()` is total and returns
+        // `&'static str`, so no key may carry a runtime mask.
+        assert_eq!(
+            table.tally_virtual_camera_on_sink("v4l2loopback"),
+            "Virtual camera on — v4l2loopback"
+        );
+        assert_eq!(
+            table.unsaved_changes_to("Default"),
+            "Unsaved changes to 'Default'"
+        );
+    }
+
     /// Exhaustive-ish key list for the non-empty-label sweep (covers every
     /// variant so a new empty label fails this test).
     fn all_keys() -> Vec<StrKey> {
@@ -1017,6 +1096,22 @@ mod tests {
             AxisFieldW,
             AxisFieldH,
             SettingsLoadFailed,
+            // ---- M5 UX remediation Task 1 frozen copy (additive) ----
+            CtaStarting,
+            SelectCamera,
+            SelectOutput,
+            StudioPanels,
+            DefaultReadOnlySaveCopy,
+            AiMattingM6Notice,
+            OutputFitLabel,
+            OutputFitContain,
+            OutputFitCover,
+            FitWindowToPreview,
+            A11yDrag,
+            A11yLayerMenu,
+            A11yExpand,
+            A11yCollapse,
+            A11yClose,
         ]
     }
 }
