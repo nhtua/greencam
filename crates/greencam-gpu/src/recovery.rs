@@ -61,8 +61,8 @@ use greencam_core::{
 
 use crate::cache::PipelineCacheStats;
 use crate::compositor::{
-    CompositorError, CompositorFrame, FilterPluginShaderDesc, LayerCompositor, LayerFrameInput,
-    PluginShaderDesc, PluginShaderKind, PreviewSlot,
+    CompositorError, CompositorFrame, FilterPluginShaderDesc, FrameGpuTimings, LayerCompositor,
+    LayerFrameInput, PluginShaderDesc, PluginShaderKind, PreviewSlot, TimingSource,
 };
 use crate::ingest::{CaptureIngestWriter, GpuContext, IngestError, IngestPipeline};
 use crate::limits::{RenderCounters, ShaderHealth};
@@ -389,6 +389,44 @@ impl RenderEngine {
         self.compositor.as_ref().map(LayerCompositor::timing_ring)
     }
 
+    /// Where per-layer timing comes from (spec §6.2 item 3, OPEN-UI-10):
+    /// [`TimingSource::GpuTimestampQuery`] when the adapter supports
+    /// `TIMESTAMP_QUERY`, [`TimingSource::CpuWallClockFallback`] otherwise —
+    /// the UI then distributes the `StageId::Composite` CPU wall-clock median
+    /// across enabled layers. Stable across a device rebuild (the flag is
+    /// re-probed by the context).
+    #[must_use]
+    pub fn timing_source(&self) -> TimingSource {
+        if self.ctx.supports_timestamp_queries() {
+            TimingSource::GpuTimestampQuery
+        } else {
+            TimingSource::CpuWallClockFallback
+        }
+    }
+
+    /// The most recent completed frame's per-layer GPU timings (Task 3b,
+    /// spec §6.2 item 3). `None` when the adapter lacks `TIMESTAMP_QUERY`
+    /// (use [`Self::timing_ring`] + [`Self::timing_source`] instead) or no
+    /// readback has completed yet. `&self` only — the UI reads it between
+    /// frames without blocking the render loop.
+    #[must_use]
+    pub fn last_layer_timings(&self) -> Option<&FrameGpuTimings> {
+        self.compositor.as_ref()?.last_layer_timings()
+    }
+
+    /// Non-blocking timestamp readback pump (spec §6.2 item 3): arms the map
+    /// for submitted copies, strict-polls (`PollType::Poll` — never blocks),
+    /// attributes completed frames into [`Self::last_layer_timings`], and
+    /// unmaps. [`Self::render_frame`] pumps automatically at frame start; call
+    /// it directly only when pumping without rendering (tests). No-ops while
+    /// the compositor is transiently absent or the adapter lacks
+    /// `TIMESTAMP_QUERY`.
+    pub fn poll_layer_timings(&mut self) {
+        if let Some(compositor) = self.compositor.as_mut() {
+            compositor.poll_timestamp_readback(self.ctx.device(), self.ctx.queue());
+        }
+    }
+
     /// Health of a registered third-party plugin shader. Unknown plugin ids are
     /// reported [`ShaderHealth::Active`] (never quarantined — they simply do not
     /// exist); built-in layers are not tracked here and never quarantine.
@@ -542,6 +580,15 @@ impl RenderEngine {
         // Frame-start asset upload (spec §5.5): non-blocking, uploads any asset
         // the AssetWorker finished decoding onto the current device.
         self.textures.poll_decoded().map_err(RenderError::Asset)?;
+
+        // Task 3b (spec §6.2 item 3): pump the timestamp readback — the copies
+        // submitted by earlier frames are armed, strict-polled, attributed,
+        // and unmapped here (never blocks). Frame-start placement keeps the
+        // pump disjoint from the live `CompositorFrame` borrow below; per-layer
+        // attribution trails the frame by one pump (diagnostics only). A
+        // no-op while the compositor is absent or the adapter lacks
+        // `TIMESTAMP_QUERY` (OPEN-UI-10 fallback).
+        self.poll_layer_timings();
 
         // From here on `compositor` holds a reborrow of `self.compositor` that
         // must stay live until the returned frame, so every other access below
@@ -954,6 +1001,65 @@ mod tests {
             gen_before + 1,
             "output_preset change recreates targets -> bump"
         );
+    }
+
+    /// OPEN-UI-10 (spec §6.2 item 3): `timing_source()` reports
+    /// [`TimingSource::GpuTimestampQuery`] when the adapter supports
+    /// `TIMESTAMP_QUERY` and [`TimingSource::CpuWallClockFallback`] otherwise.
+    /// With GPU timestamps, a blit-only frame (aspect-mismatch passthrough at
+    /// P720) attributes its whole pass to `unattributed_ns` and produces no
+    /// layer samples; the fallback never produces GPU samples but still fills
+    /// the CPU wall-clock ring.
+    #[test]
+    fn timing_source_and_unattributed_blit_readback() {
+        let (mut engine, _capture) = build_engine();
+        let supports = engine.ctx().supports_timestamp_queries();
+        assert_eq!(
+            engine.timing_source(),
+            if supports {
+                TimingSource::GpuTimestampQuery
+            } else {
+                TimingSource::CpuWallClockFallback
+            },
+            "timing_source must match adapter TIMESTAMP_QUERY support"
+        );
+        // No frame rendered yet: no GPU timings.
+        assert!(engine.last_layer_timings().is_none());
+
+        // P720 output over a 640x360 capture: aspect mismatch under
+        // passthrough -> exactly one blit pass (unattributed, no layers).
+        let mut cfg = passthrough_config();
+        cfg.output_preset = OutputPreset::P720;
+
+        if supports {
+            // The readback is non-blocking: the copy submitted by frame N is
+            // attributed by a later pump. Render until the ring completes,
+            // bounded well below a stall.
+            for _ in 0..10 {
+                engine.render_frame(&cfg, &[]).expect("blit frame");
+                if engine.last_layer_timings().is_some() {
+                    break;
+                }
+            }
+            let timings = engine
+                .last_layer_timings()
+                .expect("completed timestamp readback");
+            assert!(timings.layers.is_empty(), "a blit-only frame has no layers");
+            assert!(
+                timings.unattributed_ns > 0,
+                "the blit pass accrues to unattributed_ns"
+            );
+        } else {
+            // OPEN-UI-10 fallback: no GPU samples ever, CPU ring fills.
+            for _ in 0..3 {
+                engine.render_frame(&cfg, &[]).expect("fallback frame");
+            }
+            assert!(engine.last_layer_timings().is_none());
+            assert!(
+                !engine.timing_ring().expect("compositor present").is_empty(),
+                "the CPU wall-clock fallback must record samples"
+            );
+        }
     }
 
     /// `preview_view` + the diagnostics forwarding: targets exist from

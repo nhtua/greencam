@@ -14,7 +14,7 @@
 //! All loop tests run on `GpuContext::new_headless()`; no display, no capture
 //! hardware, no model weights.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use greencam_core::{
@@ -25,7 +25,7 @@ use greencam_core::{
     Capture, CaptureReq, FrameFormat, MockCapture,
 };
 use greencam_gpu::{
-    compositor::{LayerFrameInput, OverlayInstanceInput},
+    compositor::{LayerFrameInput, OverlayInstanceInput, TimingSource},
     ingest::{CaptureIngestWriter, GpuContext, IngestPipeline},
     limits::GpuLimits,
     matte::MASK_SIZE,
@@ -62,6 +62,21 @@ impl LoopRecord {
             frames_rendered: 0,
         }
     }
+}
+
+/// `countme` counters are process-wide per type. Both steady-state tests enable
+/// counting and read the same `LoopRecord` counters, so they must never run
+/// concurrently — a parallel run would observe the other test's records inside
+/// this test's baseline/steady window. Holding this lock for the whole test
+/// body keeps every assertion exact at any `--test-threads` count.
+static COUNTME_LOCK: Mutex<()> = Mutex::new(());
+
+fn acquire_countme_lock() -> std::sync::MutexGuard<'static, ()> {
+    // A panicked test poisons the lock; the counter state it guards is still
+    // valid for the next test, so poison is cleared rather than propagated.
+    COUNTME_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn headless() -> GpuContext {
@@ -281,6 +296,7 @@ fn stack_10(overlay_slot: u32) -> (PipelineConfig, Vec<LayerFrameInput<'static>>
 /// stable scratch/staging buffers, and zero pipeline-cache misses.
 #[test]
 fn steady_state_300_frame_loop_is_zero_alloc_on_5_and_10_layer_stacks() {
+    let _guard = acquire_countme_lock();
     countme::enable(true);
 
     let (mut engine, mut capture) = build_engine();
@@ -410,6 +426,127 @@ fn steady_state_300_frame_loop_is_zero_alloc_on_5_and_10_layer_stacks() {
         camera_dims,
         "camera_base resized mid-loop"
     );
+}
+
+/// Task 3b countme gate: the steady-state loop over the batched-overlay stack
+/// runs with the timestamp readback ring in whatever mode the adapter
+/// supports — zero `countme` growth in both, and on `TIMESTAMP_QUERY`-capable
+/// adapters the completed 2-slot readback attributes the batched overlay
+/// instance ids (each `passes == 1`, the batch split evenly), the single-pass
+/// filter/cutout layers, and the unattributed base blit. Without
+/// `TIMESTAMP_QUERY` the engine reports `CpuWallClockFallback` (OPEN-UI-10)
+/// and never produces GPU samples.
+#[test]
+fn steady_state_timestamp_readback_ring_is_zero_alloc() {
+    let _guard = acquire_countme_lock();
+    countme::enable(true);
+
+    let (mut engine, mut capture) = build_engine();
+    engine.upload_matte_mask(&half_mask(255));
+
+    let png = solid_png(GREEN);
+    let handle = engine
+        .textures_mut()
+        .request_asset(0, AssetSource::EncodedPngBytes(Arc::from(png.as_slice())));
+    let ready = wait_asset_ready(&mut engine, &handle);
+    let slot = engine
+        .register_overlay_asset(&ready)
+        .expect("overlay asset registered");
+
+    let (cfg, inputs) = stack_5(slot);
+    let mut writer = engine.ingest_mut().writer();
+    let mut record = LoopRecord::new();
+
+    let supports = engine.ctx().supports_timestamp_queries();
+    assert_eq!(
+        engine.timing_source(),
+        if supports {
+            TimingSource::GpuTimestampQuery
+        } else {
+            TimingSource::CpuWallClockFallback
+        },
+        "timing_source must match adapter TIMESTAMP_QUERY support"
+    );
+
+    // Warmup: first-config sync + pipeline compilation + first ring cycles.
+    for _ in 0..WARMUP_FRAMES {
+        feed_with(&mut engine, &mut writer, &mut capture, 1000);
+        {
+            let frame = engine.render_frame(&cfg, &inputs).expect("warmup frame");
+            assert_eq!(frame.render_passes_executed, PASSES_5);
+        }
+    }
+
+    let baseline = countme::get::<LoopRecord>();
+    assert!(
+        baseline.total > 0,
+        "countme must be active (`features = [\"enable\"]`)"
+    );
+    let misses_before = engine.counters().pipeline_cache_misses;
+
+    // Steady-state window: the readback ring (arm -> strict poll -> attribute
+    // -> unmap) recycles every frame without a single heap allocation.
+    for _ in 0..STEADY_FRAMES {
+        feed_with(&mut engine, &mut writer, &mut capture, 1000);
+        {
+            let frame = engine.render_frame(&cfg, &inputs).expect("steady frame");
+            assert_eq!(frame.render_passes_executed, PASSES_5);
+            assert_eq!(frame.ping_pong_swaps, SWAPS_5);
+            assert!(!frame.passthrough);
+        }
+        record.frames_rendered += 1;
+    }
+    let after = countme::get::<LoopRecord>();
+    assert_eq!(
+        after.total - baseline.total,
+        0,
+        "timestamp-readback steady-state loop must allocate zero LoopRecords"
+    );
+    assert_eq!(after.live, baseline.live);
+    assert_eq!(record.frames_rendered, STEADY_FRAMES);
+    assert_eq!(
+        engine.counters().pipeline_cache_misses,
+        misses_before,
+        "the loop must not build pipelines (cache-only)"
+    );
+
+    if supports {
+        let timings = engine
+            .last_layer_timings()
+            .expect("the readback ring must complete within the loop");
+        // Base blit: no instance -> unattributed.
+        assert!(
+            timings.unattributed_ns > 0,
+            "the base blit accrues to unattributed_ns"
+        );
+        // Cutout (id 1) + two filters (ids 2, 3): one pass each.
+        for id in [1u64, 2, 3] {
+            let sample = timings
+                .layers
+                .iter()
+                .find(|sample| sample.instance_id == id)
+                .unwrap_or_else(|| panic!("layer {id} missing from timings: {:?}", timings.layers));
+            assert_eq!(sample.passes, 1, "layer {id} draws one pass");
+        }
+        // Batched overlay ids 4 + 5: one shared pass, split evenly — each
+        // gets exactly one pass attribution.
+        for id in [4u64, 5] {
+            let sample = timings
+                .layers
+                .iter()
+                .find(|sample| sample.instance_id == id)
+                .unwrap_or_else(|| {
+                    panic!("overlay {id} missing from timings: {:?}", timings.layers)
+                });
+            assert_eq!(sample.passes, 1, "overlay {id} is in one batched pass");
+        }
+    } else {
+        // OPEN-UI-10: the fallback never produces GPU per-layer samples.
+        assert!(
+            engine.last_layer_timings().is_none(),
+            "CpuWallClockFallback must not produce GPU samples"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
