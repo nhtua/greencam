@@ -1,138 +1,350 @@
 ---
 type: process
-summary: Independent UX/UI design-alignment review of the M5 desktop-UI implementation against ui-ux.md; findings and recommended fixes await lead approval.
+summary: Screenshot-led M5 UX review with prioritized findings from six captures and the earlier code audit.
 status: drafting
 date: 2026-12-20
 ---
 
-# M5 Desktop UI — UX/UI design-alignment review vs `ui-ux.md`
+# M5 Desktop UI — screenshot-led UX review
 
-Independent review of the shipped `greencam-ui` egui implementation against the design document [`ui-ux.md`](ui-ux.md), produced by an external UX/UI reviewer on 2026-12-20. Findings and recommended fixes are recorded here and **await approval before any change is made**. Citation convention: `.md` files are in this directory; `.rs` files are in the `greencam-ui` crate unless a path says otherwise (e.g. `greencam-io/...`).
+## Scope and evidence
 
-## Summary verdict
+This revision replaces the earlier code-only alignment verdict with a consolidated review of six
+user-supplied captures: the annotated studio, start screen, unsaved-Look quit dialog, wide window,
+preview-only narrow window, and compact right-rail window. The captures are not committed.
 
-**Broadly aligned, not clean.** The implementation faithfully realizes the design across layout tiers, tokens, typography, shortcuts, the quit modal, tally states, and diagnostics. But there is **1 Critical divergence** (dead-end disabled CTA in remediation-only states), **5 Important** gaps (GPU banner auto-dismiss, live-region announcements, rail overflow at the 32-layer cap, hit-target sizing, `NeedsSystemInstall` CTA), and **15 Minor** divergences, plus 2 undocumented extras. The design doc itself carries internal tensions (CTA matrix, literal rule, ambiguous "N unsaved changes") that should be revised in the same pass — several findings are correctly attributed `REVISE-DESIGN` or `BOTH`.
+The previous findings were compared with the screenshots and spot-checked against source at
+`adb9d94` (2026-12-20). **The capture build ID was not supplied.** A current-source path may therefore
+already contain a fix for something visible in an older capture.
 
-Tally across the 23 findings: **1 Critical / 5 Important / 15 Minor / 2 EXTRA**. Verdicts: **9 FIX-IMPL, 11 BOTH, 1 REVISE-DESIGN, 2 NEITHER**.
+Evidence labels used below:
 
-## Findings by area
+* **Seen** — visible in a capture, or explicitly reported by the user for that capture.
+* **Code** — the mechanism is present in the cited current source.
+* **Verify** — reproduce on the captured build before changing code; static images cannot prove
+  timing, streaming state, keyboard behavior, or screen-reader behavior.
 
-### States (host-state remediation UX)
+## Verdict and priorities
 
-**S1 · Critical · FIX-IMPL — Dead-end disabled CTA on `PermissionDenied` / `GpuDeviceLost`**
-Doc `ui-ux.md:148-149` ("Always enabled — never a dead-end disabled button"), `:157` (`PermissionDenied` → `▶ Start`, "retries after grant"), `:161` (`GpuDeviceLost` → CTA "Unchanged (reflects sink)").
-Code: `controller.rs:95-97` (`Cta::None` for both states), `:595-602`; rendered as a **disabled empty button** at `io_bar.rs:342-345`. Dead end confirmed: when output isn't live, `SelectSink` no-ops behind the `output_live` guard (`mod.rs:1399`), and `retry.rs:52-53` states PermissionDenied "retries only on an explicit Start" — but no Start exists to click. Violates both the never-disabled rule and the two matrix rows.
+**Not ready for visual sign-off.** The studio structure is recognizable and the preview remains the
+largest element, but output feedback, transparent overlays, missing glyphs, and narrow-layout
+clipping affect primary tasks. The earlier statement that spacing, host-state UX, and the quit modal
+were simply “aligned” is withdrawn: tokens or handlers existing in code do not prove that the
+rendered experience works.
 
-**S2 · Important · BOTH — `NeedsSystemInstall` CTA shows "Stop retrying", not `▶ Start`**
-Doc `:156` requires `▶ Start` (triggers re-check) while in this state. Code: retry arms `FixedRetry` (`retry.rs:48-50`), so `cta()` returns `StopRetrying` for as long as the 2 s auto-probe runs (`controller.rs:595-602`); `▶ Start` only appears after the user stops retrying. Sub-point (Minor): `:160` wants `ProducerNotConnected` split by platform (`✕ Stop retrying` macOS / `▶ Start` Windows); the impl is platform-blind. The impl's behavior is defensible UX (it surfaces the live auto-probe), but the doc matrix is explicit — reconcile one way.
+* **P0:** output correctness or potential work loss; reproduce and fix first.
+* **P1:** primary-workflow or responsive blocker; fix before visual sign-off.
+* **P2:** next polish/accessibility pass.
+* **Defer:** low-value, cosmetic, latent, or better handled outside this UX report.
 
-**S3 · Important · FIX-IMPL — GPU banner never auto-dismisses after 10 s**
-Doc `:161` and `:176` both mandate auto-dismiss of the Phase-2 "GPU Recovered" banner after `10 s`. Code: `gpu_phase` reaches `Hidden` **only** via `re_enable_all`/`re_enable_shader` (`controller.rs:1738,1748`); no timer exists anywhere in the UI. Two-phase + ≥2-trap escalation are aligned (`host_banner.rs:230-289`, `controller.rs:639-648`).
+## Prioritized findings
 
-### Layout
+### UX-01 · P0 · Verify — Virtual-camera liveness is not communicated (mark 5)
 
-**L1 · Important · BOTH — Rails/inspector don't scroll at ≥1024 px; 32-layer cap clips rows**
-Doc `:115` mandates vertical scrolling only for the `<1024 px` tier and is silent above it — a doc gap. Code: the only `ScrollArea` is the narrow-tier drawer (`mod.rs:958`); `render_layers`/`render_inspector` wrap content in a bare `max_rect` child (`mod.rs:984-985,1021-1022`) and `layer_stack.rs` has no scroll handling. 32 rows × ~45 px ≈ 1,400 px exceeds the ~824–1,032 px available at 900/1080p heights → layers become unreachable. Impl should scroll (or the doc must define overflow); the `MAX_LAYERS=32` cap is a first-class feature (`controller.rs:326-328`).
+**Evidence.** Every capture shows green **▶ Start** and **○ Preview only**. The user reports that
+Start actually streams to `v4l2loopback` while those indicators remain unchanged. This is a
+user-reported runtime state, not something a still image can independently prove.
 
-**L2 · Minor · FIX-IMPL — Compact tier split is fixed 50/50, not resizable**
-Doc `:114` requires a "resizable splitter" between Layers & Look (top) and Inspector (bottom). Code: fixed halves at `mod.rs:887`.
+Current source already has an intended real-liveness path: `AppController::cta()` can return `Stop`
+from `active_sink` (`crates/greencam-ui/src/app/controller.rs:595-600`), the pipeline gates that
+identity on output-active state (`crates/greencam-ui/src/app/pipeline.rs:836-845`), and the shell
+uses it for the tally (`crates/greencam-ui/src/frontend/egui/window.rs:618-622`). Reproduce with the
+captured commit before changing this path.
 
-**L3 · Minor · FIX-IMPL — `rail_rect()` hardcodes 280/300 while real widths are persisted**
-Focus-region rects use hardcoded defaults (`mod.rs:1138-1139`) but actual rails use persisted widths clamped 240–360 / 260–400 (`mod.rs:847-848`; defaults `[280,300]` per `persistence.rs:164,238-239`, which match doc `:112`). F6 focus rings land in the wrong place once widths are customized.
+**Required behavior.** Show **Starting…** immediately after activation, then **■ Stop** plus
+**● Virtual camera on — <sink>** only when that sink is actually live. Stop must reverse both.
+Failure, permission, and retry states must never retain the healthy green Start presentation. Do
+not infer liveness from a selected preference plus `Ready`.
 
-### Components
+**Related carryover (S1/S2).** The current source still maps `PermissionDenied` and `GpuDeviceLost`
+to `Cta::None` (`crates/greencam-ui/src/app/controller.rs:595-600`), rendered as a disabled empty
+button (`crates/greencam-ui/src/frontend/egui/panels/io_bar.rs:331-344`). Remove the blank dead end:
+either provide an enabled, labelled retry/remediation action or omit the CTA and put the action in
+the remediation row. Reconcile the contradictory CTA matrix in `ui-ux.md:148-161` at the same time.
 
-**C1 · Minor · FIX-IMPL — Browser advisory is an inline band, not a dismissible bottom-right toast**
-Doc `:175` requires a "subtle dismissible bottom-right toast", separate from the remediation strip. Code: rendered inline in the remediation band (`mod.rs:718-728` → `host_banner.rs:295-321`). Content, once-per-install gating, and `settings.toml` persistence are aligned (`persistence.rs:145`).
+**Acceptance.** Start → Starting → Stop/live tally → Start/preview tally works on the real sink and
+survives a repaint with no new frame. Denied/install/retry states always expose a labelled next
+action. See [NN/g: Visibility of System Status](https://www.nngroup.com/articles/visibility-system-status/).
 
-**C2 · Minor · FIX-IMPL — Layer row is missing the Line-2 scope pill**
-Doc `:190` defines Line 2 as "Scope pill (`All` / `BG` / `FG`) + conditional status pill". Code: `layer_stack.rs` contains zero scope references; only status pills render (`:881`). The string keys already exist (`i18n.rs:142-144` `ScopeAll/ScopeBg/ScopeFg`), and the Inspector's segmented scope control is fully aligned (`inspector.rs:172-196`, doc `:218`, incl. BG/FG M6 tooltip).
+### UX-02 · P0 · Verify — Transparent PNG becomes an opaque black rectangle (mark 7)
 
-**C3 · Minor · BOTH — Camera dropdown: no name-collision ID suffix; mock label mismatch**
-Doc `:140` wants friendly names "with stable ID suffix only on name collision" plus `Mock Camera (Synthetic)`. Code: no collision handling in enumeration (`greencam-io/src/host.rs:100-123`) or UI; mock is labeled "GreenCam Mock Camera" (`host.rs:110`). Two devices with identical friendly names are indistinguishable. Either fix impl (suffix on collision) and doc/impl (pick one mock name).
+**Evidence.** The sticker's transparent area hides the camera inside the selection bounds. This is
+an output-compositing correctness bug, not a request for a darker theme.
 
-### Interactions
+Current source already contains premultiplied-alpha decode
+(`crates/greencam-gpu/src/texture.rs:124-145`), premultiplied `SrcOver` shader output
+(`crates/greencam-gpu/src/shaders/overlay_batch.wgsl:82-89`), hardware `OVER` blending
+(`crates/greencam-gpu/src/compositor/mod.rs:1680-1697`), and a transparent-border regression test
+(`crates/greencam-plugin/tests/fixture_declarative_proof_plugins.rs:745-780`). Reproduce with the
+user's `cherry.png` and captured build; investigate the custom-file path, asset generation/binding,
+blend state, and preview presentation rather than assuming the current built-in test covers it.
 
-**I1 · Minor · BOTH — Add Layer always appends to top; doc wants insert-above-selection**
-Doc `:186`: "inserts it directly above the currently selected layer (or at top if none selected)". Code: `instantiate_layer` unconditionally `push`es (`controller.rs:357-359`), no selection-aware insert (`mod.rs:1531-1541`). Stable never-reused `#N` ids are aligned (`controller.rs:329-333`, `layer_stack.rs:836`); top-append matches the no-selection case only. Both behaviors are defensible — reconcile.
+**Acceptance.** Alpha 0 preserves the camera exactly, partial alpha blends without dark fringes,
+and alpha 255 remains opaque; preview and virtual-camera output match. Use a checkerboard only in
+asset thumbnails/pickers to communicate transparency—never as a substitute for fixing the live
+composite.
 
-**I2 · Minor · BOTH — `F2` (rename) and `Cmd/Ctrl+D` (duplicate) shortcuts don't exist**
-Doc `:186` ("optional user-editable label (`F2`)") and `:189` (`Duplicate Cmd/Ctrl+D`, `Rename F2`). Code: no `Key::F2`/`Key::D` anywhere; rename/duplicate are reachable only via the ⋯ menu / right-click context menu (`layer_stack.rs:1030,1056-1062,91,914,949`). Menu labels carry no shortcut annotations (`i18n.rs:116-122`), so nothing is misleading — but the doc's own canonical shortcut list `:121` also omits these keys, an internal inconsistency.
+Do not conflate this with intentional black bars produced by output-side **Fit** when source and
+output aspect ratios differ (`crates/greencam-gpu/src/shaders/blit_aspect.wgsl:53-65`). Mark 7 is
+black *inside the sticker bounds*, where transparency should reveal the camera.
 
-**I3 · Minor · FIX-IMPL — Escape doesn't dismiss toasts and doesn't restore trigger focus**
-Doc `:121`: Escape closes "any popover, toast, or quit dialog and restore trigger focus". Code: Escape closes popovers + compare only (`mod.rs:1230-1233,1303-1309`); toasts expire-only (4 s/8 s, `mod.rs:730-743`); no focus-restore path. Quit-dialog `Escape` = Cancel **is** aligned (`modals.rs`).
+### UX-03 · P1 · Seen + Code — Hollow-square glyphs and small targets make controls ambiguous (mark 4)
 
-**I4 · Minor · BOTH — Choice widget: GIF play/pause + asset thumbnails deferred in code, not in doc**
-Doc `:224` lists thumbnails and a GIF play/pause toggle as `choice` behavior. Code: segmented radios (≤4) / type-ahead combobox (>4) are aligned (`inspector.rs:401-436`), but thumbnails/GIF toggle are explicitly deferred — "residual for T12" (`inspector.rs:403-404`). The engine already animates GIFs (`pipeline.rs:1357-1359`), so this is UI-only. Doc should mark the deferral or impl should ship it.
+**Evidence.** Hollow squares appear in layer drag/menu controls, Foreground/Background anchors,
+Add Layer, Look actions, and diagnostics. Their purpose is not discoverable. The start play triangle,
+preview circle, and settings gear render, so this is a per-glyph coverage problem, not a blanket
+“all icons are broken” statement.
 
-**I5 · Minor · BOTH — Slider lacks the tabular numeric edit box and PageUp/Home/End keys**
-Doc `:222`: "Track + thumb + tabular numeric edit box (`←`/`→` ±1 step, `PageUp`/`PageDown` ±10 steps, `Home`/`End` min/max)". Code: bare `Slider` only (`inspector.rs:316-359`); `DragValue` exists solely for X/Y/W/H (`:520-534`); no PageUp/Home/End handling. Double-click reset, modified dot, Shift 0.1×, step `(max−min)/100`, clamp hints are all aligned (`:325-358`, `i18n.rs:178-179`).
+The affected panel constants include `⠿`, `⋯`, `▲`, `▼`, and `▾`
+(`crates/greencam-ui/src/frontend/egui/panels/layer_stack.rs:105-112`) and diagnostics
+`●`/`▾`/`▴` (`crates/greencam-ui/src/frontend/egui/panels/diagnostics.rs:96-101`).
 
-**I6 · Minor · BOTH — Standalone `vec2` crosshair pad not implemented**
-Doc `:227`: standalone `vec2` params render "a compact 2D crosshair pad + typed X / Y". Code: `WidgetSpec` has only the paired `Vec2Rect` variant (`view_model.rs:85-128`); no crosshair code anywhere. Latent (no current M5 manifest emits a standalone `vec2`). Paired placement controls — X/Y/W/H fields, Aspect Lock, 16:9 mini-preview — are aligned (`inspector.rs:502-545`).
+**Action.** Inventory every user-facing glyph. Prefer vector/painted icons or plain text; if a font is
+bundled, verify its coverage and record its license in the PR. Do not ship fallback boxes. Give
+icon-only controls visible tooltips and AccessKit names. Enlarge their interactive rectangles—not
+necessarily their visible glyphs—to the design's 28×28 minimum. Include drag handles and gizmo
+handles in that hit-target audit. This consolidates previous **A2**; WCAG 2.2's lower 24×24 minimum
+and spacing exception are explained in
+[W3C: Target Size (Minimum)](https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html).
 
-### Accessibility
+**Acceptance.** No fallback glyphs at 100/125/150/200% UI scale; every icon-only action has an
+accessible name, tooltip, and ≥28×28 target; text anchors remain understandable if an icon fails.
 
-**A1 · Important · BOTH — AccessKit live-region announcements not delivered**
-Doc `:150-161` (matrix column: polite/assertive announcements on every state transition) and `:249` (state transitions emit live-region announcements, suppressing countdown spam). Code: `last_announcement` is set (`layer_stack.rs:102,293,803`) but never consumed by the shell; egui/AccessKit has no portable live-region API. Countdown suppression **is** aligned (no announcement on ticks). Partial credit: the viewport's `widget_info` name ("Live camera preview, W×H, mirrored") is implemented (`viewport.rs:356-379`), and dirty window/Look titles are aligned (`window.rs:104-108,731,1587-1591`). The doc mandates a mechanism egui can't deliver portably — see doc-quality §D4.
+### UX-04 · P1 · Seen + Code — Reserve the logo slot and eliminate blank selectors (mark 1)
 
-**A2 · Important · FIX-IMPL — Hit-target sizes not enforced**
-Doc `:74`: primary controls ≥28 px tall (32 px on the I/O Bar), icon-only ≥28×28 with tooltips and AccessKit names. Code: the only enforced min-size is the narrow-tier drawer toggle (`mod.rs:946`, 28×28); I/O Bar CTAs are plain `egui::Button::new` (`io_bar.rs:343-363`); no global interaction-size override in `theme.rs`. Nothing guarantees the doc's numbers.
+**Evidence.** The far-left top-bar position has no GreenCam identity. The camera selector is also
+blank in every capture; this blank combo must not become the de facto logo placeholder.
 
-### Theming / typography
+**Action.** Reserve a square 32×32 logo slot at the far left, vertically aligned with the 48 px I/O
+bar, with a neutral placeholder until the real asset lands. It need not be a button unless it has a
+real action. Separately, render explicit **Select camera** / **Select output** placeholders when no
+selection matches. Current combo boxes convert a missing match to `String::new()`
+(`crates/greencam-ui/src/frontend/egui/panels/io_bar.rs:140-149` and `:307-316`).
 
-**T1 · Minor · REVISE-DESIGN — Five WCAG ratios in the doc table are arithmetically wrong**
-Recomputed independently: `text.primary` **16.14** (doc `:49` says 15.1), `text.secondary` **7.52** (`:50` says 7.2), `accent.signal.text` **10.50** (`:53` says 10.6), `state.warn.text` **10.96** (`:57` says 10.9), `state.info.text` **7.20** (`:61` says 7.6). All other published ratios match exactly (5.74 / 5.24 / 4.58 / 5.57 / 5.67 / 4.83 / 6.61 / 3.43 / focus.ring 8.54). Every pair passes AA/AAA regardless — no functional impact; `theme.rs:352-392` already locks the correct values and admits the doc approximations. Fix the five numbers in the doc.
+Keep the selected name visible with truncation + full tooltip. Defer stable-ID suffixes for actual
+name collisions (previous **C3**) until after the blank-state fix.
 
-**T2 · Minor · BOTH — The 2 px corner-radius tier doesn't exist**
-Doc `:73` prescribes 2 px (micro badges, cost pills, scope tags) / 4 px (controls, layer rows) / 6 px (popovers, modal). Code realizes 4 px (all widget classes, `theme.rs:274-292`) and 6 px (window/menu, `:257-258`); no `CornerRadius::same(2)` anywhere, and cost badges/scope tags render as plain colored labels with no frame. Either frame the pills at 2 px or drop the tier from the doc.
+### UX-05 · P1 · Seen + Code — Apply the spacing and alignment system to the rails (mark 3)
 
-Everything else in theming/typography is **aligned**: all hex tokens match the doc table; typography 14/13/11.5/12-mono (`theme.rs:204-239`, doc `:67-70`); spacing 4/8/12/16/24 (`theme.rs:184-198`, doc `:72`); zero heavy shadows, 1 px hairlines, physical-pixel snapping (`theme.rs:170-182,259-261`).
+**Evidence.** Look/layer headings touch or clip at the left edge, rows stick to rail boundaries, and
+inspector labels/controls are densely packed against the preview. The problem is visual application,
+not absence of tokens: the 4 px spacing scale exists (`crates/greencam-ui/src/frontend/egui/theme.rs:184-198`),
+but wide/compact rails are bare child UIs (`crates/greencam-ui/src/frontend/egui/panels/mod.rs:973-1042`)
+and the layer panel starts directly with its content
+(`crates/greencam-ui/src/frontend/egui/panels/layer_stack.rs:146-159`).
 
-### i18n / copy
+**Action.** Use 8 px outer rail padding, 8 px section gaps, and 4 px row/control gaps on the existing
+4 px base. Align section titles, field labels, values, and action buttons to consistent left/right
+edges; use hairlines to separate header, stack, and inspector sections. Do not wrap every control in
+a card or add uniform large padding that starves the preview at 1024×768. Microsoft's guidance also
+recommends alignment for hierarchy and 4 px increments for margins/padding:
+[Alignment, margin, and padding](https://learn.microsoft.com/en-us/windows/apps/develop/ui/alignment-margin-padding).
 
-**X1 · Minor · BOTH — `denied_by` inline literals slip past the zero-inline-literals rule**
-Doc `:251` mandates zero inline user-facing literals in panels. Code: `denied_by_label` renders inline `"policy"`/`"tcc"`/`"consent"`/`"portal"` (`io_bar.rs:488-495`), displayed in the tally (`:437-445`), yet not in `StringTable` — and `string_table_lint` can't catch it because `"x".to_owned()` isn't a denied call (`tests/host_state_and_boundary_gates.rs:764-794` only flags literals inside denied calls). The intent is documented elsewhere ("Data, not copy" per 05 §5: `keys.rs:21-28`, `i18n.rs:282-299`). Either add per-`DeniedBy` StrKeys or amend doc `:251` to allowlist enum-token data strings.
+**Acceptance.** No clipped headings at minimum rail widths 240/260 px or 200% UI scale; related
+labels and fields share edges; the viewport remains dominant at 1024×768.
 
-### Responsiveness
+### UX-06 · P1 · Seen + Code — Narrow mode overlaps the drawer toggle and cadence readout
 
-**R1 · Minor · FIX-IMPL — Narrow-tier badge-hiding priority order missing**
-Doc `:115`: below 1024 px the I/O Bar hides badges in priority order "status text → sink secondary tag → camera driver suffix". Code: `io_bar.rs` takes no tier parameter and has no hiding logic; those badge types aren't rendered at all, so the rule is partly moot. The rail-collapse-to-28 px drawer toggle **is** aligned (`mod.rs:923-955`, incl. the 28×28 target).
+**Evidence.** In the 932×618 capture, the gear toggle covers the beginning of the FPS readout, leaving
+only a fragment visible. The camera selector is blank as noted in UX-04.
 
-### Other (undocumented behavior — scope creep check)
+**Code.** Narrow mode renders the viewport into all of `mid`, then places the 28 px toggle at the same
+`mid.min` (`crates/greencam-ui/src/frontend/egui/panels/mod.rs:923-950`). The toolbar independently
+lays out its cadence at the leading edge (`crates/greencam-ui/src/frontend/egui/panels/viewport.rs:162-181`).
 
-**E1 · NEITHER — Settings-load-failure notice toast (8 s)** (`mod.rs:700-717`; `i18n.rs:381-402`): not in ui-ux.md. Good behavior (failure never vanishes); document it.
-**E2 · NEITHER — Add-Layer-failed notice toast (4 s)** (`mod.rs:694-699,1533-1540`; `i18n.rs:370-372`): not in ui-ux.md; same rationale.
+**Action.** Reserve a real leading gutter for the toggle or move it into a dedicated chrome row;
+never paint it over toolbar content. Reflow/hide secondary badges by priority, but never clip the
+primary Start/Stop action, output state, or all access to Layers/Inspector. Give the drawer toggle a
+label such as **Studio panels**.
 
-No other undocumented behaviors found: every extra behavior traced (undo toast, copy feedback, re-probe, pickers on worker threads) maps to a doc line.
+**Acceptance.** At 932 px and around the 1024 px breakpoint, at every UI scale, no control or readout
+is obscured and every panel remains reachable. W3C's reflow exception for video does **not** extend
+to the surrounding controls ([WCAG 1.4.10](https://www.w3.org/WAI/WCAG21/Understanding/reflow.html)).
+This replaces the previous minor, abstract **R1** badge-hiding finding with the observed blocker.
 
-## Design-document quality (critique of `ui-ux.md`)
+### UX-07 · P1 · Seen + Code — Fix compact-rail space allocation, scrolling, and focus geometry
 
-1. **CTA matrix is self-contradictory (§D1).** `:148` says "Always enabled — never a dead-end disabled button", yet `:157`/`:161` define states whose CTA is remediation-only. The impl resolved the tension as `Cta::None` → disabled button (S1), which is exactly what `:148` forbids. The doc must state what the button *does* in remediation-only states (e.g., always `▶ Start` that re-attempts).
-2. **"N unsaved changes" is undefined (`:250`, §D2).** The impl counts undo-ring depth (`modals.rs:113-118`, `i18n.rs:377-379`) — i.e., edit operations, not fields or files. The doc never says what a "change" is; the prompt can read as misleading ("You have 3 unsaved changes" after one slider drag).
-3. **The literal rule contradicts the data/copy split (`:251` vs 05 §5, §D3).** Blanket "zero inline user-facing string literals" collides with the documented `DeniedBy` "Data, not copy" intent (X1). The doc needs an explicit allowlist for enum-token strings or a derived-string rule.
-4. **Live-region mandate exceeds the toolkit (`:150-161`, `:249`, §D4).** egui/AccessKit has no portable live-region API; the doc mandates announcements without naming a mechanism. Either specify the mechanism (platform-specific AccessKit integration) or mark the column aspirational.
-5. **The 10 s auto-dismiss has no state-machine home (`:161/:176`, §D5).** `spec.md:343` covers `SinkRetryTimer` but no banner timer; ui-ux.md states the behavior without owning its lifecycle. S3 shows why that matters.
-6. **Overflow story stops at 1024 px (`:115`, §D6).** Scrolling is mandated only below 1024 px, yet the 32-layer cap makes clipping inevitable above it (L1). The doc should specify rail/drawer overflow for every tier.
-7. **Radius and hit-target rules have no enforcement hooks (`:73/:74`, §D7).** The 2 px tier presumes framed pills no panel draws (T2); the hit-target numbers are never mapped to a style token or test (A2).
-8. **Internal shortcut inconsistency (`:121` vs `:186/:189`, §D8).** The canonical shortcut list omits `F2`/`Cmd+D` that the panel spec references (I2).
-9. **Mock device name is arbitrary (`:140`, §D9).** "Mock Camera (Synthetic)" vs impl "GreenCam Mock Camera" — the doc should pin the exact string since it's user-facing copy.
+**Evidence.** In the 1230×618 compact capture, one layer leaves a large blank area above the
+Inspector while the Inspector is confined to the lower half. In the tall captures, both rails also
+retain large unused areas.
 
-## Strengths (verified aligned — do not re-review)
+**Code.** Compact mode uses a fixed 50/50 split (`crates/greencam-ui/src/frontend/egui/panels/mod.rs:876-921`).
+Only the narrow drawer has a `ScrollArea`; wide/compact layers and Inspector do not scroll
+(`crates/greencam-ui/src/frontend/egui/panels/mod.rs:923-1042`). Focus rectangles separately hardcode
+280/300 widths and the same 50/50 split (`crates/greencam-ui/src/frontend/egui/panels/mod.rs:1137-1178`).
 
-- **Tokens & type:** every hex matches the doc table; ratio-lock test (`theme.rs:352-392`); exact typography/spacing scales; UI scale steps 100/125/150/200% with keys + persistence (`mod.rs:462,1272-1274`, `window.rs:256,1741`).
-- **Layout:** 4 tiers at exact breakpoints 1440/1280/1024 (`mod.rs:358-380`); fixed heights exact — I/O bar 48, viewport toolbar 28, diag bar 28, drawer 188; persisted rail defaults 280/300; drawer 3-columns ≥1440 / 3-tabs below (`diagnostics.rs:300-320`).
-- **Shortcuts:** F6/Shift+F6 region cycling, Cmd+1..5 (5 toggles + diag focus), Cmd+Z/Shift+Z/Ctrl+Y, Cmd+S Default→Save As, Cmd+Shift+S/R, `\` hold-compare — all present (`mod.rs:1213-1276`).
-- **Quit modal:** complete — N-prompt, Save & Quit / Discard & Quit / Cancel, focus trap, Escape = Cancel, backdrop = Cancel, clean-draft self-resolve, save-failure keeps modal open (`modals.rs` whole file).
-- **Host-state UX:** 7-state tally glyphs/colors (`io_bar.rs:416-484`); retry countdown never announced; 2 s re-probe + focus-regain re-probe for NeedsSystemInstall (`window.rs:112,1131-1137`); dirty window title + AccessKit title; Preview-first sinks (`greencam-io/src/host.rs:248-256`); Start-while-Preview auto-switches to first vcam (`mod.rs:1463-1485`); loopback self-capture filter (`host.rs:115-123`); GPU two-phase banner + ≥2-trap "Re-enable (may crash again)" escalation; advisory once-per-install persisted; undo toast 4 s; `✓ Copied` 2 s feedback; rfd pickers on worker threads (`window.rs:1670-1684`); reserved `Set Up Virtual Camera…` slot exactly per `:173`.
-- **Layer rail:** roving tabindex (1 tab stop), Shift+Space grab + Alt+arrows with "Moved X to position N of M" announcement, 2 px insertion bar, 2 px share-cost bar (`layer_stack.rs:917-939`), Bundled/Unverified + Details ▸, M6-disabled built-ins (never broken no-ops), empty-state starters, Measure Δ 30-frame A/B, 32-cap string, `▲ Foreground`/`▼ Background` anchors, full ⋯/right-click menus (all 7 items, `layer_stack.rs:1056-1118`), Delete/Enter handling (`:239-245`).
-- **Inspector:** all six param micro-interactions except the deferred GIF piece; Aspect Lock; 16:9 mini-preview; alpha hidden for Tier-1 filters (`inspector.rs:454-458`); MatteEdge gated to PersonCutout; global view M6 badge + Reset All; Mask Quality 256/512 radios.
-- **Viewport & diagnostics:** AccessKit well name via `widget_info`; placeholders; cadence pill/guides/compare; divergent-mirror caption; Heaviest-row + Disable; ≤4 Hz drawer fold; explicit truncation priority (`diagnostics.rs:159`); timestamp-source pill; `string_table_lint` with explicit id allowlists (`tests:764-794`).
+**Action.** Make the compact splitter resizable and persist its ratio; choose a content-aware default
+instead of 50/50. Give Layers and Inspector independent vertical scrolling in **every** tier so one
+layer and 32 layers are both usable. Derive layout and focus rectangles from the same persisted rail
+widths and split ratio. Collapsible rails should return space to the preview without making panels
+unreachable.
 
-## Recommended order of fixes
+**Acceptance.** Test 1 and 32 layers, a long Inspector, custom rail widths, and the captured
+wide/compact/narrow sizes. No unreachable rows, clipped controls, or misplaced F6 focus ring. This
+consolidates previous **L1/L2/L3**.
 
-S1 (Critical) → S3, A2, L1, A1, S2 → the Minor cluster → doc revisions D1–D9 in one docs PR.
+### UX-08 · P1 · Seen + Code — Make the unsaved-Look dialog safe and understandable
+
+**Evidence.** The dialog says “You have 10 unsaved changes in 'Default'”, shows an empty **Save as
+name** field, and presents an active green **Save & Quit** beside an equally prominent red
+**Discard & Quit**. The backdrop/dialog separation is weak in the capture.
+
+**Code.** The count comes from undo depth (`crates/greencam-ui/src/frontend/egui/panels/modals.rs:110-118`),
+the Default name field starts empty (`:130-146`), and Save remains clickable (`:148-163`). The current
+comments acknowledge that an empty name falls through to a `DefaultReadOnly` refusal
+(`crates/greencam-ui/src/frontend/egui/panels/modals.rs:34-39`): the UI currently permits a click
+that can only fail.
+
+**Action.**
+
+* Prefer **“Unsaved changes to ‘Default’.”** If a count is retained, define what one change means;
+  this resolves previous **D2** instead of exposing undo-ring depth as a user concept.
+* Explain **“Default is read-only. Enter a name to save a copy.”** Suggest a valid name and disable
+  Save & Quit until the trimmed name is nonempty. Focus the name field when one is required;
+  otherwise focus Cancel. Enter saves only from a valid name field; Escape always cancels.
+* Reduce the visual prominence of Discard & Quit and never focus it by default. Strengthen backdrop
+  separation and restore trigger focus on close.
+* Preserve the existing good behavior: failed save keeps the dialog open and never discards the draft.
+
+**Acceptance.** Empty/whitespace names cannot submit; save failure preserves both draft and dialog;
+Tab/Escape stay inside; focus returns on close; the dialog remains usable at 200% scale. W3C APG
+recommends initial focus inside the dialog, focus return, and least-destructive initial focus for
+hard-to-reverse actions ([Dialog (Modal) Pattern](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/)).
+
+### UX-09 · P1 · Seen + Code — Center-fit the stage; add optional window auto-fit (mark 8)
+
+**Evidence.** In the tall captures, the 16:9 frame is top-aligned and nearly all leftover space is
+below it. The area reads as unused application chrome rather than part of the preview.
+
+**Code.** The viewport computes an aspect-locked size and allocates only that rect at the current
+cursor; it paints `BG_VIEWPORT` only inside the fitted frame
+(`crates/greencam-ui/src/frontend/egui/panels/viewport.rs:313-335`). Fit/Fill exists, but is buried in
+the Camera & Output popover (`crates/greencam-ui/src/frontend/egui/panels/io_bar.rs:245-258`).
+
+**Research and options considered.**
+
+* **Stretch to fill:** reject—distorts the camera and breaks WYSIWYG editing.
+* **Crop/Fill by default:** reject—removes visible content without consent. Android Media3 recommends
+  **Fit** by default and making later crop/zoom changes user-driven, with an interactive scaling
+  toggle ([Scale media content across form factors](https://developer.android.com/media/media3/ui/compose-scaling)).
+* **Blurred duplicate/background artwork:** reject for GreenCam's default—it can imply an output
+  effect and distract from color/alpha judgement.
+* **Center-fit + manual window resize:** adopt as the baseline. Centering balances the opposing
+  letterbox areas and is robust across window managers. Manual resizing remains available, but exact
+  manual aspect-fitting is fiddly and must not be required; centering alone does not remove letterbox.
+* **Automatic window resize:** adopt as a **P2 convenience**, not a replacement for center-fit. An
+  explicit button can remove avoidable letterbox without making the user calculate window geometry.
+
+**Recommended behavior.**
+
+1. **P1 — center-fit:** paint the **whole available stage** with the neutral viewport token, center
+   the fitted output rect horizontally and vertically, and keep a hairline around the actual output.
+   Expose **Output fit: Fit (whole frame) / Fill (center-crop)** beside Guides/Compare, using a
+   labelled overflow menu in narrow tiers. The existing preference is output-side
+   (`crates/greencam-ui/src/app/controller.rs:1336-1340`), so label it as such; do not present it as
+   preview-only zoom. Fill must crop, never stretch.
+2. **P2 — explicit auto-fit:** add **Fit window to preview** to the viewport toolbar/overflow menu.
+   On click, choose the nearest target inner size to the current window using the actual output aspect
+   ratio, current visible rail widths (`crates/greencam-ui/src/frontend/egui/panels/mod.rs:846-848`),
+   OS/UI scale, and stable chrome heights (I/O bar, viewport toolbar, diagnostics, persistent banners).
+   Wide/standard layouts include **left rail → camera viewport → right rail**; compact/narrow layouts
+   use their currently visible rails and never switch tiers unexpectedly. Clamp to the current
+   monitor's usable work area. Never change camera/output resolution, aspect mode, layers, or Look
+   dirty state.
+3. **Window-manager fallback:** a tiling WM may ignore or clamp the request. Apply the actual resulting
+   size, never retry in a loop, and show a non-blocking explanation if exact fit is impossible.
+   Center-fit remains the fallback. Later rail/banner/drawer changes can reintroduce letterbox; the
+   user can apply the action again. Transient toasts stay overlaid per UX-10.
+
+Do not fill letterbox space with unrelated cards or decorations. NN/g's empty-state guidance supports
+status/help/direct actions for containers that genuinely lack content; geometric letterbox around a
+live frame is not missing content
+([Designing Empty States](https://www.nngroup.com/articles/empty-state-interface-design/)).
+The start screen's **Warm tint / Add sticker** pathways are a good example to keep.
+
+**Acceptance.** Output-side Fit preserves the whole source and the UI stage shows the whole output;
+opposing UI letterbox areas are balanced within 1 physical px; Fill is explicit and center-cropped;
+gizmo projection stays aligned. When the WM honors auto-fit, the result has no avoidable letterbox
+within 1 physical px across UI scales, custom rail widths, and current layout tiers, without changing
+output configuration or dirty state. A clamped/denied request leaves a usable centered stage and no
+resize loop. UI letterbox, output-side Fit bars, and PNG transparency remain visually distinct.
+
+### UX-10 · P2 · Seen + Code — Collapse empty message space and stop notices shifting the studio (mark 2)
+
+**Evidence.** Mark 2 identifies a message region with no message. The start screen otherwise has a
+useful layer empty state, so the fix is not “hide every empty panel”.
+
+**Code.** The shell always creates and measures a remediation/banner child
+(`crates/greencam-ui/src/frontend/egui/panels/mod.rs:687-764`). Browser, undo, and notice toasts render
+inside that same flow (`crates/greencam-ui/src/frontend/egui/panels/host_banner.rs:68-99` and
+`:295-350`), rather than as non-layout-shifting overlays.
+
+**Action.** Return exactly zero height when there is no persistent remediation or GPU banner. Keep
+persistent remediation inline; move transient notices/advisories to a dismissible bottom-right
+overlay that does not resize the viewport. Support Escape and focus restoration. Add the missing
+10-second auto-dismiss for the recovered-GPU banner found in previous **S3**; no such timer was found
+in the current spot-check.
+
+This consolidates previous **C1/I3/S3/E1/E2**. Acceptance: no empty band, no preview resize when a
+toast appears, and no countdown/spam announcements.
+
+### UX-11 · P2 · Seen + Code — Simplify the start screen's future AI controls
+
+**Evidence.** The start screen shows a full AI Model/Mask Quality inspector while inference is marked
+as M6-only. The RVM radio label is clipped at the right edge, and **Choose Weights Folder…** is shown
+even with MODNet selected.
+
+**Code.** Both model radios share one horizontal row, the folder button is unconditional, and mask
+quality is always shown (`crates/greencam-ui/src/frontend/egui/panels/inspector.rs:658-725`).
+
+**Action.** For M5, use one collapsed disclosure labelled **“AI matting arrives in M6”**, with its
+controls disabled until then. Keep the camera, Start, and layer starter actions as the primary
+onboarding path. If the full controls remain, wrap radio choices vertically in narrow rails and show
+the weights picker only when RVM is selected. This requires a small revision to the current
+global-view specification in `ui-ux.md:229`; it is a deliberate simplification, not a request to add
+more controls.
+
+## Code-only carryovers still worth retaining
+
+These were not provable from screenshots and should not block visual polish unless runtime testing
+confirms impact.
+
+| Previous | Current disposition |
+| :--- | :--- |
+| **A1** live-region announcements | `last_announcement` is produced in the layer panel, but the frontend spot-check found no shell consumer. Specify a portable AccessKit mechanism or revise `ui-ux.md:249`; test with a real screen reader. |
+| **I5** slider numeric editing and PageUp/Home/End | Current plugin sliders are still bare `Slider`s (`crates/greencam-ui/src/frontend/egui/panels/inspector.rs:316-359`). Retain as an accessibility task, not a visual-polish prerequisite. |
+
+## Previous-review triage: what was removed or deferred
+
+| Previous items | Disposition in this revision |
+| :--- | :--- |
+| **S1/S2** | Folded into UX-01; the blank disabled CTA remains a carryover. |
+| **L1/L2/L3/R1/A2** | Made concrete in UX-03/UX-06/UX-07 with screenshot evidence. |
+| **C1/I3/S3/E1/E2/D2** | Consolidated into UX-08/UX-10 instead of separate toast/copy findings. |
+| **C3** | Blank selector addressed in UX-04; collision suffix deferred. |
+| **C2/I1/I2/I4/I6** | Defer the M6 scope pill, insertion/shortcut tweaks, GIF/thumbnail polish, and latent standalone-`vec2` UI until a workflow needs them. |
+| **T1/T2/X1** | Removed from this UX action list: contrast-table arithmetic, radius tiers, and literal-lint cleanup are documentation/engineering chores. |
+
+## Recommended order and minimum runtime matrix
+
+1. **P0 correctness:** reproduce UX-01/UX-02 on the captured build; remove the dead-end CTA; protect
+   unsaved work in UX-08.
+2. **Responsive blockers:** UX-03, UX-06, UX-07—glyphs/targets, overlap, scrolling, and split geometry.
+3. **Visual system:** UX-04, UX-05, UX-09 center-fit, UX-10—identity, spacing, preview stage, and
+   message layout.
+4. **P2 simplification/accessibility:** UX-09 auto-fit, UX-11, and the code-only carryovers.
+
+Use each finding's **Acceptance** block as its exit test. At minimum, exercise the captured sizes
+(932×618, 1230×618, 1475×588, and the two tall captures), 1024×768, every UI scale, 1 and 32 layers,
+custom rail widths, a real `v4l2loopback` start/stop, transparent and semi-transparent PNGs, mismatched
+aspect ratios, auto-fit with the WM honoring/clamping/denying the request, and a dirty-Default quit
+with an empty name and a failed save. Hardware tests stay
+`#[ignore]` with their exact setup command, per `AGENTS.md`; keyboard and screen-reader checks need a
+real runtime, not another source-only review.
 
 ## Status
 
-Recorded 2026-12-20. No implementation or design changes have been made from this review; every finding above **awaits lead approval** before action. Verdicts `FIX-IMPL` change the implementation; `REVISE-DESIGN` change [`ui-ux.md`](ui-ux.md); `BOTH` change each side per the finding's recommendation.
+Recorded 2026-12-20. This is a review and prioritization only; no implementation or approved design
+specification has been changed. All recommendations **await lead approval**. Where a recommendation
+changes `ui-ux.md` (CTA matrix, global AI view, live-region mechanism, or empty-state behavior), amend
+that document in the same change rather than letting implementation and design drift apart.
