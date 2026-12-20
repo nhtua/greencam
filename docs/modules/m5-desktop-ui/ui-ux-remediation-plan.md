@@ -321,15 +321,39 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
   4. Preserve: failed save keeps the dialog open and never discards the draft.
   5. Amend `ui-ux.md:251` (quit-modal copy) in the same commit.
 * **Acceptance criteria:**
-  - [ ] Headless `egui::Context::run` tests: empty/whitespace names cannot submit (Save disabled);
+  - [x] Headless `egui::Context::run` tests: empty/whitespace names cannot submit (Save disabled);
         failed save preserves draft + dialog; Tab/Escape stay inside; focus return on close; dialog
         usable at 200% scale (Review Focus #1 for this panel).
-  - [ ] `ui-ux.md` amended in the same commit; `check-docs.py` green.
+  - [x] `ui-ux.md` amended in the same commit; `check-docs.py` green.
 * **Verification:** `cargo test -p greencam-ui --all-features modals`
 * **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/modals.rs`,
   `crates/greencam-ui/src/app/controller.rs` (save-validation hook),
   `docs/modules/m5-desktop-ui/ui-ux.md`
 * **Estimated scope:** M (3 files incl. doc amendment)
+
+**Task 4 results (2026-12-20, merged `1c7aaeb`, worktree base `82909ac`):**
+
+* **Copy (D2 resolved):** the dialog uses the frozen `unsaved_changes_to(look)` formatter — the
+  undo-depth count is dropped. Empty-field guidance shows the frozen `DefaultReadOnlySaveCopy` and
+  disappears once a name is typed (lead-approved interpretation; no new StrKeys).
+* **Behavior:** Save & Quit gated by the new controller hook `quit_save_enabled(&str)` (trimmed
+  nonempty; read-only Default Look only); Enter submits via the same predicate; initial focus is the
+  name field when a name is required, else Cancel; Discard & Quit de-promoted to secondary and never
+  focused; backdrop scrim strengthened (alpha 168, local const in `modals.rs` — `theme.rs` untouched);
+  Tab trap egui-native; Escape always cancels (finding-48 path preserved); focus returns to the
+  trigger on close.
+* **Failed save (Review Focus #3 / finding 5):** deterministic failure — the presets path made into a
+  regular file so `create_dir_all` fails (no sudo) — keeps the dialog open with the draft intact;
+  tested.
+* **Tests:** 5 new modals tests (empty/whitespace cannot submit, incl. 200% scale + initial focus;
+  Enter from a valid name; failed save preserves; Tab stays inside; focus return) + 1 controller
+  test; all 11 module tests green; full workspace serial green (220 `greencam-ui` lib tests).
+* **Recorded flags:** (1) egui 0.35 artifact — focus is restored at the close frame, but the stale
+  top-modal layer surrenders background focus for exactly one frame after the dialog stops rendering;
+  persistent restoration needs a shell-side re-request in `panels/mod.rs` (out of Task 4's scope;
+  documented in the test's doc comment). (2) `unsaved_changes_prompt` stays in the frozen surface,
+  now unused per the freeze. `ui-ux.md:251` amended in the same commit (one line; the plan's
+  citation stays valid).
 
 ### Phase 2: Responsive Blockers (Wave B — chain, one agent or sequential worktrees)
 
