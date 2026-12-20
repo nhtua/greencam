@@ -238,6 +238,8 @@ pub struct RenderEngine {
     output_reader: Option<OutputReadbackReader>,
     /// The attached ring's config, retained so a device-loss rebuild can
     /// recreate the ring on the new device with the same layout/color.
+    /// [`Self::detach_output`] clears it so a detached session stays detached
+    /// across rebuilds (spec §6.5 literal preview-only skip).
     output_config: Option<RingConfig>,
 }
 
@@ -321,6 +323,20 @@ impl RenderEngine {
         self.output_ring = Some(ring);
         self.output_config = Some(*config);
         Ok(reader)
+    }
+
+    /// Detaches the output readback ring (spec §6.5, M5 Task 7 follow-up):
+    /// clears the ring, the reader, and the retained config so Preview-only
+    /// mode pays zero GPU pack + PCIe readback cost — and the detached state
+    /// survives a device-loss rebuild (step 4 recreates the ring only from a
+    /// retained config). A later [`Self::attach_output`] re-sets the config,
+    /// so Starts are unaffected. Stale reader handles on the Output Thread
+    /// keep consuming gracefully (`None`), never panicking. Adds no per-frame
+    /// cost while detached.
+    pub fn detach_output(&mut self) {
+        self.output_ring = None;
+        self.output_reader = None;
+        self.output_config = None;
     }
 
     /// A clone of the current output reader handle, or `None` when no ring is
@@ -852,8 +868,9 @@ mod tests {
             BlendMode, LayerInstance, LayerKind, LayerScope, ModelInputPreset, OutputPreset,
             ParamValue, PassScale,
         },
-        Capture, CaptureReq, FrameFormat, MockCapture,
+        Capture, CaptureReq, FrameFormat, FrameLayout, MockCapture, YuvColorSpace,
     };
+    use std::time::Duration;
 
     const W: u32 = 640;
     const H: u32 = 360;
@@ -1084,5 +1101,118 @@ mod tests {
             .render_frame(&passthrough_config(), &[])
             .expect("frame");
         assert!(engine.preview_view(PreviewSlot::CameraBase).is_some());
+    }
+
+    /// Fills one captured frame, retrying until a writable slot takes it
+    /// (latest-frame-wins, M1 ingest pattern).
+    fn feed_one(writer: &mut CaptureIngestWriter, capture: &mut MockCapture) {
+        for _ in 0..500 {
+            if writer
+                .fill_from_capture(capture)
+                .expect("fill_from_capture should succeed")
+                .is_some()
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("no writable ingest slot within 500 ms");
+    }
+
+    /// `true` when the reader holds a published frame (and consumes it).
+    fn consumed(reader: &OutputReadbackReader) -> bool {
+        reader.try_consume(|_| ()).is_some()
+    }
+
+    /// M5 Task 7 follow-up (spec §6.5): `detach_output` stops pack+readback in
+    /// Preview-only mode — steady detached frames publish nothing — the
+    /// detached state survives a simulated TDR rebuild, and a later re-attach
+    /// works on the same engine.
+    #[test]
+    fn detach_output_stops_readback_and_reattach_works() {
+        let (mut engine, mut capture) = build_engine();
+        let layout = FrameLayout {
+            width: W,
+            height: H,
+            stride_bytes: W * 2,
+            format: FrameFormat::Yuyv,
+        };
+        let config = passthrough_config();
+        let color = YuvColorSpace::for_raw_yuv(layout.height);
+
+        // Attach: a fed frame packs and publishes to the mailbox.
+        let reader = engine
+            .attach_output(&RingConfig::new(layout, color))
+            .expect("attach_output");
+        let stale = engine.output_reader().expect("reader handle");
+        let mut writer = engine.ingest_mut().writer();
+        feed_one(&mut writer, &mut capture);
+        let mut published = false;
+        for _ in 0..200 {
+            engine
+                .render_frame(&config, &[])
+                .expect("render while attached");
+            if consumed(&stale) {
+                published = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(published, "attached ring must publish");
+        drop(reader);
+
+        // Detach: Preview-only — ring, reader, and retained config are gone.
+        engine.detach_output();
+        assert!(engine.output_reader().is_none());
+        assert!(engine.output_ring_mut().is_none());
+
+        // Steady detached frames: zero pack+readback work — the stale reader
+        // never sees a new frame (the mailbox stays empty).
+        for _ in 0..10 {
+            feed_one(&mut writer, &mut capture);
+            engine
+                .render_frame(&config, &[])
+                .expect("render while detached");
+            assert!(
+                !consumed(&stale),
+                "detached ring must stay silent (zero pack+readback)"
+            );
+        }
+
+        // TDR while detached: the rebuild must NOT resurrect the ring —
+        // `detach_output` clears the retained config, so preview-only stays
+        // literally preview-only across device loss (the UI's preview-only
+        // badge never misreports).
+        engine.ctx().simulate_device_lost();
+        assert!(
+            matches!(
+                engine.render_frame(&config, &[]),
+                Err(RenderError::DeviceLost(_))
+            ),
+            "the first post-loss frame drops while recovery runs"
+        );
+        assert!(
+            engine.output_reader().is_none(),
+            "detached ring must survive TDR rebuild"
+        );
+        assert!(engine.output_ring_mut().is_none());
+
+        // A later Start re-attaches on the rebuilt device (fresh ingest
+        // writer: recovery rebuilt the pipeline in step 4).
+        let reader2 = engine
+            .attach_output(&RingConfig::new(layout, color))
+            .expect("re-attach after detach + TDR");
+        let mut writer = engine.ingest_mut().writer();
+        for _ in 0..200 {
+            feed_one(&mut writer, &mut capture);
+            engine
+                .render_frame(&config, &[])
+                .expect("render after re-attach");
+            if consumed(&reader2) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("re-attached ring never published");
     }
 }
