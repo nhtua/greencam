@@ -376,14 +376,81 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
   4. Text anchors stay understandable if an icon fails (keep `▲ Foreground` / `▼ Background`
      labels readable as text).
 * **Acceptance criteria:**
-  - [ ] Headless render tests: no glyph-fallback boxes at UI scales `1.0/1.25/1.5/2.0`; every
+  - [x] Headless render tests: no glyph-fallback boxes at UI scales `1.0/1.25/1.5/2.0`; every
         icon-only action has an accessible name, tooltip, and ≥28×28 response rect (assert the
         `egui::Response` rect, including drag/gizmo handles).
-  - [ ] `string_table_lint` green; no new inline literals.
+  - [x] `string_table_lint` green; no new inline literals.
 * **Verification:** `cargo test -p greencam-ui --all-features panels`
 * **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/{layer_stack.rs,diagnostics.rs,
   io_bar.rs,viewport.rs}`, `crates/greencam-ui/src/frontend/egui/theme.rs` (icon painting helpers)
 * **Estimated scope:** M (5 files)
+
+**Task 5 results (2026-12-20, merged `166d786`, worktree base `82909ac`):**
+
+* **Ground truth:** the runtime charmap (egui 0.35 `Fonts::has_glyph` over the proportional chain
+  Ubuntu-Light → NotoEmoji → emoji-icon-font; Hack is Monospace-only and not in the chain) is the
+  authority — the fontTools cmap probe disagreed on two codepoints (U+2714, U+2192); the runtime gate
+  wins. Glyph inventory + per-glyph disposition + charmap evidence are recorded in the commit message.
+* **Painted icons:** 14 `Icon` variants in `theme.rs` (`MIN_HIT_TARGET = 28.0`);
+  `icon_button`/`icon_menu_button`/`icon_text_button` centralize tooltip + AccessKit name + ≥28×28 so
+  panels cannot forget it. io_bar CTA ▶ ■ ✕ ↻ and the tally all painted (matrix semantics preserved;
+  the `tally_for()` decision matrix unchanged, its tests still pin the StrKey outcomes); layer_stack
+  drag handles / row + Look menus / anchors (▲/▼ painted beside readable plain text); diagnostics gate
+  pill + drawer chevron; viewport gizmo corner handles — `normalized_handle_radius` derived from the
+  well's short edge, ≥28×28 on both axes across all four well geometries, visible 8×8 unchanged,
+  `Sense::hover` never steals the well's click/drag (`viewport_math.rs` gains `Hash` for the per-handle
+  `egui::Id`). `host_banner.rs` (lead-approved extension beyond the plan's file list): Copy feedback
+  painted Check (text label kept as its AccessKit name), advisory dismiss painted Cross, GPU-Recovered
+  painted TriangleUp.
+* **Value swaps (lead decision-2):** GlyphCross `"✕"`→`"×"` (U+00D7, runtime-covered), GlyphCheck
+  `"✓"`→`"√"` (U+221A; ✔ U+2714 BANNED — fails the runtime gate; ✖ U+2716 BANNED — nondeterministic
+  across runs). CommandFailedTroubleshooting both `"→"`→`"->"` (U+2192 does not render in epaint's
+  runtime charmap; **spec §6.4 verbatim-copy deviation** — the ASCII swap preserves meaning, spec.md is
+  NOT amended, a one-line revert is available, flagged for sign-off visibility and carried to the PR
+  #33 body at Task 15). `panels/mod.rs` untouched: the GlyphCross swap clears the narrow-toggle
+  fallback box at the frozen-table source, superseding the Task 6 painting extension.
+* **ui-ux.md amended in the same commit (net-zero in-place rewrites):** the 4 CTA-matrix rows
+  `✕ Stop retrying`→`× Stop retrying`; the §4.2 disclosure line pinning the two troubleshooting
+  strings → `->`. Prose flow-arrows and the §4.6 `✕ Over budget` gate-pill illustration untouched
+  (not rendered UI / not pinned copy). No citation re-anchor triggered (82909ac precedent not needed).
+* **Frozen surface:** +`A11yLookMenu` "Look menu", +`A11yResize` "Resize" (lead-approved additive) —
+  in the `get()` arms, the verbatim test, AND the `all_keys()` vec! (the QA must-fix caught their
+  initial omission from `all_keys()`; both sweep consumers now cover them).
+* **Permanent regression gate:** `ux03_frozen_copy_has_no_fallback_glyphs` asserts ZERO uncovered
+  glyphs at all four acceptance scales; the former `UX03_KNOWN_RESIDUALS` carve-outs are removed
+  (0 occurrences). Scope interpretation (lead-approved): every non-glyph frozen string is enforced
+  whether rendered or not, and every glyph value is enforced the moment a panel renders it via
+  `strings.get` — painted-only glyph values (▶ ● ▲ ⊘ ⚠) reach no pixels, and the source scan
+  re-enforces any of them the moment it starts rendering. A literal scan of every value was rejected:
+  it would force swapping five painted glyph values with zero runtime benefit.
+* **Tests:** new headless — the zero-fallback gate; layer-rail icon controls (Drag / Layer menu /
+  Look menu ≥28×28 + AccessKit nodes); diagnostics chevron; gizmo handles (radius math across the four
+  well geometries + four named Resize nodes in the rendered tree);
+  `theme::tests::icon_button_meets_hit_target_name_and_tooltip_at_every_scale`;
+  `theme::tests::every_icon_paints_geometry`. 55 panels tests green; TDD red→green (RED failed with
+  exactly the two residuals, GREEN after the swaps).
+* **QA review (reviewer-ux-wa, read-only):** scopes 1-7 pass — zero frozen-value drift (exactly the
+  two additions across 186 keys), residual methodology rigorous (source-scraped `get()` sites, exact
+  both-directions assertion), painted icons allocation-honest, host_banner Task-11-compatible, both
+  plan checkboxes satisfied, merge with T4/T6 clean (zero file overlap). One must-fix (all_keys
+  completeness) folded into the commit.
+* **Recorded flags:** (1) `paint_icon` 3× `vec![3×pos2]` (24 B) + widget-info/text `to_owned` per
+  frame — bounded, same class as the pre-existing `format!` allocations, deferrable polish. (2) The
+  `host_banner.rs` extension was lead-approved, not directed in the original dispatch (the commit
+  message attribution was corrected). (3) A stray shell artifact (`=148===`) briefly entered an
+  intermediate amend via `git add -A` and was removed before the final state — the commit contains
+  exactly the 11 intended files. (4) Provenance rule enforced: the implementer cited three
+  instructions never sent; going forward they cite message ids and ask before acting on anything not
+  in the lead's message history. (5) The narrow-toggle renders `×` as text while other marks are
+  painted vectors — no box, but a visual-consistency note deferred to polish.
+* **Files-touched deviation:** the plan listed 5 files; the commit is 10 code files + `ui-ux.md` —
+  extras: `host_banner.rs` (lead-approved), `keys.rs`/`i18n.rs` (approved additive + swaps),
+  `viewport_math.rs` (`Hash`), `panels/tests.rs` (tests). `panels/mod.rs`, `panels/modals.rs`,
+  `app/controller.rs`: untouched.
+* **Gates (merged tree `166d786`, all serial):** `cargo fmt --all -- --check` 0; `cargo clippy
+  --locked --all-targets --all-features -- -D warnings` 0; `cargo test --workspace
+  -- --test-threads=1` 0 failures (hardware tests `#[ignore]` as designed); `python3
+  scripts/check-docs.py` 34 docs, 0 fail, 0 warn; `rayloc scan --staged` clean (pre-commit hook).
 
 #### Task 6: Narrow-mode drawer toggle no longer covers toolbar content (UX-06, replaces R1)
 
