@@ -1145,8 +1145,13 @@ impl EguiWgpu31Renderer {
             }
             let (staging, available) = self.vertex_staging.acquire(&self.device, required);
             {
+                // Map only the `required` prefix: a recycled slot can be
+                // LARGER than `required` (ring contract — "a slot serves any
+                // request <= size"), and `BufferViewMut::copy_from_slice`
+                // demands an exact-length match. The copy below reads exactly
+                // `required` bytes, so the slot's stale tail is never read.
                 let mut dst = staging
-                    .get_mapped_range_mut(..)
+                    .get_mapped_range_mut(..required)
                     .map_err(|_| RendererError::StagingWriteFailed("vertices"))?;
                 dst.copy_from_slice(&self.vertex_scratch);
             }
@@ -1185,8 +1190,10 @@ impl EguiWgpu31Renderer {
             }
             let (staging, available) = self.index_staging.acquire(&self.device, required);
             {
+                // Map only the `required` prefix — a recycled slot can be
+                // larger than `required` (same contract as the vertex ring).
                 let mut dst = staging
-                    .get_mapped_range_mut(..)
+                    .get_mapped_range_mut(..required)
                     .map_err(|_| RendererError::StagingWriteFailed("indices"))?;
                 dst.copy_from_slice(&self.index_scratch);
             }
@@ -1791,6 +1798,55 @@ mod tests {
         // the green texel exactly (opaque blend keeps overdraw exact).
         let got = readback_rgba8(&ctx, &target, [4, 4]);
         assert_eq!(&got[0..4], &[0x16u8, 0xA3, 0x66, 0xFF], "pixel 0");
+    }
+
+    /// Regression (M5 desktop-UI startup panic): when a frame's tessellated
+    /// geometry SHRINKS relative to the previous frame, the ring hands back
+    /// the LARGER recycled slot. `upload_geometry` mapped the WHOLE slot, so
+    /// wgpu 31's `BufferViewMut::copy_from_slice` saw dst = slot size vs
+    /// src = scratch length and panicked ("source slice length (64520) does
+    /// not match destination slice length (65240)"). The F13 tests only grew
+    /// geometry or held it constant, so the shrink path was never exercised.
+    #[test]
+    fn staging_ring_reuse_survives_geometry_shrink() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let mut renderer =
+            EguiWgpu31Renderer::new(ctx.device(), ctx.queue(), wgpu::TextureFormat::Rgba8Unorm);
+        let preview = solid_preview(&ctx, "f13-shrink-preview");
+        renderer.bind_external_texture(
+            PreviewSlot::CameraBase,
+            &preview.create_view(&wgpu::TextureViewDescriptor::default()),
+        );
+        let target = offscreen_target(&ctx, [4, 4]);
+        let screen = ScreenDescriptor {
+            size_in_pixels: [4, 4],
+            pixels_per_point: 1.0,
+        };
+
+        // Frame 1: 8 quads — both slots are created at THIS size. Drain so
+        // the re-map callbacks fire and the slots return to the free pool.
+        let big = repeated_quad_jobs(preview_texture_id(PreviewSlot::CameraBase), 8, [4, 4]);
+        present_frame(&mut renderer, &ctx, &target, &big, &screen);
+        let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
+
+        // Frame 2: 1 quad — SMALLER geometry. The ring must reuse the larger
+        // slot (zero new allocations), write only the prefix, and the draw
+        // must still land bit-exact.
+        let before = renderer.staging_allocations();
+        let small = repeated_quad_jobs(preview_texture_id(PreviewSlot::CameraBase), 1, [4, 4]);
+        present_frame(&mut renderer, &ctx, &target, &small, &screen);
+        assert_eq!(
+            renderer.staging_allocations(),
+            before,
+            "a shrink must reuse the larger slot instead of allocating a new one"
+        );
+        let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
+
+        let got = readback_rgba8(&ctx, &target, [4, 4]);
+        let green_bytes = [0x16u8, 0xA3, 0x66, 0xFF];
+        for i in 0..16 {
+            assert_eq!(&got[i * 4..i * 4 + 4], &green_bytes, "pixel {i}");
+        }
     }
 
     // ------------------------------------------------------------------
