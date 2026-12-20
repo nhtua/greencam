@@ -40,9 +40,9 @@ plan, completed).
 * Nothing allocates in the UI render loop; the UI CPU delta budget must not regress (baseline
   median `0.894` / p95 `0.916` ms — Task 15 re-measures).
 * A task that changes behavior `ui-ux.md` specifies amends that document **in the same commit**.
-  The review names four mandatory amendment sites: the CTA matrix (`ui-ux.md:148-161`), the global
-  AI view (`ui-ux.md:229`), the live-region mechanism (`ui-ux.md:249`), and empty-state/toast
-  behavior (`ui-ux.md:175-176`); any other drifted section is amended the same way.
+  The review names four mandatory amendment sites: the CTA matrix (`ui-ux.md:148-162`), the global
+  AI view (`ui-ux.md:230`), the live-region mechanism (`ui-ux.md:250`), and empty-state/toast
+  behavior (`ui-ux.md:176-177`); any other drifted section is amended the same way.
 * Hardware/windowed tests stay `#[ignore]` with the exact setup command in the test comment
   (`AGENTS.md`); keyboard and screen-reader checks need a real runtime, not source-only review.
 * Finding 32 (`final-review.md`) — the frozen `UiFrontend::run` seam — is an accepted deviation;
@@ -206,21 +206,50 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
      Start presentation.
   3. `panels/io_bar.rs` `cta_button` (`:331-344`): never render the blank disabled button; render the
      frozen `Starting…` label and the live tally.
-  4. Amend `ui-ux.md:148-161` in the same commit so the matrix and the "always enabled — never a
+  4. Amend `ui-ux.md:148-162` in the same commit so the matrix and the "always enabled — never a
      dead-end disabled button" rule (`ui-ux.md:149`) match the shipped behavior.
 * **Acceptance criteria:**
-  - [ ] Headless controller tests: Preview → `Start`; activation → `Starting…`; sink live → `Stop` +
+  - [x] Headless controller tests: Preview → `Start`; activation → `Starting…`; sink live → `Stop` +
         live tally; Stop → `Start`/preview tally; identity survives repaint; every denied/install/
         retry state exposes a labelled next action and never the green Start.
-  - [ ] `#[ignore]` hardware test (setup command in comment) proves Start → Starting → Stop/live
+  - [x] `#[ignore]` hardware test (setup command in comment) proves Start → Starting → Stop/live
         tally → Start/preview tally on a real `v4l2loopback` sink.
-  - [ ] `ui-ux.md` CTA matrix amended in the same commit; `check-docs.py` green.
+  - [x] `ui-ux.md` CTA matrix amended in the same commit; `check-docs.py` green.
 * **Verification:** `cargo test -p greencam-ui --no-default-features` · `cargo test -p greencam-ui
   --all-features io_bar` · hardware test run on real sink or reported as an unrun gap (`AGENTS.md`)
 * **Files touched:** `crates/greencam-ui/src/app/{controller.rs,pipeline.rs}`,
   `crates/greencam-ui/src/frontend/egui/panels/{io_bar.rs,host_banner.rs}`,
   `docs/modules/m5-desktop-ui/ui-ux.md`
 * **Estimated scope:** M (5 files incl. doc amendment)
+
+**Task 2 results (2026-12-20, merged `0283011`, worktree base `3835aeb`):**
+
+* **Root cause (deeper than the Task 1 repro):** production boxes the pipeline as
+  `PortHandle<PipelineSession>` (`surface/runtime.rs`), whose `PipelinePort` impl did not forward
+  `active_sink()` / `negotiated_wire_format()` — both fell through to the trait defaults. The
+  controller therefore could never see a live sink (or the negotiated codec): always green `Start` +
+  `○ Preview only` while `Start` actually streamed. Fixed by pure forwarding in `PortHandle`; the RED
+  test targets `PortHandle<PipelineSession>` specifically — the forwarding-mock probe is exactly the
+  gap Task 1's repro missed. The forwarded `negotiated_wire_format()` also repairs finding 17's
+  io-bar negotiated-codec row (same root cause; recorded in the commit message).
+* **`Starting…` (Option A, lead-approved):** `Cta::Starting` renders the frozen `CtaStarting` key with
+  a spinner glyph, `bg.surface` fill / `border.strong` stroke, non-interactive; wired by ONE line
+  (`ctrl.note_activation_requested()`) in the `panels/mod.rs` CtaStart handler. Not an F32 violation:
+  `panels/mod.rs` is egui shell intent dispatch, not the frozen `UiFrontend::run` seam. The flag
+  clears on the next status poll when `active_sink()` reports live, the sink state degrades, or Stop
+  is sent; the healthy green Start is never kept over a failed activation.
+* **Dead end resolved as the review's second option:** `PermissionDenied`/`GpuDeviceLost` render **no
+  CTA widget at all** (early return before any `ui.add`); the Remediation Sub-Row / GPU banner carries
+  the labelled action. An enabled Start in `PermissionDenied` would push `OutputCmd::Start` that
+  fails immediately — recreating the preference-plus-Ready lie. The blank disabled button is gone for
+  good.
+* **Live tally:** `tally_virtual_camera_on_sink(<sink>)` names the live sink via the frozen
+  formatter; a plain-key fallback keeps the existing matrix test green.
+* **Tests:** headless controller/PortHandle tests (state machine, forwarding, repaint identity,
+  denied-state presentation) + `#[ignore]` `cta_full_cycle_on_real_v4l2_sink` — **ran on real
+  `v4l2loopback` (`/dev/video10`) and passed**. `ui-ux.md` §4.1 amended in the same commit (7-state
+  matrix + transient-activation rule); the amendment shifts anchors +1 from old line 149, so this
+  plan's citations are re-anchored in the current docs commit. All gates green on the worktree.
 
 #### Task 3: Transparent-PNG composite correctness (UX-02)
 
@@ -236,13 +265,15 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
   presentation. Do not conflate with intentional output-side **Fit** black bars
   (`blit_aspect.wgsl:53-65`) — the defect is black *inside the sticker bounds*.
 * **Acceptance criteria:**
-  - [ ] Regression test: alpha-0 pixels preserve the camera exactly, partial alpha blends without
-        dark fringes, alpha 255 stays opaque — on a custom-file PNG, headless wgpu readback.
-  - [ ] Preview and virtual-camera output match for the same asset.
-  - [ ] Missing/oversized custom file still falls back to bundled with the inline warning (Review
-        Focus #5), never a black box.
-  - [ ] If a checkerboard appears anywhere: only in asset thumbnails/pickers, never as a substitute
-        for the live composite.
+  - [x] Regression test: alpha-0 pixels preserve the camera exactly, partial alpha blends without
+        dark fringes, alpha 255 stays opaque — on a custom-file PNG *(pinned at composite-math level
+        — premultiplied SrcOver over the real custom-file chain — not wgpu readback; see results)*.
+  - [ ] Preview and virtual-camera output match for the same asset *(unrun gap — not cheaply
+        headless-testable; the Task 15 runtime matrix covers it on real hardware)*.
+  - [x] Missing/oversized custom file still falls back to bundled with the inline warning (Review
+        Focus #5), never a black box *(both decode-failure gaps fixed; see results)*.
+  - [x] If a checkerboard appears anywhere: only in asset thumbnails/pickers, never as a substitute
+        for the live composite *(none added — the live composite was not touched)*.
 * **Verification:** `cargo test -p greencam-gpu --test fixture_declarative_proof_plugins` ·
   `cargo test -p greencam-ui --all-features` · `#[ignore]` real-sink readback comparison if the
   output path was touched
@@ -250,6 +281,28 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
   `crates/greencam-plugin/` (if manifest/asset binding), `crates/greencam-ui/src/app/pipeline.rs`
   (if the cache is implicated) + new regression test
 * **Estimated scope:** M–L (investigation-gated)
+
+**Task 3 results (2026-12-20, merged `077a85b`, worktree base `3835aeb`):**
+
+* **No UX-02 defect on the custom-file path** — consistent with Task 1. Coverage added:
+  `c_custom_file_sticker_alpha_regions_render_correctly` pins the end-to-end custom-file chain
+  (file param → `CustomFileParam` eval → `request_asset(PngFile)` → premultiplied SrcOver composite):
+  alpha-0 exact passthrough (tol 4), alpha-128 lands linear OVER (93,192,141)±6 — an sRGB-space blend
+  would give G≈172, the 20-unit gap is the discriminator — alpha-255 exact (tol 4). The PNG is
+  generated in-test via the `image` 0.25 dev-dep (png-only; MIT OR Apache-2.0; already locked via
+  `greencam-gpu`; zero new transitive crates — PR note carried in the commit message).
+* **Two Review-Focus-#5 gaps found and fixed** in `app/pipeline.rs` `refresh_assets` (decode-failure
+  branch, approved region :1251-1261): (a) an oversized custom file passed request-time validation
+  and failed at async decode with **no inline warning** — every in-flight custom selection now gets
+  the amber "file too large"/"file unreadable" notice, reusing the existing FilePicker detail format
+  (no new StrKeys); (b) the pending wipe also dropped the bundled request, so the fallback was not
+  renderable until the next re-publish — bundled pendings are now retained. Hermetic red→green test
+  `custom_file_oversized_fallback.rs` (sparse 65 MiB file, ~0.1 s) pins both.
+* **Honest gaps:** preview-vs-vcam output match is not cheaply headless-testable (Preview never
+  attaches the readback ring; vcam attach needs real hardware) — left unchecked above. Out-of-scope
+  pre-existing sub-gap recorded, not fixed: corrupt non-budget decode failures still return `Ok`
+  without a warning.
+* All gates green on the worktree (fmt, clippy `-D warnings`, workspace serial, check-docs, rayloc).
 
 #### Task 4: Safe, understandable unsaved-Look quit dialog (UX-08)
 
@@ -266,7 +319,7 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
   3. Enter saves only from a valid name field; Escape always cancels; Tab stays inside; focus
      returns to the trigger on close; backdrop separation strengthened.
   4. Preserve: failed save keeps the dialog open and never discards the draft.
-  5. Amend `ui-ux.md:250` (quit-modal copy) in the same commit.
+  5. Amend `ui-ux.md:251` (quit-modal copy) in the same commit.
 * **Acceptance criteria:**
   - [ ] Headless `egui::Context::run` tests: empty/whitespace names cannot submit (Save disabled);
         failed save preserves draft + dialog; Tab/Escape stay inside; focus return on close; dialog
@@ -413,7 +466,7 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
      (`app/controller.rs:1336-1340`) — label it as such; never present it as preview-only zoom.
      Fill crops, never stretches (research: Android Media3 Fit-by-default ruling in the review).
   3. Relabel the Camera & Output popover's Aspect Fit control as output-side in `io_bar.rs:245-258`.
-  4. Amend `ui-ux.md` §4.4 (`:200-204`) in the same commit.
+  4. Amend `ui-ux.md` §4.4 (`:201-205`) in the same commit.
   Rejected by the review, do not implement: stretch-to-fill, crop-by-default, blurred background
   artwork, letterbox decoration.
 * **Acceptance criteria:**
@@ -438,8 +491,8 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
      advisory) to a **dismissible bottom-right overlay** that does not resize the viewport; support
      Escape and focus restoration.
   3. Add the missing **10-second auto-dismiss** for the recovered-GPU banner (previous S3;
-     `ui-ux.md:176` already specifies it).
-  4. Amend `ui-ux.md:175-176` (empty-state/toast behavior — one of the review's four mandatory
+     `ui-ux.md:177` already specifies it).
+  4. Amend `ui-ux.md:176-177` (empty-state/toast behavior — one of the review's four mandatory
      amendment sites) in the same commit.
 * **Acceptance criteria:**
   - [ ] Tests: no empty band when no banner (banner child rect height == 0); toast appearance and
@@ -484,7 +537,7 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
 
 #### Task 13: Simplify the start screen's future-AI controls (UX-11)
 
-* **Finding:** UX-11 (P2; requires the `ui-ux.md:229` amendment — mandatory site)
+* **Finding:** UX-11 (P2; requires the `ui-ux.md:230` amendment — mandatory site)
 * **Commit prefix:** `fix(ui):`
 * **Dependencies:** Tasks 5, 9 *(inspector settled)* — parallel with Task 12
 * **Description:** `panels/inspector.rs:658-725` shows the full AI Model/Mask Quality inspector
@@ -493,7 +546,7 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
   in M6"** (frozen key) with its controls disabled until then; keep camera, Start, and layer starter
   actions as the primary onboarding path. If the full controls remain visible, wrap radio choices
   vertically in narrow rails and show the weights picker only when RVM is selected. Amend
-  `ui-ux.md:229` (global view) in the same commit — a deliberate simplification, not new controls.
+  `ui-ux.md:230` (global view) in the same commit — a deliberate simplification, not new controls.
 * **Acceptance criteria:**
   - [ ] Tests: collapsed disclosure renders disabled controls; weights picker appears only for RVM;
         radio labels do not clip at 240/260 px rails or 2.0 scale; `ui-ux.md` amended.
@@ -509,16 +562,16 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
 * **Dependencies:** Tasks 11, 13 *(shell + inspector settled)*
 * **Description:**
   1. **A1:** `last_announcement` is produced in the layer panel but no shell consumer was found.
-     Specify a portable AccessKit live-region mechanism in `ui-ux.md:249` (one of the review's four
+     Specify a portable AccessKit live-region mechanism in `ui-ux.md:250` (one of the review's four
      mandatory amendment sites) or revise the design to match what egui/AccessKit 0.35 actually
      supports; wire the shell consumer; announcements fire on transitions only (no per-second retry
      countdown spam). Verify with a real screen reader — `#[ignore]` manual test with the exact
      steps in the comment; source-only review is not evidence.
   2. **I5:** plugin sliders (`panels/inspector.rs:316-359`) gain the tabular numeric edit box with
-     `←`/`→` ±1 step, `PageUp`/`PageDown` ±10 steps, `Home`/`End` min/max, per `ui-ux.md:222`.
+     `←`/`→` ±1 step, `PageUp`/`PageDown` ±10 steps, `Home`/`End` min/max, per `ui-ux.md:223`.
 * **Acceptance criteria:**
   - [ ] Tests: announcement emitted once per transition (assert count over simulated state churn);
-        slider keyboard edits clamp on commit with the inline hint; `ui-ux.md:249` amended.
+        slider keyboard edits clamp on commit with the inline hint; `ui-ux.md:250` amended.
 * **Verification:** `cargo test -p greencam-ui --all-features` · screen-reader check run or reported
   as an unrun gap
 * **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/{inspector.rs,mod.rs}`,
