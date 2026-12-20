@@ -73,7 +73,7 @@ use crate::app::i18n::StringTable;
 use crate::app::keys::StrKey;
 use crate::app::persistence::{DeviceViewPrefs, SettingsStore};
 use crate::app::pipeline::PipelineSession;
-use crate::app::port::RenderError;
+use crate::app::port::{ActiveSink, RenderError};
 use crate::app::view_model::UiViewModel;
 use crate::app::AppEffect;
 use crate::app::PipelinePort;
@@ -95,7 +95,7 @@ use greencam_gpu::ingest::GpuContext;
 use greencam_gpu::limits::GpuLimits;
 use greencam_io::host::{
     current_platform, enumerate_capture_devices, enumerate_output_sinks,
-    vcam_setup_helper_available, MOCK_DEVICE_ID, PREVIEW_SINK_ID,
+    vcam_setup_helper_available, MOCK_DEVICE_ID,
 };
 use greencam_plugin::manifest::PluginManifest;
 
@@ -563,8 +563,10 @@ impl EguiFrontend {
 /// here — they change only on re-probe invalidation
 /// ([`EguiFrontend::set_enumeration`]) — and the capture-mode ladder is
 /// built once at construction, so a pass clones nothing and rebuilds no
-/// enumeration. `camera_selected`/`sink_selected_vcam` are the two prefs the
-/// shell derives per pass; the caller reads them off the controller.
+/// enumeration. `camera_selected` is the pref the shell derives per pass;
+/// `active_sink` is the pipeline's REAL live identity (finding 12) — liveness
+/// is never inferred from a preference plus a `Ready` state (a fresh session
+/// is inactive but Ready).
 /// F39: compare two enumerations by identity (device/sink id) and display
 /// label — a re-probe that produced the same list changed nothing, so no
 /// repaint is needed. `CameraOption`/`SinkOption` live in `panels/**`
@@ -596,13 +598,16 @@ fn enumeration_changed(
 fn refresh_shell_data(
     data: &mut ShellData,
     camera_selected: bool,
-    sink_selected_vcam: bool,
+    active_sink: Option<&ActiveSink>,
     tick: &TickContext,
     cells: &DiagCells,
     input: FrameInput,
 ) {
     data.sink_state = tick.sink_state.clone();
-    data.virtual_camera_live = tick.sink_state == SinkState::Ready && sink_selected_vcam;
+    // Finding 12: the live indicator follows the REAL active sink identity —
+    // a virtual-camera primary that is actually started and Ready — never a
+    // preference plus a bare `Ready` state.
+    data.virtual_camera_live = active_sink.is_some_and(|sink| sink.kind == SinkKind::VirtualCamera);
     // Finding 8: preview visibility follows ACTUAL capture state — a frame
     // has rendered — not whether a camera id is persisted. Default and
     // `--mock` open capture with `camera_id = None`, so gating on
@@ -661,16 +666,10 @@ impl UiFrontend for EguiFrontend {
         // borrows); the enumeration fields are rewritten only on re-probe
         // invalidation, never cloned per pass.
         let camera_selected = self.controller.prefs().camera_id.is_some();
-        let sink_selected_vcam = self
-            .controller
-            .prefs()
-            .sink_id
-            .as_deref()
-            .is_some_and(|id| id != PREVIEW_SINK_ID);
         refresh_shell_data(
             &mut self.shell_data,
             camera_selected,
-            sink_selected_vcam,
+            self.controller.active_sink(),
             &self.tick,
             &self.diag_cells,
             input,
@@ -2004,7 +2003,7 @@ mod tests {
         refresh_shell_data(
             &mut data,
             true,
-            false,
+            None,
             &tick,
             &DiagCells::default(),
             FrameInput {
@@ -2027,6 +2026,47 @@ mod tests {
         assert!(data.camera_selected);
         assert!(data.preview.is_some());
         assert_eq!(data.sink_state, tick.sink_state);
+
+        // Finding 12: liveness follows the REAL active sink identity —
+        // no sink → not live; a virtual-camera primary → live; a preview
+        // primary → not live — regardless of the `Ready` state or prefs.
+        assert!(!data.virtual_camera_live);
+        let vcam = ActiveSink {
+            id: "vcam-0".to_owned(),
+            kind: SinkKind::VirtualCamera,
+            generation: 1,
+        };
+        refresh_shell_data(
+            &mut data,
+            true,
+            Some(&vcam),
+            &tick,
+            &DiagCells::default(),
+            FrameInput {
+                surface_width: 640,
+                surface_height: 480,
+                now_ms: 43,
+            },
+        );
+        assert!(data.virtual_camera_live);
+        let preview = ActiveSink {
+            id: "preview".to_owned(),
+            kind: SinkKind::Preview,
+            generation: 2,
+        };
+        refresh_shell_data(
+            &mut data,
+            true,
+            Some(&preview),
+            &tick,
+            &DiagCells::default(),
+            FrameInput {
+                surface_width: 640,
+                surface_height: 480,
+                now_ms: 44,
+            },
+        );
+        assert!(!data.virtual_camera_live);
     }
 
     /// F14: the engine-state diag cells land in `diag_data` — the strip shows
@@ -2065,7 +2105,7 @@ mod tests {
         refresh_shell_data(
             &mut data,
             false,
-            false,
+            None,
             &tick,
             &cells,
             FrameInput {
