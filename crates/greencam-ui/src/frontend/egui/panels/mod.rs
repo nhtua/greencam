@@ -440,11 +440,6 @@ pub struct StudioShell {
     pub inspector: inspector::InspectorState,
     /// Diagnostics panel state.
     pub diagnostics: diagnostics::DiagnosticsPanelState,
-    /// Look-draft `mirror_output` — the controller has no accessor/mutator
-    /// for it yet (pending lead ruling); the shell tracks it so the I/O-bar
-    /// toggle + viewport caption render persistently. The Look file load
-    /// path owns the authoritative value.
-    pub mirror_output: bool,
     /// Viewport toolbar `Guides` toggle (rule-of-thirds + title-safe).
     pub viewport_guides: bool,
     /// Hold-to-compare (`\` held).
@@ -491,7 +486,6 @@ impl StudioShell {
             layer_stack: layer_stack::LayerStackState::default(),
             inspector: inspector::InspectorState::default(),
             diagnostics: diagnostics::DiagnosticsPanelState::default(),
-            mirror_output: false,
             viewport_guides: false,
             compare_hold: false,
             rails_open: false,
@@ -564,7 +558,6 @@ impl StudioShell {
             layer_stack,
             inspector,
             diagnostics,
-            mirror_output,
             rails_open,
             copied_until,
             browser_advisory,
@@ -588,7 +581,7 @@ impl StudioShell {
                 sinks: &data.sinks,
                 sink_state: &data.sink_state,
                 virtual_camera_live: data.virtual_camera_live,
-                mirror_output: *mirror_output,
+                mirror_output: ctrl.mirror_output(),
                 now_ms: data.now_ms,
             };
             io_bar::io_bar(&mut io_ui, ctrl, strings, &io_ctx, &mut pass.out);
@@ -652,7 +645,7 @@ impl StudioShell {
             layout,
             pass,
             rails_open,
-            *mirror_output,
+            ctrl.mirror_output(),
             layer_stack,
             inspector,
         );
@@ -1257,10 +1250,9 @@ impl StudioShell {
                 let _ = ctrl.apply_device_prefs(prefs);
             }
             PanelIntent::SetMirrorOutput(mirror) => {
-                // Look-draft field with no controller mutator/accessor yet
-                // (pending lead ruling): shell-tracked so the toggle +
-                // viewport caption render persistently.
-                self.mirror_output = mirror;
+                // Look-draft field with the device-prefs treatment (lead
+                // ruling): immediate apply, never dirty, never undo.
+                ctrl.set_mirror_output(mirror);
             }
             PanelIntent::SetUiScale(scale) => {
                 let mut prefs = ctrl.prefs().clone();
@@ -1353,13 +1345,24 @@ impl StudioShell {
             } => {
                 let _ = ctrl.set_layer_opacity(instance_id, opacity);
             }
-            layer_stack::LayerStackAction::MoveLayer { .. }
-            | layer_stack::LayerStackAction::DuplicateLayer { .. }
-            | layer_stack::LayerStackAction::RenameLayer { .. }
-            | layer_stack::LayerStackAction::MeasureDelta => {
-                // No controller mutator for reorder/duplicate/rename/measure
-                // yet (pending lead ruling, flagged in the panel contract):
-                // no-op rather than corrupt state.
+            layer_stack::LayerStackAction::MoveLayer {
+                instance_id,
+                target,
+            } => {
+                let _ = ctrl.move_layer(instance_id, target);
+            }
+            layer_stack::LayerStackAction::DuplicateLayer { instance_id } => {
+                let _ = ctrl.duplicate_layer(instance_id);
+            }
+            layer_stack::LayerStackAction::RenameLayer { name } => {
+                if let Some(instance_id) = self.row_action_target(ctrl) {
+                    let _ = ctrl.rename_layer(instance_id, &name);
+                }
+            }
+            layer_stack::LayerStackAction::MeasureDelta => {
+                if let Some(instance_id) = self.row_action_target(ctrl) {
+                    ctrl.measure_delta_start(instance_id);
+                }
             }
             layer_stack::LayerStackAction::ReEnableShader { plugin_id } => {
                 effects.extend(ctrl.re_enable_shader(&plugin_id));
@@ -1392,9 +1395,11 @@ impl StudioShell {
             inspector::InspectorAction::SetMaskScope { instance_id, scope } => {
                 let _ = ctrl.set_mask_scope(instance_id, scope);
             }
-            inspector::InspectorAction::SetPassScale { .. }
-            | inspector::InspectorAction::SetBlendMode { .. } => {
-                // No controller mutator yet (pending lead ruling): no-op.
+            inspector::InspectorAction::SetPassScale { instance_id, scale } => {
+                let _ = ctrl.set_pass_scale(instance_id, scale);
+            }
+            inspector::InspectorAction::SetBlendMode { instance_id, blend } => {
+                let _ = ctrl.set_blend_mode(instance_id, blend);
             }
             inspector::InspectorAction::SetMatteEdge {
                 feather_px,
@@ -1427,6 +1432,15 @@ impl StudioShell {
                 let _ = ctrl.apply_device_prefs(prefs);
             }
         }
+    }
+
+    /// Target for row-scoped actions that carry no instance id (Rename,
+    /// Measure Δ): the open context-menu row when there is one, otherwise
+    /// the selected layer.
+    fn row_action_target(&self, ctrl: &AppController) -> Option<u64> {
+        self.layer_stack
+            .context_menu_row
+            .or_else(|| ctrl.selected_layer())
     }
 
     /// Build the capture request for the current prefs + device.
@@ -1530,5 +1544,144 @@ mod shell_tests {
         assert_eq!(ShellLayout::from_width(1279.0), ShellLayout::Compact);
         assert_eq!(ShellLayout::from_width(1024.0), ShellLayout::Compact);
         assert_eq!(ShellLayout::from_width(1023.0), ShellLayout::Narrow);
+    }
+
+    // ---- Task 11 residual: dispatch arms that were no-ops are now real ----
+
+    fn fixture_manifest(id: &str) -> PluginManifest {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins")
+            .join(format!("{id}.gcplug"));
+        greencam_plugin::manifest::load_plugin_manifest(&path).expect("fixture manifest")
+    }
+
+    /// Controller with the two fixture plugins registered over a temp
+    /// settings root (the shell dispatch tests need real layers).
+    fn controller_with_manifests() -> (testutil::TempDir, AppController) {
+        let dir = testutil::TempDir::new("shell-dispatch");
+        let mut ctrl = AppController::new(
+            Box::new(crate::app::port::MockPipeline::default()),
+            crate::app::persistence::SettingsStore::with_root(dir.path().join("config")),
+            HostPlatform::Linux,
+        );
+        ctrl.register_manifest(fixture_manifest("tint-color"));
+        ctrl.register_manifest(fixture_manifest("image-sticker"));
+        (dir, ctrl)
+    }
+
+    /// Move/Duplicate/Rename/Measure Δ from the layer rail reach the
+    /// controller: reordered draft, fresh-id clone, stored label, and a
+    /// started Measure Δ baseline — each observable after dispatch.
+    #[test]
+    fn dispatch_layer_actions_reach_the_controller() {
+        use crate::app::diagnostics::MeasureDeltaPhase;
+        use layer_stack::LayerStackAction;
+        let (_dir, mut ctrl) = controller_with_manifests();
+        let (a, b) = (
+            ctrl.instantiate_layer("tint-color").expect("a"),
+            ctrl.instantiate_layer("image-sticker").expect("b"),
+        );
+        ctrl.flush_frame_boundary();
+        let mut shell = StudioShell::new();
+
+        // MoveLayer reorders the draft; the frame boundary publishes it.
+        let mut pass = ShellPass::default();
+        pass.layer_actions.push(LayerStackAction::MoveLayer {
+            instance_id: a,
+            target: 1,
+        });
+        let effects = shell.dispatch(&mut ctrl, &mut pass);
+        assert!(effects.is_empty());
+        let cfg = ctrl.flush_frame_boundary().expect("move publishes");
+        assert_eq!(
+            cfg.layers.iter().map(|l| l.instance_id).collect::<Vec<_>>(),
+            vec![b, a]
+        );
+
+        // DuplicateLayer clones with a fresh id, adjacent to the source
+        // (b sits at index 0 after the move → the copy lands at index 1).
+        let mut pass = ShellPass::default();
+        pass.layer_actions
+            .push(LayerStackAction::DuplicateLayer { instance_id: b });
+        shell.dispatch(&mut ctrl, &mut pass);
+        let cfg = ctrl.flush_frame_boundary().expect("duplicate publishes");
+        assert_eq!(cfg.layers.len(), 3);
+        assert_eq!(cfg.layers[1].plugin_id, "image-sticker");
+        assert_ne!(cfg.layers[1].instance_id, b);
+        assert_eq!(cfg.layers[2].instance_id, a);
+
+        // RenameLayer targets the context-menu row when one is open.
+        shell.layer_stack.context_menu_row = Some(b);
+        let mut pass = ShellPass::default();
+        pass.layer_actions.push(LayerStackAction::RenameLayer {
+            name: "Sticker Copy".to_owned(),
+        });
+        shell.dispatch(&mut ctrl, &mut pass);
+        assert_eq!(ctrl.layer_label(b), Some("Sticker Copy"));
+
+        // …and falls back to the selected layer otherwise.
+        shell.layer_stack.context_menu_row = None;
+        ctrl.apply(UiCommand::SelectLayer(Some(a)));
+        let mut pass = ShellPass::default();
+        pass.layer_actions.push(LayerStackAction::RenameLayer {
+            name: "Warm Tint".to_owned(),
+        });
+        shell.dispatch(&mut ctrl, &mut pass);
+        assert_eq!(ctrl.layer_label(a), Some("Warm Tint"));
+
+        // MeasureDelta starts the 30-off/30-on flow on the target layer
+        // (baseline phase, layer off).
+        shell.layer_stack.context_menu_row = Some(a);
+        let mut pass = ShellPass::default();
+        pass.layer_actions.push(LayerStackAction::MeasureDelta);
+        shell.dispatch(&mut ctrl, &mut pass);
+        let state = ctrl.measure_delta_state();
+        assert_eq!(state.instance_id, Some(a));
+        assert_eq!(state.phase, MeasureDeltaPhase::Baseline);
+    }
+
+    /// The inspector Advanced Scale/Blend actions reach the controller and
+    /// publish as undoable Look edits.
+    #[test]
+    fn dispatch_inspector_advanced_actions_reach_the_controller() {
+        use greencam_core::{BlendMode, PassScale};
+        let (_dir, mut ctrl) = controller_with_manifests();
+        let a = ctrl.instantiate_layer("tint-color").expect("a");
+        let mut shell = StudioShell::new();
+        let mut pass = ShellPass::default();
+        pass.inspector_actions
+            .push(inspector::InspectorAction::SetPassScale {
+                instance_id: a,
+                scale: PassScale::Quarter,
+            });
+        pass.inspector_actions
+            .push(inspector::InspectorAction::SetBlendMode {
+                instance_id: a,
+                blend: BlendMode::Additive,
+            });
+        let effects = shell.dispatch(&mut ctrl, &mut pass);
+        assert!(effects.is_empty());
+        let cfg = ctrl.flush_frame_boundary().expect("advanced edits publish");
+        assert_eq!(cfg.layers[0].scale, PassScale::Quarter);
+        assert_eq!(cfg.layers[0].blend, BlendMode::Additive);
+        assert!(ctrl.can_undo(), "both are undoable Look edits");
+    }
+
+    /// `SetMirrorOutput` routes to the controller accessor/mutator with the
+    /// device-prefs treatment (never dirty, never undo, publishes at the
+    /// boundary) — the shell keeps no private duplicate.
+    #[test]
+    fn dispatch_set_mirror_output_routes_to_the_controller() {
+        let (_dir, mut ctrl) = controller_with_manifests();
+        let mut shell = StudioShell::new();
+        let mut pass = ShellPass::default();
+        pass.out.intent(PanelIntent::SetMirrorOutput(true));
+        let effects = shell.dispatch(&mut ctrl, &mut pass);
+        assert!(effects.is_empty());
+        assert!(ctrl.mirror_output());
+        assert!(!ctrl.is_dirty());
+        assert!(!ctrl.can_undo());
+        let cfg = ctrl.flush_frame_boundary().expect("mirror publishes");
+        assert!(cfg.mirror_output);
     }
 }

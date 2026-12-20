@@ -170,6 +170,12 @@ pub struct AppController {
     gpu_traps: HashMap<String, u32>,
     /// Plugin ids paused by the phase-2 banner.
     gpu_paused: Vec<String>,
+    /// Per-layer user labels (M5 Task 11 residual: `LayerInstance` carries no
+    /// label field, so the rail's Rename stores one here — draft-private).
+    layer_labels: HashMap<u64, String>,
+    /// `Measure Δ` A/B tracker (ui-ux §4.3): the T6 `MeasureDeltaTracker`
+    /// logic reused, not duplicated (M5 Task 11 residual).
+    measure_tracker: crate::app::diagnostics::MeasureDeltaTracker,
 }
 // __CHUNK2__
 impl AppController {
@@ -211,6 +217,8 @@ impl AppController {
             gpu_phase: GpuBannerPhase::Hidden,
             gpu_traps: HashMap::new(),
             gpu_paused: Vec::new(),
+            layer_labels: HashMap::new(),
+            measure_tracker: crate::app::diagnostics::MeasureDeltaTracker::new(),
         };
         controller.publish();
         controller
@@ -1416,6 +1424,192 @@ impl AppController {
         vec![AppEffect::UnquarantineShader(plugin_id.to_owned())]
     }
 }
+
+// ---------------------------------------------------------------------------
+// Layer-rail lifecycle mutators (M5 Task 11 residual, ui-ux §4.3/§4.5)
+// ---------------------------------------------------------------------------
+//
+// The Task 10 panels emit Duplicate/Rename/Move/Measure Δ (layer rail) and
+// Scale/Blend (inspector Advanced) as `LayerStackAction`/`InspectorAction`s;
+// the Task 11 shell dispatched them as no-ops. These mutators are the
+// designated translations. Each Look edit follows the existing discipline:
+// one undo-ring entry per interaction + a frame-boundary publish
+// (`flush_frame_boundary`), so pipeline reorders reuse cached pipelines
+// (T12 `reorder_through_saved_look_reuses_cached_pipelines`).
+
+impl AppController {
+    /// Reorder a layer to `to_index` (list order: `0` = top of the rail =
+    /// foreground anchor; the rail emits exactly one `MoveLayer` per pointer
+    /// drag on release, so one drag = one undo step here, matching the
+    /// gizmo-drag coalescer). Out-of-range targets clamp; moving onto the
+    /// current position is a no-op success. `false` when the layer is
+    /// unknown.
+    pub fn move_layer(&mut self, instance_id: u64, to_index: usize) -> bool {
+        let Some(from) = self
+            .layers
+            .iter()
+            .position(|l| l.instance_id == instance_id)
+        else {
+            return false;
+        };
+        let to = to_index.min(self.layers.len() - 1);
+        if to == from {
+            return true;
+        }
+        self.push_undo();
+        let layer = self.layers.remove(from);
+        self.layers.insert(to, layer);
+        self.mark_dirty();
+        true
+    }
+
+    /// Clone a layer instance: same plugin/params/kind under a fresh
+    /// never-reused id (the existing `next_instance_id` discipline), inserted
+    /// adjacent to the source and selected. Undoable. `None` when unknown.
+    pub fn duplicate_layer(&mut self, instance_id: u64) -> Option<u64> {
+        let pos = self
+            .layers
+            .iter()
+            .position(|l| l.instance_id == instance_id)?;
+        let mut clone = self.layers[pos].clone();
+        let id = self.next_instance_id;
+        self.next_instance_id = id + 1;
+        clone.instance_id = id;
+        self.push_undo();
+        self.layers.insert(pos + 1, clone);
+        self.selected = Some(id);
+        self.mark_dirty();
+        Some(id)
+    }
+
+    /// Store a user label for a layer (the rail's Rename; `LayerInstance`
+    /// carries no label field, so the label is draft-private state). Names
+    /// trim and blank names are rejected, mirroring the Look naming rules.
+    /// Undoable: the edit joins the undo ring like every Look edit, but the
+    /// ring carries `PipelineConfig` snapshots — restoring one does not roll
+    /// the label map back (needs a core `LayerInstance` label field).
+    /// `false` for blank names or unknown layers.
+    pub fn rename_layer(&mut self, instance_id: u64, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        if !self.layers.iter().any(|l| l.instance_id == instance_id) {
+            return false;
+        }
+        if self
+            .layer_labels
+            .get(&instance_id)
+            .is_some_and(|current| current == name)
+        {
+            return true;
+        }
+        self.push_undo();
+        self.layer_labels.insert(instance_id, name.to_owned());
+        self.mark_dirty();
+        true
+    }
+
+    /// The user label for a layer, if it was renamed (`None` until then —
+    /// the rail humanizes `plugin_id` for display).
+    #[must_use]
+    pub fn layer_label(&self, instance_id: u64) -> Option<&str> {
+        self.layer_labels.get(&instance_id).map(String::as_str)
+    }
+
+    /// Kick off the 30-off/30-on `Measure Δ` flow (ui-ux §4.3) for a layer:
+    /// starts the T6 [`crate::app::diagnostics::MeasureDeltaTracker`] on the
+    /// layer-off baseline and disables the layer when needed (the baseline
+    /// requires it — one undo step, same discipline as
+    /// [`Self::set_layer_enabled`]). The runtime feeds each frame via the
+    /// tracker; [`Self::measure_delta_state`] exposes progress. `false` when
+    /// the layer is unknown.
+    pub fn measure_delta_start(&mut self, instance_id: u64) -> bool {
+        let Some(pos) = self
+            .layers
+            .iter()
+            .position(|l| l.instance_id == instance_id)
+        else {
+            return false;
+        };
+        self.measure_tracker.start(instance_id);
+        if self.layers[pos].enabled {
+            self.push_undo();
+            self.layers[pos].enabled = false;
+            self.mark_dirty();
+        } else {
+            self.bump_revision();
+        }
+        true
+    }
+
+    /// Snapshot of the running (or completed) `Measure Δ` measurement.
+    #[must_use]
+    pub fn measure_delta_state(&self) -> crate::app::diagnostics::MeasureDeltaState {
+        *self.measure_tracker.state()
+    }
+
+    /// Set a layer's Advanced render scale (ui-ux §4.5: `1.0× | 0.5× |
+    /// 0.25×`). Undoable Look edit; unchanged values push nothing. `false`
+    /// when the layer is unknown.
+    pub fn set_pass_scale(&mut self, instance_id: u64, scale: PassScale) -> bool {
+        let Some(pos) = self
+            .layers
+            .iter()
+            .position(|l| l.instance_id == instance_id)
+        else {
+            return false;
+        };
+        if self.layers[pos].scale == scale {
+            return true;
+        }
+        self.push_undo();
+        self.layers[pos].scale = scale;
+        self.mark_dirty();
+        true
+    }
+
+    /// Set a layer's Advanced blend mode (ui-ux §4.5: `SrcOver | Additive |
+    /// Replace`; the panel hides the control when a Tier-1 manifest locks
+    /// it). Undoable Look edit; unchanged values push nothing. `false` when
+    /// the layer is unknown.
+    pub fn set_blend_mode(&mut self, instance_id: u64, blend: BlendMode) -> bool {
+        let Some(pos) = self
+            .layers
+            .iter()
+            .position(|l| l.instance_id == instance_id)
+        else {
+            return false;
+        };
+        if self.layers[pos].blend == blend {
+            return true;
+        }
+        self.push_undo();
+        self.layers[pos].blend = blend;
+        self.mark_dirty();
+        true
+    }
+
+    /// The Look-draft `mirror_output` flag (drives the divergent-mirror
+    /// caption, ui-ux §4.4, and the I/O-bar toggle).
+    #[must_use]
+    pub fn mirror_output(&self) -> bool {
+        self.mirror_output
+    }
+
+    /// Set `mirror_output` with the device-prefs treatment (lead ruling,
+    /// M5 Task 11 residual): immediate apply published at the next frame
+    /// boundary via `prefs_pending` — never marks the Look draft dirty and
+    /// never pushes Undo. Setting the current value is a no-op.
+    pub fn set_mirror_output(&mut self, mirror: bool) {
+        if self.mirror_output == mirror {
+            return;
+        }
+        self.mirror_output = mirror;
+        self.prefs_pending = true;
+        self.bump_revision();
+    }
+}
 // ---------------------------------------------------------------------------
 // Param adapters — `ParamValue` ↔ `toml::Value`, owned at the controller
 // boundary so persistence never learns the core param enums (spec §6.4).
@@ -2218,5 +2412,213 @@ mod tests {
             c.set_permission_state(PermissionState::Denied(by));
             assert_eq!(c.permission_gate(), PermissionGate::Blocked(by));
         }
+    }
+
+    // ---- Layer-rail lifecycle mutators (M5 Task 11 residual, ui-ux §4.3/§4.5) ----
+
+    fn instance_order(c: &AppController) -> Vec<u64> {
+        c.layers.iter().map(|l| l.instance_id).collect()
+    }
+
+    #[test]
+    fn move_layer_reorders_one_undo_step_per_drag() {
+        let (mut c, _tmp) = controller("move");
+        let (a, b, cc) = (
+            c.instantiate_layer("tint-color").expect("a"),
+            c.instantiate_layer("image-sticker").expect("b"),
+            c.instantiate_layer("tint-color").expect("cc"),
+        );
+        assert_eq!(instance_order(&c), vec![a, b, cc]);
+
+        // One pointer drag = exactly one MoveLayer dispatch (the rail panel
+        // emits on release) = exactly one undo step, matching the gizmo-drag
+        // coalescer (OPEN-UI-2).
+        let depth = c.undo_depth();
+        assert!(c.move_layer(a, 2));
+        assert_eq!(c.undo_depth(), depth + 1, "one drag = one undo step");
+        assert_eq!(instance_order(&c), vec![b, cc, a]);
+        assert!(c.is_dirty());
+
+        // The reorder publishes through the frame boundary — the path T12's
+        // `reorder_through_saved_look_reuses_cached_pipelines` proves.
+        let cfg = c.flush_frame_boundary().expect("dirty publishes");
+        assert_eq!(
+            cfg.layers.iter().map(|l| l.instance_id).collect::<Vec<_>>(),
+            vec![b, cc, a]
+        );
+
+        // Undo restores the pre-drag order in one step; redo re-applies.
+        c.undo();
+        assert_eq!(instance_order(&c), vec![a, b, cc]);
+        c.redo();
+        assert_eq!(instance_order(&c), vec![b, cc, a]);
+
+        // Moving onto the current position (or an out-of-range target that
+        // clamps to it) is a no-op: no undo entry, no publish.
+        let depth = c.undo_depth();
+        assert!(c.move_layer(a, 2), "known layer");
+        assert!(
+            c.move_layer(a, usize::MAX),
+            "target clamps to the last slot"
+        );
+        assert_eq!(instance_order(&c), vec![b, cc, a]);
+        assert_eq!(c.undo_depth(), depth, "no-op moves push nothing");
+        // Unknown layers are rejected without touching state.
+        assert!(!c.move_layer(u64::MAX, 0));
+        assert_eq!(instance_order(&c), vec![b, cc, a]);
+    }
+
+    #[test]
+    fn duplicate_layer_clones_with_fresh_instance_id() {
+        let (mut c, _tmp) = controller("dup");
+        let a = c.instantiate_layer("image-sticker").expect("a");
+        c.apply(UiCommand::SetLayerParam {
+            instance_id: a,
+            name: "opacity".to_owned(),
+            value: ParamValue::Slider(0.25),
+        });
+        let depth = c.undo_depth();
+
+        let b = c.duplicate_layer(a).expect("duplicate");
+        assert_ne!(b, a, "fresh never-reused instance id");
+        assert_eq!(c.undo_depth(), depth + 1, "duplicate is undoable");
+        assert!(c.is_dirty());
+        assert_eq!(
+            param_of(&c, b, "opacity"),
+            Some(ParamValue::Slider(0.25)),
+            "params cloned"
+        );
+        assert_eq!(c.selected_layer(), Some(b), "the copy becomes selected");
+        assert_eq!(c.layers.len(), 2, "the copy sits adjacent to the source");
+
+        // Undo removes the copy and keeps the source untouched.
+        c.undo();
+        assert_eq!(c.layers.len(), 1);
+        assert_eq!(c.layers[0].instance_id, a);
+        assert_eq!(param_of(&c, a, "opacity"), Some(ParamValue::Slider(0.25)));
+
+        // Unknown layers are rejected.
+        assert!(c.duplicate_layer(u64::MAX).is_none());
+    }
+
+    #[test]
+    fn rename_layer_stores_a_label_and_rejects_blank_names() {
+        let (mut c, _tmp) = controller("rename");
+        let a = c.instantiate_layer("tint-color").expect("a");
+        assert_eq!(c.layer_label(a), None, "no label until renamed");
+
+        let depth = c.undo_depth();
+        assert!(c.rename_layer(a, "  Warm Tint  "));
+        assert_eq!(
+            c.layer_label(a),
+            Some("Warm Tint"),
+            "names trim like the Look naming rules"
+        );
+        assert_eq!(c.undo_depth(), depth + 1, "a Look edit joins the undo ring");
+        assert!(c.is_dirty());
+
+        // Blank/whitespace names are rejected without touching state.
+        assert!(!c.rename_layer(a, "   "));
+        assert!(!c.rename_layer(a, ""));
+        assert_eq!(c.undo_depth(), depth + 1);
+        assert_eq!(c.layer_label(a), Some("Warm Tint"));
+
+        // Renaming to the current label is a no-op success.
+        assert!(c.rename_layer(a, "Warm Tint"));
+        assert_eq!(c.undo_depth(), depth + 1);
+
+        // Unknown layers are rejected.
+        assert!(!c.rename_layer(u64::MAX, "x"));
+    }
+
+    #[test]
+    fn measure_delta_start_kicks_off_the_30_off_30_on_flow() {
+        use crate::app::diagnostics::MeasureDeltaPhase;
+        let (mut c, _tmp) = controller("measure");
+        let a = c.instantiate_layer("tint-color").expect("a");
+
+        let depth = c.undo_depth();
+        assert!(c.measure_delta_start(a));
+        let state = c.measure_delta_state();
+        assert_eq!(state.instance_id, Some(a));
+        assert_eq!(
+            state.phase,
+            MeasureDeltaPhase::Baseline,
+            "the layer-off baseline runs first"
+        );
+        assert!(!c.layers[0].enabled, "the baseline needs the layer off");
+        assert_eq!(
+            c.undo_depth(),
+            depth + 1,
+            "the disable is an undoable Look edit"
+        );
+        assert!(c.is_dirty());
+
+        // An already-disabled layer starts the flow with no extra undo entry.
+        c.set_layer_enabled(a, false);
+        let depth = c.undo_depth();
+        assert!(c.measure_delta_start(a));
+        assert_eq!(c.measure_delta_state().phase, MeasureDeltaPhase::Baseline);
+        assert_eq!(c.undo_depth(), depth, "nothing new to undo");
+
+        // Unknown layers are rejected.
+        assert!(!c.measure_delta_start(u64::MAX));
+    }
+
+    #[test]
+    fn advanced_scale_and_blend_are_undoable_param_edits() {
+        let (mut c, _tmp) = controller("advanced");
+        let a = c.instantiate_layer("tint-color").expect("a");
+        // Manifest-derived defaults (a filter's blend comes from its shader
+        // entry), captured rather than assumed.
+        let (orig_scale, orig_blend) = (c.layers[0].scale, c.layers[0].blend);
+        let depth = c.undo_depth();
+
+        assert!(c.set_pass_scale(a, PassScale::Half));
+        assert_eq!(c.layers[0].scale, PassScale::Half);
+        assert_eq!(c.undo_depth(), depth + 1);
+        assert!(c.is_dirty());
+
+        // Same value → no new undo entry (enums compare exactly; the NaN-safe
+        // bits discipline applies to the float params, not these).
+        assert!(c.set_pass_scale(a, PassScale::Half));
+        assert_eq!(c.undo_depth(), depth + 1);
+
+        assert!(c.set_blend_mode(a, BlendMode::Additive));
+        assert_eq!(c.layers[0].blend, BlendMode::Additive);
+        assert_eq!(c.undo_depth(), depth + 2);
+
+        // Undo walks both edits back in order.
+        c.undo();
+        assert_eq!(c.layers[0].blend, orig_blend);
+        c.undo();
+        assert_eq!(c.layers[0].scale, orig_scale);
+
+        // Unknown layers are rejected.
+        assert!(!c.set_pass_scale(u64::MAX, PassScale::Quarter));
+        assert!(!c.set_blend_mode(u64::MAX, BlendMode::Replace));
+    }
+
+    #[test]
+    fn mirror_output_setter_follows_device_prefs_treatment() {
+        let (mut c, _tmp) = controller("mirror");
+        assert!(!c.mirror_output());
+        let revision = c.vm_revision();
+
+        c.set_mirror_output(true);
+        assert!(c.mirror_output());
+        assert!(!c.is_dirty(), "mirror output NEVER marks the Look dirty");
+        assert!(!c.can_undo(), "mirror output NEVER pushes Undo");
+        assert_eq!(c.vm_revision(), revision + 1, "but the view updates");
+
+        // Immediate apply: the frame boundary publishes the new config.
+        let cfg = c.flush_frame_boundary().expect("pending publish");
+        assert!(cfg.mirror_output);
+        assert!(c.flush_frame_boundary().is_none());
+
+        // Setting the same value again is a no-op.
+        let revision = c.vm_revision();
+        c.set_mirror_output(true);
+        assert_eq!(c.vm_revision(), revision);
     }
 }
