@@ -1007,13 +1007,22 @@ impl AppController {
             }
             LookAction::Revert => {
                 self.push_undo();
-                self.revert_draft();
+                let issue = self.revert_draft();
                 // Revert restores the saved state: the draft must publish,
                 // but nothing is left unsaved.
                 self.publish_pending = true;
                 self.look_unsaved = false;
-                // Finding 35: Revert reloads the current Look — same toast.
-                self.look_toast = Some(self.look_name.clone());
+                match issue {
+                    // Finding 35: Revert reloaded the current Look — toast.
+                    None => self.look_toast = Some(self.look_name.clone()),
+                    // Finding 26: the file could NOT be reloaded — the draft
+                    // stays a placeholder, so the undo toast would lie. The
+                    // notice re-arms instead (nothing was loaded; the file is
+                    // left in place for Delete/overwrite).
+                    Some(issue) => {
+                        self.pending_load_issue = Some((self.look_name.clone(), issue));
+                    }
+                }
                 self.bump_revision();
                 Vec::new()
             }
@@ -1057,8 +1066,10 @@ impl AppController {
 
     /// Revert the draft to the last saved state: reload the current Look's
     /// file when it exists, otherwise reset to the pristine `"Default"`
-    /// draft. Undoable (the caller pushed already).
-    fn revert_draft(&mut self) {
+    /// draft. Undoable (the caller pushed already). Returns [`Some`] issue
+    /// when the current file could not be reloaded cleanly (finding 26: the
+    /// issue is surfaced by the caller, never silently dropped).
+    fn revert_draft(&mut self) -> Option<LoadIssue> {
         let name = self.look_name.clone();
         if name == crate::app::persistence::DEFAULT_LOOK {
             self.layers.clear();
@@ -1066,10 +1077,14 @@ impl AppController {
             self.mirror_output = false;
             self.matte_edge = MatteEdge::default();
             self.next_instance_id = 1;
-            return;
+            return None;
         }
-        if let Ok(Some((look, _issue))) = self.store.load_look(&name) {
-            self.apply_look_file(&look);
+        match self.store.load_look(&name) {
+            Ok(Some((look, issue))) => {
+                self.apply_look_file(&look);
+                issue
+            }
+            _ => None,
         }
     }
 
@@ -3492,6 +3507,43 @@ mod tests {
         assert!(c.layers.is_empty(), "the draft became the placeholder");
         assert_eq!(c.look_name(), "Broken");
         assert!(c.undo_depth() >= 1, "the swap is undoable");
+    }
+
+    /// Finding 26 (revert side): Revert on a corrupt current Look surfaces
+    /// the notice instead of silently leaving the placeholder — and the undo
+    /// toast does not arm (nothing was loaded).
+    #[test]
+    fn revert_of_a_corrupt_look_surfaces_the_notice() {
+        let (mut c, _tmp) = controller("revert-corrupt");
+        // Acknowledged corrupt Load → the corrupt file becomes the current
+        // Look with the empty placeholder draft.
+        let broken_path = c.store().preset_path("Broken");
+        fs::create_dir_all(broken_path.parent().expect("presets dir")).expect("presets dir");
+        fs::write(broken_path, "name = [unclosed\n").expect("write corrupt look");
+        c.apply(UiCommand::Look(LookAction::Load {
+            name: "Broken".to_owned(),
+        }));
+        c.apply(UiCommand::Look(LookAction::Load {
+            name: "Broken".to_owned(),
+        }));
+        assert_eq!(c.look_name(), "Broken");
+        assert_eq!(c.pending_load_issue(), None, "acknowledged → cleared");
+        // The acknowledged load's own toast drains first (the shell consumed
+        // it on the pass after the swap — the draft WAS replaced).
+        assert_eq!(c.take_look_toast().as_deref(), Some("Broken"));
+
+        // Revert: the corrupt file cannot be reloaded → the notice re-arms,
+        // and no NEW undo toast fires (the draft was NOT replaced by a Look).
+        c.apply(UiCommand::Look(LookAction::Revert));
+        assert_eq!(
+            c.pending_load_issue(),
+            Some(&("Broken".to_owned(), LoadIssue::Corrupt)),
+            "the reload failure re-arms the notice"
+        );
+        assert!(
+            c.take_look_toast().is_none(),
+            "nothing was loaded — the undo toast stays clear"
+        );
     }
 
     /// Finding 26: the settings-load issue is retained by the controller —
