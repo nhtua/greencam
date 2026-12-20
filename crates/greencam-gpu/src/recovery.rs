@@ -54,13 +54,17 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use greencam_core::{HostError, PipelineConfig, PipelineError, StageTimingRing};
+use greencam_core::{
+    layer::{AspectMode, BlendMode, LayerKind, LayerScope, MatteEdgeBand, OutputPreset, PassScale},
+    HostError, PipelineConfig, PipelineError, StageTimingRing,
+};
 
+use crate::cache::PipelineCacheStats;
 use crate::compositor::{
     CompositorError, CompositorFrame, FilterPluginShaderDesc, LayerCompositor, LayerFrameInput,
-    PluginShaderDesc, PluginShaderKind,
+    PluginShaderDesc, PluginShaderKind, PreviewSlot,
 };
-use crate::ingest::{GpuContext, IngestPipeline};
+use crate::ingest::{CaptureIngestWriter, GpuContext, IngestError, IngestPipeline};
 use crate::limits::{RenderCounters, ShaderHealth};
 use crate::output::{OutputReadbackReader, OutputReadbackRing, PackError, RingConfig};
 use crate::texture::{TextureHandle, TextureManager};
@@ -115,6 +119,84 @@ struct OverlayReg {
     handle: TextureHandle,
 }
 
+/// The structural subset of a [`PipelineConfig`] that changes GPU pipeline
+/// layout (spec §6.2 item 2, M5 Task 3a). `sync_pipelines` runs only when this
+/// key changes, so 60 Hz drags of `params`, `opacity`, `mirror_preview`,
+/// `model_id`, or `model_input` skip it with **zero allocations and zero
+/// pipeline-cache misses** — the per-frame [`Self::matches`] compares field by
+/// field (String-vs-String, no formatting, no cloning); the owned key is
+/// rebuilt only on a structural change, off the hot path.
+struct PipelineStructureKey {
+    output_preset: OutputPreset,
+    aspect_mode: AspectMode,
+    mirror_output: bool,
+    /// `matte_edge.band()` — the discrete band the mask bindings key on, not
+    /// the raw feather/threshold pair.
+    matte_band: MatteEdgeBand,
+    layers: Vec<LayerStructKey>,
+}
+
+/// One layer's structural fields (FROZEN-shape subset of [`LayerInstance`]).
+struct LayerStructKey {
+    instance_id: u64,
+    plugin_id: String,
+    kind: LayerKind,
+    enabled: bool,
+    scope: LayerScope,
+    blend: BlendMode,
+    scale: PassScale,
+}
+
+impl PipelineStructureKey {
+    /// Captures the structural fields of `config` (allocation allowed — this
+    /// only runs when the key actually changed, off the hot path).
+    fn from_config(config: &PipelineConfig) -> Self {
+        Self {
+            output_preset: config.output_preset,
+            aspect_mode: config.aspect_mode,
+            mirror_output: config.mirror_output,
+            matte_band: config.matte_edge.band(),
+            layers: config
+                .layers
+                .iter()
+                .map(|layer| LayerStructKey {
+                    instance_id: layer.instance_id,
+                    plugin_id: layer.plugin_id.clone(),
+                    kind: layer.kind,
+                    enabled: layer.enabled,
+                    scope: layer.scope,
+                    blend: layer.blend,
+                    scale: layer.scale,
+                })
+                .collect(),
+        }
+    }
+
+    /// Zero-allocation structural comparison against `config`, called on every
+    /// frame: `true` means the compositor's pipelines are still valid and
+    /// `sync_pipelines` must NOT run.
+    fn matches(&self, config: &PipelineConfig) -> bool {
+        self.output_preset == config.output_preset
+            && self.aspect_mode == config.aspect_mode
+            && self.mirror_output == config.mirror_output
+            && self.matte_band == config.matte_edge.band()
+            && self.layers.len() == config.layers.len()
+            && self
+                .layers
+                .iter()
+                .zip(config.layers.iter())
+                .all(|(stored, layer)| {
+                    stored.instance_id == layer.instance_id
+                        && stored.plugin_id == layer.plugin_id
+                        && stored.kind == layer.kind
+                        && stored.enabled == layer.enabled
+                        && stored.scope == layer.scope
+                        && stored.blend == layer.blend
+                        && stored.scale == layer.scale
+                })
+    }
+}
+
 /// The Render Thread's single GPU submitter: owns the context, ingest ring,
 /// texture manager, matte pipeline, composable compositor, and the third-party
 /// shader health table, and drives the one-encoder/one-submit/one-poll frame
@@ -135,10 +217,16 @@ pub struct RenderEngine {
     /// every re-decoded asset is Ready on the new device.
     overlays_dirty: bool,
     counters: RenderCounters,
-    /// Last synced config — `sync_pipelines` runs only when this changes or the
-    /// device was rebuilt, never per frame.
-    last_sync: Option<PipelineConfig>,
+    /// Last synced config's structural key (spec §6.2 item 2) —
+    /// `sync_pipelines` runs only when this key changes or the device was
+    /// rebuilt, never per frame and never for non-structural drags.
+    structure_key: Option<PipelineStructureKey>,
     need_sync: bool,
+    /// Target-texture epoch (spec §6.2 item 2): 1 at construction, `+1`
+    /// whenever `camera_base` or `targets[0..2]` are recreated —
+    /// `reconfigure_capture`, an `output_preset` change, or a TDR rebuild.
+    /// The UI presenter keys its preview rebinding on it.
+    target_generation: u64,
     ingest_dims: (u32, u32),
     /// Aligned ingest capacity retained for the post-rebuild `IngestPipeline`.
     max_frame_bytes: usize,
@@ -177,8 +265,9 @@ impl RenderEngine {
             overlays: Vec::new(),
             overlays_dirty: false,
             counters: RenderCounters::default(),
-            last_sync: None,
+            structure_key: None,
             need_sync: true,
+            target_generation: 1,
             output_ring: None,
             output_reader: None,
             output_config: None,
@@ -194,6 +283,28 @@ impl RenderEngine {
     /// point at the old ring; take a fresh writer after recovery.
     pub fn ingest_mut(&mut self) -> &mut IngestPipeline {
         &mut self.ingest
+    }
+
+    /// Rebuilds the `IngestPipeline` on the active device at a new capture
+    /// size (spec §6.2 item 2, M5 Task 3a): the Capture Thread's resolution
+    /// changed. Sets `need_sync` (the compositor's camera view must rebind to
+    /// the fresh `camera_base`), bumps `target_generation`, and returns the
+    /// fresh [`CaptureIngestWriter`] for handoff to the Capture Thread — the
+    /// old writer keeps pointing at the dropped ring and drains gracefully.
+    pub fn reconfigure_capture(
+        &mut self,
+        width: u32,
+        height: u32,
+        max_frame_bytes: usize,
+    ) -> Result<CaptureIngestWriter, IngestError> {
+        let rebuilt = IngestPipeline::new(&self.ctx, width, height, max_frame_bytes)?;
+        let writer = rebuilt.writer();
+        self.ingest = rebuilt;
+        self.ingest_dims = (width, height);
+        self.max_frame_bytes = max_frame_bytes;
+        self.need_sync = true;
+        self.target_generation += 1;
+        Ok(writer)
     }
 
     /// Attaches the 4-slot output readback ring (spec §5.2) for `config`,
@@ -238,6 +349,35 @@ impl RenderEngine {
     /// `quarantined_shader_count`, `frames_rendered`, …).
     pub fn counters(&self) -> &RenderCounters {
         &self.counters
+    }
+
+    /// The compositor's CH-10 pipeline-cache churn snapshot (spec §6.2
+    /// item 2), or `None` while the compositor is transiently absent (failed
+    /// rebuild).
+    pub fn cache_stats(&self) -> Option<PipelineCacheStats> {
+        self.compositor.as_ref().map(LayerCompositor::cache_stats)
+    }
+
+    /// A copy of the compositor's render counters (spec §6.2 item 2), or
+    /// `None` while the compositor is transiently absent.
+    pub fn compositor_counters(&self) -> Option<RenderCounters> {
+        self.compositor.as_ref().map(|c| *c.counters())
+    }
+
+    /// The target-texture epoch (spec §6.2 item 2): bumped at construction
+    /// (startup = 1), on [`Self::reconfigure_capture`], on an `output_preset`
+    /// change, and on every TDR rebuild. The UI presenter compares it across
+    /// ticks to decide when its `PreviewSlot` bind groups must rebind.
+    pub fn target_generation(&self) -> u64 {
+        self.target_generation
+    }
+
+    /// The preview view for `slot` (spec §6.2 item 2) — `&self` only, so the
+    /// UI can read it between frames without holding `&mut self`. `None`
+    /// while the compositor is transiently absent, or for `CameraBase` before
+    /// the first `sync_pipelines`.
+    pub fn preview_view(&self, slot: PreviewSlot) -> Option<&wgpu::TextureView> {
+        self.compositor.as_ref()?.preview_view(slot)
     }
 
     /// CPU wall-clock composite-timing ring (spec §5.7 step 5 fallback): holds
@@ -411,10 +551,27 @@ impl RenderEngine {
             .as_mut()
             .ok_or(RenderError::DeviceLost(HostError::GpuDeviceLost))?;
 
-        // Off-hot-path reconciliation only when the config or device changed.
-        if self.need_sync || self.last_sync.as_ref() != Some(config) {
+        // Off-hot-path reconciliation only when the config's STRUCTURE or the
+        // device changed (spec §6.2 item 2): non-structural drags (params,
+        // opacity, mirror_preview, model_id, model_input) skip
+        // `sync_pipelines` with zero allocations — the per-frame `matches`
+        // compares field by field and never clones the config.
+        let structural_change = !self
+            .structure_key
+            .as_ref()
+            .is_some_and(|key| key.matches(config));
+        if self.need_sync || structural_change {
             self.need_sync = false;
-            self.last_sync = Some(config.clone());
+            // An output_preset change recreates the ping-pong targets inside
+            // `sync_pipelines` — bump the epoch the UI presenter keys on.
+            if self
+                .structure_key
+                .as_ref()
+                .is_some_and(|key| key.output_preset != config.output_preset)
+            {
+                self.target_generation += 1;
+            }
+            self.structure_key = Some(PipelineStructureKey::from_config(config));
             compositor.sync_pipelines(self.ingest.camera_base(), config);
         }
 
@@ -486,11 +643,11 @@ impl RenderEngine {
 
         // Step 2 — quarantine every active third-party shader referenced by an
         // enabled layer. Built-ins are never quarantined. Field-disjoint borrows
-        // (`self.plugins` mutated, `self.last_sync` read) keep this borrow-safe.
+        // (`self.plugins` mutated, `self.structure_key` read) keep this borrow-safe.
         let mut quarantined = 0u64;
         for plugin in &mut self.plugins {
-            let referenced = match &self.last_sync {
-                Some(config) => config
+            let referenced = match &self.structure_key {
+                Some(key) => key
                     .layers
                     .iter()
                     .any(|layer| layer.enabled && layer.plugin_id == plugin.plugin_id),
@@ -589,7 +746,11 @@ impl RenderEngine {
         self.textures.redecode_all_from_disk();
         self.overlays_dirty = true;
         self.need_sync = true;
-        self.last_sync = None;
+        self.structure_key = None;
+        // The rebuild recreated `camera_base` and both ping-pong targets on
+        // the new device — bump the epoch the UI presenter keys on
+        // (spec §6.2 item 2).
+        self.target_generation += 1;
 
         // Step 6 — counters, then report the loss to callers/UI.
         self.counters.device_lost_count += 1;
@@ -628,5 +789,194 @@ fn refresh_overlays(
                 reg.handle = current;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! M5 Task 3a gates (spec §6.2 item 2): `target_generation`,
+    //! `reconfigure_capture`, `preview_view`, the cache/counter forwarding,
+    //! and the structural sync guard — 60 Hz param drags must never re-run
+    //! `sync_pipelines` (observable as zero pipeline-cache movement).
+
+    use super::*;
+    use greencam_core::{
+        layer::{
+            BlendMode, LayerInstance, LayerKind, LayerScope, ModelInputPreset, OutputPreset,
+            ParamValue, PassScale,
+        },
+        Capture, CaptureReq, FrameFormat, MockCapture,
+    };
+
+    const W: u32 = 640;
+    const H: u32 = 360;
+
+    /// Builds a `RenderEngine` over a 640x360 `MockCapture` — the same
+    /// harness the device-lost quarantine gate uses.
+    fn build_engine() -> (RenderEngine, MockCapture) {
+        let ctx = crate::ingest::GpuContext::new_headless().expect("headless wgpu context");
+        let mut capture = MockCapture::fixed();
+        let layout = capture
+            .open(CaptureReq {
+                device_id: None,
+                width: W,
+                height: H,
+                fps: 60,
+                preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            })
+            .expect("MockCapture::open");
+        let ingest = crate::ingest::IngestPipeline::new(
+            &ctx,
+            layout.width,
+            layout.height,
+            layout.byte_len(),
+        )
+        .expect("IngestPipeline::new");
+        let textures = crate::texture::TextureManager::new(
+            ctx.device(),
+            ctx.queue(),
+            crate::limits::GpuLimits::default(),
+        );
+        let engine = RenderEngine::new(ctx, ingest, textures).expect("RenderEngine::new");
+        (engine, capture)
+    }
+
+    fn passthrough_config() -> PipelineConfig {
+        PipelineConfig {
+            output_preset: OutputPreset::P360,
+            ..Default::default()
+        }
+    }
+
+    /// `target_generation` starts at 1 (startup allocation), bumps on
+    /// `reconfigure_capture` and on a TDR rebuild, and never bumps on plain
+    /// renders. The reconfigured pipeline still renders.
+    #[test]
+    fn target_generation_bumps_on_reconfigure_and_device_rebuild() {
+        let (mut engine, _capture) = build_engine();
+        assert_eq!(engine.target_generation(), 1, "startup is generation 1");
+
+        // Reconfigure rebuilds the ingest on the active device and bumps.
+        let (w, h) = (W * 2, H * 2);
+        let _writer = engine
+            .reconfigure_capture(w, h, w as usize * h as usize * 4)
+            .expect("reconfigure_capture");
+        assert_eq!(engine.target_generation(), 2);
+        assert_eq!(engine.ingest_mut().dimensions(), (w, h));
+
+        // Rendering never bumps the generation.
+        engine
+            .render_frame(&passthrough_config(), &[])
+            .expect("frame after reconfigure");
+        assert_eq!(engine.target_generation(), 2);
+
+        // A simulated TDR rebuild bumps again (fresh ingest + compositor).
+        engine.ctx().simulate_device_lost();
+        let err = engine.render_frame(&passthrough_config(), &[]).unwrap_err();
+        assert!(
+            matches!(err, RenderError::DeviceLost(_)),
+            "expected DeviceLost, got {err:?}"
+        );
+        assert_eq!(engine.ctx().generation(), 2);
+        assert_eq!(
+            engine.target_generation(),
+            3,
+            "TDR rebuild bumps target_generation"
+        );
+
+        // The engine still renders after recovery.
+        engine
+            .render_frame(&passthrough_config(), &[])
+            .expect("post-recovery frame");
+    }
+
+    /// The structural sync guard: `params`, `opacity`, `mirror_preview`,
+    /// `model_id`, and `model_input` are NOT structural — 10 drag frames run
+    /// zero `sync_pipelines` calls (observable: the pipeline cache never
+    /// moves, because a zero-pass passthrough frame performs no frame-time
+    /// lookups and any sync warms at least one). A structural change
+    /// (`output_preset`) does re-sync and bumps `target_generation`.
+    #[test]
+    fn param_drag_frames_never_resync_and_preset_change_bumps_generation() {
+        let (mut engine, _capture) = build_engine();
+
+        // One DISABLED filter layer: the stack still renders as passthrough
+        // (AM-28), so frame-time cache lookups stay at zero.
+        let mut cfg = passthrough_config();
+        cfg.layers = vec![LayerInstance {
+            instance_id: 1,
+            plugin_id: "tint-color".to_owned(),
+            kind: LayerKind::Filter,
+            enabled: false,
+            scope: LayerScope::default(),
+            opacity: 1.0,
+            blend: BlendMode::default(),
+            scale: PassScale::default(),
+            requires: Vec::new(),
+            params: vec![("exposure".to_owned(), ParamValue::Slider(1.0))],
+        }];
+
+        // First frame runs the single startup sync.
+        engine.render_frame(&cfg, &[]).expect("first frame");
+        let baseline = engine.cache_stats().expect("cache stats");
+        let gen_before = engine.target_generation();
+
+        // 60 Hz drag: non-structural fields churn for 10 frames.
+        for step in 0..10u32 {
+            cfg.layers[0].params = vec![(
+                "exposure".to_owned(),
+                ParamValue::Slider(1.0 + step as f32 * 0.1),
+            )];
+            cfg.layers[0].opacity = 0.5;
+            cfg.mirror_preview = step % 2 == 0;
+            cfg.model_id = format!("model-{step}");
+            cfg.model_input = if step % 2 == 0 {
+                ModelInputPreset::M256
+            } else {
+                ModelInputPreset::M512
+            };
+            engine.render_frame(&cfg, &[]).expect("drag frame");
+            let stats = engine.cache_stats().expect("cache stats");
+            assert_eq!(
+                stats, baseline,
+                "drag frame {step} must not touch the pipeline cache (0 syncs)"
+            );
+        }
+        assert_eq!(engine.target_generation(), gen_before);
+        assert_eq!(engine.counters().frames_rendered, 11);
+
+        // Control: a STRUCTURAL change re-syncs — the compositor recreates
+        // its targets at the new preset, so target_generation bumps.
+        cfg.output_preset = OutputPreset::P720;
+        engine.render_frame(&cfg, &[]).expect("preset-change frame");
+        assert_eq!(
+            engine.target_generation(),
+            gen_before + 1,
+            "output_preset change recreates targets -> bump"
+        );
+    }
+
+    /// `preview_view` + the diagnostics forwarding: targets exist from
+    /// construction, the camera view appears after the first sync, and
+    /// `cache_stats`/`compositor_counters` forward while the compositor
+    /// exists.
+    #[test]
+    fn preview_view_and_diagnostics_forwarding() {
+        let (mut engine, _capture) = build_engine();
+
+        assert!(engine.cache_stats().is_some());
+        assert!(engine.compositor_counters().is_some());
+
+        assert!(engine.preview_view(PreviewSlot::TargetA).is_some());
+        assert!(engine.preview_view(PreviewSlot::TargetB).is_some());
+        assert!(
+            engine.preview_view(PreviewSlot::CameraBase).is_none(),
+            "no camera view before the first sync_pipelines"
+        );
+
+        engine
+            .render_frame(&passthrough_config(), &[])
+            .expect("frame");
+        assert!(engine.preview_view(PreviewSlot::CameraBase).is_some());
     }
 }

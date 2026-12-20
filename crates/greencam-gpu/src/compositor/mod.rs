@@ -174,6 +174,19 @@ pub struct LayerFrameInput<'a> {
     pub overlay: Option<OverlayInstanceInput>,
 }
 
+/// Which texture a composited frame landed on, for the UI preview presenter
+/// (spec §6.2 item 2). The explicit discriminants are part of the port
+/// contract: `preview_slot` crosses the crate boundary as a plain `u32`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum PreviewSlot {
+    /// Zero-pass passthrough: the frame IS the `camera_base` texture (AM-28).
+    CameraBase = 0,
+    /// Ping-pong target `targets[0]`.
+    TargetA = 1,
+    /// Ping-pong target `targets[1]`.
+    TargetB = 2,
+}
+
 /// The composited frame handle returned by [`LayerCompositor::encode_frame`].
 /// Mirrors [`crate::limits::GpuFrame`] plus the per-frame pass/swap counts.
 #[derive(Clone, Copy, Debug)]
@@ -183,6 +196,8 @@ pub struct CompositorFrame<'a> {
     pub texture: &'a wgpu::Texture,
     /// A view of [`Self::texture`] for downstream sinks.
     pub view: &'a wgpu::TextureView,
+    /// Which preview texture [`Self::texture`] is (spec §6.2 item 2).
+    pub preview_slot: PreviewSlot,
     /// `true` when the config enabled zero layers (AM-28).
     pub passthrough: bool,
     /// Compositor render passes encoded this frame (matte passes excluded).
@@ -866,6 +881,19 @@ impl<'m> LayerCompositor<'m> {
     /// CH-10 pipeline-cache churn snapshot.
     pub fn cache_stats(&self) -> PipelineCacheStats {
         self.cache.stats()
+    }
+
+    /// The preview view for `slot` (spec §6.2 item 2): `CameraBase` is the
+    /// camera-bound view built by the last [`Self::sync_pipelines`] (hence
+    /// `None` before the first sync), `TargetA`/`TargetB` are the ping-pong
+    /// target views that exist from construction. `&self` only — the UI
+    /// presenter reads it between frames without blocking the render loop.
+    pub fn preview_view(&self, slot: PreviewSlot) -> Option<&wgpu::TextureView> {
+        match slot {
+            PreviewSlot::CameraBase => self.camera_view.as_ref(),
+            PreviewSlot::TargetA => Some(&self.targets[0].view),
+            PreviewSlot::TargetB => Some(&self.targets[1].view),
+        }
     }
 
     /// The matte pipeline this compositor drives (borrowed or owned — the
@@ -1785,5 +1813,72 @@ mod tests {
             ctx.queue(),
             &vec![0u8; crate::matte::MASK_SIZE as usize * crate::matte::MASK_SIZE as usize],
         );
+    }
+
+    /// Syncs + encodes one frame against `camera` and returns the frame's
+    /// `PreviewSlot`. The slot is CPU-side bookkeeping, so no submit is
+    /// needed; the encoder is dropped unsubmitted.
+    fn render_preview(
+        ctx: &GpuContext,
+        compositor: &mut LayerCompositor<'_>,
+        camera: &wgpu::Texture,
+        config: &PipelineConfig,
+    ) -> PreviewSlot {
+        compositor.sync_pipelines(camera, config);
+        let inputs = config
+            .layers
+            .iter()
+            .map(|layer| input(layer.instance_id))
+            .collect::<Vec<_>>();
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-preview-frame"),
+            });
+        let frame = compositor.encode_frame(&mut encoder, camera, config, &inputs);
+        frame.preview_slot
+    }
+
+    /// M5 Task 3a (spec §6.2 item 2): `PreviewSlot` tracks which texture
+    /// holds the frame — zero-pass passthrough shows `CameraBase`, the
+    /// aspect-blit passthrough lands on `targets[0]` (`TargetA`), and a
+    /// one-swap layer stack ends on `targets[1]` (`TargetB`).
+    #[test]
+    fn preview_slot_tracks_passthrough_and_ping_pong_targets() {
+        let ctx = headless();
+        let matte = MattePipeline::new(ctx.device(), ctx.queue());
+        let mut compositor = LayerCompositor::new(&ctx, &matte).expect("compositor");
+        let camera = camera_base(&ctx); // 640x360
+
+        // Before the first sync there is no camera view yet, but both
+        // ping-pong targets exist from construction.
+        assert!(compositor.preview_view(PreviewSlot::CameraBase).is_none());
+        assert!(compositor.preview_view(PreviewSlot::TargetA).is_some());
+        assert!(compositor.preview_view(PreviewSlot::TargetB).is_some());
+
+        // Zero-pass passthrough at matching dims: the frame IS camera_base.
+        let slot = render_preview(&ctx, &mut compositor, &camera, &config(Vec::new()));
+        assert_eq!(slot, PreviewSlot::CameraBase);
+        assert!(compositor.preview_view(PreviewSlot::CameraBase).is_some());
+
+        // Passthrough with an aspect mismatch blits into targets[0].
+        let mut wide = config(Vec::new());
+        wide.output_preset = OutputPreset::P720;
+        let slot = render_preview(&ctx, &mut compositor, &camera, &wide);
+        assert_eq!(slot, PreviewSlot::TargetA);
+
+        // One full-frame swap (PersonCutout) ends on targets[1].
+        let cutout = config(vec![layer(0, LayerKind::PersonCutout)]);
+        let slot = render_preview(&ctx, &mut compositor, &camera, &cutout);
+        assert_eq!(slot, PreviewSlot::TargetB);
+    }
+
+    /// The explicit discriminants are part of the UI port contract:
+    /// `preview_slot` crosses the crate boundary as a plain integer.
+    #[test]
+    fn preview_slot_discriminants_are_frozen() {
+        assert_eq!(PreviewSlot::CameraBase as u32, 0);
+        assert_eq!(PreviewSlot::TargetA as u32, 1);
+        assert_eq!(PreviewSlot::TargetB as u32, 2);
     }
 }

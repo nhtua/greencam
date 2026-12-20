@@ -29,7 +29,7 @@ use greencam_core::{
 use crate::cache::PipelineCacheKey;
 use crate::compositor::{
     background_blur_radius, blur_cache_key, overlay_shader_id, CompositorFrame, LayerCompositor,
-    LayerFrameInput, OverlayInstanceInput, PluginShaderKind, OVERLAY_INSTANCE_STRIDE,
+    LayerFrameInput, OverlayInstanceInput, PluginShaderKind, PreviewSlot, OVERLAY_INSTANCE_STRIDE,
     OVERLAY_VERTICES_PER_QUAD, SHADER_BLIT, SHADER_CUTOUT, SHADER_FILTER,
 };
 use crate::targets::compute_aspect_uv_scale_offset;
@@ -150,6 +150,7 @@ impl<'m> LayerCompositor<'m> {
                 let frame = CompositorFrame {
                     texture: camera_base,
                     view,
+                    preview_slot: PreviewSlot::CameraBase,
                     passthrough: true,
                     render_passes_executed: 0,
                     ping_pong_swaps: 0,
@@ -166,6 +167,7 @@ impl<'m> LayerCompositor<'m> {
             let frame = CompositorFrame {
                 texture: &target.texture,
                 view: &target.view,
+                preview_slot: PreviewSlot::TargetA,
                 passthrough: true,
                 render_passes_executed: state.passes,
                 ping_pong_swaps: 0,
@@ -201,6 +203,11 @@ impl<'m> LayerCompositor<'m> {
         let frame = CompositorFrame {
             texture: &target.texture,
             view: &target.view,
+            preview_slot: if current == 0 {
+                PreviewSlot::TargetA
+            } else {
+                PreviewSlot::TargetB
+            },
             passthrough: false,
             render_passes_executed: state.passes,
             ping_pong_swaps: state.swaps,

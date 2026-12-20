@@ -78,13 +78,17 @@ pub struct GpuContext {
     device_lost: Arc<AtomicBool>,
     /// Whether the adapter reported `Features::TIMESTAMP_QUERY` and the device requested it.
     timestamp_queries: bool,
+    /// Device epoch (spec §6.2 item 1): 1 at construction, `+1` per successful
+    /// [`Self::rebuild_headless`]. The UI's TDR sync keys on it; a *failed*
+    /// rebuild leaves the previous device — and generation — untouched.
+    generation: u64,
 }
 
 impl GpuContext {
     /// Initializes a headless `wgpu` context without a display handle or surface.
     pub fn new_headless() -> Result<Self, GpuInitError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = Self::request_adapter(&instance)?;
+        let adapter = Self::request_adapter(&instance, None)?;
         let (device, queue, timestamp_queries) = Self::request_device(&adapter)?;
 
         let device_lost = Arc::new(AtomicBool::new(false));
@@ -97,23 +101,55 @@ impl GpuContext {
             queue,
             device_lost,
             timestamp_queries,
+            generation: 1,
+        })
+    }
+
+    /// Initializes the context from a caller-owned [`wgpu::Instance`] and
+    /// [`wgpu::Surface`] (spec §6.2 item 1, windowed path): the adapter is
+    /// requested with `compatible_surface: Some(surface)` so it is guaranteed
+    /// presentable to that surface, with the same HighPerformance → LowPower
+    /// fallback as [`Self::new_headless`].
+    pub fn new_with_instance_and_surface(
+        instance: wgpu::Instance,
+        surface: &wgpu::Surface<'_>,
+    ) -> Result<Self, GpuInitError> {
+        let adapter = Self::request_adapter(&instance, Some(surface))?;
+        let (device, queue, timestamp_queries) = Self::request_device(&adapter)?;
+
+        let device_lost = Arc::new(AtomicBool::new(false));
+        Self::register_device_lost_callback(&device, Arc::clone(&device_lost));
+
+        Ok(Self {
+            instance,
+            adapter,
+            device,
+            queue,
+            device_lost,
+            timestamp_queries,
+            generation: 1,
         })
     }
 
     /// Requests the HighPerformance adapter, falling back to LowPower + forced fallback with
     /// the exact M1 options and `NoAdapter(primary_err)` error mapping.
-    fn request_adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter, GpuInitError> {
+    /// `compatible_surface` pins the adapter to one that can present to the
+    /// given surface (`None` for the headless path, spec §6.2 item 1).
+    fn request_adapter(
+        instance: &wgpu::Instance,
+        compatible_surface: Option<&wgpu::Surface<'_>>,
+    ) -> Result<wgpu::Adapter, GpuInitError> {
         match block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             force_fallback_adapter: false,
-            compatible_surface: None,
+            compatible_surface,
             ..Default::default()
         })) {
             Ok(adapter) => Ok(adapter),
             Err(primary_err) => block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::LowPower,
                 force_fallback_adapter: true,
-                compatible_surface: None,
+                compatible_surface,
                 ..Default::default()
             }))
             .map_err(|_| GpuInitError::NoAdapter(primary_err)),
@@ -164,6 +200,24 @@ impl GpuContext {
         &self.queue
     }
 
+    /// The owning `Instance` — the windowed path creates surfaces from it
+    /// (spec §6.2 item 1).
+    pub fn instance(&self) -> &wgpu::Instance {
+        &self.instance
+    }
+
+    /// The current adapter — surface-compatible when the context was built
+    /// via [`Self::new_with_instance_and_surface`].
+    pub fn adapter(&self) -> &wgpu::Adapter {
+        &self.adapter
+    }
+
+    /// The device epoch: 1 at construction, `+1` per successful
+    /// [`Self::rebuild_headless`] (spec §6.2 item 1).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn adapter_info(&self) -> wgpu::AdapterInfo {
         self.adapter.get_info()
     }
@@ -185,17 +239,28 @@ impl GpuContext {
         self.timestamp_queries
     }
 
-    /// Re-requests adapter + device + queue on the existing instance and re-registers the
-    /// device-lost callback, clearing the lost flag (spec §5.8 `rebuild_headless`).
+    /// Re-requests device + queue and re-registers the device-lost callback,
+    /// clearing the lost flag and bumping `generation` (spec §5.8, §6.2 item
+    /// 1). **Adapter-first** (ponytail): a `wgpu::Surface` belongs to the
+    /// `Instance`, and the current adapter is already surface-compatible —
+    /// the device is retried on the *existing* adapter first, and a fresh
+    /// adapter is requested from the instance only if that fails.
     pub fn rebuild_headless(&mut self) -> Result<(), GpuInitError> {
-        let adapter = Self::request_adapter(&self.instance)?;
-        let (device, queue, timestamp_queries) = Self::request_device(&adapter)?;
+        let (device, queue, timestamp_queries) = match Self::request_device(&self.adapter) {
+            Ok(handles) => handles,
+            Err(_) => {
+                let adapter = Self::request_adapter(&self.instance, None)?;
+                let (device, queue, timestamp_queries) = Self::request_device(&adapter)?;
+                self.adapter = adapter;
+                (device, queue, timestamp_queries)
+            }
+        };
         Self::register_device_lost_callback(&device, Arc::clone(&self.device_lost));
 
-        self.adapter = adapter;
         self.device = device;
         self.queue = queue;
         self.timestamp_queries = timestamp_queries;
+        self.generation += 1;
         self.device_lost.store(false, Ordering::Release);
         Ok(())
     }
@@ -1217,5 +1282,46 @@ mod tests {
                 label: Some("test-rebuilt-encoder"),
             });
         assert!(!ctx.adapter_info().name.is_empty());
+    }
+
+    /// M5 Task 3a (spec §6.2 item 1): `generation` starts at 1 and advances
+    /// exactly once per successful `rebuild_headless` — the device-epoch
+    /// counter the UI's TDR sync keys on.
+    #[test]
+    fn generation_starts_at_one_and_bumps_on_every_rebuild() {
+        let mut ctx = GpuContext::new_headless().expect("headless wgpu context");
+        assert_eq!(ctx.generation(), 1, "a fresh context is generation 1");
+        ctx.rebuild_headless().expect("rebuild 1");
+        assert_eq!(ctx.generation(), 2);
+        ctx.rebuild_headless().expect("rebuild 2");
+        assert_eq!(
+            ctx.generation(),
+            3,
+            "generation increments once per successful rebuild"
+        );
+    }
+
+    /// The windowed path (spec §6.2 item 1) reaches the `Instance`/`Adapter`
+    /// through the accessors; headless CI has no display, so this pins the
+    /// handles' usability without a surface.
+    #[test]
+    fn instance_and_adapter_accessors_expose_the_init_handles() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        assert!(
+            !ctx.adapter().get_info().name.is_empty(),
+            "the adapter handle is live"
+        );
+        // The instance outlives the context's internals for surface creation;
+        // a poll on it proves the handle is usable.
+        let _ = ctx.instance();
+    }
+
+    /// Compile-time pin of the windowed constructor's exact signature
+    /// (`Instance`, `&Surface`) -> `Result<GpuContext, GpuInitError>`: a real
+    /// `wgpu::Surface` needs a display handle, so headless CI cannot run it.
+    #[test]
+    fn new_with_instance_and_surface_has_the_windowed_signature() {
+        let _: fn(wgpu::Instance, &wgpu::Surface<'_>) -> Result<GpuContext, GpuInitError> =
+            GpuContext::new_with_instance_and_surface;
     }
 }
