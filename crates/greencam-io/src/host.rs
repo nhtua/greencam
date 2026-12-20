@@ -122,6 +122,27 @@ fn is_self_capture_node(driver: &str, path: &Path, own_output_nodes: &[PathBuf])
             .any(|own_node| own_node.as_path() == path)
 }
 
+/// Finding 10 (spec §6.1B): resolve the capture target for
+/// [`platform_open_capture`] through the SAME self-capture loopback filter
+/// enumeration applies, so opening can never feed a virtual camera back into
+/// itself. An explicit `v4l2 loopback` (or own-output) id is rejected with
+/// [`HostError::DeviceLost`]; `None` resolves to the first non-filtered device.
+/// Pure and self-contained: unit-testable without `/dev` and on any OS.
+fn resolve_open_device(
+    devices: &[LinuxCaptureDevice],
+    device_id: Option<&str>,
+    own_output_nodes: &[PathBuf],
+) -> Result<LinuxCaptureDevice, HostError> {
+    let mut filtered = devices
+        .iter()
+        .filter(|device| !is_self_capture_node(&device.driver, &device.path, own_output_nodes));
+    let selected = match device_id {
+        Some(bus_info) => filtered.find(|device| device.bus_info == bus_info),
+        None => filtered.next(),
+    };
+    selected.cloned().ok_or(HostError::DeviceLost)
+}
+
 /// Maps enumerated V4L2 capture devices through the loopback filter into the
 /// OS-blind [`CaptureDeviceInfo`] view (pure: unit-testable without `/dev`).
 fn capture_device_infos(
@@ -247,6 +268,22 @@ fn open_mock_capture(req: CaptureReq) -> Result<(Box<dyn Capture>, FrameLayout),
 
 #[cfg(all(target_os = "linux", feature = "backend-linux"))]
 fn platform_open_capture(req: CaptureReq) -> Result<(Box<dyn Capture>, FrameLayout), HostError> {
+    // Finding 10 (spec §6.1B): the self-capture loopback filter applies at
+    // OPEN, not just enumeration. Resolve the target through the same filter;
+    // a loopback/own-output id is rejected and `None` picks the first
+    // non-loopback device, so a capture stream can never feed the virtual
+    // camera back into itself.
+    let own_output_nodes: Vec<PathBuf> = crate::linux::enumerate_output_devices()
+        .into_iter()
+        .map(|device| device.path)
+        .collect();
+    let selected = resolve_open_device(
+        &crate::linux::enumerate_devices(),
+        req.device_id.as_deref(),
+        &own_output_nodes,
+    )?;
+    let mut req = req;
+    req.device_id = Some(selected.bus_info);
     let mut capture = crate::linux::V4l2Capture::new();
     let layout = capture.open(req)?;
     Ok((Box::new(capture), layout))
@@ -360,6 +397,52 @@ mod tests {
         assert!(infos.iter().all(|info| !info.is_mock));
     }
 
+    /// Finding 10 (BLOCKER, spec §6.1B): the self-capture loopback filter must
+    /// apply when OPENING a capture device, not only when enumerating. The open
+    /// target is resolved through the same predicate: an explicit `v4l2 loopback`
+    /// (or own-output) id is rejected, and `None` picks the first non-loopback
+    /// device so a stream can never feed the virtual camera back into itself.
+    #[test]
+    fn open_target_resolution_applies_the_loopback_filter() {
+        let devices = sample_v4l2_devices();
+
+        // An explicit loopback id is rejected at open — it is never a valid
+        // capture source, even though the node physically exists.
+        assert_eq!(
+            resolve_open_device(&devices, Some("v4l2_loopback-0"), &[]).unwrap_err(),
+            HostError::DeviceLost,
+            "opening the loopback node is rejected"
+        );
+
+        // `None` resolves to the first non-loopback device (video0, usb).
+        let picked = resolve_open_device(&devices, None, &[]).expect("a real camera exists");
+        assert_eq!(picked.bus_info, "usb-0000:00:14.0-1");
+
+        // A real (non-loopback) explicit id still opens.
+        let picked =
+            resolve_open_device(&devices, Some("pci-0000:01:00.0"), &[]).expect("real device");
+        assert_eq!(picked.bus_info, "pci-0000:01:00.0");
+
+        // `None` also skips GreenCam's own output node (path-based filter).
+        let own_output_nodes = vec![PathBuf::from("/dev/video11")];
+        let picked =
+            resolve_open_device(&devices, None, &own_output_nodes).expect("a real camera exists");
+        assert_eq!(picked.bus_info, "usb-0000:00:14.0-1");
+
+        // An explicitly requested own-output node is rejected too.
+        assert_eq!(
+            resolve_open_device(&devices, Some("pci-0000:01:00.0"), &own_output_nodes).unwrap_err(),
+            HostError::DeviceLost,
+            "opening GreenCam's own output node is rejected"
+        );
+
+        // No non-loopback device at all: `None` has nothing to open.
+        assert_eq!(
+            resolve_open_device(&[], None, &[]).unwrap_err(),
+            HostError::DeviceLost
+        );
+    }
+
     #[test]
     fn enumerate_capture_devices_lists_mock_first() {
         let devices = enumerate_capture_devices();
@@ -433,6 +516,39 @@ mod tests {
             .expect("mock poll")
             .expect("mock frame metadata");
         assert_eq!(meta.layout, layout);
+    }
+
+    /// Finding 10 (BLOCKER) end-to-end: opening GreenCam's OWN virtual-camera
+    /// node through the public [`open_capture`] must be rejected, not just
+    /// filtered out of enumeration. Requires a loaded loopback node:
+    //  Setup:  sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1
+    //  Run:    cargo test -p greencam-io --all-features --lib \
+    //            open_capture_rejects_a_loopback_node -- --ignored --nocapture
+    //  After:  sudo rmmod v4l2loopback
+    #[cfg(all(target_os = "linux", feature = "backend-linux"))]
+    #[test]
+    #[ignore]
+    fn open_capture_rejects_a_loopback_node() {
+        let output_nodes = crate::linux::enumerate_output_devices();
+        let Some(loopback) = output_nodes.first() else {
+            eprintln!("no v4l2loopback node present — load it first (setup comment above)");
+            return;
+        };
+        let err = match open_capture(CaptureReq {
+            device_id: Some(loopback.bus_info.clone()),
+            width: 640,
+            height: 480,
+            fps: 30,
+            preferred_formats: vec![FrameFormat::Yuyv],
+        }) {
+            Ok(_) => panic!("opening the virtual-camera node as a capture source must be rejected"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err,
+            HostError::DeviceLost,
+            "the loopback node is refused as a capture device"
+        );
     }
 
     #[test]
