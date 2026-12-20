@@ -43,9 +43,9 @@ pub enum InspectorAction {
     SetLayerOpacity { instance_id: u64, opacity: f32 },
     /// Set mask scope (controller `set_mask_scope`).
     SetMaskScope { instance_id: u64, scope: LayerScope },
-    /// Set render scale (no controller mutator yet — pending lead ruling).
+    /// Set render scale (controller `set_pass_scale`).
     SetPassScale { instance_id: u64, scale: PassScale },
-    /// Set blend mode (no controller mutator yet — pending lead ruling).
+    /// Set blend mode (controller `set_blend_mode`).
     SetBlendMode { instance_id: u64, blend: BlendMode },
     /// Set the shared cutout edge (controller `set_matte_edge`).
     SetMatteEdge { feather_px: u32, threshold: f32 },

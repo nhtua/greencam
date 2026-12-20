@@ -48,12 +48,14 @@ pub enum LayerStackAction {
     SetLayerOpacity { instance_id: u64, opacity: f32 },
     /// Move `instance_id` to `target` (0-based top-of-stack index).
     MoveLayer { instance_id: u64, target: usize },
-    /// Duplicate `instance_id` (no controller mutator yet — pending lead ruling).
+    /// Duplicate `instance_id` (controller `duplicate_layer`).
     DuplicateLayer { instance_id: u64 },
-    /// Rename the selected layer (no label field yet — pending lead ruling).
+    /// Rename the selected layer (controller `rename_layer`; label is a
+    /// draft-private map — undo restores config, not the label).
     RenameLayer { name: String },
-    /// Start a measured capture (Measure Δ button; controller tracker is
-    /// runtime-owned — pending lead ruling on the dispatch path).
+    /// Start a measured capture (Measure Δ button; controller
+    /// `measure_delta_start` kicks off the T6 tracker and disables the layer
+    /// for the baseline; phase reactions are runtime-owned).
     MeasureDelta,
     /// Re-enable a TDR-trapped shader (controller `re_enable_shader`).
     ReEnableShader { plugin_id: String },
@@ -947,8 +949,9 @@ fn row_menu(
             instance_id: row.instance_id,
         });
     }
-    // Rename F2: `LayerInstance` has no user-label field yet — the action
-    // carries the intent; dispatch awaits the lead ruling on the mutator.
+    // Rename F2: `LayerInstance` has no user-label field yet — the shell
+    // dispatches this to `AppController::rename_layer` (draft-private label
+    // map); the label is not carried in `PipelineConfig` snapshots.
     if ui.small_button(strings.get(StrKey::ActionRename)).clicked() {
         actions.push(LayerStackAction::RenameLayer {
             name: humanize(&row.plugin_id),
