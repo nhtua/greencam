@@ -285,6 +285,27 @@ pub(crate) mod testutil {
             },
         ]
     }
+
+    /// Inject a full primary-pointer click pair (move + press + release at
+    /// one position) — headless button driving (one frame registers the
+    /// click when the widget rect exists from a previous pass).
+    pub fn pointer_click(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -452,6 +473,16 @@ pub struct ShellPass {
     /// Viewport video-well rect (the handler composites the preview quad
     /// there; `None` when the toolbar claimed the whole area).
     pub video_well: Option<Rect>,
+    /// UX-06: narrow-tier drawer-toggle response rect (`None` in every other
+    /// tier) — the toggle button's interactive rect; it must never overlap
+    /// the viewport's toolbar content.
+    pub narrow_toggle_rect: Option<Rect>,
+    /// UX-06: narrow-tier viewport rect (`None` in every other tier) — the
+    /// area the viewport panel is laid out into.
+    pub narrow_viewport_rect: Option<Rect>,
+    /// UX-06: narrow-tier open-drawer overlay rect (`None` when the rails
+    /// are closed or in every other tier).
+    pub narrow_drawer_rect: Option<Rect>,
     /// `Cmd/Ctrl+Z` request (dispatch calls `AppController::undo`).
     pub want_undo: bool,
     /// Redo request (`Cmd/Ctrl+Shift+Z` / `Ctrl+Y`).
@@ -463,6 +494,11 @@ const UI_SCALE_STEPS: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
 
 /// Top I/O Bar height (48 px fixed, ui-ux §2).
 const IO_BAR_HEIGHT: f32 = 48.0;
+
+/// Narrow-tier drawer-toggle gutter width (ui-ux §2: `28 px` vertical
+/// drawer toggle; UX-06 — reserved beside the viewport, never painted
+/// over toolbar content).
+const NARROW_GUTTER_WIDTH: f32 = 28.0;
 
 /// Persistent shell state across frames (owned by the Task 11 frontend).
 #[derive(Debug)]
@@ -824,6 +860,19 @@ impl StudioShell {
         *last_pass = Some(now);
     }
 
+    /// UX-06: narrow-tier middle-band geometry — the drawer toggle's
+    /// reserved leading gutter (ui-ux §2: `28 px` vertical drawer toggle)
+    /// and the viewport rect beside it. The viewport never starts at
+    /// `mid.min`, so the toggle never paints over toolbar content.
+    fn narrow_rects(mid: Rect) -> (Rect, Rect) {
+        let gutter = Rect::from_min_size(mid.min, Vec2::new(NARROW_GUTTER_WIDTH, mid.height()));
+        let viewport = Rect::from_min_size(
+            egui::pos2(mid.min.x + NARROW_GUTTER_WIDTH, mid.min.y),
+            Vec2::new((mid.width() - NARROW_GUTTER_WIDTH).max(0.0), mid.height()),
+        );
+        (gutter, viewport)
+    }
+
     /// The middle band (rails + viewport) per layout tier.
     #[allow(clippy::too_many_arguments)]
     fn render_middle(
@@ -921,8 +970,13 @@ impl StudioShell {
                 );
             }
             ShellLayout::Narrow => {
-                // Rails auto-collapse: the viewport fills; the 28 px toggle
-                // opens an overlay drawer with scrolling interiors.
+                // UX-06: the toggle owns a real leading gutter — the viewport
+                // is laid out BESIDE it, never under it, so the 28 px toggle
+                // never paints over the toolbar's leading-edge cadence
+                // readout. The toggle opens an overlay drawer with
+                // scrolling interiors.
+                let (gutter, viewport_rect) = Self::narrow_rects(mid);
+                pass.narrow_viewport_rect = Some(viewport_rect);
                 Self::render_viewport(
                     ui,
                     vm,
@@ -931,29 +985,43 @@ impl StudioShell {
                     mirror_preview,
                     mirror_output,
                     compare_hold,
-                    mid,
+                    viewport_rect,
                     pass,
                 );
-                let toggle = Rect::from_min_size(mid.min, Vec2::new(28.0, mid.height()));
                 {
-                    let mut toggle_ui = ui.new_child(UiBuilder::new().max_rect(toggle));
+                    let mut toggle_ui = ui.new_child(UiBuilder::new().max_rect(gutter));
                     let label = if *rails_open {
                         strings.get(StrKey::GlyphCross)
                     } else {
                         strings.get(StrKey::GlyphSettings)
                     };
-                    if toggle_ui
-                        .add(egui::Button::new(label).min_size(Vec2::new(28.0, 28.0)))
-                        .clicked()
-                    {
+                    let response = toggle_ui
+                        .add(
+                            egui::Button::new(label)
+                                .min_size(Vec2::new(NARROW_GUTTER_WIDTH, NARROW_GUTTER_WIDTH)),
+                        )
+                        .on_hover_text(strings.get(StrKey::StudioPanels));
+                    // UX-06: the icon-only toggle carries the frozen
+                    // "Studio panels" label (tooltip above + AccessKit name);
+                    // a 28 px vertical toggle cannot show the text visibly.
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            response.enabled(),
+                            strings.get(StrKey::StudioPanels),
+                        )
+                    });
+                    pass.narrow_toggle_rect = Some(response.rect);
+                    if response.clicked() {
                         *rails_open = !*rails_open;
                     }
                 }
                 if *rails_open {
                     let drawer = Rect::from_min_size(
-                        egui::pos2(mid.min.x + 28.0, mid.min.y),
-                        Vec2::new((mid.width() - 28.0).clamp(0.0, 360.0), mid.height()),
+                        viewport_rect.min,
+                        Vec2::new(viewport_rect.width().clamp(0.0, 360.0), mid.height()),
                     );
+                    pass.narrow_drawer_rect = Some(drawer);
                     let mut drawer_ui = ui.new_child(UiBuilder::new().max_rect(drawer));
                     egui::ScrollArea::vertical()
                         .id_salt("greencam.narrow_rails")
@@ -1865,6 +1933,164 @@ mod shell_tests {
         assert_eq!(ShellLayout::from_width(1279.0), ShellLayout::Compact);
         assert_eq!(ShellLayout::from_width(1024.0), ShellLayout::Compact);
         assert_eq!(ShellLayout::from_width(1023.0), ShellLayout::Narrow);
+    }
+
+    /// UX-06 (Task 6): the narrow-tier drawer toggle never paints over
+    /// toolbar content. Headless render at the captured 932×618 and around
+    /// the 1024 px breakpoint at every UI scale. Production applies the UI
+    /// scale as zoom (`set_zoom_factor`): logical points = physical px ÷
+    /// scale, and the shell's tiers key on logical width — so the matrix
+    /// shrinks the point space per scale. Asserts the toggle rect overlaps
+    /// neither the viewport rect nor the toolbar's leading-edge band (the
+    /// cadence readout zone), and stays on screen; above the narrow tier no
+    /// toggle exists at all.
+    #[test]
+    fn narrow_drawer_toggle_never_covers_toolbar_content() {
+        let sizes = [
+            (932.0, 618.0),
+            (1023.0, 768.0),
+            (1024.0, 768.0),
+            (1025.0, 768.0),
+        ];
+        for (phys_w, phys_h) in sizes {
+            for scale in [1.0, 1.25, 1.5, 2.0] {
+                let (w, h) = (phys_w / scale, phys_h / scale);
+                let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+                let vm = ctrl.build_view_model(0);
+                let data = shell_data();
+                let ctx = egui::Context::default();
+                crate::frontend::egui::theme::apply(&ctx);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(w, h))),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .entry(ctx.viewport_id())
+                    .or_default()
+                    .native_pixels_per_point = Some(scale);
+                let mut shell = StudioShell::new();
+                let mut pass = ShellPass::default();
+                let _ = ctx.run_ui(input, |ui| {
+                    shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+                });
+
+                let size_note = format!("{phys_w}×{phys_h} @{scale} ({w:.0}×{h:.0} pts)");
+                match ShellLayout::from_width(w) {
+                    ShellLayout::Narrow => {
+                        let toggle = pass
+                            .narrow_toggle_rect
+                            .expect("narrow tier paints the toggle");
+                        let viewport = pass
+                            .narrow_viewport_rect
+                            .expect("narrow tier lays out the viewport");
+                        assert!(
+                            viewport.width() > 0.0,
+                            "the viewport survives the gutter at {size_note}"
+                        );
+                        assert!(
+                            !toggle.intersect(viewport).is_positive(),
+                            "UX-06: the toggle {toggle:?} must not overlap the viewport \
+                             {viewport:?} at {size_note}"
+                        );
+                        // The toolbar's leading-edge band — the cadence
+                        // readout zone (viewport.rs lays it out at the
+                        // leading edge of the viewport rect).
+                        let toolbar_band = Rect::from_min_size(
+                            viewport.min,
+                            Vec2::new(viewport.width(), viewport::VIEWPORT_TOOLBAR_HEIGHT),
+                        );
+                        assert!(
+                            !toggle.intersect(toolbar_band).is_positive(),
+                            "UX-06: the toggle must not cover the toolbar cadence band at {size_note}"
+                        );
+                        let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), Vec2::new(w, h));
+                        assert!(
+                            screen.contains_rect(toggle),
+                            "the toggle stays on screen at {size_note}"
+                        );
+                    }
+                    ShellLayout::Compact | ShellLayout::Standard | ShellLayout::Wide => {
+                        assert!(
+                            pass.narrow_toggle_rect.is_none(),
+                            "no drawer toggle above the narrow tier at {size_note}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// UX-06 (Task 6): every panel remains reachable in narrow mode — the
+    /// toggle click opens the drawer overlay (Layers + Inspector interiors
+    /// with scrolling), the drawer never covers the toggle (it stays
+    /// clickable to close), and a second click closes it again.
+    #[test]
+    fn narrow_drawer_toggle_opens_and_closes_reachable_panels() {
+        let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+        let vm = ctrl.build_view_model(0);
+        let data = shell_data();
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let mut shell = StudioShell::new();
+
+        // Frame 1: closed — record the toggle rect.
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_in(&ctx, 932.0, 618.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        let toggle = pass
+            .narrow_toggle_rect
+            .expect("narrow tier paints the toggle");
+        assert!(!shell.rails_open, "the drawer starts closed");
+        assert!(
+            pass.narrow_drawer_rect.is_none(),
+            "no drawer overlay when closed"
+        );
+
+        // Frame 2: click the toggle → the drawer opens beside the gutter.
+        let center = toggle.center();
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_in(
+            &ctx,
+            932.0,
+            618.0,
+            1.0,
+            testutil::pointer_click(center),
+            |ui| {
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+            },
+        );
+        assert!(
+            shell.rails_open,
+            "clicking the toggle opens the rails drawer"
+        );
+        let drawer = pass
+            .narrow_drawer_rect
+            .expect("the open drawer records its rect");
+        assert!(
+            drawer.width() > 0.0 && drawer.height() > 0.0,
+            "the drawer has real interior area for the panels"
+        );
+        assert!(
+            !drawer.intersect(toggle).is_positive(),
+            "the drawer never covers the toggle — it stays clickable to close"
+        );
+
+        // Frame 3: click the toggle again → closes.
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_in(
+            &ctx,
+            932.0,
+            618.0,
+            1.0,
+            testutil::pointer_click(center),
+            |ui| {
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+            },
+        );
+        assert!(!shell.rails_open, "a second click closes the drawer");
+        assert!(pass.narrow_drawer_rect.is_none());
     }
 
     // ---- Task 11 residual: dispatch arms that were no-ops are now real ----
