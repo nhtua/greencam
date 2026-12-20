@@ -15,4 +15,210 @@ pub enum StrKey {
     CommandFailedTroubleshooting,
     /// One-time dismissible browser-cache advisory toast (spec §6.4).
     BrowserCacheAdvisory,
+
+    // ---- M5 Task 4 (additive; never reorder/remove the variants above) ----
+    //
+    // The 7 × 3 `(SinkState, HostPlatform)` remediation matrix, byte-for-byte
+    // verbatim from `05` §5 (which `ui-ux.md` §4.2 rules authoritative over
+    // `01` §6 where the two differ). `PermissionDenied`'s `DeniedBy` detail
+    // (`policy` / `portal` / `tcc` / `consent`) is printed beside the string
+    // (`05` §5), not encoded in the key — so the matrix stays 7 × 3, not 7 ×
+    // 3 × 4. `ProducerNotConnected` is never raised on Linux (`01` §6, `05`
+    // §5); that one cell maps to the empty string so `get()` is total and
+    // `StringTable::remediation` reports `None`.
+    /// `Ready` — Linux.
+    RemediationReadyLinux,
+    /// `Ready` — macOS.
+    RemediationReadyMacOs,
+    /// `Ready` — Windows.
+    RemediationReadyWindows,
+    /// `PermissionDenied` — Linux.
+    RemediationPermissionDeniedLinux,
+    /// `PermissionDenied` — macOS.
+    RemediationPermissionDeniedMacOs,
+    /// `PermissionDenied` — Windows.
+    RemediationPermissionDeniedWindows,
+    /// `NeedsSystemInstall` — Linux.
+    RemediationNeedsSystemInstallLinux,
+    /// `NeedsSystemInstall` — macOS.
+    RemediationNeedsSystemInstallMacOs,
+    /// `NeedsSystemInstall` — Windows.
+    RemediationNeedsSystemInstallWindows,
+    /// `DeviceBusy` — Linux.
+    RemediationDeviceBusyLinux,
+    /// `DeviceBusy` — macOS.
+    RemediationDeviceBusyMacOs,
+    /// `DeviceBusy` — Windows.
+    RemediationDeviceBusyWindows,
+    /// `DeviceLost` — Linux.
+    RemediationDeviceLostLinux,
+    /// `DeviceLost` — macOS.
+    RemediationDeviceLostMacOs,
+    /// `DeviceLost` — Windows.
+    RemediationDeviceLostWindows,
+    /// `ProducerNotConnected` — Linux (never raised; empty placeholder).
+    RemediationProducerNotConnectedLinux,
+    /// `ProducerNotConnected` — macOS.
+    RemediationProducerNotConnectedMacOs,
+    /// `ProducerNotConnected` — Windows.
+    RemediationProducerNotConnectedWindows,
+    /// `GpuDeviceLost` — Linux.
+    RemediationGpuDeviceLostLinux,
+    /// `GpuDeviceLost` — macOS.
+    RemediationGpuDeviceLostMacOs,
+    /// `GpuDeviceLost` — Windows.
+    RemediationGpuDeviceLostWindows,
+
+    /// Unified I/O-bar CTA: `"Start"` (ui-ux §4.1).
+    CtaStart,
+    /// Unified I/O-bar CTA: `"Stop"` (ui-ux §4.1).
+    CtaStop,
+    /// Unified I/O-bar CTA: `"Stop retrying"` (ui-ux §4.1, `StopRetrying`).
+    CtaStopRetrying,
+    /// Status tally: `"Preview only"`.
+    TallyPreviewOnly,
+    /// Status tally: `"Virtual camera on"`.
+    TallyVirtualCameraOn,
+    /// Status tally: `"Needs System Install"`.
+    TallyNeedsSystemInstall,
+    /// Status tally: `"Permission Denied"` (the `DeniedBy` detail follows).
+    TallyPermissionDenied,
+    /// Status tally: `"Camera Busy"`.
+    TallyCameraBusy,
+    /// Status tally: `"Disconnected"`.
+    TallyDisconnected,
+    /// Status tally: `"Connecting"`.
+    TallyConnecting,
+    /// `GpuDeviceLost` banner phase 1: `"Recovering GPU…"`.
+    BannerRecoveringGpu,
+    /// `GpuDeviceLost` banner phase 2: `"GPU Recovered — third-party shaders paused"`.
+    BannerGpuRecovered,
+    /// Phase-2 banner button: `"Re-enable all"`.
+    ActionReEnableAll,
+    /// Re-enable button for a shader trapped ≥ 2 times.
+    ActionReEnableMayCrashAgain,
+
+    /// Remediation sub-row subject chip: `"Camera:"` (ui-ux §4.2).
+    SubjectCamera,
+    /// Remediation sub-row subject chip: `"Output:"` (ui-ux §4.2).
+    SubjectOutput,
+    /// Command chip Copy button: `"Copy"` (ui-ux §4.2).
+    ActionCopy,
+    /// 2 s Copy feedback: `"Copied"` (ui-ux §4.2).
+    FeedbackCopied,
+    /// Copy-button caption: `"GreenCam never runs privileged commands automatically."`.
+    CopyCaption,
+    /// Linux re-detection button: `"Check again"` (ui-ux §4.2).
+    ActionCheckAgain,
+    /// Reserved M5-hidden helper button: `"Set Up Virtual Camera…"` (ui-ux §4.2).
+    ActionSetUpVirtualCamera,
+
+    /// Look-rail header label: `"Look"` (ui-ux §4.3).
+    LookLabel,
+    /// Look action: `"Save"`.
+    ActionSave,
+    /// Look action: `"Save As…"`.
+    ActionSaveAs,
+    /// Look action: `"Revert"`.
+    ActionRevert,
+    /// Look action: `"Rename"`.
+    ActionRename,
+    /// Look action: `"Delete"`.
+    ActionDelete,
+    /// Layer-stack control: `"+ Add Layer"` (ui-ux §4.3).
+    ActionAddLayer,
+    /// `+ Add Layer` disabled at the 32-layer cap.
+    MaxLayersReached,
+    /// M6-disabled `Person Cutout` / `Background Blur` caption.
+    RequiresAiMattingM6,
+    /// Layer-order anchor: `"Foreground"` (glyph drawn by the panel).
+    AnchorForeground,
+    /// Layer-order anchor: `"Background"` (glyph drawn by the panel).
+    AnchorBackground,
+    /// Empty-state starter: `"+ Warm tint"`.
+    StarterWarmTint,
+    /// Empty-state starter: `"+ Add sticker"`.
+    StarterAddSticker,
+    /// Layer context menu: `"Duplicate"`.
+    MenuDuplicate,
+    /// Layer context menu: `"Move Up"`.
+    MenuMoveUp,
+    /// Layer context menu: `"Move Down"`.
+    MenuMoveDown,
+    /// Layer context menu: `"Move to Top"`.
+    MenuMoveToTop,
+    /// Layer context menu: `"Move to Bottom"`.
+    MenuMoveToBottom,
+    /// Layer context menu: `"Measure Δ"` (A/B cost toggle, OPEN-UI-10).
+    MenuMeasureDelta,
+    /// Layer context menu: `"Remove"`.
+    MenuRemove,
+    /// Plugin badge: `"Bundled"`.
+    BadgeBundled,
+    /// Plugin badge: `"Unverified"`.
+    BadgeUnverified,
+    /// Plugin metadata disclosure: `"Details"` (`▸` drawn by the panel).
+    DetailsDisclosure,
+    /// Row status pill: `"Trapped (TDR)"`.
+    PillTrappedTdr,
+    /// Row status pill: `"Missing plugin"` (absent-plugin placeholder).
+    PillMissingPlugin,
+    /// Row status pill: `"Defaults reset"`.
+    PillDefaultsReset,
+
+    /// Viewport toolbar toggle: `"Guides"` (ui-ux §4.4).
+    ViewportGuides,
+    /// Viewport toolbar hold-to-compare: `"Compare"` (`\` hint drawn by the panel).
+    ViewportCompare,
+    /// Divergent-mirror caption: `"Preview mirrored · Output normal"`.
+    MirrorDivergentCaption,
+    /// Video-well placeholder: `"Connecting camera…"`.
+    PlaceholderConnecting,
+    /// Video-well placeholder: `"No camera connected — open Camera selector"`.
+    PlaceholderNoCamera,
+
+    /// Inspector common section: `"Layer"`.
+    SectionLayer,
+    /// Inspector control: `"Enabled"`.
+    ControlEnabled,
+    /// Inspector control: `"Layer opacity"`.
+    ControlLayerOpacity,
+    /// Inspector control: `"Mask scope"`.
+    ControlMaskScope,
+    /// Mask-scope segment: `"All"`.
+    ScopeAll,
+    /// Mask-scope segment: `"BG"` (M5-disabled).
+    ScopeBg,
+    /// Mask-scope segment: `"FG"` (M5-disabled).
+    ScopeFg,
+    /// M5-disabled scope tooltip: `"Requires Person Cutout (M6)"`.
+    ScopeM6Tooltip,
+    /// Inspector disclosure: `"Advanced"` (`▸` drawn by the panel).
+    AdvancedDisclosure,
+    /// `file` param button: `"Choose File…"`.
+    FileChoose,
+    /// `file` param button: `"Clear"`.
+    FileClear,
+    /// `file` param empty-value placeholder: `"Using built-in asset"`.
+    FileBuiltinPlaceholder,
+    /// `file` param missing/oversized inline warning: `"File unavailable — using default"`.
+    FileUnavailableWarning,
+    /// Global-view undoable action: `"Reset All to Defaults"`.
+    ActionResetAllDefaults,
+
+    /// Diagnostics drawer tab: `"Timing"`.
+    DiagTabTiming,
+    /// Diagnostics drawer tab: `"Engine"`.
+    DiagTabEngine,
+    /// Diagnostics drawer tab: `"Plugins"`.
+    DiagTabPlugins,
+    /// Clickable gate pill: `"Over"` (selects the heaviest layer).
+    GatePillOver,
+
+    /// Quit-modal button: `"Save & Quit"` (ui-ux §5).
+    QuitSaveAndQuit,
+    /// Quit-modal button: `"Discard & Quit"` (ui-ux §5).
+    QuitDiscardAndQuit,
+    /// Quit-modal button: `"Cancel"` (ui-ux §5, `Escape`).
+    QuitCancel,
 }
