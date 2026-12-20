@@ -446,4 +446,7 @@ pub enum StrKey {
     AxisFieldW,
     /// `"H"` — Vec2Rect synchronized height field identifier (ui-ux.md naming).
     AxisFieldH,
+    /// Finding 26: one-time notice when `settings.toml` could not be read —
+    /// defaults were applied and the file is left in place.
+    SettingsLoadFailed,
 }

@@ -895,7 +895,9 @@ impl Studio {
         event_loop: &ActiveEventLoop,
         proxy: EventLoopProxy<AppEvent>,
     ) -> Result<Self, String> {
-        // Settings → initial capture request.
+        // Settings → initial capture request. Finding 26: the load issue is
+        // NOT dropped here — `AppController::new` (below) retains it from the
+        // same store and the shell surfaces the one-time notice.
         let (prefs, _issue) = opts.store.load_settings();
         let req = initial_capture_req(&prefs, opts.mock);
 

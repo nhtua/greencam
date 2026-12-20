@@ -233,6 +233,10 @@ pub struct AppController {
     /// replaces the draft with the empty placeholder. Cleared by a confirmed
     /// load, any clean load, or a successful save.
     pending_load_issue: Option<(String, LoadIssue)>,
+    /// Finding 26: why `settings.toml` fell back to defaults at startup —
+    /// retained (never dropped) so the shell can surface the one-time notice.
+    /// `None` on a clean or absent settings file.
+    settings_issue: Option<LoadIssue>,
 }
 impl AppController {
     /// A controller over `pipeline` + `store` for `platform`. Loads
@@ -244,7 +248,7 @@ impl AppController {
         store: SettingsStore,
         platform: HostPlatform,
     ) -> Self {
-        let (prefs, _issue) = store.load_settings();
+        let (prefs, issue) = store.load_settings();
         let mut controller = Self {
             pipeline,
             store,
@@ -283,6 +287,7 @@ impl AppController {
             look_truncated_count: 0,
             pending_load_issue: None,
             look_toast: None,
+            settings_issue: issue,
         };
         controller.publish();
         controller
@@ -498,6 +503,14 @@ impl AppController {
     /// no Look event is pending.
     pub fn take_look_toast(&mut self) -> Option<String> {
         self.look_toast.take()
+    }
+
+    /// Finding 26: why `settings.toml` fell back to defaults at startup
+    /// (`None` on a clean or absent file). The shell surfaces this as the
+    /// one-time notice; the issue is never silently dropped.
+    #[must_use]
+    pub fn settings_issue(&self) -> Option<LoadIssue> {
+        self.settings_issue
     }
 
     /// All saved Look display names (`"Default"` first).
@@ -3479,6 +3492,31 @@ mod tests {
         assert!(c.layers.is_empty(), "the draft became the placeholder");
         assert_eq!(c.look_name(), "Broken");
         assert!(c.undo_depth() >= 1, "the swap is undoable");
+    }
+
+    /// Finding 26: the settings-load issue is retained by the controller —
+    /// never silently dropped at `new()`. A corrupt `settings.toml` surfaces
+    /// [`LoadIssue::Corrupt`]; a clean or absent file surfaces `None`. The
+    /// shell drains this via [`Self::settings_issue`] for the one-time notice.
+    #[test]
+    fn settings_load_issue_is_retained_not_dropped() {
+        let tmp = TempDir::new("settings-issue");
+        fs::write(tmp.path().join("settings.toml"), "not toml {{{").expect("corrupt settings");
+        let c = AppController::new(
+            Box::new(MockPipeline::default()),
+            SettingsStore::with_root(tmp.path()),
+            HostPlatform::Linux,
+        );
+        assert_eq!(c.settings_issue(), Some(LoadIssue::Corrupt));
+
+        // Absent settings → no issue (defaults, nothing to report).
+        let tmp = TempDir::new("settings-absent");
+        let c = AppController::new(
+            Box::new(MockPipeline::default()),
+            SettingsStore::with_root(tmp.path()),
+            HostPlatform::Linux,
+        );
+        assert_eq!(c.settings_issue(), None);
     }
 
     #[test]

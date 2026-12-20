@@ -191,6 +191,29 @@ pub(crate) mod testutil {
         (dir, controller, shared)
     }
 
+    /// Same as [`controller`], but `settings.toml` on disk is corrupt — the
+    /// controller retains [`LoadIssue::Corrupt`] (finding 26), so panel tests
+    /// can drive the one-time settings notice.
+    pub fn controller_with_corrupt_settings(
+        status: SinkState,
+    ) -> (TempDir, AppController, SharedMock) {
+        let dir = TempDir::new("ctrl-corrupt");
+        let config = dir.path().join("config");
+        std::fs::create_dir_all(&config).expect("config dir");
+        std::fs::write(config.join("settings.toml"), "not toml {{{").expect("corrupt settings");
+        let store = SettingsStore::with_root(&config);
+        let pipeline = MockPipeline {
+            status: StatusSnapshot {
+                sink_state: status,
+                asset_warnings: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let shared = SharedMock(Arc::new(Mutex::new(pipeline)));
+        let controller = AppController::new(Box::new(shared.clone()), store, HostPlatform::Linux);
+        (dir, controller, shared)
+    }
+
     /// One headless `egui::Context` pass at the given logical size and
     /// scale; returns the [`egui::FullOutput`] for assertions.
     pub fn headless(
@@ -468,6 +491,13 @@ pub struct StudioShell {
     /// Finding 35: previous pass's sink state — the browser-cache advisory
     /// fires on the first transition INTO `Ready` with a live virtual camera.
     prev_sink_state: Option<SinkState>,
+    /// Finding 26: the settings-load notice fired once (the controller owns
+    /// the [`crate::app::persistence::LoadIssue`]; the shell owns this
+    /// one-shot + deadline).
+    settings_notified: bool,
+    /// Finding 26: expiry deadline for the settings notice (8 s — startup
+    /// notices outlive the 4 s action toasts).
+    settings_notice_until: Option<std::time::Instant>,
     /// One-time browser-cache advisory currently shown.
     pub browser_advisory: bool,
     /// Close requested (winit `CloseRequested` on a dirty draft): the quit
@@ -519,6 +549,8 @@ impl StudioShell {
             undo_toast_name: None,
             undo_toast_until: None,
             prev_sink_state: None,
+            settings_notified: false,
+            settings_notice_until: None,
             browser_advisory: false,
             close_requested: false,
             want_reprobe: false,
@@ -649,6 +681,24 @@ impl StudioShell {
                 }
                 _ => None,
             };
+            // Finding 26: a settings-load issue becomes the one-time notice —
+            // the controller retains the issue from `new()`; the shell arms
+            // the 8 s deadline on the first pass that sees it.
+            if !self.settings_notified && ctrl.settings_issue().is_some() {
+                self.settings_notified = true;
+                self.settings_notice_until =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
+            }
+            let notice_text = notice_text.or_else(|| {
+                if self
+                    .settings_notice_until
+                    .is_some_and(|until| std::time::Instant::now() < until)
+                {
+                    Some(strings.get(StrKey::SettingsLoadFailed).to_owned())
+                } else {
+                    None
+                }
+            });
             // Finding 35: the browser-cache advisory fires on the first
             // transition INTO `Ready` with a live virtual camera while the
             // user has not dismissed it yet (ui-ux §4.2; Dismiss persists
@@ -1990,5 +2040,54 @@ mod shell_tests {
             shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
         });
         assert!(!shell.browser_advisory);
+    }
+
+    /// Finding 26: the retained settings-load issue arms the shell's
+    /// one-time notice on the first pass (the controller owns the issue;
+    /// the shell owns the one-shot + 8 s deadline). A clean controller
+    /// never arms it.
+    #[test]
+    fn settings_load_issue_arms_the_one_time_notice() {
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                Vec2::new(1440.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let data = shell_data();
+
+        // Clean controller → the notice never arms.
+        let (_dir, mut clean, _shared) = testutil::controller(SinkState::Ready);
+        let vm = clean.build_view_model(0);
+        let mut shell = StudioShell::new();
+        let mut pass = ShellPass::default();
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            shell.run(ui, &clean, &vm, clean.strings(), &data, &[], &mut pass);
+        });
+        assert!(
+            !shell.settings_notified,
+            "a clean settings file arms nothing"
+        );
+
+        // Corrupt settings.toml → the first pass arms the one-shot notice.
+        let (_dir, mut corrupt, _shared) =
+            testutil::controller_with_corrupt_settings(SinkState::Ready);
+        let vm = corrupt.build_view_model(0);
+        let mut shell = StudioShell::new();
+        let mut pass = ShellPass::default();
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            shell.run(ui, &corrupt, &vm, corrupt.strings(), &data, &[], &mut pass);
+        });
+        assert!(
+            shell.settings_notified,
+            "the retained issue arms the one-shot"
+        );
+        assert!(
+            shell.settings_notice_until.is_some(),
+            "an 8 s deadline is set"
+        );
     }
 }

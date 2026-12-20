@@ -272,6 +272,9 @@ impl StringTable {
             StrKey::AxisFieldY => "Y",
             StrKey::AxisFieldW => "W",
             StrKey::AxisFieldH => "H",
+            StrKey::SettingsLoadFailed => {
+                "Settings could not be read — defaults applied. Your settings file was left untouched."
+            }
         }
     }
 
@@ -1011,6 +1014,7 @@ mod tests {
             AxisFieldY,
             AxisFieldW,
             AxisFieldH,
+            SettingsLoadFailed,
         ]
     }
 }
