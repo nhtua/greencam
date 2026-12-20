@@ -68,6 +68,7 @@ use winit::{
 
 use crate::app::command::UiCommand;
 use crate::app::controller::AppController;
+use crate::app::diagnostics::{FrameTotals, GateEvaluation, LayerCostSample, TimingSourceKind};
 use crate::app::i18n::StringTable;
 use crate::app::keys::StrKey;
 use crate::app::persistence::{DeviceViewPrefs, SettingsStore};
@@ -89,8 +90,9 @@ use crate::surface::{
     WindowAttention, PREVIEW_SLOTS,
 };
 use greencam_core::{CaptureReq, FrameFormat, HostPlatform, ParamValue, SinkKind, SinkState};
-use greencam_gpu::compositor::PreviewSlot;
+use greencam_gpu::compositor::{PreviewSlot, TimingSource};
 use greencam_gpu::ingest::GpuContext;
+use greencam_gpu::limits::GpuLimits;
 use greencam_io::host::{
     current_platform, enumerate_capture_devices, enumerate_output_sinks,
     vcam_setup_helper_available, MOCK_DEVICE_ID, PREVIEW_SINK_ID,
@@ -311,6 +313,62 @@ pub struct TickContext {
     first_frame: bool,
 }
 
+/// One rendered frame's production diagnostics (finding F14): real engine
+/// state + UI measurements. Owned by [`Studio`] with reused buffers, so the
+/// steady-state tick never allocates; copied into the frontend/shell per
+/// arrival tick (the layer vec moves by reference, the capture summary string
+/// is rebuilt only when the capture signature changes).
+#[derive(Default)]
+pub struct FrameDiag {
+    /// Total active frame time for this frame — the render tick's CPU wall
+    /// time. `greencam-gpu` exposes no per-stage samples to the UI thread,
+    /// so this wall time is the honest total-active input to the system gate.
+    pub total_active_ns: u32,
+    /// UI-thread CPU delta for the PREVIOUS tick (view-model build + egui
+    /// pass + tessellation, `05` §9); `None` until the first UI pass
+    /// completes. One tick behind by design: the gate input (`total_active`)
+    /// must land in the SAME pass's fold, the UI delta cannot.
+    pub ui_cpu_delta_ns: Option<u32>,
+    /// GPU time not attributable to a layer (GPU-timestamp mode only).
+    pub unattributed_gpu_ns: u32,
+    /// Per-layer GPU timing samples (GPU-timestamp mode only).
+    pub layers: Vec<LayerCostSample>,
+    /// `true` when layer timings come from GPU timestamp queries.
+    pub timing_source_gpu: bool,
+    /// Pipeline cache occupancy (entry count); `None` while the compositor
+    /// is transiently absent.
+    pub cache_used: Option<u32>,
+    /// Pipeline cache cap (`GpuLimits::max_pipelines`).
+    pub cache_total: Option<u32>,
+    /// Texture VRAM in use (decoded asset bytes, MiB).
+    pub vram_used_mib: Option<f32>,
+    /// The process texture budget (`GpuLimits::max_texture_bytes_process`).
+    pub vram_total_mib: Option<f32>,
+    /// Capture summary cell (`"1080p60 YUYV"` shape), cached by the studio.
+    pub capture_summary: Option<String>,
+    /// `(width, height, fps, mjpg)` signature `capture_summary` was built
+    /// from — the frontend rebuilds the string only when this changes.
+    pub capture_key: (u32, u32, u32, bool),
+    /// Latched asset VRAM budget overrun (diagnostics strip cell).
+    pub asset_budget_exceeded: bool,
+}
+
+/// Engine-state cells for the diagnostics strip (finding F14), owned by
+/// [`EguiFrontend`] and refreshed each arrival tick by
+/// [`EguiFrontend::record_frame_diagnostics`]. The capture summary string is
+/// rebuilt only when `capture_key` changes — no per-tick String allocation.
+#[derive(Default)]
+struct DiagCells {
+    capture_key: (u32, u32, u32, bool),
+    capture_summary: Option<String>,
+    vram_used_mib: Option<f32>,
+    vram_total_mib: Option<f32>,
+    timestamp_source_gpu: bool,
+    pipeline_cache_used: Option<u32>,
+    pipeline_cache_total: Option<u32>,
+    asset_budget_exceeded: bool,
+}
+
 /// The replaceable egui frontend (spec §6.6, plan Task 8b): owns the egui
 /// context + egui-winit state, the [`StudioShell`], the plugin manifests, and
 /// the [`AppController`] itself. The controller is owned (not shared): it
@@ -337,6 +395,9 @@ pub struct EguiFrontend {
     /// updates the per-pass fields in place — no enumeration clone and no
     /// capture-ladder rebuild per pass.
     shell_data: ShellData,
+    /// Engine-state diagnostics cells (finding F14), refreshed each arrival
+    /// tick by [`Self::record_frame_diagnostics`].
+    diag_cells: DiagCells,
 }
 
 impl EguiFrontend {
@@ -379,6 +440,7 @@ impl EguiFrontend {
                 now_ms: 0,
                 diag_data: DiagnosticsBarData::default(),
             },
+            diag_cells: DiagCells::default(),
         }
     }
 
@@ -413,6 +475,46 @@ impl EguiFrontend {
     /// Drain the effects the shell dispatch produced this tick.
     pub fn take_effects(&mut self) -> Vec<AppEffect> {
         std::mem::take(&mut self.pending_effects)
+    }
+
+    /// Finding F14: feed one rendered frame's REAL engine diagnostics into
+    /// the shell's aggregator (record → fold → gate) and refresh the strip's
+    /// engine-state cells. The studio calls this on arrival ticks BEFORE the
+    /// UI pass, so this frame's total-active sample lands in this pass's
+    /// fold (the gate never evaluates a stale window after a real frame).
+    pub fn record_frame_diagnostics(&mut self, diag: &FrameDiag) {
+        let source = if diag.timing_source_gpu {
+            TimingSourceKind::GpuTimestampQuery
+        } else {
+            TimingSourceKind::CpuWallClockFallback
+        };
+        self.shell.record_frame_totals(FrameTotals {
+            total_active_ns: diag.total_active_ns,
+            ui_cpu_delta_ns: diag.ui_cpu_delta_ns,
+            unattributed_gpu_ns: diag.unattributed_gpu_ns,
+            layers: &diag.layers,
+            timing_source: source,
+        });
+        // Capture summary: rebuilt only when the capture signature changes
+        // (no per-tick String allocation in steady state).
+        if diag.capture_key != self.diag_cells.capture_key {
+            self.diag_cells.capture_key = diag.capture_key;
+            self.diag_cells.capture_summary = diag.capture_summary.clone();
+        }
+        self.diag_cells.vram_used_mib = diag.vram_used_mib;
+        self.diag_cells.vram_total_mib = diag.vram_total_mib;
+        self.diag_cells.timestamp_source_gpu = diag.timing_source_gpu;
+        self.diag_cells.pipeline_cache_used = diag.cache_used;
+        self.diag_cells.pipeline_cache_total = diag.cache_total;
+        self.diag_cells.asset_budget_exceeded = diag.asset_budget_exceeded;
+    }
+
+    /// Finding F14: the shell's last folded gate evaluation — the studio
+    /// feeds its p95/budget to [`PreviewCadenceGovernor::note_gate_sample`]
+    /// so over-budget frames shed 60→30. `None` until the first fold.
+    #[must_use]
+    pub fn folded_gate(&self) -> Option<GateEvaluation> {
+        self.shell.last_gate()
     }
 
     /// Set this tick's context (studio → frontend, before [`Self::run`]).
@@ -496,6 +598,7 @@ fn refresh_shell_data(
     camera_selected: bool,
     sink_selected_vcam: bool,
     tick: &TickContext,
+    cells: &DiagCells,
     input: FrameInput,
 ) {
     data.sink_state = tick.sink_state.clone();
@@ -513,17 +616,21 @@ fn refresh_shell_data(
     data.capture_dims = tick.capture_dims;
     data.cadence = cadence_pill(tick);
     data.now_ms = input.now_ms;
-    data.diag_data = DiagnosticsBarData {
-        capture_summary: None,
-        vram_used_mib: None,
-        vram_total_mib: None,
-        timestamp_source_gpu: false,
-        pipeline_cache_used: None,
-        pipeline_cache_total: None,
-        preview_drops: Some(tick.preview_drops),
-        fps_sheds: Some(tick.fps_sheds),
-        asset_budget_exceeded: false,
-    };
+    // Finding F14: engine-state cells from the REAL RenderEngine (refreshed
+    // per arrival tick by `record_frame_diagnostics`). Field-wise update —
+    // the capture summary string is copied only when it changed, so the
+    // steady-state tick performs no String allocation here.
+    if cells.capture_summary != data.diag_data.capture_summary {
+        data.diag_data.capture_summary = cells.capture_summary.clone();
+    }
+    data.diag_data.vram_used_mib = cells.vram_used_mib;
+    data.diag_data.vram_total_mib = cells.vram_total_mib;
+    data.diag_data.timestamp_source_gpu = cells.timestamp_source_gpu;
+    data.diag_data.pipeline_cache_used = cells.pipeline_cache_used;
+    data.diag_data.pipeline_cache_total = cells.pipeline_cache_total;
+    data.diag_data.asset_budget_exceeded = cells.asset_budget_exceeded;
+    data.diag_data.preview_drops = Some(tick.preview_drops);
+    data.diag_data.fps_sheds = Some(tick.fps_sheds);
 }
 
 impl Default for TickContext {
@@ -565,6 +672,7 @@ impl UiFrontend for EguiFrontend {
             camera_selected,
             sink_selected_vcam,
             &self.tick,
+            &self.diag_cells,
             input,
         );
         let mut pass = ShellPass::default();
@@ -686,6 +794,12 @@ struct Studio {
     capture_dims: (u32, u32),
     first_frame: bool,
     last_render_ms: f32,
+    /// Finding F14: per-frame production diagnostics (reused buffers — the
+    /// steady-state tick never allocates here).
+    diag: FrameDiag,
+    /// Cached capture-summary cell + the signature it was built from.
+    capture_summary: Option<String>,
+    capture_summary_key: (u32, u32, u32, bool),
     present_count: u32,
     present_fps: f32,
     fps_window_start: Instant,
@@ -923,6 +1037,9 @@ impl Studio {
             capture_dims: initial_capture_dims(&prefs),
             first_frame: false,
             last_render_ms: 0.0,
+            diag: FrameDiag::default(),
+            capture_summary: None,
+            capture_summary_key: (0, 0, 0, false),
             present_count: 0,
             present_fps: 0.0,
             fps_window_start: Instant::now(),
@@ -1210,9 +1327,19 @@ impl Studio {
         }
 
         // 5. UI pass (frontend + present).
+        // Finding F14: record this frame's REAL engine diagnostics before the
+        // pass so this tick's fold sees them; arrival ticks only (a render
+        // happened this tick).
+        if arrival {
+            self.refresh_frame_diag();
+            self.frontend.record_frame_diagnostics(&self.diag);
+        }
         let snapshot = self.port.with(|p| p.poll_status());
         self.last_sink_state = snapshot.sink_state.clone();
         let sink_state = snapshot.sink_state;
+        // Finding F14: UI CPU delta = view-model build + egui pass +
+        // tessellation (`05` §9), measured around the UI boundary.
+        let ui_start = Instant::now();
         let (vm, ui_scale) = self
             .frontend
             .with_controller(|ctrl| (ctrl.build_view_model(now_ms), ctrl.prefs().ui_scale));
@@ -1238,8 +1365,19 @@ impl Studio {
             now_ms,
         };
         let (_commands, paint) = self.frontend.run(&vm, &strings, input);
+        self.diag.ui_cpu_delta_ns =
+            Some(u32::try_from(ui_start.elapsed().as_nanos()).unwrap_or(u32::MAX));
         self.frontend
             .finish_platform_output(&self.window, event_loop);
+        // Finding F14: feed the folded gate to the cadence governor (arrival
+        // ticks only — F11 keeps UI-only ticks ungated), so over-budget frames
+        // shed 60→30 at the next arrival gate.
+        if arrival {
+            if let Some(gate) = self.frontend.folded_gate() {
+                self.governor
+                    .note_gate_sample(now, u64::from(gate.p95_ns), gate.budget_ns);
+            }
+        }
         if self.frontend.take_reprobe() {
             self.reprobe();
         }
@@ -1260,6 +1398,81 @@ impl Studio {
         }
         self.update_window_title();
         self.set_wait_until(event_loop, now);
+    }
+
+    /// Finding F14: refill `self.diag` from REAL engine state + this tick's
+    /// measurements. Called on arrival ticks AFTER `tick_render` and BEFORE
+    /// the UI pass, so the sample lands in this pass's fold. Split borrows:
+    /// `port.with` immutably borrows the port handle; the closure mutates the
+    /// (disjoint) `diag` buffers in place — zero steady-state allocation.
+    fn refresh_frame_diag(&mut self) {
+        let Self {
+            port,
+            diag,
+            capture_dims,
+            frontend,
+            capture_summary,
+            capture_summary_key,
+            last_render_ms,
+            ..
+        } = self;
+
+        // Total active = this tick's render wall time — the honest UI-side
+        // measure of active frame time (`greencam-gpu` exposes no per-stage
+        // samples to the UI thread).
+        diag.total_active_ns =
+            u32::try_from((*last_render_ms * 1_000_000.0) as u64).unwrap_or(u32::MAX);
+
+        // Engine timing state (read-only access between frames).
+        port.with(|p| {
+            let engine = p.engine();
+            diag.timing_source_gpu =
+                matches!(engine.timing_source(), TimingSource::GpuTimestampQuery);
+            diag.layers.clear();
+            if let Some(timings) = engine.last_layer_timings() {
+                diag.unattributed_gpu_ns = timings.unattributed_ns;
+                for sample in &timings.layers {
+                    diag.layers.push(LayerCostSample {
+                        instance_id: sample.instance_id,
+                        gpu_ns: sample.gpu_ns,
+                        passes: sample.passes,
+                    });
+                }
+            } else {
+                diag.unattributed_gpu_ns = 0;
+            }
+            if let Some(stats) = engine.cache_stats() {
+                diag.cache_used = Some(u32::try_from(stats.occupancy).unwrap_or(u32::MAX));
+                diag.cache_total =
+                    Some(u32::try_from(GpuLimits::default().max_pipelines).unwrap_or(u32::MAX));
+            } else {
+                diag.cache_used = None;
+                diag.cache_total = None;
+            }
+            diag.vram_used_mib =
+                Some(engine.textures().total_vram_bytes() as f32 / (1024.0 * 1024.0));
+            diag.vram_total_mib =
+                Some(GpuLimits::default().max_texture_bytes_process as f32 / (1024.0 * 1024.0));
+        });
+        diag.asset_budget_exceeded = port.with(|p| p.asset_budget_exceeded());
+
+        // Capture summary cell — rebuilt only when dims/fps/format change.
+        let (fps, mjpg) = frontend.with_controller(|ctrl| {
+            let prefs = ctrl.prefs();
+            (prefs.capture_fps, prefs.capture_mjpg)
+        });
+        let key = (capture_dims.0, capture_dims.1, fps, mjpg);
+        diag.capture_key = key;
+        if key != *capture_summary_key {
+            *capture_summary_key = key;
+            *capture_summary = Some(format!(
+                "{}p{} {}",
+                capture_dims.1,
+                fps,
+                if mjpg { "MJPG" } else { "YUYV" }
+            ));
+            diag.capture_summary.clone_from(capture_summary);
+        }
     }
 
     /// Execute effects outside the frame tick (mirrors
@@ -1793,6 +2006,7 @@ mod tests {
             true,
             false,
             &tick,
+            &DiagCells::default(),
             FrameInput {
                 surface_width: 640,
                 surface_height: 480,
@@ -1813,6 +2027,63 @@ mod tests {
         assert!(data.camera_selected);
         assert!(data.preview.is_some());
         assert_eq!(data.sink_state, tick.sink_state);
+    }
+
+    /// F14: the engine-state diag cells land in `diag_data` — the strip shows
+    /// REAL engine state, not the old hardcoded `None`/`false` placeholders.
+    /// The capture summary is copied through; an unchanged cell reuses the
+    /// existing string (no per-tick allocation).
+    #[test]
+    fn diag_cells_flow_into_shell_data() {
+        let mut data = ShellData {
+            cameras: Vec::new(),
+            capture_modes: capture_mode_ladder(),
+            sinks: Vec::new(),
+            platform: HostPlatform::Linux,
+            vcam_helper_available: false,
+            camera_state: None,
+            sink_state: SinkState::ProducerNotConnected,
+            virtual_camera_live: false,
+            preview: None,
+            camera_selected: false,
+            capture_dims: (1920, 1080),
+            cadence: CadencePill::Idle,
+            now_ms: 0,
+            diag_data: DiagnosticsBarData::default(),
+        };
+        let tick = TickContext::default();
+        let cells = DiagCells {
+            capture_key: (1920, 1080, 60, false),
+            capture_summary: Some("1080p60 YUYV".to_owned()),
+            vram_used_mib: Some(1.2),
+            vram_total_mib: Some(256.0),
+            timestamp_source_gpu: true,
+            pipeline_cache_used: Some(7),
+            pipeline_cache_total: Some(192),
+            asset_budget_exceeded: true,
+        };
+        refresh_shell_data(
+            &mut data,
+            false,
+            false,
+            &tick,
+            &cells,
+            FrameInput {
+                surface_width: 1920,
+                surface_height: 1080,
+                now_ms: 0,
+            },
+        );
+        assert_eq!(
+            data.diag_data.capture_summary.as_deref(),
+            Some("1080p60 YUYV")
+        );
+        assert_eq!(data.diag_data.vram_used_mib, Some(1.2));
+        assert_eq!(data.diag_data.vram_total_mib, Some(256.0));
+        assert!(data.diag_data.timestamp_source_gpu);
+        assert_eq!(data.diag_data.pipeline_cache_used, Some(7));
+        assert_eq!(data.diag_data.pipeline_cache_total, Some(192));
+        assert!(data.diag_data.asset_budget_exceeded);
     }
 
     /// F39: re-probe change detection — an unchanged enumeration reports

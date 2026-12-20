@@ -84,6 +84,27 @@ pub struct FrameSample<'a> {
     /// Where this frame's layer timings came from.
     pub timing_source: TimingSourceKind,
 }
+
+/// One frame's production totals for [`DiagnosticsAggregator::record_frame_totals`]
+/// (finding F14): the shape the windowed handler can actually fill, because
+/// `greencam-gpu` exposes no per-stage samples to the UI thread (only the
+/// CPU-fallback composite ring and GPU-timestamp per-layer timings). The
+/// per-stage windows stay empty — the drawer renders `—` rather than a
+/// fabricated zero. All fields are `Copy` views; recording never allocates.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameTotals<'a> {
+    /// Total active frame time for this frame (the system-gate input).
+    pub total_active_ns: u32,
+    /// UI-thread CPU delta for this frame, measured outside the system gate
+    /// (`05` §9). `None` until the UI pass has run once.
+    pub ui_cpu_delta_ns: Option<u32>,
+    /// GPU time not attributable to a layer (base blit + `MatteEdge`, spec §6.2).
+    pub unattributed_gpu_ns: u32,
+    /// Per-layer samples for this frame (GPU-timestamp mode only).
+    pub layers: &'a [LayerCostSample],
+    /// Where this frame's layer timings came from.
+    pub timing_source: TimingSourceKind,
+}
 /// Nearest-rank percentile index (matches `StageHistogram`'s rank semantics
 /// but returns exact sample values, not bucket upper bounds).
 fn nearest_rank_index(count: usize, pct: u64) -> usize {
@@ -553,6 +574,27 @@ impl DiagnosticsAggregator {
         for (i, stage) in StageId::ALL.iter().enumerate() {
             self.stages[stage.index()].push(sample.stage_ns[i]);
         }
+        self.record_totals(FrameTotals {
+            total_active_ns: sample.total_active_ns,
+            ui_cpu_delta_ns: sample.ui_cpu_delta_ns,
+            unattributed_gpu_ns: sample.unattributed_gpu_ns,
+            layers: sample.layers,
+            timing_source: sample.timing_source,
+        });
+    }
+
+    /// Records one frame WITHOUT per-stage samples (finding F14 — the
+    /// production path): the engine exposes no per-stage samples to the UI
+    /// thread, so the stage windows stay empty (the drawer renders `—`
+    /// instead of a fabricated zero). Everything else records exactly as in
+    /// [`Self::record_frame`]; zero allocation.
+    pub fn record_frame_totals(&mut self, sample: FrameTotals<'_>) {
+        self.record_totals(sample);
+    }
+
+    /// Shared recording body for both frame shapes (zero allocation: fixed
+    /// rings + linear slot scan).
+    fn record_totals(&mut self, sample: FrameTotals<'_>) {
         self.total_active.push(sample.total_active_ns);
         if let Some(ns) = sample.ui_cpu_delta_ns {
             self.ui_cpu_delta.push(ns);

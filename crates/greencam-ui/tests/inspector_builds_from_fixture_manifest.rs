@@ -7,6 +7,12 @@
 //! `size` `vec2` params), `vm_revision` gating, and the `file`-param round
 //! trip through `ParamValue::File`.
 //!
+//! Finding F45 — the spec's composed exit contract (spec.md §6): per-
+//! `instance_id` isolation across two instances, out-of-range rect
+//! clamping/drop defense, unknown-param drop, `MatteEdge` clamping observed
+//! through the persisted Look, M6-gated mask scope, and the mirror-aware
+//! `viewport_math` hit-test/drag round trip.
+//!
 //! Framework-blind: runs under `cargo test -p greencam-ui --no-default-features`.
 
 #![forbid(unsafe_code)]
@@ -16,13 +22,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use greencam_core::layer::{LayerScope, MatteEdge};
 use greencam_core::{HostPlatform, ParamValue};
 use greencam_plugin::manifest::load_plugin_manifest;
-use greencam_ui::app::command::UiCommand;
+use greencam_ui::app::command::{LookAction, UiCommand};
 use greencam_ui::app::controller::AppController;
+use greencam_ui::app::i18n::StringTable;
+use greencam_ui::app::keys::StrKey;
 use greencam_ui::app::persistence::SettingsStore;
 use greencam_ui::app::port::MockPipeline;
 use greencam_ui::app::view_model::WidgetSpec;
+use greencam_ui::app::viewport_math::{
+    apply_gizmo_drag, default_handle_radius, hit_test_gizmos, output_rect_to_preview,
+    preview_rect_to_output, GizmoHandle, GizmoHit,
+};
 
 /// Minimal tempdir (same pattern as the persistence tests): unique under
 /// `std::env::temp_dir()`, removed on drop (no `tempfile` dev-dep).
@@ -271,6 +284,339 @@ fn inspector_builds_from_fixture_manifest() {
     assert!(vm.layers.iter().all(|row| row.enabled));
     assert_eq!(vm.layers[0].plugin_id, "tint-color");
     assert_eq!(vm.layers[1].plugin_id, "image-sticker");
+}
+
+// ---------------------------------------------------------------------------
+// F45 — the spec's composed exit contract (spec.md §6): isolation, clamping,
+// drop defense, MatteEdge, M6 gating, mirror-aware viewport math.
+// ---------------------------------------------------------------------------
+
+/// Two fixture layers (tint-color + image-sticker) on a fresh controller;
+/// the tempdir is returned first so the caller keeps it alive.
+fn two_layer_controller(tag: &str) -> (TempDir, AppController, u64, u64) {
+    let tmp = TempDir::new(tag);
+    let mut controller = AppController::new(
+        Box::new(MockPipeline::default()),
+        SettingsStore::with_root(tmp.path()),
+        HostPlatform::Linux,
+    );
+    controller.register_manifest(
+        load_plugin_manifest(&fixture("tint-color.gcplug")).expect("tint-color manifest"),
+    );
+    controller.register_manifest(
+        load_plugin_manifest(&fixture("image-sticker.gcplug")).expect("image-sticker manifest"),
+    );
+    let tint_id = controller
+        .instantiate_layer("tint-color")
+        .expect("tint layer");
+    let sticker_id = controller
+        .instantiate_layer("image-sticker")
+        .expect("sticker layer");
+    (tmp, controller, tint_id, sticker_id)
+}
+
+/// Per-`instance_id` isolation: a param edit on one instance never leaks into
+/// the other instance's widgets; each selection projects only its own state.
+#[test]
+fn per_instance_param_isolation_across_two_layers() {
+    let (_tmp, mut controller, tint_id, sticker_id) = two_layer_controller("isolation");
+
+    controller.apply(UiCommand::SelectLayer(Some(tint_id)));
+    controller.apply(UiCommand::SetLayerParam {
+        instance_id: tint_id,
+        name: "strength".to_owned(),
+        value: ParamValue::Slider(0.25),
+    });
+
+    // The edit shows up on the tint widgets only. (One build first so the
+    // one-time status adoption settles before the revision is captured.)
+    let vm = controller.build_view_model(0);
+    let revision = controller.vm_revision();
+    assert!(
+        vm.inspector.iter().any(|spec| matches!(
+            spec,
+            WidgetSpec::Slider {
+                param_name,
+                value,
+                instance_id,
+                ..
+            } if param_name == "strength" && *value == 0.25 && *instance_id == tint_id
+        )),
+        "the edited instance projects its new value"
+    );
+
+    // The other instance keeps its manifest defaults — no leakage.
+    controller.apply(UiCommand::SelectLayer(Some(sticker_id)));
+    let vm = controller.build_view_model(0);
+    assert!(
+        vm.inspector
+            .iter()
+            .all(|spec| widget_instance(spec) == sticker_id),
+        "the inspector is scoped to the selected instance"
+    );
+    assert!(
+        vm.inspector.iter().any(|spec| matches!(
+            spec,
+            WidgetSpec::Slider {
+                param_name, value, ..
+            } if param_name == "opacity" && *value == 1.0
+        )),
+        "the untouched instance keeps its manifest default"
+    );
+
+    // Re-selecting the edited instance still shows 0.25.
+    controller.apply(UiCommand::SelectLayer(Some(tint_id)));
+    let vm = controller.build_view_model(0);
+    assert!(
+        vm.inspector.iter().any(|spec| matches!(
+            spec,
+            WidgetSpec::Slider {
+                param_name, value, ..
+            } if param_name == "strength" && *value == 0.25
+        )),
+        "the edited value survives the re-selection"
+    );
+    assert_eq!(
+        controller.vm_revision(),
+        revision + 2,
+        "only the two selections advanced the revision"
+    );
+}
+
+/// Out-of-range gizmo rect edits clamp to the manifest's declared vec2
+/// bounds (generic — never plugin ids); unknown instances are ignored.
+#[test]
+fn out_of_range_rect_clamps_to_manifest_bounds() {
+    let (_tmp, mut controller, _tint_id, sticker_id) = two_layer_controller("rect-clamp");
+
+    controller.apply(UiCommand::SelectLayer(Some(sticker_id)));
+    controller.apply(UiCommand::UpdateLayerRect {
+        instance_id: sticker_id,
+        pos_param: "position".to_owned(),
+        pos: [5.0, -3.0],
+        size_param: "size".to_owned(),
+        size: [9.0, 0.0],
+        dragging: false,
+    });
+    let vm = controller.build_view_model(0);
+    let gizmo = &vm.viewport.gizmos[0];
+    assert_eq!(
+        gizmo.rect,
+        [1.0, 0.0, 1.0, 0.01],
+        "pos clamps to [min_pos, max_pos], size to [min_size, max_size]"
+    );
+
+    // An unknown instance is ignored — no state change, no revision bump.
+    let revision = controller.vm_revision();
+    controller.apply(UiCommand::UpdateLayerRect {
+        instance_id: u64::MAX,
+        pos_param: "position".to_owned(),
+        pos: [0.5, 0.5],
+        size_param: "size".to_owned(),
+        size: [0.5, 0.5],
+        dragging: false,
+    });
+    assert_eq!(
+        controller.vm_revision(),
+        revision,
+        "the unknown-instance edit changed nothing"
+    );
+}
+
+/// A param name absent from the manifest is dropped without a state change
+/// (no revision bump); so is an edit aimed at an unknown instance.
+#[test]
+fn unknown_params_are_dropped_without_state_change() {
+    let (_tmp, mut controller, tint_id, _sticker_id) = two_layer_controller("param-drop");
+
+    controller.apply(UiCommand::SelectLayer(Some(tint_id)));
+    let revision = controller.vm_revision();
+    controller.apply(UiCommand::SetLayerParam {
+        instance_id: tint_id,
+        name: "bogus".to_owned(),
+        value: ParamValue::Slider(0.9),
+    });
+    controller.apply(UiCommand::SetLayerParam {
+        instance_id: u64::MAX,
+        name: "strength".to_owned(),
+        value: ParamValue::Slider(0.9),
+    });
+    assert_eq!(
+        controller.vm_revision(),
+        revision,
+        "dropped edits never bump the revision"
+    );
+    let vm = controller.build_view_model(0);
+    assert!(
+        vm.inspector.iter().any(|spec| matches!(
+            spec,
+            WidgetSpec::Slider {
+                param_name, value, ..
+            } if param_name == "strength" && *value == 0.5
+        )),
+        "strength stays at the manifest default"
+    );
+}
+
+/// `MatteEdge` clamps exactly like the core (`feather_px` 0..=32,
+/// `threshold` 0.0..=1.0) — observed through the persisted Look file.
+#[test]
+fn matte_edge_clamps_to_core_bounds() {
+    let (tmp, mut controller, _tint_id, _sticker_id) = two_layer_controller("matte-clamp");
+
+    controller.set_matte_edge(MatteEdge {
+        feather_px: 100,
+        threshold: 2.5,
+    });
+    controller.apply(UiCommand::Look(LookAction::SaveAs {
+        name: "Clamp Probe".to_owned(),
+    }));
+    controller.set_matte_edge(MatteEdge {
+        feather_px: 5,
+        threshold: -3.0,
+    });
+    controller.apply(UiCommand::Look(LookAction::SaveAs {
+        name: "Edge Probe".to_owned(),
+    }));
+
+    let high = fs::read_to_string(tmp.path().join("presets").join("clamp-probe.toml"))
+        .expect("saved Look A");
+    assert!(
+        high.contains("feather_px = 32") && high.contains("threshold = 1.0"),
+        "out-of-range values clamp to the core bounds, got:\n{high}"
+    );
+    let low = fs::read_to_string(tmp.path().join("presets").join("edge-probe.toml"))
+        .expect("saved Look B");
+    assert!(
+        low.contains("feather_px = 5") && low.contains("threshold = 0.0"),
+        "the second clamp round-trips, got:\n{low}"
+    );
+}
+
+/// M6 mask gating (ui-ux §4.3): only `LayerScope::All` is live at M5;
+/// BG/FG scopes are rejected by the controller and carry the M6 copy keys
+/// the frontend renders the disabled controls with.
+#[test]
+fn mask_scope_is_m6_gated_at_m5() {
+    let (_tmp, mut controller, tint_id, _sticker_id) = two_layer_controller("scope-gate");
+
+    assert!(
+        controller.mask_scope_supported(LayerScope::All),
+        "All is live at M5"
+    );
+    assert!(
+        !controller.mask_scope_supported(LayerScope::BackgroundOnly),
+        "BG needs Person Cutout (M6)"
+    );
+    assert!(
+        !controller.mask_scope_supported(LayerScope::ForegroundOnly),
+        "FG needs Person Cutout (M6)"
+    );
+
+    // Gated scopes never change state...
+    assert!(!controller.set_mask_scope(tint_id, LayerScope::BackgroundOnly));
+    assert!(!controller.set_mask_scope(tint_id, LayerScope::ForegroundOnly));
+    // ...All is live (a no-op re-set of the default stays true)...
+    assert!(controller.set_mask_scope(tint_id, LayerScope::All));
+    // ...and an unknown instance is rejected even for the live scope.
+    assert!(!controller.set_mask_scope(u64::MAX, LayerScope::All));
+
+    // The disabled controls carry M6 copy (frontend renders them disabled
+    // from `mask_scope_supported`; the keys must resolve to real copy).
+    let strings = StringTable::new();
+    for key in [
+        StrKey::RequiresAiMattingM6,
+        StrKey::ScopeM6Tooltip,
+        StrKey::ModelM6Badge,
+    ] {
+        assert!(
+            !strings.get(key).is_empty(),
+            "M6 copy key {key:?} must resolve to real copy"
+        );
+    }
+}
+
+/// Mirror-aware viewport math (OPEN-UI-5): preview-space pointer coords flip
+/// X on a mirrored well, hit-test + drag round-trip through output space,
+/// and a clamped drag feeds the controller's rect clamp.
+#[test]
+fn mirror_aware_viewport_hit_test_and_drag() {
+    let (_tmp, mut controller, _tint_id, sticker_id) = two_layer_controller("viewport");
+
+    controller.apply(UiCommand::SelectLayer(Some(sticker_id)));
+    let vm = controller.build_view_model(0);
+    let gizmo = &vm.viewport.gizmos[0];
+    assert_eq!(gizmo.rect, [0.75, 0.05, 0.20, 0.20], "fixture default rect");
+    let radius = default_handle_radius();
+
+    // Unmirrored well: the pointer at the rect center hits the body.
+    assert_eq!(
+        hit_test_gizmos(&vm.viewport.gizmos, [0.85, 0.15], false, radius),
+        Some(GizmoHit {
+            instance_id: sticker_id,
+            handle: GizmoHandle::Body
+        })
+    );
+    // The same preview point misses on a mirrored well (output X flipped).
+    assert_eq!(
+        hit_test_gizmos(&vm.viewport.gizmos, [0.85, 0.15], true, radius),
+        None
+    );
+    // Mirrored well: the flipped preview point hits the same body.
+    assert_eq!(
+        hit_test_gizmos(&vm.viewport.gizmos, [0.15, 0.15], true, radius),
+        Some(GizmoHit {
+            instance_id: sticker_id,
+            handle: GizmoHandle::Body
+        })
+    );
+    // Corner handle under mirroring: output TopRight (0.95, 0.05) appears
+    // at preview X = 1 − 0.95 = 0.05.
+    assert_eq!(
+        hit_test_gizmos(&vm.viewport.gizmos, [0.05, 0.05], true, radius),
+        Some(GizmoHit {
+            instance_id: sticker_id,
+            handle: GizmoHandle::TopRight
+        })
+    );
+
+    // Rect round trip: output → preview → output is the identity, and the
+    // mirrored rect's X flips (x → 1 − x − w).
+    let flipped = output_rect_to_preview(gizmo.rect, true);
+    assert!(
+        flipped[0] < gizmo.rect[0],
+        "mirroring moves the rect's left edge ({:?} → {:?})",
+        gizmo.rect,
+        flipped
+    );
+    let back = preview_rect_to_output(flipped, true);
+    for i in 0..4 {
+        assert!(
+            (back[i] - gizmo.rect[i]).abs() < 1e-6,
+            "round trip drifted at slot {i}: {:?} → {:?}",
+            gizmo.rect,
+            back
+        );
+    }
+
+    // Body drag beyond the bounds clamps; the result feeds the controller,
+    // which clamps again (defense in depth).
+    let dragged = apply_gizmo_drag(gizmo, GizmoHandle::Body, [1.0, 1.0], false);
+    assert_eq!(dragged, [1.0, 1.0, 0.20, 0.20], "drag clamps to max_pos");
+    controller.apply(UiCommand::UpdateLayerRect {
+        instance_id: sticker_id,
+        pos_param: "position".to_owned(),
+        pos: [dragged[0], dragged[1]],
+        size_param: "size".to_owned(),
+        size: [dragged[2], dragged[3]],
+        dragging: false,
+    });
+    let vm = controller.build_view_model(0);
+    assert_eq!(
+        vm.viewport.gizmos[0].rect,
+        [1.0, 1.0, 0.20, 0.20],
+        "the dragged rect projects back unchanged"
+    );
 }
 
 fn widget_instance(spec: &WidgetSpec) -> u64 {

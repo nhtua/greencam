@@ -5,6 +5,14 @@
 //! windowed GPU UI pass + `present()` delta; `v4l2loopback` coexistence; and
 //! Wayland `1.25×`/`1.5×` fractional scaling (`OPEN-UI-5`).
 //!
+//! Finding F45 — production wiring: `production_studio_startup_with_mock_camera`
+//! launches the SHIPPED binary (`CARGO_BIN_EXE_greencam --mock`), and
+//! `tdr_through_production_pipeline_session_windowed` drives a simulated TDR
+//! through a real `PipelineSession` on the surface-compatible context (not
+//! `MockPipeline`). The Wayland scales are SPLIT into two tests (one run
+//! accepting either scale proves neither), each with its exact setup command;
+//! every windowed present test carries a 60 Hz baseline assertion.
+//!
 //! **Honest split (AGENTS.md hardware rule):** only tests that truly need a
 //! display, a GPU window, or a loaded kernel module are `#[ignore]`'d, each
 //! with its exact setup command in a comment. Everything headlessly reachable
@@ -687,21 +695,29 @@ fn v4l2loopback_coexistence_with_ui_preview() {
 }
 
 // ---------------------------------------------------------------------------
-// #[ignore] HARDWARE: windowed GPU UI pass + present() delta, Wayland scaling
+// #[ignore] HARDWARE: production Studio startup, windowed GPU UI pass +
+// present() delta, production-session TDR, Wayland scaling
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "frontend-egui")]
 mod windowed {
+    use std::path::Path;
+    use std::process::{Command, Stdio};
     use std::sync::Arc;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use egui::{epaint::ClippedPrimitive, Context, RawInput, Rect};
-    use greencam_core::HostPlatform;
+    use greencam_core::{CaptureReq, FrameFormat, HostPlatform};
     use greencam_gpu::compositor::PreviewSlot;
     use greencam_gpu::{create_camera_base_texture, ingest::GpuContext};
+    use greencam_io::MOCK_DEVICE_ID;
+    use greencam_plugin::host::PluginRegistry;
     use greencam_ui::app::controller::AppController;
     use greencam_ui::app::persistence::SettingsStore;
-    use greencam_ui::app::port::MockPipeline;
+    use greencam_ui::app::pipeline::PipelineSession;
+    use greencam_ui::app::port::{MockPipeline, PipelinePort};
+    // The tick error is the UI-side wrapper (not greencam-gpu's RenderError).
+    use greencam_ui::app::RenderError;
     use greencam_ui::frontend::egui::{
         renderer::{EguiWgpu31Renderer, ScreenDescriptor},
         theme,
@@ -775,11 +791,20 @@ mod windowed {
         }
     }
 
-    /// The windowed stack: hidden→visible window, display-handle instance,
-    /// surface-compatible `GpuContext`, presenter + backend + egui context.
+    /// The render plane behind the windowed stack (finding F45).
+    enum Plane {
+        /// Mock stack: the context stays with the stack (`present_frame`
+        /// polls it); the controller runs `MockPipeline`.
+        Mock { ctx: GpuContext },
+        /// Production stack: a real [`PipelineSession`] owns the
+        /// surface-compatible context — the shipped render plane. Boxed:
+        /// the session is multi-KiB (worker threads, channels).
+        Session(Box<PipelineSession>),
+    }
+
     struct Stack {
         window: Arc<Window>,
-        ctx: GpuContext,
+        plane: Plane,
         presenter: PreviewPresenter,
         backend: WindowBackend,
         egui: Context,
@@ -794,6 +819,18 @@ mod windowed {
         // before any loop runs, so the deprecated entry point is deliberate.
         #[allow(deprecated)]
         fn new() -> Self {
+            Self::build(false)
+        }
+
+        /// F45: the same windowed stack, but the render plane is a production
+        /// [`PipelineSession`] (mock camera, real plugins dir) built on the
+        /// surface-compatible context — not `MockPipeline`.
+        fn with_production_session() -> Self {
+            Self::build(true)
+        }
+
+        #[allow(deprecated)]
+        fn build(with_session: bool) -> Self {
             let event_loop = winit::event_loop::EventLoop::<()>::with_user_event()
                 .build()
                 .expect("event loop — requires a display session");
@@ -817,11 +854,35 @@ mod windowed {
                 .expect("surface creation");
             let ctx = GpuContext::new_with_instance_and_surface(instance, &surface)
                 .expect("surface-compatible GPU context");
-
             let caps = surface.get_capabilities(ctx.adapter());
+
+            let plane = if with_session {
+                let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+                let req = CaptureReq {
+                    device_id: Some(MOCK_DEVICE_ID.to_owned()),
+                    width: super::W,
+                    height: super::H,
+                    fps: 60,
+                    preferred_formats: vec![FrameFormat::Rgba8Unorm],
+                };
+                Plane::Session(Box::new(
+                    PipelineSession::with_context(&[dir.as_path()], req, None, ctx)
+                        .expect("production session builds"),
+                ))
+            } else {
+                Plane::Mock { ctx }
+            };
+
+            // Presenter + backend hold cloned handles — valid on either plane.
+            let (device, queue) = match &plane {
+                Plane::Mock { ctx } => (ctx.device().clone(), ctx.queue().clone()),
+                Plane::Session(session) => {
+                    let ctx = session.engine().ctx();
+                    (ctx.device().clone(), ctx.queue().clone())
+                }
+            };
             let size = window.inner_size();
-            let mut presenter =
-                PreviewPresenter::new(ctx.device().clone(), ctx.queue().clone(), None);
+            let mut presenter = PreviewPresenter::new(device.clone(), queue.clone(), None);
             presenter
                 .attach_surface(
                     Box::new(WgpuSurfaceApi::new(surface)),
@@ -830,11 +891,10 @@ mod windowed {
                 )
                 .expect("surface configure");
 
-            let mut backend =
-                WindowBackend::new(ctx.device(), ctx.queue(), presenter.surface_format());
+            let mut backend = WindowBackend::new(&device, &queue, presenter.surface_format());
             // Three pre-bound preview slots (off hot path, spec §6.6).
             for slot in PREVIEW_SLOTS {
-                let view = create_camera_base_texture(ctx.device(), 1, 1)
+                let view = create_camera_base_texture(&device, 1, 1)
                     .create_view(&wgpu::TextureViewDescriptor::default());
                 backend.bind_external_texture(slot, &view);
             }
@@ -858,12 +918,28 @@ mod windowed {
 
             Self {
                 window,
-                ctx,
+                plane,
                 presenter,
                 backend,
                 egui,
                 ctrl,
                 _store_root: store_root,
+            }
+        }
+
+        /// The plane's `wgpu::Device` (either plane).
+        fn device(&self) -> &wgpu::Device {
+            match &self.plane {
+                Plane::Mock { ctx } => ctx.device(),
+                Plane::Session(session) => session.engine().ctx().device(),
+            }
+        }
+
+        /// The production session — panics on the Mock plane.
+        fn pipeline(&mut self) -> &mut PipelineSession {
+            match &mut self.plane {
+                Plane::Session(session) => session,
+                Plane::Mock { .. } => panic!("this stack runs the MockPipeline plane"),
             }
         }
 
@@ -902,8 +978,7 @@ mod windowed {
             let outcome = self.presenter.present(&mut self.backend);
             let delta = t0.elapsed().as_secs_f64() * 1_000.0;
             // Block until the submitted work completes so the delta is honest.
-            self.ctx
-                .device()
+            self.device()
                 .poll(wgpu::PollType::wait_indefinitely())
                 .expect("device poll");
             assert_eq!(
@@ -920,7 +995,37 @@ mod windowed {
         sorted_ms[idx.min(sorted_ms.len() - 1)]
     }
 
-    /// Full windowed GPU UI pass + `present()` delta (median & p95).
+    /// The 60 Hz frame budget (05 §5 cadence) every windowed present test
+    /// holds its p95 against (finding F45: baseline assertions, not just
+    /// "positive numbers").
+    const FRAME_BUDGET_MS: f64 = 16.6;
+
+    /// Run `frames` windowed present frames at the REQUIRED exact scale and
+    /// report median/p95 against the 60 Hz baseline.
+    fn present_at_scale(stack: &mut Stack, required_scale: f64, frames: usize) -> (f64, f64) {
+        let scale = stack.window.scale_factor();
+        assert!(
+            (scale - required_scale).abs() < 1e-6,
+            "this run needs output scale exactly {required_scale} — got {scale}"
+        );
+        let mut deltas: Vec<f64> = Vec::with_capacity(frames);
+        for i in 0..frames {
+            deltas.push(stack.present_frame(&format!("scaled frame {i}")));
+        }
+        deltas.sort_by(f64::total_cmp);
+        let median = percentile(&deltas, 0.5);
+        let p95 = percentile(&deltas, 0.95);
+        assert!(median > 0.0);
+        assert!(p95 >= median);
+        assert!(
+            p95 <= FRAME_BUDGET_MS,
+            "present p95 {p95:.3} ms exceeds the 60 Hz budget ({FRAME_BUDGET_MS} ms)"
+        );
+        (median, p95)
+    }
+
+    /// Full windowed GPU UI pass + `present()` delta (median & p95) with the
+    /// 60 Hz baseline assertion (finding F45).
     #[test]
     #[ignore]
     fn windowed_gpu_ui_pass_and_present_delta() {
@@ -948,42 +1053,237 @@ mod windowed {
         assert!(!deltas.is_empty());
         assert!(median > 0.0);
         assert!(p95 >= median);
+        assert!(
+            p95 <= FRAME_BUDGET_MS,
+            "present p95 {p95:.3} ms exceeds the 60 Hz budget ({FRAME_BUDGET_MS} ms)"
+        );
     }
 
-    /// Wayland fractional scaling (`OPEN-UI-5`): the window must report a
-    /// 1.25× or 1.5× scale factor, and the UI pass + present must stay clean
-    /// at that scale (scissor clamps are unit-tested headlessly above).
+    /// F45: production Studio startup — the SHIPPED binary
+    /// (`CARGO_BIN_EXE_greencam --mock`) opens the mock camera and stays
+    /// alive in its windowed event loop. The named suites previously covered
+    /// test-harness wiring only; this is the real `EguiAppRunner::run` path.
     #[test]
     #[ignore]
-    fn wayland_fractional_scaling_1_25_and_1_5_present_delta() {
-        // SETUP: a Wayland session with fractional scaling ACTIVE, e.g.
-        //   GNOME:  Settings → Displays → Scale = 125% or 150%
-        //   wlroots: `weston --shell=kiosk` with a scaled output, or the
-        //            compositor's per-output `scale` set to 1.25 / 1.5.
-        // Requires WAYLAND_DISPLAY. RUN:
+    fn production_studio_startup_with_mock_camera() {
+        // SETUP: a real desktop session (X11 or Wayland) with a GPU. A failed
+        // startup exits nonzero inside the grace window (`main` prints
+        // "greencam: {err}" and exits); a successful startup stays alive.
+        // RUN:
         //   cargo test -p greencam-ui --test gpu_device_lost_ui_recovery \
-        //       wayland_fractional_scaling_1_25_and_1_5_present_delta \
-        //       -- --ignored --nocapture
+        //       production_studio_startup_with_mock_camera -- --ignored --nocapture
+        const GRACE: Duration = Duration::from_secs(3);
+
+        let config_dir = std::env::temp_dir().join(format!(
+            "greencam-startup-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&config_dir).expect("config tempdir");
+        let plugins_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_greencam"))
+            .arg("--mock")
+            .arg("--config-dir")
+            .arg(&config_dir)
+            .arg("--plugins-dir")
+            .arg(&plugins_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the greencam binary");
+
+        std::thread::sleep(GRACE);
+        match child.try_wait() {
+            Ok(None) => {
+                // Alive in its event loop after the grace window = startup
+                // succeeded (window + surface-compatible context + capture).
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            Ok(Some(status)) => {
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr {
+                    use std::io::Read;
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                panic!("greencam exited during startup ({status}): {stderr}");
+            }
+            Err(err) => panic!("try_wait failed: {err}"),
+        }
+        let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    /// F45: TDR through the PRODUCTION pipeline — a real [`PipelineSession`]
+    /// on the surface-compatible context (not `MockPipeline`): simulated
+    /// device loss → engine recovery → presenter/backend/slot handover →
+    /// rendering resumes → the windowed present is clean on the NEW device.
+    #[test]
+    #[ignore]
+    fn tdr_through_production_pipeline_session_windowed() {
+        // SETUP: a real desktop session (X11 or Wayland) with a GPU. No
+        // headless substitute: the presenter needs a windowed surface.
+        // RUN:
+        //   cargo test -p greencam-ui --test gpu_device_lost_ui_recovery \
+        //       tdr_through_production_pipeline_session_windowed -- --ignored --nocapture
         const FRAMES: usize = 10;
-        let mut stack = Stack::new();
-        let scale = stack.window.scale_factor();
-        assert!(
-            (scale - 1.25).abs() < 1e-6 || (scale - 1.5).abs() < 1e-6,
-            "OPEN-UI-5 needs fractional scaling active: got scale {scale}, expected 1.25 or 1.5"
-        );
+        let mut stack = Stack::with_production_session();
+
+        // Publish an ACTIVE tint-color layer over the real fixture WGSL and
+        // warm the production engine.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        let registry = PluginRegistry::discover_from_dirs(&[dir.as_path()]);
+        let mut tint = registry
+            .instantiate_layer("tint-color", 1)
+            .expect("tint-color layer");
+        tint.enabled = true;
+        {
+            let session = stack.pipeline();
+            session.publish_config(std::sync::Arc::new(greencam_core::layer::PipelineConfig {
+                layers: vec![tint],
+                ..Default::default()
+            }));
+        }
+
+        let frames_before;
+        let generation;
+        let (device, queue, device_gen, target_gen);
+        {
+            let session = stack.pipeline();
+            for _ in 0..5 {
+                session.tick_render().expect("pre-TDR tick");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            frames_before = session.engine().counters().frames_rendered;
+            assert!(
+                frames_before > 0,
+                "precondition: the production session renders"
+            );
+
+            // Simulated TDR: the next tick surfaces the loss; recovery
+            // completes it (same contract as the headless suite).
+            session.engine_mut().ctx().simulate_device_lost();
+            let err = session
+                .tick_render()
+                .expect_err("the device loss must surface");
+            assert!(matches!(err, RenderError::DeviceLost(_)), "{err:?}");
+            session
+                .engine_mut()
+                .recover_from_device_lost()
+                .expect("recovery completes");
+            let engine = session.engine();
+            generation = engine.ctx().generation();
+            assert_eq!(generation, 2, "recovery rebuilt the device");
+            device_gen = engine.ctx().generation();
+            target_gen = engine.target_generation();
+            let ctx = session.engine().ctx();
+            device = ctx.device().clone();
+            queue = ctx.queue().clone();
+
+            // Finding 29: re-hand the fresh worker handles before ticking.
+            session.renew_worker_handles();
+        }
+
+        // The handover mirrors `Studio::finish_tdr_recovery`: presenter on
+        // the NEW device, backend atlas rebuild, preview-slot rebinds. No
+        // cross-device command reaches the old handles.
+        stack
+            .presenter
+            .reconfigure_for_tdr(device.clone(), queue.clone(), device_gen, target_gen);
+        stack
+            .backend
+            .rebuild_on_device_lost(&device, &queue, stack.presenter.surface_format());
+        for slot in PREVIEW_SLOTS {
+            let view = create_camera_base_texture(&device, 1, 1)
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            stack.backend.bind_external_texture(slot, &view);
+        }
+
+        // Rendering resumes on the fresh device with live workers...
+        {
+            let session = stack.pipeline();
+            for _ in 0..5 {
+                session.tick_render().expect("post-recovery tick");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(
+                session.workers_alive(),
+                "workers survive recovery + re-hand"
+            );
+            assert!(
+                session.engine().counters().frames_rendered > frames_before,
+                "frames resume after recovery"
+            );
+        }
+
+        // ...and the windowed present is clean on the NEW device handles.
         let mut deltas: Vec<f64> = Vec::with_capacity(FRAMES);
         for i in 0..FRAMES {
-            deltas.push(stack.present_frame(&format!("scaled frame {i}")));
+            deltas.push(stack.present_frame(&format!("post-TDR frame {i}")));
         }
         deltas.sort_by(f64::total_cmp);
+        let median = percentile(&deltas, 0.5);
+        let p95 = percentile(&deltas, 0.95);
         println!(
-            "Wayland fractional scaling present() delta: median {:.3} ms · p95 {:.3} ms \
-             (scale {scale:.2}, {}x{})",
-            percentile(&deltas, 0.5),
-            percentile(&deltas, 0.95),
+            "post-TDR windowed present: median {median:.3} ms · p95 {p95:.3} ms \
+             (generation {generation}, {FRAMES} frames)"
+        );
+        assert!(median > 0.0);
+        assert!(p95 >= median);
+        assert!(
+            p95 <= FRAME_BUDGET_MS,
+            "post-TDR present p95 {p95:.3} ms exceeds the 60 Hz budget \
+             ({FRAME_BUDGET_MS} ms)"
+        );
+    }
+
+    /// Wayland fractional scaling — 1.25× (OPEN-UI-5). Split from the 1.5×
+    /// run (finding F45): one run accepting EITHER scale proves neither; each
+    /// scale gets its own test and its own exact setup command.
+    #[test]
+    #[ignore]
+    fn wayland_fractional_scaling_1_25_present_delta() {
+        // SETUP: a Wayland session with the output scale set to EXACTLY 1.25:
+        //   sway:    swaymsg output * scale 1.25
+        //   KDE:     kscreen-doctor output.<name>.scale.1.25
+        //   GNOME:   Settings → Displays → Scale → 125% (Fractional Scaling on)
+        // Requires WAYLAND_DISPLAY. RUN:
+        //   cargo test -p greencam-ui --test gpu_device_lost_ui_recovery \
+        //       wayland_fractional_scaling_1_25_present_delta -- --ignored --nocapture
+        const FRAMES: usize = 10;
+        let mut stack = Stack::new();
+        let (median, p95) = present_at_scale(&mut stack, 1.25, FRAMES);
+        println!(
+            "Wayland 1.25× present() delta: median {median:.3} ms · p95 {p95:.3} ms \
+             ({}x{})",
             stack.window.inner_size().width,
             stack.window.inner_size().height
         );
-        assert!(deltas.iter().all(|d| *d > 0.0));
+    }
+
+    /// Wayland fractional scaling — 1.5× (OPEN-UI-5); the split sibling of
+    /// [`wayland_fractional_scaling_1_25_present_delta`].
+    #[test]
+    #[ignore]
+    fn wayland_fractional_scaling_1_5_present_delta() {
+        // SETUP: a Wayland session with the output scale set to EXACTLY 1.5:
+        //   sway:    swaymsg output * scale 1.5
+        //   KDE:     kscreen-doctor output.<name>.scale.1.5
+        //   GNOME:   Settings → Displays → Scale → 150% (Fractional Scaling on)
+        // Requires WAYLAND_DISPLAY. RUN:
+        //   cargo test -p greencam-ui --test gpu_device_lost_ui_recovery \
+        //       wayland_fractional_scaling_1_5_present_delta -- --ignored --nocapture
+        const FRAMES: usize = 10;
+        let mut stack = Stack::new();
+        let (median, p95) = present_at_scale(&mut stack, 1.5, FRAMES);
+        println!(
+            "Wayland 1.5× present() delta: median {median:.3} ms · p95 {p95:.3} ms \
+             ({}x{})",
+            stack.window.inner_size().width,
+            stack.window.inner_size().height
+        );
     }
 }

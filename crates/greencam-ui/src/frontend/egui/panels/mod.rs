@@ -277,7 +277,9 @@ pub(crate) mod testutil {
 
 use crate::app::command::{LookAction, QuitChoice};
 use crate::app::controller::AppController;
-use crate::app::diagnostics::{CaptureClass, DiagnosticsAggregator, FoldedDiagnostics};
+use crate::app::diagnostics::{
+    CaptureClass, DiagnosticsAggregator, FoldedDiagnostics, FrameTotals, GateEvaluation,
+};
 use crate::app::i18n::StringTable;
 use crate::app::keys::StrKey;
 use crate::app::persistence::DEFAULT_LOOK;
@@ -393,7 +395,9 @@ pub struct ShellData {
     pub cadence: viewport::CadencePill,
     /// Monotonic milliseconds since shell start.
     pub now_ms: u64,
-    /// Diagnostics strip data (Task 11: minimal; T13 wires full recording).
+    /// Diagnostics strip data — engine-state cells filled by the handler
+    /// from the real `RenderEngine` each tick (finding F14), plus the
+    /// governor drop/shed tallies.
     pub diag_data: diagnostics::DiagnosticsBarData,
 }
 
@@ -470,9 +474,13 @@ pub struct StudioShell {
     /// Sink ids from the last render pass (dispatch picks the first
     /// virtual-camera sink for `CtaStart`).
     sink_ids: Vec<String>,
-    /// Diagnostics fold source (Task 11: empty recording; T13 wires full
-    /// per-frame samples).
+    /// Diagnostics fold source — fed one [`FrameTotals`] per rendered frame
+    /// by the handler from real engine state (finding F14).
     aggregator: DiagnosticsAggregator,
+    /// The last folded gate evaluation (finding F14): the handler feeds this
+    /// to [`crate::surface::PreviewCadenceGovernor::note_gate_sample`] so
+    /// over-budget frames shed 60→30. `None` until the first fold.
+    last_gate: Option<GateEvaluation>,
     /// Start instant for `now_ms`.
     start: std::time::Instant,
     /// Last rendered pass start (cadence-pill placeholder fps).
@@ -505,6 +513,7 @@ impl StudioShell {
             capture_dims: (1920, 1080),
             sink_ids: Vec::new(),
             aggregator: DiagnosticsAggregator::new(),
+            last_gate: None,
             start: std::time::Instant::now(),
             last_pass: None,
         }
@@ -520,6 +529,21 @@ impl StudioShell {
     /// periodic probe).
     pub fn take_reprobe(&mut self) -> bool {
         std::mem::take(&mut self.want_reprobe)
+    }
+
+    /// Record one rendered frame's production diagnostics (finding F14).
+    /// The handler calls this once per rendered frame with real engine
+    /// state; [`Self::run`] folds it at the ≤ 4 Hz telemetry cadence.
+    pub fn record_frame_totals(&mut self, sample: FrameTotals<'_>) {
+        self.aggregator.record_frame_totals(sample);
+    }
+
+    /// The last folded gate evaluation (finding F14): the handler feeds its
+    /// p95/budget to the cadence governor so over-budget frames shed.
+    /// `None` until the first fold.
+    #[must_use]
+    pub const fn last_gate(&self) -> Option<GateEvaluation> {
+        self.last_gate
     }
 
     /// Raise the close request (winit `CloseRequested` on a dirty draft).
@@ -572,10 +596,14 @@ impl StudioShell {
             browser_advisory,
             close_requested,
             aggregator,
+            last_gate,
             last_pass,
             ..
         } = self;
         let folded = aggregator.fold(now, class);
+        // Finding F14: expose the folded gate so the handler can feed the
+        // cadence governor (`note_gate_sample`) — over-budget frames shed.
+        *last_gate = Some(*folded.gate());
 
         let screen = ui.max_rect();
         let layout = ShellLayout::from_width(screen.width());

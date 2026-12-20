@@ -350,107 +350,99 @@ fn pipeline_ticks_never_shed_while_preview_idles() {
 mod measured {
     use super::*;
 
-    use egui::{epaint::ClippedPrimitive, Context, RawInput, Rect};
-    use greencam_ui::app::view_model::{UiViewModel, WidgetSpec};
+    use egui::{epaint::ClippedPrimitive, pos2, vec2, Context, RawInput, Rect};
+    use greencam_ui::app::i18n::StringTable;
+    use greencam_ui::app::view_model::UiViewModel;
+    use greencam_ui::frontend::egui::panels::io_bar::{
+        CameraOption, CaptureModeOption, SinkOption,
+    };
+    use greencam_ui::frontend::egui::panels::viewport::CadencePill;
+    use greencam_ui::frontend::egui::panels::{ShellData, ShellPass, StudioShell};
     use greencam_ui::frontend::egui::theme;
 
-    /// Representative headless frame: view-model rebuild + egui pass that
-    /// actually consumes the view model + tessellation. Returns the CPU delta
-    /// in milliseconds for one frame boundary.
-    fn one_frame(ctrl: &mut AppController, ctx: &Context, now_ms: u64) -> (f64, usize) {
+    const WIDTH: f32 = 1440.0;
+    const HEIGHT: f32 = 900.0;
+
+    /// The shipped frame boundary (finding F44): view-model rebuild + the
+    /// REAL `StudioShell` pass (layer stack + dynamic inspector + viewport +
+    /// I/O bar, over two ACTIVE fixture layers) + tessellation. The old
+    /// private widget sampler is gone. Returns (CPU ms, jobs drawn).
+    fn one_frame(
+        ctrl: &mut AppController,
+        shell: &mut StudioShell,
+        ctx: &Context,
+        data: &ShellData,
+        manifests: &[greencam_plugin::manifest::PluginManifest],
+        now_ms: u64,
+    ) -> (f64, usize) {
         let t0 = Instant::now();
-        let vm = ctrl.build_view_model(now_ms);
+        let vm: UiViewModel = ctrl.build_view_model(now_ms);
+        let strings = StringTable::new();
+        let mut pass = ShellPass::default();
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(
-                egui::pos2(0.0, 0.0),
-                egui::vec2(1440.0, 900.0),
-            )),
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, HEIGHT))),
             ..Default::default()
         };
-        let output = ctx.run_ui(input, |ui| draw_view_model(ui, &vm));
+        let output = ctx.run_ui(input, |ui| {
+            shell.run(ui, ctrl, &vm, &strings, data, manifests, &mut pass)
+        });
         let jobs: Vec<ClippedPrimitive> = ctx.tessellate(output.shapes, output.pixels_per_point);
         (t0.elapsed().as_secs_f64() * 1_000.0, jobs.len())
     }
 
-    /// Draw a representative studio frame from the frozen view model (one
-    /// widget per variant — the measured cost is the real UI cost shape).
-    fn draw_view_model(ui: &mut egui::Ui, vm: &UiViewModel) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            // Layer rail (scroll area — egui 0.35 has no SidePanel).
-            egui::ScrollArea::vertical()
-                .id_salt("layers_rail")
-                .show(ui, |ui| {
-                    for row in &vm.layers {
-                        ui.label(&row.plugin_id);
-                    }
-                });
-            for gizmo in &vm.viewport.gizmos {
-                ui.label(&gizmo.label);
-            }
-            for widget in &vm.inspector {
-                match widget {
-                    WidgetSpec::Slider {
-                        param_name,
-                        min,
-                        max,
-                        value,
-                        ..
-                    } => {
-                        ui.label(param_name.as_str());
-                        let mut v = *value;
-                        ui.add(egui::Slider::new(&mut v, *min..=*max));
-                    }
-                    WidgetSpec::Toggle {
-                        param_name, value, ..
-                    } => {
-                        let mut v = *value;
-                        ui.checkbox(&mut v, param_name.as_str());
-                    }
-                    WidgetSpec::Choice {
-                        param_name: _param_name,
-                        options,
-                        value,
-                        ..
-                    } => {
-                        let mut idx = *value;
-                        for (i, option) in options.iter().enumerate() {
-                            ui.radio_value(&mut idx, i as i32, option.as_str());
-                        }
-                    }
-                    WidgetSpec::Color { value, .. } => {
-                        let mut channels = [value[0], value[1], value[2], value[3]];
-                        for channel in &mut channels {
-                            ui.add(egui::DragValue::new(channel).range(0.0..=1.0));
-                        }
-                    }
-                    WidgetSpec::Vec2Rect { pos, size, .. } => {
-                        let mut fields = [pos[0], pos[1], size[0], size[1]];
-                        for field in &mut fields {
-                            ui.add(egui::DragValue::new(field));
-                        }
-                    }
-                    WidgetSpec::FilePicker { param_name, .. } => {
-                        let _ = ui.button(param_name.as_str());
-                    }
-                }
-            }
-        });
+    /// The shell data the windowed handler supplies each tick.
+    fn shell_data() -> ShellData {
+        ShellData {
+            cameras: vec![CameraOption {
+                id: "cam-0".to_owned(),
+                name: "Webcam".to_owned(),
+            }],
+            capture_modes: [(60, false), (30, false), (60, true), (30, true)]
+                .into_iter()
+                .map(|(fps, mjpg)| CaptureModeOption { fps, mjpg })
+                .collect(),
+            sinks: vec![SinkOption {
+                id: "preview".to_owned(),
+                name: "Preview".to_owned(),
+            }],
+            platform: HostPlatform::Linux,
+            vcam_helper_available: false,
+            camera_state: None,
+            sink_state: greencam_core::SinkState::ProducerNotConnected,
+            virtual_camera_live: false,
+            preview: None,
+            camera_selected: true,
+            capture_dims: (1920, 1080),
+            cadence: CadencePill::Idle,
+            now_ms: 0,
+            diag_data: Default::default(),
+        }
     }
 
-    /// Named exit measurement: median & p95 of the headless UI CPU delta,
-    /// printed on its own line (05 §9 — deliberately outside the system gate).
+    /// Named exit measurement: median & p95 of the headless UI CPU delta over
+    /// the REAL shell, printed on its own line (05 §9 — deliberately outside
+    /// the system gate; the pipeline's p95 ≤ 11.5 ms stays a separate number).
     #[test]
     fn ui_cpu_delta_median_and_p95_on_its_own_line() {
         const SAMPLES: usize = 200;
 
+        // Setup lives OUTSIDE the measured loop — the loop only measures
+        // per-frame work, exactly like the windowed handler.
         let tmp = TempDir::new("ui-cpu-delta");
         let mut ctrl = AppController::new(
             Box::new(MockPipeline::default()),
             SettingsStore::with_root(tmp.path().to_path_buf()),
             HostPlatform::Linux,
         );
-        ctrl.register_manifest(fixture_manifest("tint-color"));
-        ctrl.register_manifest(fixture_manifest("image-sticker"));
+        let manifests = [
+            fixture_manifest("tint-color"),
+            fixture_manifest("image-sticker"),
+        ];
+        for manifest in &manifests {
+            ctrl.register_manifest(manifest.clone());
+        }
+        // Two ACTIVE layers: the tint filter is selected so the dynamic
+        // inspector projects its real params (color + strength) into widgets.
         let tint = ctrl
             .instantiate_layer("tint-color")
             .expect("tint-color layer");
@@ -458,13 +450,22 @@ mod measured {
             .expect("image-sticker layer");
         ctrl.apply(UiCommand::SelectLayer(Some(tint)));
 
+        let mut shell = StudioShell::new();
+        let data = shell_data();
         let ctx = Context::default();
         theme::apply(&ctx);
 
         let mut samples: Vec<f64> = Vec::with_capacity(SAMPLES);
         let mut last_jobs = 0usize;
         for i in 0..SAMPLES {
-            let (ms, jobs) = one_frame(&mut ctrl, &ctx, u64::try_from(i * 16).expect("ms"));
+            let (ms, jobs) = one_frame(
+                &mut ctrl,
+                &mut shell,
+                &ctx,
+                &data,
+                &manifests,
+                u64::try_from(i * 16).expect("ms"),
+            );
             samples.push(ms);
             last_jobs = jobs;
         }
@@ -474,8 +475,8 @@ mod measured {
 
         println!(
             "UI CPU delta: median {median:.3} ms · p95 {p95:.3} ms \
-             (headless egui::Context::run + tessellation + AppController::build_view_model, \
-             {SAMPLES} samples — outside the system gate, 05 §9)"
+             (real StudioShell pass over 2 active layers + AppController::build_view_model \
+             + tessellation, {SAMPLES} samples — outside the system gate, 05 §9)"
         );
 
         assert!(!samples.is_empty());
@@ -483,7 +484,7 @@ mod measured {
         assert!(p95 >= median, "p95 must be ≥ median");
         assert!(
             last_jobs > 0,
-            "the UI pass tessellated zero primitives — nothing was drawn"
+            "the real shell pass tessellated zero primitives — nothing was drawn"
         );
     }
 }

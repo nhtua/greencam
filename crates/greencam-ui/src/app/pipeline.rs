@@ -58,7 +58,7 @@ use std::time::{Duration, Instant};
 
 use greencam_core::{
     Capture, CaptureReq, FrameContext, FrameLayout, HostError, LayerKind, ParamValue,
-    PermissionState, PipelineConfig, SinkState, YuvColorSpace,
+    PermissionState, PipelineConfig, PipelineError, SinkState, YuvColorSpace,
 };
 use greencam_gpu::compositor::{CompositorError, LayerFrameInput, OverlayInstanceInput};
 use greencam_gpu::limits::GpuLimits;
@@ -293,6 +293,11 @@ pub struct PipelineSession {
     custom_selection: BTreeMap<u64, PathBuf>,
     /// Requested assets awaiting async decode (texture slot index + kind).
     pending_assets: Vec<(u32, PendingKind)>,
+    /// Finding F14: latched once an asset decode exceeds a VRAM budget
+    /// (`PipelineError::AssetBudgetExceeded`) — the diagnostics strip's
+    /// budget-exceeded cell. Latched per session (a budget overrun is a
+    /// warning the user should see, never silently retried away).
+    asset_budget_exceeded: bool,
 
     // --- Frame timing (non-allocating `FrameContext` source) ---
     session_start: Instant,
@@ -430,6 +435,7 @@ impl PipelineSession {
             custom_slot: BTreeMap::new(),
             custom_selection: BTreeMap::new(),
             pending_assets: Vec::new(),
+            asset_budget_exceeded: false,
             session_start: Instant::now(),
             last_tick: Instant::now(),
         })
@@ -962,6 +968,13 @@ impl PipelineSession {
         self.warnings_revision
     }
 
+    /// Finding F14: `true` once an asset decode exceeded a VRAM budget this
+    /// session (latched). Read off the frame path by the diagnostics strip.
+    #[must_use]
+    pub const fn asset_budget_exceeded(&self) -> bool {
+        self.asset_budget_exceeded
+    }
+
     /// `true` while an `OutputReadbackRing` is attached (spec §6.5 Preview-only
     /// skip: `false` before the first `OutputCmd::Start` and again after
     /// `Stop` detaches it).
@@ -1143,7 +1156,12 @@ impl PipelineSession {
         if self.pending_assets.is_empty() {
             return;
         }
-        if self.engine.textures_mut().poll_decoded().is_err() {
+        if let Err(err) = self.engine.textures_mut().poll_decoded() {
+            // Finding F14: a VRAM budget overrun latches the diagnostics
+            // strip's budget-exceeded cell (a decode failure does not).
+            if matches!(err, PipelineError::AssetBudgetExceeded(_)) {
+                self.asset_budget_exceeded = true;
+            }
             // Budget/decode failure: assets stay inactive; drop the pending set
             // so the next `publish_config` re-requests (spec §6.5 warn path).
             self.pending_assets.clear();
