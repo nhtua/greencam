@@ -1078,6 +1078,14 @@ impl StudioShell {
         ctrl: &AppController,
         pass: &mut ShellPass,
     ) {
+        // Finding 37: while the unsaved-Look quit modal is active the modal
+        // owns the keyboard — global shortcuts (Save/Revert/Undo/region/
+        // UI-scale) are suppressed so none can make the draft clean behind
+        // the modal. A clean draft self-resolves: quit_modal emits exactly
+        // one Quit(Cancel) and the shell clears `close_requested`.
+        if self.close_requested && ctrl.is_dirty() {
+            return;
+        }
         let events = ctx.input(|i| i.events.clone());
         let text_focused = ctx.text_edit_focused();
         for event in events {
@@ -1800,5 +1808,50 @@ mod shell_tests {
         assert!(!ctrl.can_undo());
         let cfg = ctrl.flush_frame_boundary().expect("mirror publishes");
         assert!(cfg.mirror_output);
+    }
+
+    /// Finding 37: while the quit modal is active (close requested on a
+    /// dirty draft), global shortcuts are suppressed — F6 region cycling
+    /// cannot move focus behind the modal. Without the close request the
+    /// same key cycles normally.
+    #[test]
+    fn quit_modal_suppresses_global_shortcuts() {
+        let (_dir, mut ctrl) = controller_with_manifests();
+        ctrl.instantiate_layer("tint-color").expect("layer");
+        assert!(ctrl.is_dirty());
+
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+
+        // Baseline: no close request → F6 cycles the region.
+        let mut shell = StudioShell::new();
+        let mut pass = ShellPass::default();
+        let start = shell.region;
+        testutil::headless_in(
+            &ctx,
+            1024.0,
+            768.0,
+            1.0,
+            testutil::key_press(egui::Key::F6),
+            |ui| {
+                shell.handle_shortcuts(&ui.ctx().clone(), &ctrl, &mut pass);
+            },
+        );
+        assert_ne!(shell.region, start, "F6 cycles regions when no modal is up");
+
+        // Close requested on a dirty draft → the same key is suppressed.
+        shell.request_close();
+        let held = shell.region;
+        testutil::headless_in(
+            &ctx,
+            1024.0,
+            768.0,
+            1.0,
+            testutil::key_press(egui::Key::F6),
+            |ui| {
+                shell.handle_shortcuts(&ui.ctx().clone(), &ctrl, &mut pass);
+            },
+        );
+        assert_eq!(shell.region, held, "F6 is suppressed behind the quit modal");
     }
 }
