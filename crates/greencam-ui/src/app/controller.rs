@@ -493,6 +493,21 @@ impl AppController {
         self.quit_save_failure.as_ref()
     }
 
+    /// Whether `Save & Quit` can proceed for the given Save As name (M5 UX
+    /// remediation Task 4, review UX-08 / D2): the read-only `"Default"`
+    /// Look needs a non-empty trimmed name, any other Look saves under its
+    /// own name and is always enabled. The quit modal disables the button
+    /// on `false` and gates Enter-submit on it — the UI never permits a
+    /// click that can only fail.
+    #[must_use]
+    pub fn quit_save_enabled(&self, new_name: &str) -> bool {
+        if self.look_name == crate::app::persistence::DEFAULT_LOOK {
+            !new_name.trim().is_empty()
+        } else {
+            true
+        }
+    }
+
     /// Layers the most recent Look load had to drop to respect
     /// [`MAX_LAYERS`] (finding 23 diagnostics). `0` when the loaded Look fit
     /// (or no Look was loaded); the frontend pairs a non-zero value with a
@@ -2828,6 +2843,33 @@ mod tests {
         let effects = c.apply(UiCommand::Quit(QuitChoice::SaveAndQuit));
         assert!(matches!(effects.as_slice(), [AppEffect::QuitNow]));
         assert_eq!(c.quit_save_failure(), None);
+    }
+
+    /// M5 UX remediation Task 4 (review UX-08 / D2): the save-validation
+    /// hook behind the quit dialog's Save & Quit button. A `"Default"`
+    /// draft needs a non-empty trimmed Save As name (read-only Look); any
+    /// other Look saves under its own name and is always enabled. The UI
+    /// never permits a click that can only fail.
+    #[test]
+    fn quit_save_enabled_requires_a_trimmed_name_only_for_default() {
+        let (mut c, _tmp) = controller("quit-enabled");
+        assert_eq!(c.look_name(), crate::app::persistence::DEFAULT_LOOK);
+
+        // Default: empty / whitespace names are invalid ...
+        assert!(!c.quit_save_enabled(""));
+        assert!(!c.quit_save_enabled("   "));
+        assert!(!c.quit_save_enabled("\t\n "));
+        // ... a real (trimmable) name is valid.
+        assert!(c.quit_save_enabled(" Mine "));
+
+        // A saved Look: the name comes from the Look itself, so the button
+        // is always enabled.
+        c.apply(UiCommand::Look(LookAction::SaveAs {
+            name: "My Look".to_owned(),
+        }));
+        assert_eq!(c.look_name(), "My Look");
+        assert!(c.quit_save_enabled(""));
+        assert!(c.quit_save_enabled("anything"));
     }
 
     // ---- Finding 16: Advanced layer state round-trips through the Look ----
