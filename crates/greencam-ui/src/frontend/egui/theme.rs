@@ -56,6 +56,11 @@ pub const STATE_ERROR_TEXT: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
 pub const STATE_INFO_TEXT: Color32 = Color32::from_rgb(0x60, 0xA5, 0xFA);
 /// `focus.ring` — 2 px keyboard focus outline (offset 1 px).
 pub const FOCUS_RING: Color32 = Color32::from_rgb(0x38, 0xBD, 0xF8);
+/// `guide.line` — viewport composition guides (rule-of-thirds + 90%
+/// title-safe; finding 35 / ui-ux §4.4). Semi-transparent so the lines read
+/// over any frame without fighting the content; not a text/UI-border pair,
+/// so it sits outside the WCAG tables above.
+pub const GUIDE_LINE: Color32 = Color32::from_rgba_unmultiplied_const(0xED, 0xF1, 0xF7, 0x59);
 
 // ---------------------------------------------------------------------------
 // WCAG 2.1 relative luminance & contrast

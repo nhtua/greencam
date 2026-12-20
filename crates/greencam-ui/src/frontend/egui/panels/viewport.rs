@@ -77,12 +77,39 @@ pub enum ViewportSource {
 pub struct ViewportCtx<'a> {
     /// Live / connecting / no-camera source.
     pub source: &'a ViewportSource,
-    /// `DeviceViewPrefs::mirror_preview` — what the well shows.
+    /// `DeviceViewPrefs::mirror_preview` — the renderer's draw-time UV flip
+    /// on the well's texture (see [`display_mirrored`] for the ACTUAL flip).
     pub mirror_preview: bool,
-    /// Look-draft `mirror_output` (drives the divergent caption).
+    /// Look-draft `mirror_output` — the compositor's render-time flip baked
+    /// into the composite texture (drives the divergent caption too).
     pub mirror_output: bool,
+    /// Finding 35: `true` while Compare-hold pins the well to CameraBase
+    /// (raw capture — no render-time flip), which changes the display flip
+    /// the gizmo mapping must use.
+    pub compare_hold: bool,
     /// Cadence governor state for the toolbar pill.
     pub cadence: CadencePill,
+}
+
+/// Finding 35: the well's ACTUAL display flip — the flag every gizmo
+/// projection / hit-test / drag must use, across all four mirror-flag
+/// combinations. The composite texture carries the render-time `mirror_output`
+/// flip (the compositor blit mirrors X via `compute_aspect_uv_scale_offset`);
+/// the renderer adds the draw-time `mirror_preview` flip per slot. The display
+/// therefore flips only when the two flags DIVERGE (XOR). Compare-hold shows
+/// CameraBase (raw capture — no render-time flip), where the flip is
+/// `mirror_preview` alone.
+#[must_use]
+pub const fn display_mirrored(
+    mirror_preview: bool,
+    mirror_output: bool,
+    compare_hold: bool,
+) -> bool {
+    if compare_hold {
+        mirror_preview
+    } else {
+        mirror_preview != mirror_output
+    }
 }
 
 /// What the shell needs back from one viewport pass.
@@ -114,7 +141,11 @@ pub fn viewport(
 ) -> ViewportOutput {
     viewport_toolbar(ui, strings, ctx, out);
     let (well_rect, response) = video_well(ui, strings, vm, ctx, out);
-    let mirrored = ctx.mirror_preview;
+    // Finding 35: gizmo projection/hit/drag use the well's ACTUAL display
+    // flip (render-time mirror_output ⊕ draw-time mirror_preview), never the
+    // raw `mirror_preview` — the handles stay aligned across all four flag
+    // combinations (and under Compare-hold's CameraBase source).
+    let mirrored = display_mirrored(ctx.mirror_preview, ctx.mirror_output, ctx.compare_hold);
     if let Some(rect) = well_rect {
         gizmo_overlay(ui, vm, rect, mirrored, response, out);
     }
@@ -188,7 +219,7 @@ fn cadence_pill(ui: &mut egui::Ui, strings: &StringTable, pill: CadencePill) {
 /// on/off state persists in egui `UserData` under an allowlisted
 /// `Id::new` key; the shell mirrors it via [`PanelIntent`].
 fn guides_toggle(ui: &mut egui::Ui, strings: &StringTable, out: &mut PanelOut) {
-    let id = egui::Id::new("greencam.viewport.guides");
+    let id = guides_key();
     let guides = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
     if ui
         .selectable_label(guides, strings.get(StrKey::ViewportGuides))
@@ -198,16 +229,51 @@ fn guides_toggle(ui: &mut egui::Ui, strings: &StringTable, out: &mut PanelOut) {
         ui.ctx().data_mut(|d| d.insert_temp(id, next));
         out.intent(PanelIntent::SetViewportGuides(next));
     }
-    if guides {
-        // Rule-of-thirds + 90% title-safe lines are drawn by the shell over
-        // the well (vector overlay); nothing extra here in M5.
-    }
+    // Finding 35: the overlay itself is drawn by the video well (same key) —
+    // [`draw_guides`] over the well rect; nothing extra here.
 }
 
 /// Persisted hold-state key (allowlisted non-displayed `Id` per the
 /// `string_table_lint` contract).
 fn compare_key() -> egui::Id {
     egui::Id::new("greencam.viewport.compare_hold")
+}
+
+/// Persisted Guides-toggle key (allowlisted non-displayed `Id`; the well's
+/// guide overlay reads the SAME state the toggle writes — no intent
+/// round-trip delay between toggle and overlay).
+fn guides_key() -> egui::Id {
+    egui::Id::new("greencam.viewport.guides")
+}
+
+/// Finding 35 (ui-ux §4.4): the ACTUAL guide drawing — rule-of-thirds (two
+/// verticals + two horizontals at the third marks) + a 90% title-safe rect
+/// (inset 5% per axis), hairline in the theme guide color, painted OVER the
+/// well content so the lines read on any frame.
+fn draw_guides(painter: &egui::Painter, rect: egui::Rect, width: f32) {
+    let stroke = egui::Stroke::new(width, theme::GUIDE_LINE);
+    for t in [1.0 / 3.0, 2.0 / 3.0] {
+        painter.line_segment(
+            [
+                egui::pos2(rect.left() + rect.width() * t, rect.top()),
+                egui::pos2(rect.left() + rect.width() * t, rect.max.y),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                egui::pos2(rect.left(), rect.top() + rect.height() * t),
+                egui::pos2(rect.max.x, rect.top() + rect.height() * t),
+            ],
+            stroke,
+        );
+    }
+    painter.rect_stroke(
+        rect.shrink2(egui::vec2(rect.width() * 0.05, rect.height() * 0.05)),
+        0.0,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
 }
 
 /// `Compare (\)` hold-to-compare passthrough button (ui-ux §4.4; `\` hint
@@ -327,6 +393,16 @@ fn video_well(
                 theme::TEXT_MUTED,
             );
         }
+    }
+
+    // Finding 35: the ACTUAL guide drawing (ui-ux §4.4) — rule-of-thirds +
+    // 90% title-safe vector lines over the well content, from the SAME key
+    // the toolbar toggle writes (immediate consistency, no intent delay).
+    if ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(guides_key()).unwrap_or(false))
+    {
+        draw_guides(&painter, rect, hairline);
     }
 
     if divergent {
@@ -643,6 +719,7 @@ mod tests {
                         source,
                         mirror_preview: mirrored,
                         mirror_output: !mirrored,
+                        compare_hold: false,
                         cadence: CadencePill::Live {
                             fps: 59.8,
                             frame_ms: 6.2,
@@ -763,6 +840,59 @@ mod tests {
         }
     }
 
+    /// Finding 35: the gizmo's mirror flag must be the well's ACTUAL display
+    /// flip across all four flag combinations — the composite texture carries
+    /// the render-time `mirror_output` flip and the renderer adds the
+    /// draw-time `mirror_preview` flip, so the display flips only when the
+    /// flags DIVERGE (XOR). Compare-hold shows CameraBase (raw capture, no
+    /// render-time flip), where the display flip is `mirror_preview` alone.
+    #[test]
+    fn display_flip_is_xor_across_all_four_flag_combinations() {
+        // (mirror_preview, mirror_output) → expected display flip.
+        let cases = [
+            ((false, false), false),
+            ((true, false), true),
+            ((false, true), true),
+            ((true, true), false),
+        ];
+        for ((preview, output), expected) in cases {
+            assert_eq!(
+                display_mirrored(preview, output, false),
+                expected,
+                "preview={preview} output={output}"
+            );
+            // Compare-hold: CameraBase carries only the draw-time flip.
+            assert_eq!(display_mirrored(preview, output, true), preview);
+        }
+    }
+
+    /// Finding 35 end-to-end consistency: for every flag combination, a click
+    /// at the position the layer is VISIBLE at hits the layer — the hit-test
+    /// mirror flag is the display flip, never the raw `mirror_preview`.
+    #[test]
+    fn click_at_visible_position_hits_under_every_flag_combination() {
+        let gizmos = [gizmo(9, [0.5, 0.25, 0.3, 0.3], false)];
+        let radius = viewport_math::default_handle_radius();
+        // Output-space centre of the layer rect.
+        let centre_output = [0.65, 0.4];
+        for (preview, output) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mirrored = display_mirrored(preview, output, false);
+            // Where the layer appears on screen: X flipped iff the display flips.
+            let visible_x = if mirrored {
+                1.0 - centre_output[0]
+            } else {
+                centre_output[0]
+            };
+            assert!(
+                matches!(
+                    click_command(&gizmos, [visible_x, centre_output[1]], mirrored, radius),
+                    UiCommand::SelectLayer(Some(9))
+                ),
+                "click on the visible position must hit: preview={preview} output={output}"
+            );
+        }
+    }
+
     /// The divergent-mirror caption key is only meaningful when the mirror
     /// flags diverge (pure data check on the ctx the shell supplies).
     #[test]
@@ -771,6 +901,7 @@ mod tests {
             source: &ViewportSource::Connecting,
             mirror_preview: true,
             mirror_output: false,
+            compare_hold: false,
             cadence: CadencePill::Idle,
         };
         assert_ne!(ctx_divergent.mirror_preview, ctx_divergent.mirror_output);
@@ -778,8 +909,59 @@ mod tests {
             source: &ViewportSource::Connecting,
             mirror_preview: true,
             mirror_output: true,
+            compare_hold: false,
             cadence: CadencePill::Idle,
         };
         assert_eq!(ctx_agreeing.mirror_preview, ctx_agreeing.mirror_output);
+    }
+
+    /// Finding 35: the Guides toggle ACTUALLY draws — rule-of-thirds +
+    /// 90% title-safe vector lines over the well (ui-ux §4.4). The toggle
+    /// state lives in egui UserData under [`guides_key`]; the well paints the
+    /// overlay from the same key, so the shape count grows when it is on.
+    #[test]
+    fn guides_toggle_draws_overlay_over_the_well() {
+        let strings = StringTable::new();
+        let source = ViewportSource::Connecting;
+        let mut counts = [0usize; 2];
+        for (i, guides_on) in [false, true].into_iter().enumerate() {
+            let ctx = egui::Context::default();
+            crate::frontend::egui::theme::apply(&ctx);
+            if guides_on {
+                ctx.data_mut(|d| d.insert_temp(guides_key(), true));
+            }
+            let view_ctx = ViewportCtx {
+                source: &source,
+                mirror_preview: false,
+                mirror_output: false,
+                compare_hold: false,
+                cadence: CadencePill::Idle,
+            };
+            let output = testutil::headless_in(&ctx, 1280.0, 720.0, 1.0, Vec::new(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = viewport(
+                        ui,
+                        &strings,
+                        &UiViewModel::default(),
+                        &view_ctx,
+                        &mut PanelOut::default(),
+                    );
+                });
+            });
+            counts[i] = output.shapes.len();
+        }
+        assert!(
+            counts[1] > counts[0],
+            "guides on must draw overlay primitives (off={}, on={})",
+            counts[0],
+            counts[1]
+        );
+        // Rule-of-thirds alone is four line segments; the title-safe rect
+        // adds at least one more primitive.
+        assert!(
+            counts[1] - counts[0] >= 5,
+            "expected thirds + title-safe primitives, delta={}",
+            counts[1] - counts[0]
+        );
     }
 }

@@ -794,6 +794,7 @@ impl StudioShell {
             pass,
             rails_open,
             ctrl.mirror_output(),
+            self.compare_hold,
             layer_stack,
             inspector,
         );
@@ -838,6 +839,7 @@ impl StudioShell {
         pass: &mut ShellPass,
         rails_open: &mut bool,
         mirror_output: bool,
+        compare_hold: bool,
         stack: &mut layer_stack::LayerStackState,
         inspector_state: &mut inspector::InspectorState,
     ) {
@@ -865,6 +867,7 @@ impl StudioShell {
                     data,
                     mirror_preview,
                     mirror_output,
+                    compare_hold,
                     center,
                     pass,
                 );
@@ -889,6 +892,7 @@ impl StudioShell {
                     data,
                     mirror_preview,
                     mirror_output,
+                    compare_hold,
                     center,
                     pass,
                 );
@@ -926,6 +930,7 @@ impl StudioShell {
                     data,
                     mirror_preview,
                     mirror_output,
+                    compare_hold,
                     mid,
                     pass,
                 );
@@ -1044,6 +1049,7 @@ impl StudioShell {
         data: &ShellData,
         mirror_preview: bool,
         mirror_output: bool,
+        compare_hold: bool,
         rect: Rect,
         pass: &mut ShellPass,
     ) {
@@ -1057,6 +1063,7 @@ impl StudioShell {
             source: &source,
             mirror_preview,
             mirror_output,
+            compare_hold,
             cadence: data.cadence,
         };
         let out = viewport::viewport(&mut vp, strings, vm, &ctx, &mut pass.out);
