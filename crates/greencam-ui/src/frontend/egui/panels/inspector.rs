@@ -217,14 +217,15 @@ fn layer_section(
             }
         });
         // Blend mode: technical identifiers as they appear in manifest TOML
-        // (`blend = "Replace"`), not localized copy.
+        // (`blend = "Replace"`), not localized copy — sourced from the
+        // StringTable (finding 47), never inline literals.
         let mut current_blend = row.blend;
         ui.horizontal(|ui| {
             for blend in [BlendMode::SrcOver, BlendMode::Additive, BlendMode::Replace] {
                 let label = match blend {
-                    BlendMode::SrcOver => "SrcOver",
-                    BlendMode::Additive => "Additive",
-                    BlendMode::Replace => "Replace",
+                    BlendMode::SrcOver => strings.get(StrKey::BlendSrcOver),
+                    BlendMode::Additive => strings.get(StrKey::BlendAdditive),
+                    BlendMode::Replace => strings.get(StrKey::BlendReplace),
                 };
                 if ui.radio_value(&mut current_blend, blend, label).changed() {
                     actions.push(InspectorAction::SetBlendMode {
@@ -512,23 +513,24 @@ fn render_placement_or_file(
             let mut changed = false;
 
             // Synchronized keyboard-editable X / Y / W / H fields (axis
-            // letters are field identifiers, per the spec's own naming).
+            // letters are field identifiers per ui-ux.md's naming — sourced
+            // from the StringTable, finding 47: no lint exception needed).
             ui.horizontal(|ui| {
-                ui.label("X");
+                ui.label(strings.get(StrKey::AxisFieldX));
                 if ui.add(DragValue::new(&mut pos[0])).changed() {
                     changed = true;
                 }
-                ui.label("Y");
+                ui.label(strings.get(StrKey::AxisFieldY));
                 if ui.add(DragValue::new(&mut pos[1])).changed() {
                     changed = true;
                 }
             });
             ui.horizontal(|ui| {
-                ui.label("W");
+                ui.label(strings.get(StrKey::AxisFieldW));
                 if ui.add(DragValue::new(&mut size[0])).changed() {
                     changed = true;
                 }
-                ui.label("H");
+                ui.label(strings.get(StrKey::AxisFieldH));
                 if ui.add(DragValue::new(&mut size[1])).changed() {
                     changed = true;
                 }

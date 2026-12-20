@@ -429,4 +429,21 @@ pub enum StrKey {
     /// Look-name field label inside the quit modal's Save As route
     /// (finding 5).
     QuitSaveAsNameLabel,
+
+    // ---- M5 final-review finding 47 (additive; inspector.rs inline copy ----
+    // ---- moved into the table so `string_table_lint` needs no exception) ----
+    /// `"SrcOver"` — the manifest TOML blend identifier (technical label).
+    BlendSrcOver,
+    /// `"Additive"` — the manifest TOML blend identifier (technical label).
+    BlendAdditive,
+    /// `"Replace"` — the manifest TOML blend identifier (technical label).
+    BlendReplace,
+    /// `"X"` — Vec2Rect synchronized X field identifier (ui-ux.md naming).
+    AxisFieldX,
+    /// `"Y"` — Vec2Rect synchronized Y field identifier (ui-ux.md naming).
+    AxisFieldY,
+    /// `"W"` — Vec2Rect synchronized width field identifier (ui-ux.md naming).
+    AxisFieldW,
+    /// `"H"` — Vec2Rect synchronized height field identifier (ui-ux.md naming).
+    AxisFieldH,
 }

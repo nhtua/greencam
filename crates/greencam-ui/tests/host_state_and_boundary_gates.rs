@@ -23,7 +23,8 @@
 //!    contract: mock first, no loopback node ever enumerable).
 //! 6. `string_table_lint` over `src/frontend/egui/panels/*.rs` (spec §6.4):
 //!    no user-facing string literals in denied egui calls; `Id::new`/`id_salt`
-//!    style identifier calls and `format!` unit masks are allowlisted.
+//!    identifier calls are allowlisted, and finding 47 removed every content
+//!    exception — all displayed copy lives in the `StringTable`.
 //!    Target-check strings use `concat!` per `greencam-core`'s
 //!    `cfg_and_abi_gates.rs` so this file itself never trips the
 //!    cfg-scan gate.
@@ -770,18 +771,14 @@ const DENIED_METHOD_CALLS: [&str; 11] = [
 /// Path-form denied calls (no receiver dot).
 const DENIED_PATH_CALLS: [&str; 3] = ["RichText::new", "Window::new", "ComboBox::from_label"];
 
-/// Lead-approved contract exception (M5-T12, ruling (b)): the `Vec2Rect`
-/// widget in `inspector.rs` renders the synchronized X/Y/W/H field
-/// identifiers as plain labels — they mirror ui-ux.md's naming for the
-/// rect fields and are field identifiers, not prose copy. The allowlist is
-/// EXACTLY those four identifiers on `label` calls (no general single-char
-/// escape hatch); every other literal — any other call, any other content —
-/// stays strict.
-const AXIS_FIELD_IDENTIFIERS: [&str; 4] = ["X", "Y", "W", "H"];
+// Finding 47: the former X/Y/W/H label exception is REMOVED — the axis
+// identifiers moved into the StringTable (`StrKey::AxisFieldX`..`AxisFieldH`),
+// so the lint carries no content exception at all: every literal argument of
+// a denied call is a violation, in every panel, on every call.
 
 /// Explicitly allowlisted identifier/formatting calls (never displayed copy):
 /// the self-test proves they pass the scanner and are absent from the
-/// denylists (spec §6.4 allowlist, alongside `format!` unit masks).
+/// denylists (spec §6.4 allowlist).
 const ALLOWLISTED_CALLS: [&str; 4] = [
     "Id::new",
     "id_salt",
@@ -1036,13 +1033,8 @@ fn scan_panels_str(file: &str, contents: &str) -> Vec<PanelViolation> {
                             if literal_end - first == 2 {
                                 continue;
                             }
-                            // Contract exception (documented on the const):
-                            // the four Vec2Rect axis identifiers on `label`
-                            // calls only.
-                            let lit = &contents[first + 1..literal_end - 1];
-                            if call.ends_with(".label") && AXIS_FIELD_IDENTIFIERS.contains(&lit) {
-                                continue;
-                            }
+                            // Finding 47: no content exception — every
+                            // remaining literal argument is a violation.
                             violations.push(PanelViolation {
                                 file: file.to_owned(),
                                 line_num: lines.line_of(first),
@@ -1200,14 +1192,14 @@ fn row(ui: &mut egui::Ui) {
         );
     }
 
-    // The axis-identifier exception is EXACTLY X/Y/W/H on `label` calls —
-    // the four Vec2Rect field identifiers, nothing more (lead ruling (b)).
-    let axis_ok = "ui.label(\"X\");\nui.label(\"Y\");\nui.label(\"W\");\nui.label(\"H\");";
-    assert!(
-        scan_panels_str(synthetic, axis_ok).is_empty(),
-        "the four axis identifiers must be allowed on label calls"
-    );
+    // Finding 47: the X/Y/W/H exception is GONE — those identifiers moved
+    // into the StringTable, so even the former exception content is now a
+    // violation on every denied call, in any context.
     for not_allowed in [
+        "ui.label(\"X\");", // former exception content, label call
+        "ui.label(\"Y\");",
+        "ui.label(\"W\");",
+        "ui.label(\"H\");",
         "ui.button(\"X\");",    // not a label call
         "ui.strong(\"X\");",    // not a label call
         "ui.label(\"XY\");",    // not one of the four identifiers
@@ -1217,9 +1209,22 @@ fn row(ui: &mut egui::Ui) {
         assert_eq!(
             scan_panels_str(synthetic, not_allowed).len(),
             1,
-            "allowlist must not widen: {not_allowed:?}"
+            "no content exception may survive: {not_allowed:?}"
         );
     }
+
+    // Finding 47: variable-bound arguments (identifier-first args) are
+    // outside the scanner's reach — that is why every displayed copy must
+    // come from the StringTable. The real-tree lint above proves the panels
+    // comply; this pins the scanner's documented boundary.
+    assert!(
+        scan_panels_str(
+            synthetic,
+            "let label = strings.get(StrKey::AxisFieldX);\nui.label(label);"
+        )
+        .is_empty(),
+        "identifier-bound args pass the scanner (StringTable discipline covers them)"
+    );
 
     // Lookalikes must not match: `colored_label` (not denied), string
     // CONTENTS mentioning denied names, and `from_id_salt` allowlisting.

@@ -261,6 +261,17 @@ impl StringTable {
                 "The \"Default\" Look is read-only — enter a new name to Save & Quit."
             }
             StrKey::QuitSaveAsNameLabel => "Save as name",
+            // Finding 47: blend-mode radio labels — manifest TOML technical
+            // identifiers, not localized copy (byte-for-byte as written).
+            StrKey::BlendSrcOver => "SrcOver",
+            StrKey::BlendAdditive => "Additive",
+            StrKey::BlendReplace => "Replace",
+            // Finding 47: Vec2Rect synchronized field identifiers — the
+            // former lint exception is gone; these mirror ui-ux.md naming.
+            StrKey::AxisFieldX => "X",
+            StrKey::AxisFieldY => "Y",
+            StrKey::AxisFieldW => "W",
+            StrKey::AxisFieldH => "H",
         }
     }
 
@@ -993,6 +1004,13 @@ mod tests {
             QuitSaveFailedIo,
             QuitSaveFailedDefault,
             QuitSaveAsNameLabel,
+            BlendSrcOver,
+            BlendAdditive,
+            BlendReplace,
+            AxisFieldX,
+            AxisFieldY,
+            AxisFieldW,
+            AxisFieldH,
         ]
     }
 }
