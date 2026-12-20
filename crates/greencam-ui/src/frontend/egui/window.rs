@@ -9,10 +9,12 @@
 //! 3. `Surface<'static>` over `Arc<Window>` (rwh 0.6 Arc blankets make the
 //!    window a valid `'static` surface target — infallibly safe, no `unsafe`
 //!    anywhere in this crate),
-//! 4. [`PipelineSession`] (own headless GPU context; the Capture/Output
-//!    threads wake the loop through [`AppEvent::FrameReady`]),
+//! 4. `GpuContext::new_with_instance_and_surface` on the SAME instance +
+//!    surface (finding 6): one surface-compatible adapter; injected into
+//!    [`PipelineSession::with_context`] (Capture/Output threads wake the
+//!    loop through [`AppEvent::FrameReady`]),
 //! 5. [`PreviewPresenter`] + [`EguiBackend`] on the session engine's
-//!    `Device`/`Queue` (single submitter, AM-29),
+//!    `Device`/`Queue`/adapter (single submitter, AM-29),
 //! 6. [`EguiFrontend`] (egui 0.35 + egui-winit + AccessKit), then
 //!    `set_visible(true)`.
 //!
@@ -31,34 +33,31 @@
 //! UI-only ticks (no capture arrival) still render + present so menus, hover,
 //! and the quit modal stay responsive when the capture stream is idle; they
 //! skip the render tick and the cadence gate (the governor counts capture
-//! arrivals, not UI repaints).
+//! arrivals, not UI repaints). Capture wakeups ([`AppEvent::FrameReady`]) set
+//! the arrival flag only — never an egui repaint request (finding 11), so a
+//! governor-shed arrival cannot resurface as a UI-only tick; egui's actual
+//! repaint delay is recorded via the repaint callback and honored by
+//! `set_wait_until` instead of collapsed to "now".
 //!
 //! # Residual risks (reported to the lead)
 //!
-//! * **GPU device wiring:** frozen [`PipelineSession::new`] builds its own
-//!   headless `GpuContext` internally (no injection seam), so the surface
-//!   comes from a display-handle `Instance` while `Device`/`Queue` come from
-//!   the engine's headless context. On a multi-adapter system the two
-//!   instances can pick different adapters and `surface.configure` would
-//!   mismatch; single-GPU systems (the M5 target) are unaffected.
-//! * **TDR recovery:** [`PipelineSession`] exposes no engine-recovery seam,
-//!   so a `RenderError::DeviceLost` / generation bump skips the UI pass and
-//!   logs once; the device stays lost until restart. `AppRuntime::recover_tdr`
-//!   needs a fresh-handle handover this frozen session cannot provide.
-//! * **Asset warnings:** `StatusSnapshot::asset_warnings` are drained each
-//!   tick and discarded (Task 11 has no warning surface; T13 wires them).
+//! * **Asset warnings:** `StatusSnapshot::asset_warnings` are RETAINED by
+//!   `poll_status` (finding 19 — polling is idempotent, nothing is drained
+//!   before projection) and invalidated on config publish; `warnings_revision()`
+//!   lets consumers force a VM rebuild. The studio itself still projects only
+//!   the sink state — the dedicated warning surface is T13/controller territory.
 
 use std::error::Error;
 use std::fmt;
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, Thread};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use egui::{epaint::textures::TexturesDelta, epaint::ClippedPrimitive, ViewportId};
+use egui::{
+    epaint::textures::TexturesDelta, epaint::ClippedPrimitive, RequestRepaintInfo, ViewportId,
+};
 use winit::{
     application::ApplicationHandler,
     error::EventLoopError,
@@ -86,15 +85,16 @@ use crate::frontend::egui::theme;
 use crate::surface::{
     FrameInput, PaintOutput, PortHandle, PresenterError, PresenterPort, PresenterSync,
     PreviewCadence, PreviewCadenceGovernor, PreviewPresenter, PreviewSource, SurfaceApi,
-    SurfaceFactory, UiFrontend, UiRendererBackend, WgpuSurfaceApi, WindowAttention, PREVIEW_SLOTS,
+    SurfaceFactory, SurfaceFrameOutcome, UiFrontend, UiRendererBackend, WgpuSurfaceApi,
+    WindowAttention, PREVIEW_SLOTS,
 };
 use greencam_core::{CaptureReq, FrameFormat, HostPlatform, ParamValue, SinkKind, SinkState};
 use greencam_gpu::compositor::PreviewSlot;
+use greencam_gpu::ingest::GpuContext;
 use greencam_io::host::{
     current_platform, enumerate_capture_devices, enumerate_output_sinks,
     vcam_setup_helper_available, MOCK_DEVICE_ID, PREVIEW_SINK_ID,
 };
-use greencam_plugin::host::PluginRegistry;
 use greencam_plugin::manifest::PluginManifest;
 
 /// Window title for a clean Look draft.
@@ -134,32 +134,6 @@ pub enum AppEvent {
 impl From<egui_winit::accesskit_winit::Event> for AppEvent {
     fn from(event: egui_winit::accesskit_winit::Event) -> Self {
         Self::AccessKit(event)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// block_on (wgpu 31 adapter enumeration is async; no runtime dependency)
-// ---------------------------------------------------------------------------
-
-struct ThreadWaker(Thread);
-
-impl Wake for ThreadWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-/// Polls a `Future` to completion on the current thread (mirrors
-/// `greencam-gpu`'s `block_on`; wgpu 31 has no sync adapter enumeration).
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    let mut fut = pin!(fut);
-    loop {
-        match Future::poll(fut.as_mut(), &mut cx) {
-            Poll::Ready(out) => return out,
-            Poll::Pending => thread::park(),
-        }
     }
 }
 
@@ -455,7 +429,11 @@ impl EguiFrontend {
             .as_deref()
             .is_some_and(|id| id != PREVIEW_SINK_ID);
         let virtual_camera_live = self.tick.sink_state == SinkState::Ready && sink_selected_vcam;
-        let preview = (camera_selected && self.tick.first_frame).then(|| ViewportPreview {
+        // Finding 8: preview visibility follows ACTUAL capture state — a frame
+        // has rendered — not whether a camera id is persisted. Default and
+        // `--mock` open capture with `camera_id = None`, so gating on
+        // `camera_selected` hid a live preview.
+        let preview = self.tick.first_frame.then(|| ViewportPreview {
             texture_id: preview_texture_id(self.tick.preview_slot),
             width: self.tick.capture_dims.0,
             height: self.tick.capture_dims.1,
@@ -636,6 +614,11 @@ struct Studio {
     present_fps: f32,
     fps_window_start: Instant,
     tdr_reported: bool,
+    /// Finding 11: the deadline of the pending egui repaint, as ns since
+    /// [`Self::start`] (0 = none). Written by the repaint callback, read by
+    /// [`Self::set_wait_until`] so a delayed repaint request is honored
+    /// instead of collapsed to "now".
+    repaint_deadline_ns: Arc<AtomicU64>,
 }
 
 impl EguiAppRunner {
@@ -734,46 +717,51 @@ impl Studio {
             .create_surface(Arc::clone(&window))
             .map_err(|err| format!("surface creation failed: {err}"))?;
 
-        // 4. Pipeline session: capture/output threads wake the loop.
+        // 4. GPU context on THIS instance + surface (finding 6): the adapter
+        // is requested surface-compatible and the session consumes the SAME
+        // context — one adapter for capture-plane, compositor, presentation,
+        // and recovery (no second adapter request that can disagree).
+        let ctx = GpuContext::new_with_instance_and_surface(instance.clone(), &surface)
+            .map_err(|err| format!("gpu context failed: {err}"))?;
+
+        // 5. Pipeline session: capture/output threads wake the loop.
         let dirs: Vec<&Path> = opts.plugins_dirs.iter().map(|p| p.as_path()).collect();
         let wake_proxy = proxy.clone();
         let wake: Option<Box<dyn Fn() + Send + Sync>> = Some(Box::new(move || {
             let _ = wake_proxy.send_event(AppEvent::FrameReady);
         }));
-        let session = PipelineSession::new(&dirs, req, wake)
+        let session = PipelineSession::with_context(&dirs, req, wake, ctx)
             .map_err(|err| format!("pipeline session failed: {err}"))?;
         let port = PortHandle::new(session);
+
+        // Plugin manifests for the layer rail (finding 2): single source —
+        // the session's own registry (no second discovery scan). Every
+        // manifest is registered with the controller below so Add Layer can
+        // instantiate it (`instantiate_layer` requires prior registration).
+        let manifests = port.with(|p| p.manifests());
 
         // The controller shares the same session handle (single submitter).
         // It is owned by the frontend (no `Arc<Mutex<..>>`: the embedded
         // `Box<dyn PipelinePort>` is not `Send`/`Sync`); the studio reaches
         // it only through `EguiFrontend::with_controller` between passes.
-        let controller = AppController::new(Box::new(port.clone()), opts.store, current_platform());
+        let mut controller =
+            AppController::new(Box::new(port.clone()), opts.store, current_platform());
+        for manifest in &manifests {
+            controller.register_manifest(manifest.clone());
+        }
 
-        // 5. Presenter + backend on the engine's device/queue.
-        let (device, queue) = port.with(|p| {
+        // 6. Presenter + backend on the engine's device/queue — and the
+        // SAME surface-compatible adapter the context already holds (finding
+        // 6): no independent adapter request, so capabilities and recovery
+        // can never disagree with the session's context.
+        let (device, queue, adapter) = port.with(|p| {
             let ctx = p.engine().ctx();
-            (ctx.device().clone(), ctx.queue().clone())
+            (
+                ctx.device().clone(),
+                ctx.queue().clone(),
+                ctx.adapter().clone(),
+            )
         });
-
-        // Pick the adapter exactly like `greencam-gpu`'s context bootstrap
-        // (HighPerformance first, LowPower fallback) so this display instance
-        // and the session's headless context agree on one adapter.
-        let adapter = match block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        })) {
-            Ok(adapter) => adapter,
-            Err(primary_err) => block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                force_fallback_adapter: true,
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            }))
-            .map_err(|_| format!("no GPU adapter found: {primary_err}"))?,
-        };
         let caps = surface.get_capabilities(&adapter);
         let size = window.inner_size();
 
@@ -798,9 +786,28 @@ impl Studio {
         let renderer = EguiWgpu31Renderer::new(&device, &queue, format);
         let backend = EguiBackend::new(renderer, Arc::clone(&pass));
 
-        // 6. egui context + egui-winit state + AccessKit.
+        // 7. egui context + egui-winit state + AccessKit.
         let ctx = egui::Context::default();
         theme::apply(&ctx);
+        // Finding 11: record egui's ACTUAL repaint deadline so
+        // [`Studio::set_wait_until`] honors it instead of collapsing every
+        // pending repaint to "now" — an immediate request records `now` (the
+        // loop still wakes at once), a delayed one records `now + delay`.
+        // Single-viewport app: the viewport id needs no filtering. Absurd
+        // delays (checked_add overflow / ns overflow) degrade to "immediate"
+        // rather than freezing a pending repaint.
+        let repaint_origin = Instant::now();
+        let repaint_deadline_ns = Arc::new(AtomicU64::new(0));
+        let deadline_cell = Arc::clone(&repaint_deadline_ns);
+        ctx.set_request_repaint_callback(move |info: RequestRepaintInfo| {
+            let deadline = repaint_origin
+                .checked_add(info.delay)
+                .unwrap_or(repaint_origin);
+            let ns = deadline
+                .saturating_duration_since(repaint_origin)
+                .as_nanos();
+            deadline_cell.store(u64::try_from(ns).unwrap_or(0), Ordering::Relaxed);
+        });
         let mut winit_state = egui_winit::State::new(
             ctx.clone(),
             ViewportId::ROOT,
@@ -811,18 +818,8 @@ impl Studio {
         );
         winit_state.init_accesskit(event_loop, &window, proxy.clone());
 
-        // Plugin manifests for the layer rail (a second registry scan; the
-        // session's own registry is private).
-        let registry = PluginRegistry::discover_from_dirs(&dirs);
-        let manifests: Vec<PluginManifest> = registry
-            .plugins()
-            .iter()
-            .filter_map(|diag| registry.get(&diag.plugin_id))
-            .map(|plugin| plugin.manifest.clone())
-            .collect();
-
         let mut studio = Self {
-            start: Instant::now(),
+            start: repaint_origin,
             window: Arc::clone(&window),
             proxy,
             port,
@@ -854,6 +851,7 @@ impl Studio {
             present_fps: 0.0,
             fps_window_start: Instant::now(),
             tdr_reported: false,
+            repaint_deadline_ns,
         };
 
         // Bind the preview slots up front (TDR/resize rebind them later),
@@ -927,8 +925,15 @@ impl Studio {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::FrameReady => {
+                // Finding 11: a capture wakeup must NOT become an egui repaint
+                // request. The `frame_ready` flag alone drives the arrival tick
+                // in `about_to_wait`; requesting a repaint here would leave a
+                // pending repaint that the governor-shed arrival cannot clear
+                // (the UI pass never runs), so the next tick would accept it as
+                // a UI-only tick and present anyway — bypassing the cadence
+                // governor. Capture-driven presents are gated solely by the
+                // governor in `run_tick`.
                 self.frame_ready = true;
-                self.ctx.request_repaint();
             }
             AppEvent::AccessKit(ev) => {
                 let ours = self.window.id() == ev.window_id;
@@ -984,13 +989,43 @@ impl Studio {
             }
         }
         let arrival = std::mem::take(&mut self.frame_ready);
-        let ui_wake = self.needs_first_paint || self.ctx.has_requested_repaint();
+        let needs_first_paint = self.needs_first_paint;
         self.needs_first_paint = false;
-        if !arrival && !ui_wake {
+        // Finding 11: honor egui's ACTUAL repaint state — a pending repaint
+        // schedules a tick only once its recorded deadline is due (immediate
+        // requests record `now`; delayed ones record `now + delay`). Capture
+        // wakeups never request a repaint, so a governor-shed arrival cannot
+        // leave a pending repaint that the next UI-only tick would accept
+        // and present anyway.
+        let repaint_pending = self.ctx.has_requested_repaint();
+        if !repaint_pending {
+            self.repaint_deadline_ns.store(0, Ordering::Relaxed);
+        }
+        if !wake_schedules_tick(
+            needs_first_paint,
+            arrival,
+            repaint_pending,
+            self.repaint_due(now),
+        ) {
             self.set_wait_until(event_loop, now);
             return;
         }
         self.run_tick(event_loop, arrival);
+    }
+
+    /// The pending egui repaint's recorded deadline (finding 11), relative
+    /// to [`Self::start`]; `None` when no repaint is pending.
+    fn repaint_deadline(&self) -> Option<Instant> {
+        let ns = self.repaint_deadline_ns.load(Ordering::Relaxed);
+        (ns != 0).then(|| self.start + Duration::from_nanos(ns))
+    }
+
+    /// True once the pending repaint's recorded delay has elapsed (`None`
+    /// deadline = treat as due, so an unknown deadline never freezes a UI
+    /// repaint).
+    fn repaint_due(&self, now: Instant) -> bool {
+        self.repaint_deadline()
+            .is_none_or(|deadline| now >= deadline)
     }
 
     /// One frame tick, mirroring [`crate::surface::AppRuntime::tick`]'s exact
@@ -1010,9 +1045,24 @@ impl Studio {
             let render_start = Instant::now();
             match self.port.with(|p| p.tick_render()) {
                 Err(RenderError::DeviceLost(msg)) => {
-                    // No TDR recovery seam on the frozen session: skip + log.
+                    // Finding 7: `render_frame` auto-recovers before returning
+                    // this error, so the engine is either already rebuilt
+                    // (sync's DeviceRebuild arm completes the handover) or
+                    // recovery is still failing. Retry it here; once healthy
+                    // again, complete the presenter/backend handover now.
                     self.report_device_lost(&msg);
                     skip_ui = true;
+                    let recovered = self
+                        .port
+                        .with(|p| p.engine_mut().recover_from_device_lost())
+                        .is_ok();
+                    if recovered {
+                        let (device_gen, target_gen) = self.port.with(|p| {
+                            let engine = p.engine();
+                            (engine.ctx().generation(), engine.target_generation())
+                        });
+                        self.finish_tdr_recovery(device_gen, target_gen);
+                    }
                 }
                 Ok(outcome) => {
                     self.last_render_ms = render_start.elapsed().as_secs_f32() * 1000.0;
@@ -1026,8 +1076,14 @@ impl Studio {
                         PresenterSync::UpToDate => {}
                         PresenterSync::TargetRebind => self.rebind_preview_slots(),
                         PresenterSync::DeviceRebuild => {
-                            self.report_device_lost("device generation bumped");
-                            skip_ui = true;
+                            // Finding 7: the engine rebuilt (new device, bumped
+                            // epoch); the presenter deliberately still holds the
+                            // OLD handles until `reconfigure_for_tdr` installs
+                            // them. Complete the handover, then resume ticking.
+                            self.finish_tdr_recovery(
+                                outcome.device_generation,
+                                outcome.target_generation,
+                            );
                         }
                     }
                 }
@@ -1038,9 +1094,11 @@ impl Studio {
             return;
         }
 
-        // 4. Cadence governor (capture arrivals only — the governor counts
-        //    capture frames, not UI repaints).
-        if arrival && !self.governor.on_capture_frame(now) {
+        // 4. Cadence governor (finding 11: every capture-driven present
+        //    passes the governor — capture wakeups never carry a repaint
+        //    request, so a shed arrival cannot resurface as a UI-only tick).
+        //    UI-only ticks stay ungated for UI responsiveness.
+        if !arrival_presents(arrival, &mut self.governor, now) {
             self.set_wait_until(event_loop, now);
             return;
         }
@@ -1060,7 +1118,9 @@ impl Studio {
             cadence: self.governor.cadence(),
             present_fps: self.present_fps,
             frame_ms: self.last_render_ms,
-            preview_drops: self.governor.frames_dropped(),
+            // Finding 41: governor-shed drops PLUS presenter acquisition
+            // drops (timeout/validation failures the presenter counted).
+            preview_drops: preview_drop_count(&self.governor, self.presenter.frames_dropped()),
             fps_sheds: self.governor.shed_events(),
             first_frame: self.first_frame,
         });
@@ -1082,10 +1142,15 @@ impl Studio {
         let effects = self.frontend.take_effects();
         self.dispatch_effects(effects, event_loop);
 
-        // 7. Present (tick 2 of the AM-29 submit model).
+        // 7. Present (tick 2 of the AM-29 submit model). Finding 41: only a
+        // successful present counts toward FPS — a failed acquisition
+        // (Dropped/Reconfigured/…) is presenter-side drop accounting, never a
+        // presented frame.
         if paint.painted {
-            self.presenter.present(&mut self.backend);
-            self.note_present(now);
+            let outcome = self.presenter.present(&mut self.backend);
+            if present_counts(outcome) {
+                self.note_present(now);
+            }
         }
         self.update_window_title();
         self.set_wait_until(event_loop, now);
@@ -1159,6 +1224,34 @@ impl Studio {
         }
     }
 
+    /// Finding 7: complete the TDR handover once the engine recovered —
+    /// presenter reconfigure on the NEW device → backend atlas rebuild → all
+    /// preview slot rebinds (strictly ordered, mirroring
+    /// [`crate::surface::AppRuntime::recover_tdr`]). No cross-device command
+    /// ever reaches the old handles.
+    fn finish_tdr_recovery(&mut self, device_generation: u64, target_generation: u64) {
+        let (device, queue) = self.port.with(|p| {
+            let ctx = p.engine().ctx();
+            (ctx.device().clone(), ctx.queue().clone())
+        });
+        self.presenter.reconfigure_for_tdr(
+            device.clone(),
+            queue.clone(),
+            device_generation,
+            target_generation,
+        );
+        self.backend
+            .rebuild_on_device_lost(&device, &queue, self.presenter.surface_format());
+        self.rebind_preview_slots();
+        // Finding 29: re-hand the fresh worker handles — the Capture Thread
+        // still holds the old writer (dropped ring) and the Output Thread
+        // only re-hands on explicit Attach; without this both stall after an
+        // otherwise successful rebuild.
+        self.port.with(|p| p.renew_worker_handles());
+        // Re-arm the one-shot loss log for the next recovery cycle.
+        self.tdr_reported = false;
+    }
+
     fn note_present(&mut self, now: Instant) {
         self.present_count = self.present_count.saturating_add(1);
         let elapsed = now.saturating_duration_since(self.fps_window_start);
@@ -1172,16 +1265,19 @@ impl Studio {
     fn report_device_lost(&mut self, msg: &str) {
         if !self.tdr_reported {
             self.tdr_reported = true;
-            eprintln!("greencam: GPU device lost ({msg}); preview paused until restart");
+            eprintln!("greencam: GPU device lost ({msg}); recovering — preview paused until recovery completes");
         }
     }
 
     fn set_wait_until(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
-        let deadline = if self.ctx.has_requested_repaint() {
-            now
-        } else {
-            now + self.governor.target_interval()
-        };
+        // Finding 11: never collapse a pending egui repaint to "now" — wait
+        // at most the cadence interval, and at the repaint's recorded
+        // deadline when it is sooner (an immediate request records `now`, so
+        // it still wakes at once; a delayed one is honored).
+        let mut deadline = now + self.governor.target_interval();
+        if let Some(d) = self.repaint_deadline() {
+            deadline = deadline.min(d);
+        }
         event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
     }
 
@@ -1260,5 +1356,223 @@ fn preview_slot_of(value: u32) -> PreviewSlot {
         0 => PreviewSlot::CameraBase,
         1 => PreviewSlot::TargetA,
         _ => PreviewSlot::TargetB,
+    }
+}
+
+/// Finding 11: does this event-loop wakeup schedule a frame tick?
+/// Framework-independent (no winit/egui) so tests drive the exact scheduling
+/// the window uses. Capture wakeups ([`AppEvent::FrameReady`]) set `arrival`
+/// only and never an egui repaint request; a pending repaint schedules a tick
+/// only once its recorded deadline is due ([`Studio::repaint_due`]).
+fn wake_schedules_tick(
+    needs_first_paint: bool,
+    arrival: bool,
+    repaint_pending: bool,
+    repaint_due: bool,
+) -> bool {
+    needs_first_paint || arrival || (repaint_pending && repaint_due)
+}
+
+/// Finding 11: does a capture arrival present? Only arrival-driven presents
+/// consult the cadence governor (the governor counts capture frames, not UI
+/// repaints); UI-only ticks skip the gate so menus/hover stay responsive.
+fn arrival_presents(arrival: bool, governor: &mut PreviewCadenceGovernor, now: Instant) -> bool {
+    !arrival || governor.on_capture_frame(now)
+}
+
+/// Finding 41: does a present outcome count toward presented FPS? Only the
+/// two successful outcomes — `Presented` and `PresentedSuboptimal` (the
+/// presenter returns `PresentedSuboptimal` when the swapchain went suboptimal;
+/// it reconfigures on the next tick). Every failed acquisition
+/// (`Dropped`/`Reconfigured`/`Occluded`/…) is drop accounting, not a present.
+fn present_counts(outcome: SurfaceFrameOutcome) -> bool {
+    matches!(
+        outcome,
+        SurfaceFrameOutcome::Presented | SurfaceFrameOutcome::PresentedSuboptimal
+    )
+}
+
+/// Finding 41: total preview drops = governor-shed frames (cap/shed/idle)
+/// PLUS the presenter's own acquisition drops. Both feed the diagnostics
+/// panel's drop count.
+fn preview_drop_count(governor: &PreviewCadenceGovernor, presenter_drops: u64) -> u64 {
+    governor.frames_dropped().saturating_add(presenter_drops)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Finding 11: counts presents through the window's real wake decision
+    /// ([`wake_schedules_tick`]) and the real cadence governor
+    /// ([`arrival_presents`]) — the acceptance gate is the present count, not
+    /// governor return values. Mirrors `about_to_wait` → `run_tick`'s gate
+    /// order: wake decision → governor gate → UI pass (a scheduled tick
+    /// paints and presents).
+    struct PresentCounter {
+        governor: PreviewCadenceGovernor,
+        presents: u64,
+    }
+
+    impl PresentCounter {
+        fn wake(&mut self, arrival: bool, repaint_pending: bool, repaint_due: bool, now: Instant) {
+            if !wake_schedules_tick(false, arrival, repaint_pending, repaint_due) {
+                return;
+            }
+            if !arrival_presents(arrival, &mut self.governor, now) {
+                return;
+            }
+            self.presents = self.presents.saturating_add(1);
+        }
+    }
+
+    /// The old bug chain: every `FrameReady` requested an egui repaint, so a
+    /// governor-shed arrival left that repaint pending and the next UI-only
+    /// tick accepted it and presented anyway — 60 presents/s while idle at
+    /// 1 Hz. Capture wakeups now carry arrival only; presents come solely
+    /// from governor-gated arrival ticks.
+    #[test]
+    fn capture_wakeups_present_only_at_the_cadence_rate() {
+        let mut counter = PresentCounter {
+            governor: PreviewCadenceGovernor::new(),
+            presents: 0,
+        };
+        counter.governor.set_attention(WindowAttention::Unfocused); // idle 1 Hz
+        let base = Instant::now();
+        for i in 0..60u64 {
+            let t = base
+                .checked_add(Duration::from_millis(i * 16))
+                .expect("instant");
+            counter.wake(true, false, false, t);
+        }
+        assert!(
+            counter.presents <= 2,
+            "idle 1 Hz over 1 s of 60 fps capture must present ≤ 2 frames, got {}",
+            counter.presents
+        );
+    }
+
+    /// A shed capture arrival must not leave a pending repaint: the very next
+    /// wakeup (no arrival, no repaint request) schedules no tick and presents
+    /// nothing. This is the exact bypass the finding names.
+    #[test]
+    fn shed_arrival_leaves_no_pending_repaint_and_no_followup_present() {
+        let mut counter = PresentCounter {
+            governor: PreviewCadenceGovernor::new(),
+            presents: 0,
+        };
+        counter.governor.set_attention(WindowAttention::Occluded); // idle 1 Hz
+        let base = Instant::now();
+        // First arrival presents (the first frame of a session always does).
+        counter.wake(true, false, false, base);
+        // Second arrival 16 ms later: shed (1 Hz) — and leaves NO repaint.
+        let t1 = base
+            .checked_add(Duration::from_millis(16))
+            .expect("instant");
+        counter.wake(true, false, false, t1);
+        // Next wakeup: no arrival, no repaint request → no tick, no present.
+        let t2 = base
+            .checked_add(Duration::from_millis(32))
+            .expect("instant");
+        counter.wake(false, false, false, t2);
+        assert_eq!(
+            counter.presents, 1,
+            "only the first frame may present while idle (shed arrival must not resurface)"
+        );
+    }
+
+    /// Focused 60 fps: the governor caps 120 fps arrival to 60 presents over
+    /// 1 s — the wake decision never adds or removes presents.
+    #[test]
+    fn focused_capture_wakeups_present_at_the_60fps_cap() {
+        let mut counter = PresentCounter {
+            governor: PreviewCadenceGovernor::new(),
+            presents: 0,
+        };
+        let base = Instant::now();
+        // 120 fps arrival (8_333_334 ns spacing) over 1 s → 60 fps cap: 60.
+        for i in 0..120u64 {
+            let t = base
+                .checked_add(Duration::from_nanos(i * 8_333_334))
+                .expect("instant");
+            counter.wake(true, false, false, t);
+        }
+        assert_eq!(
+            counter.presents, 60,
+            "60 fps cap over 1 s of 120 fps capture (cadence.rs parity)"
+        );
+    }
+
+    /// A genuine UI repaint request still schedules its tick (immediate
+    /// deadline due → tick); a delayed one waits for its deadline.
+    #[test]
+    fn ui_repaint_requests_schedule_ticks_at_their_deadline() {
+        assert!(
+            wake_schedules_tick(false, false, true, true),
+            "an immediate (due) repaint must schedule a tick"
+        );
+        assert!(
+            !wake_schedules_tick(false, false, true, false),
+            "a not-yet-due delayed repaint must NOT schedule a tick"
+        );
+    }
+
+    /// Finding 41: only the two successful outcomes count toward presented
+    /// FPS; every failed acquisition (and every non-present outcome) is drop
+    /// accounting, never a present. Enumerates ALL `SurfaceFrameOutcome`
+    /// variants so a new variant cannot slip through uncounted.
+    #[test]
+    fn only_successful_presents_count_toward_fps() {
+        assert!(present_counts(SurfaceFrameOutcome::Presented));
+        assert!(
+            present_counts(SurfaceFrameOutcome::PresentedSuboptimal),
+            "suboptimal-but-presented still counts"
+        );
+        for outcome in [
+            SurfaceFrameOutcome::Reconfigured,
+            SurfaceFrameOutcome::Dropped,
+            SurfaceFrameOutcome::Occluded,
+            SurfaceFrameOutcome::SurfaceRecreated,
+            SurfaceFrameOutcome::DeviceLost,
+            SurfaceFrameOutcome::Shed,
+            SurfaceFrameOutcome::NotPainted,
+            SurfaceFrameOutcome::NoSurface,
+        ] {
+            assert!(
+                !present_counts(outcome),
+                "{outcome:?} is not a successful present and must not count"
+            );
+        }
+    }
+
+    /// Finding 41: the diagnostics drop count includes BOTH the governor's
+    /// shed frames and the presenter's acquisition drops — not governor drops
+    /// alone.
+    #[test]
+    fn preview_drop_count_includes_presenter_drops() {
+        let mut governor = PreviewCadenceGovernor::new();
+        let base = Instant::now();
+        // 8 ms-spaced arrivals beat the 16.67 ms cadence minimum: the excess
+        // is shed and counted by the governor.
+        for i in 0..10u64 {
+            let t = base
+                .checked_add(Duration::from_millis(i * 8))
+                .expect("instant");
+            governor.on_capture_frame(t);
+        }
+        let governor_drops = governor.frames_dropped();
+        assert!(governor_drops > 0, "test setup: arrivals must shed");
+        assert_eq!(
+            preview_drop_count(&governor, 0),
+            governor_drops,
+            "without presenter drops the count is the governor's"
+        );
+        assert_eq!(
+            preview_drop_count(&governor, 7),
+            governor_drops + 7,
+            "presenter acquisition drops must be included"
+        );
+        // Saturating: no wraparound on absurd inputs.
+        assert_eq!(preview_drop_count(&governor, u64::MAX), u64::MAX);
     }
 }

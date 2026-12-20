@@ -82,6 +82,10 @@ pub struct GpuContext {
     /// [`Self::rebuild_headless`]. The UI's TDR sync keys on it; a *failed*
     /// rebuild leaves the previous device — and generation — untouched.
     generation: u64,
+    /// `true` when built via [`Self::new_with_instance_and_surface`]: the
+    /// adapter is surface-compatible, so recovery must never silently swap to
+    /// an adapter that cannot present to the window surface (finding 6).
+    surface_bound: bool,
 }
 
 impl GpuContext {
@@ -102,6 +106,7 @@ impl GpuContext {
             device_lost,
             timestamp_queries,
             generation: 1,
+            surface_bound: false,
         })
     }
 
@@ -128,6 +133,7 @@ impl GpuContext {
             device_lost,
             timestamp_queries,
             generation: 1,
+            surface_bound: true,
         })
     }
 
@@ -243,8 +249,10 @@ impl GpuContext {
     /// bumping `generation` (spec §5.8, §6.2 item 1). **Adapter-first**
     /// (ponytail): a `wgpu::Surface` belongs to the `Instance`, and the
     /// current adapter is already surface-compatible — the device is retried
-    /// on the *existing* adapter first, and a fresh adapter is requested from
-    /// the instance only if that fails.
+    /// on the *existing* adapter first. A headless context falls back to a
+    /// fresh adapter only if that fails; a surface-bound context (finding 6)
+    /// never swaps — the failure returns so recovery retries the compatible
+    /// adapter instead of presenting to a surface it cannot reach.
     ///
     /// Finding 29: the flag is a fresh `Arc<AtomicBool>` per device — the OLD
     /// device's callback keeps writing the OLD flag, so a stale (old-device)
@@ -255,7 +263,15 @@ impl GpuContext {
     pub fn rebuild_headless(&mut self) -> Result<(), GpuInitError> {
         let (device, queue, timestamp_queries) = match Self::request_device(&self.adapter) {
             Ok(handles) => handles,
-            Err(_) => {
+            Err(primary_err) => {
+                if self.surface_bound {
+                    // Finding 6: a surface-bound context must NEVER swap to an
+                    // adapter that cannot present to the window surface — the
+                    // failure returns so recovery stays pending and retries on
+                    // the compatible adapter (the shell recreates the surface
+                    // only via the same display instance).
+                    return Err(primary_err);
+                }
                 let adapter = Self::request_adapter(&self.instance, None)?;
                 let (device, queue, timestamp_queries) = Self::request_device(&adapter)?;
                 self.adapter = adapter;
