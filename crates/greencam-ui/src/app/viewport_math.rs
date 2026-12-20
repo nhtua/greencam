@@ -20,7 +20,7 @@ use crate::app::view_model::ViewportGizmo;
 /// four corner handles (resize). Defined here because the frozen
 /// [`ViewportGizmo`] predates it; the command layer only needs `instance_id`
 /// + pos/size, never the handle itself.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum GizmoHandle {
     /// Drag inside the rect → move the layer.
     Body,

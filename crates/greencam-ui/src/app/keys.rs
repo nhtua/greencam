@@ -398,7 +398,11 @@ pub enum StrKey {
     GlyphPlay,
     /// `"■"` — Stop CTA.
     GlyphStopSquare,
-    /// `"✕"` — Stop-retrying CTA / toast dismiss.
+    /// `"×"` — Stop-retrying CTA / toast dismiss. UX-03 (Task 5, lead
+    /// decision-2): was `"✕"` (U+2715), which no bundled font covers (the
+    /// runtime has_glyph gate renders it as a box); `"×"` (U+00D7) is
+    /// runtime-covered. Render sites paint a vector cross; the mod.rs
+    /// narrow-rails toggle renders this value as text.
     GlyphCross,
     /// `"○"` — `Preview only` tally.
     GlyphCircle,
@@ -413,7 +417,11 @@ pub enum StrKey {
     GlyphSpinner,
     /// `"⚠"` — `GPU Recovered` tally / banner.
     GlyphAlert,
-    /// `"✓"` — Copy feedback prefix.
+    /// `"√"` — Copy feedback prefix. UX-03 (Task 5, lead decision-2): was
+    /// `"✓"` (U+2713); U+2714 `"✔"` and U+2716 `"✖"` are banned (the former
+    /// fails the runtime has_glyph gate, the latter is nondeterministic
+    /// across runs). `"√"` (U+221A) is runtime-covered. host_banner paints a
+    /// vector check for the Copy feedback.
     GlyphCheck,
 
     // ---- M5 Task 11 (additive; shell-supplied sink option labels) ----
@@ -494,4 +502,11 @@ pub enum StrKey {
     A11yCollapse,
     /// `"Close"` — AccessKit name for the icon-only close control.
     A11yClose,
+    // ---- M5 UX remediation Task 5 (UX-03; additive — lead-approved) ----
+    /// `"Look menu"` — AccessKit name + tooltip for the icon-only Look-header
+    /// menu button (inventory gap: the frozen set had row menus only).
+    A11yLookMenu,
+    /// `"Resize"` — visible tooltip + AccessKit name for the viewport gizmo
+    /// corner handles (inventory gap: no resize affordance key existed).
+    A11yResize,
 }

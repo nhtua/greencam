@@ -318,6 +318,292 @@ pub fn apply(ctx: &Context) {
 }
 
 // ---------------------------------------------------------------------------
+// UX-03: painted vector icons + icon-only control helpers
+// ---------------------------------------------------------------------------
+
+/// Icon-only interactive controls are ≥ 28×28 px with a visible tooltip and
+/// an AccessKit name (ui-ux.md §1 "Hit targets"; UX-03).
+pub const MIN_HIT_TARGET: f32 = 28.0;
+
+/// A vector icon painted with egui primitives — never a font glyph, so it can
+/// never degrade to a fallback box at any UI scale (UX-03: "do not ship
+/// fallback boxes"). The bundled font chain (Ubuntu-Light → NotoEmoji →
+/// emoji-icon-font) covers only a subset of pictographic codepoints; every
+/// icon the panels draw goes through here instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    /// 2×3 dot grid — layer drag handle.
+    DragGrip,
+    /// Three horizontal dots — overflow / context menu.
+    MenuDots,
+    /// Filled up-pointing triangle — foreground anchor, warning, shed.
+    TriangleUp,
+    /// Filled down-pointing triangle — background anchor.
+    TriangleDown,
+    /// Chevron down — expand / popover disclosure.
+    ChevronDown,
+    /// Chevron up — collapse.
+    ChevronUp,
+    /// Filled circle — live tally.
+    Dot,
+    /// Ring — preview-only tally.
+    Circle,
+    /// Ring with a diagonal slash — permission denied.
+    Denied,
+    /// Dotted 270° arc — connecting / starting spinner.
+    Spinner,
+    /// Right-pointing filled triangle — Start CTA.
+    Play,
+    /// Filled rounded square — Stop CTA.
+    StopSquare,
+    /// X cross — over-budget gate / stop-retrying CTA / toast dismiss.
+    Cross,
+    /// Check mark — copy-feedback confirmation (the `✓` glyph has no
+    /// bundled-font coverage; painted instead, frozen value untouched).
+    Check,
+}
+
+/// Paint `icon` centered in `rect`, scaled to the rect's short edge. Pure
+/// vector primitives — allocation-free per call beyond the shape list.
+pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: egui::Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height());
+    // Icon glyph box: 60% of the short edge, centered.
+    let g = s * 0.6;
+    let line = Stroke::new((s * 0.11).max(1.0), color);
+    match icon {
+        Icon::DragGrip => {
+            let r = (g * 0.09).max(1.0);
+            for dx in [-g * 0.18, g * 0.18] {
+                for dy in [-g * 0.28, 0.0, g * 0.28] {
+                    painter.circle_filled(egui::pos2(c.x + dx, c.y + dy), r, color);
+                }
+            }
+        }
+        Icon::MenuDots => {
+            let r = (g * 0.11).max(1.0);
+            for dx in [-g * 0.28, 0.0, g * 0.28] {
+                painter.circle_filled(egui::pos2(c.x + dx, c.y), r, color);
+            }
+        }
+        Icon::TriangleUp => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(c.x, c.y - g * 0.4),
+                    egui::pos2(c.x - g * 0.45, c.y + g * 0.35),
+                    egui::pos2(c.x + g * 0.45, c.y + g * 0.35),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        Icon::TriangleDown => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(c.x - g * 0.45, c.y - g * 0.35),
+                    egui::pos2(c.x + g * 0.45, c.y - g * 0.35),
+                    egui::pos2(c.x, c.y + g * 0.4),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        Icon::ChevronDown | Icon::ChevronUp => {
+            let up = icon == Icon::ChevronUp;
+            let y_top = if up { c.y + g * 0.25 } else { c.y - g * 0.25 };
+            let y_tip = if up { c.y - g * 0.25 } else { c.y + g * 0.25 };
+            painter.line_segment(
+                [egui::pos2(c.x - g * 0.35, y_top), egui::pos2(c.x, y_tip)],
+                line,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x, y_tip), egui::pos2(c.x + g * 0.35, y_top)],
+                line,
+            );
+        }
+        Icon::Dot => {
+            painter.circle_filled(c, (g * 0.32).max(1.0), color);
+        }
+        Icon::Circle => {
+            painter.circle_stroke(c, (g * 0.36).max(1.0), line);
+        }
+        Icon::Denied => {
+            let r = (g * 0.36).max(1.0);
+            painter.circle_stroke(c, r, line);
+            let k = r * std::f32::consts::FRAC_1_SQRT_2;
+            painter.line_segment(
+                [egui::pos2(c.x - k, c.y - k), egui::pos2(c.x + k, c.y + k)],
+                line,
+            );
+        }
+        Icon::Spinner => {
+            // Dotted 270° arc (open at the top-right) — a spinner read without
+            // any font glyph and without per-frame animation state.
+            let r = (g * 0.34).max(1.0);
+            let dot = (g * 0.09).max(1.0);
+            for i in 0..9 {
+                let t = i as f32 / 8.0;
+                let angle = std::f32::consts::FRAC_PI_4 + t * 1.5 * std::f32::consts::PI;
+                painter.circle_filled(
+                    egui::pos2(c.x + angle.cos() * r, c.y + angle.sin() * r),
+                    dot,
+                    color,
+                );
+            }
+        }
+        Icon::Play => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(c.x - g * 0.3, c.y - g * 0.4),
+                    egui::pos2(c.x + g * 0.42, c.y),
+                    egui::pos2(c.x - g * 0.3, c.y + g * 0.4),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        Icon::StopSquare => {
+            let half = g * 0.34;
+            painter.rect_filled(
+                egui::Rect::from_center_size(c, egui::vec2(half * 2.0, half * 2.0)),
+                (g * 0.08).max(0.5),
+                color,
+            );
+        }
+        Icon::Cross => {
+            let k = g * 0.34;
+            painter.line_segment(
+                [egui::pos2(c.x - k, c.y - k), egui::pos2(c.x + k, c.y + k)],
+                line,
+            );
+            painter.line_segment(
+                [egui::pos2(c.x - k, c.y + k), egui::pos2(c.x + k, c.y - k)],
+                line,
+            );
+        }
+        Icon::Check => {
+            // Two-segment check mark: short down-stroke, long up-stroke.
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - g * 0.38, c.y + g * 0.02),
+                    egui::pos2(c.x - g * 0.1, c.y + g * 0.3),
+                ],
+                line,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - g * 0.1, c.y + g * 0.3),
+                    egui::pos2(c.x + g * 0.42, c.y - g * 0.32),
+                ],
+                line,
+            );
+        }
+    }
+}
+
+/// An icon-only button (UX-03): a painted vector icon — never a font glyph —
+/// in a ≥ [`MIN_HIT_TARGET`]×[`MIN_HIT_TARGET`] response rect, with a visible
+/// tooltip and an AccessKit `name`. Both strings come from frozen
+/// [`StrKey`](crate::app::keys::StrKey) values; panels pass them, never
+/// literals.
+pub fn icon_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    icon_color: egui::Color32,
+    name: &str,
+    tooltip: &str,
+) -> egui::Response {
+    let resp = ui.add(
+        egui::Button::new("")
+            .min_size(egui::vec2(MIN_HIT_TARGET, MIN_HIT_TARGET))
+            .frame(true),
+    );
+    paint_icon(&ui.painter_at(resp.rect), resp.rect, icon, icon_color);
+    let resp = resp.on_hover_text(tooltip);
+    let enabled = resp.enabled();
+    resp.widget_info(|| egui::WidgetInfo {
+        typ: egui::WidgetType::Button,
+        enabled,
+        label: Some(name.to_owned()),
+        current_text_value: None,
+        prev_text_value: None,
+        selected: None,
+        value: None,
+        text_selection: None,
+        hint_text: None,
+    });
+    resp
+}
+
+/// An icon-only menu button (UX-03): [`icon_button`] semantics + a popup menu
+/// that closes on any click inside (the former `ui.menu_button` behavior).
+pub fn icon_menu_button(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    icon: Icon,
+    icon_color: egui::Color32,
+    name: &str,
+    tooltip: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let mut open = ui.data_mut(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let resp = icon_button(ui, icon, icon_color, name, tooltip);
+    if resp.clicked() {
+        open = !open;
+    }
+    if open {
+        let mut open_mut = open;
+        egui::Popup::new(
+            id,
+            ui.ctx().clone(),
+            egui::PopupAnchor::from(&resp),
+            ui.layer_id(),
+        )
+        .open_bool(&mut open_mut)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+        .show(add_contents);
+        open = open_mut;
+    }
+    ui.data_mut(|d| d.insert_temp(id, open));
+    resp
+}
+
+/// A text button with a painted leading icon (UX-03): the icon is drawn, never
+/// a font glyph. `label` must be the button's exact text so the icon lands
+/// left of the centered label (same metrics the `Button` widget uses).
+/// `enabled == false` renders the disabled (non-interactive) presentation.
+pub fn icon_text_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    button: egui::Button<'_>,
+    icon: Icon,
+    icon_color: egui::Color32,
+    label: &str,
+) -> egui::Response {
+    let resp = if enabled {
+        ui.add(button)
+    } else {
+        ui.add_enabled(false, button)
+    };
+    // The Button widget centers its single-line label; replicate that offset
+    // to place the icon just left of the text.
+    let text_width = ui.fonts_mut(|f| {
+        f.layout_no_wrap(label.to_owned(), body_font(), egui::Color32::WHITE)
+            .size()
+            .x
+    });
+    let icon_size = (resp.rect.height() * 0.55).clamp(10.0, 16.0);
+    let gap = 6.0;
+    let center = egui::pos2(
+        resp.rect.center().x - text_width / 2.0 - gap - icon_size / 2.0,
+        resp.rect.center().y,
+    );
+    let icon_rect = egui::Rect::from_center_size(center, egui::vec2(icon_size, icon_size));
+    paint_icon(&ui.painter_at(icon_rect), icon_rect, icon, icon_color);
+    resp
+}
+
+// ---------------------------------------------------------------------------
 // WCAG contrast tests (plan Task 8b acceptance: every token pair meets AA)
 // ---------------------------------------------------------------------------
 
@@ -471,5 +757,120 @@ mod tests {
         // produced geometry for the button mesh.
         assert!(!_full.shapes.is_empty());
         let _ = clicked.load(std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// UX-03: every icon-only control built through [`icon_button`] keeps its
+    /// ≥28×28 response rect at every acceptance UI scale, carries the
+    /// AccessKit `name` the panel passes (frozen `StrKey` value), and shows a
+    /// visible tooltip on hover — the three-part ux-ux.md §1 hit-target rule,
+    /// enforced once here so panels cannot forget it.
+    #[test]
+    fn icon_button_meets_hit_target_name_and_tooltip_at_every_scale() {
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let ctx = Context::default();
+            apply(&ctx);
+            // Deterministic tooltips: no hover delay, no still-pointer gate
+            // (the production delay stays at the egui default).
+            ctx.style_mut_of(egui::Theme::Dark, |s| {
+                s.interaction.tooltip_delay = 0.0;
+                s.interaction.show_tooltips_only_when_still = false;
+            });
+            ctx.enable_accesskit();
+            let frame = |ctx: &Context, pointer: Option<egui::Pos2>| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::pos2(0.0, 0.0),
+                        egui::vec2(640.0, 480.0),
+                    )),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .entry(ctx.viewport_id())
+                    .or_default()
+                    .native_pixels_per_point = Some(scale);
+                if let Some(pos) = pointer {
+                    input.events.push(egui::Event::PointerMoved(pos));
+                }
+                let mut resp = None;
+                let out = ctx.run_ui(input, |ui| {
+                    resp = Some(icon_button(
+                        ui,
+                        Icon::MenuDots,
+                        TEXT_PRIMARY,
+                        "Layer menu",
+                        "Layer menu",
+                    ));
+                });
+                (resp.expect("widget rendered"), out)
+            };
+
+            // Frame 1: no pointer — rect + AccessKit name.
+            let (resp, out) = frame(&ctx, None);
+            assert!(
+                resp.rect.width() >= MIN_HIT_TARGET - 0.5
+                    && resp.rect.height() >= MIN_HIT_TARGET - 0.5,
+                "scale {scale}: icon button {:?} < 28×28",
+                resp.rect.size()
+            );
+            let update = out
+                .platform_output
+                .accesskit_update
+                .expect("accesskit tree");
+            let node = update
+                .nodes
+                .iter()
+                .find(|(id, _)| *id == resp.id.accesskit_id())
+                .map(|(_, node)| node)
+                .expect("icon button has an accesskit node");
+            assert_eq!(node.label(), Some("Layer menu"));
+
+            // Frame 2: pointer over the widget — the visible tooltip opens.
+            let center = resp.rect.center();
+            let (hovered, _out) = frame(&ctx, Some(center));
+            assert!(
+                hovered.is_tooltip_open(),
+                "scale {scale}: icon button has no visible tooltip on hover"
+            );
+        }
+    }
+
+    /// UX-03: every [`Icon`] paints real geometry (a vector primitive lands
+    /// in the shape list) — no icon can silently render as nothing, let alone
+    /// a font fallback box.
+    #[test]
+    fn every_icon_paints_geometry() {
+        let icons = [
+            Icon::DragGrip,
+            Icon::MenuDots,
+            Icon::TriangleUp,
+            Icon::TriangleDown,
+            Icon::ChevronDown,
+            Icon::ChevronUp,
+            Icon::Dot,
+            Icon::Circle,
+            Icon::Denied,
+            Icon::Spinner,
+            Icon::Play,
+            Icon::StopSquare,
+            Icon::Cross,
+            Icon::Check,
+        ];
+        let ctx = Context::default();
+        apply(&ctx);
+        let before = ctx.run_ui(egui::RawInput::default(), |_| {}).shapes.len();
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(28.0, 28.0));
+        let count = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter_at(rect);
+            for icon in icons {
+                paint_icon(&painter, rect, icon, TEXT_PRIMARY);
+            }
+        });
+        assert!(
+            count.shapes.len() - before >= icons.len(),
+            "each icon must contribute ≥1 shape ({} icons, {} shapes)",
+            icons.len(),
+            count.shapes.len() - before
+        );
     }
 }

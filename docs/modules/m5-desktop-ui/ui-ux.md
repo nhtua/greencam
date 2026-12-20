@@ -154,11 +154,11 @@ Contains strictly 4 compact groups (~580–620 px total, guaranteeing zero overf
 | :--- | :--- | :--- | :--- |
 | `Ready` *(Preview only)* | `▶ Start` (`accent.signal` fill / `#051A10` text) | `○ Preview only` (`text.secondary`) | Polite on transition: `"Virtual camera stopped, preview active"` |
 | `Ready` *(VirtualCamera live)* | `■ Stop` (`bg.surface` / `border.strong` stroke) | `● Virtual camera on — <sink>` (`accent.signal.text`; the frozen formatter names the live sink id) | Polite on transition: `"Virtual camera is live"` |
-| `NeedsSystemInstall` | `✕ Stop retrying` (`state.warn` fill; the fixed 2 s re-probe ladder is armed; the Remediation Sub-Row carries **Check again**) | `▲ Needs System Install` (`state.warn.text`) | Assertive on transition: verbatim remediation |
+| `NeedsSystemInstall` | `× Stop retrying` (`state.warn` fill; the fixed 2 s re-probe ladder is armed; the Remediation Sub-Row carries **Check again**) | `▲ Needs System Install` (`state.warn.text`) | Assertive on transition: verbatim remediation |
 | `PermissionDenied` | — none (no button; the Remediation Sub-Row carries the verbatim remediation + Copy action; **Start** retries once access is granted) | `⊘ Permission Denied (<denied_by>)` (`state.error.text`) | Assertive on transition: verbatim remediation |
-| `DeviceBusy` | `✕ Stop retrying` (`state.warn` fill / `#051A10`) | `▲ Camera Busy` (`state.warn.text`) | Polite on transition (never on countdown ticks!) |
-| `DeviceLost` | `✕ Stop retrying` (`state.warn` fill / `#051A10`) | `▲ Disconnected` (`state.warn.text`) | Polite on transition (never on countdown ticks!) |
-| `ProducerNotConnected` | `✕ Stop retrying` (fixed 2 s re-probe cadence, every platform) | `↻ Connecting` (`state.info.text`) | Polite on transition (never on countdown ticks!) |
+| `DeviceBusy` | `× Stop retrying` (`state.warn` fill / `#051A10`) | `▲ Camera Busy` (`state.warn.text`) | Polite on transition (never on countdown ticks!) |
+| `DeviceLost` | `× Stop retrying` (`state.warn` fill / `#051A10`) | `▲ Disconnected` (`state.warn.text`) | Polite on transition (never on countdown ticks!) |
+| `ProducerNotConnected` | `× Stop retrying` (fixed 2 s re-probe cadence, every platform) | `↻ Connecting` (`state.info.text`) | Polite on transition (never on countdown ticks!) |
 | `GpuDeviceLost` | — none while recovering (the two-phase GPU banner carries the action); resumes reflecting the sink after recovery | Phase 1: `↻ Recovering GPU…` → Phase 2: `⚠ GPU Recovered` (auto-dismiss 10 s) | Assertive on Phase 1 & Phase 2 transitions |
 
 ### 4.2 Inline I/O Remediation Sub-Row (`05` §5, `01` §6)
@@ -170,7 +170,7 @@ Renders directly beneath the Top I/O Bar as part of the I/O region whenever capt
 * **Command chip + Copy button (when remediation contains a command):** Copies **only** the command text to the OS clipboard (`✓ Copied` 2 s feedback) with caption *"GreenCam never runs privileged commands automatically."*
 * **Linux `NeedsSystemInstall` re-detection & troubleshooting (`2026-12-18-virtual-camera-setup-helper.md`):**
   * Automatically re-probes `v4l2loopback` on window focus regain and every `2 s` while visible, plus an explicit **`Check again`** button.
-  * Expandable **`Command failed? ▸`** disclosure explaining: *"Module not found → install `v4l2loopback-dkms` + kernel headers"*, *"Required key not available → Secure Boot MOK signing required"*, *"Temporary until reboot — add `/etc/modules-load.d/v4l2loopback.conf` & `/etc/modprobe.d/v4l2loopback.conf`"* with the verified Arch/Manjaro recipe from the decision record (noting `card_label="GreenCam"`).
+  * Expandable **`Command failed? ▸`** disclosure explaining: *"Module not found -> install `v4l2loopback-dkms` + kernel headers"*, *"Required key not available -> Secure Boot MOK signing required"*, *"Temporary until reboot — add `/etc/modules-load.d/v4l2loopback.conf` & `/etc/modprobe.d/v4l2loopback.conf`"* with the verified Arch/Manjaro recipe from the decision record (noting `card_label="GreenCam"`).
   * Reserved secondary button slot **`Set Up Virtual Camera…`** (rendered when `vcam_setup_helper_available() == true`, hidden in M5 until packaging ships the polkit helper).
   * *Upstream alignment note:* `05` §5 L81 omits `card_label`, `05` §6 L103 names `"GreenCam"`, and `2026-12-18-virtual-camera-setup-helper.md` L45 uses `card_label="VirtualCam"`. M5 keeps `05` §5's verbatim string byte-for-byte in `StringTable` and recommends a small follow-up amendment unifying `card_label="GreenCam"` across `01` §6, `05` §5, and the decision record.
 * **One-time Browser-Cache Advisory Toast (separate from `NeedsSystemInstall` strip):** The first time a virtual camera reaches `SinkState::Ready`, shows a subtle dismissible bottom-right toast (persisted as seen in `settings.toml`): *"Virtual camera is live. Browsers cache the camera list — restart your browser if GreenCam does not appear."*

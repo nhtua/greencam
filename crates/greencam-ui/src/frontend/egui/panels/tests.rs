@@ -15,10 +15,11 @@ use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
 use crate::app::command::UiCommand;
 use crate::app::controller::AppController;
 use crate::app::diagnostics::{CaptureClass, DiagnosticsAggregator, FrameSample, GateStatus};
-use crate::app::i18n::StringTable;
+use crate::app::i18n::{self, StringTable};
+use crate::app::keys::StrKey;
 use crate::app::persistence::SettingsStore;
 use crate::app::port::MockPipeline;
-use crate::app::view_model::WidgetSpec;
+use crate::app::view_model::{UiViewModel, WidgetSpec};
 
 use super::diagnostics::{
     DiagTab, DiagnosticsAction, DiagnosticsBarData, DiagnosticsPanelState, BAR_HEIGHT,
@@ -879,4 +880,290 @@ fn diagnostics_drawer_tabbed_below_and_columns_at_or_above_breakpoint() {
             &mut actions,
         );
     });
+}
+
+// ---------------------------------------------------------------------------
+// UX-03: glyph coverage, icon-only accessibility, ≥28×28 hit targets
+// ---------------------------------------------------------------------------
+
+/// Review Focus #1 / UX-03 acceptance scales: no fallback boxes at
+/// 100/125/150/200% UI scale.
+const UX03_SCALES: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
+
+/// UX-03 acceptance: user-facing copy never renders a glyph-fallback box.
+///
+/// egui 0.35's default Proportional chain is Ubuntu-Light → NotoEmoji →
+/// emoji-icon-font (Hack is Monospace-only), and the runtime charmap
+/// (harfrust/skrifa) covers only a subset of pictographic codepoints. This
+/// gate is the permanent regression test for that fact: it scans EVERY
+/// frozen [`StrKey`] value, and every non-ASCII codepoint of every string a
+/// panel renders via `strings.get(..)` — plus every non-glyph frozen string,
+/// rendered or not — must resolve via `has_glyph` at every acceptance scale.
+/// A future copy change that reintroduces an uncovered glyph fails here
+/// instead of silently shipping a `.notdef` box.
+///
+/// Icon-surface glyph keys (GlyphPlay ▶, GlyphDot ●, GlyphWarn ▲, GlyphDenied
+/// ⊘, GlyphAlert ⚠, GlyphCheck ✓, …) that no panel renders as text are the
+/// one exemption: UX-03 paints those icons as vectors ([`theme::paint_icon`]),
+/// so their frozen values reach no pixels and cannot box. The source scan
+/// below re-enforces any glyph key the moment a panel starts rendering it as
+/// text — that transition is exactly what the gate must catch.
+#[test]
+fn ux03_frozen_copy_has_no_fallback_glyphs() {
+    /// Every glyph-key variant (the icon surface; values are single symbols).
+    const GLYPH_KEYS: &[StrKey] = &[
+        StrKey::GlyphSettings,
+        StrKey::GlyphPlay,
+        StrKey::GlyphStopSquare,
+        StrKey::GlyphCross,
+        StrKey::GlyphCircle,
+        StrKey::GlyphDot,
+        StrKey::GlyphWarn,
+        StrKey::GlyphDenied,
+        StrKey::GlyphSpinner,
+        StrKey::GlyphAlert,
+        StrKey::GlyphCheck,
+    ];
+    // Concatenate the panel sources: a key is "rendered as text" when some
+    // panel calls `strings.get(StrKey::<key>)` with it. Painted-icon call
+    // sites (e.g. `tally_icon`'s match arms) reference keys without `get`,
+    // so retired glyph keys drop out automatically. This test file is
+    // excluded so its own key lists never count as render sites.
+    let panels_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/frontend/egui/panels");
+    let mut sources = String::new();
+    for entry in fs::read_dir(&panels_dir).expect("panels dir") {
+        let path = entry.expect("dir entry").path();
+        let is_test_file = path
+            .file_name()
+            .is_some_and(|n| n == "tests.rs" || n == "testutil.rs");
+        if !is_test_file && path.extension().is_some_and(|e| e == "rs") {
+            sources.push_str(&fs::read_to_string(&path).expect("read panel source"));
+        }
+    }
+    let strings = StringTable::new();
+    for scale in UX03_SCALES {
+        let ctx = Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 768.0))),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(ctx.viewport_id())
+            .or_default()
+            .native_pixels_per_point = Some(scale);
+        let _ = ctx.run_ui(input, |_ui| {});
+        let bad = ctx.fonts_mut(|fonts| {
+            let font = crate::frontend::egui::theme::body_font();
+            i18n::all_keys()
+                .iter()
+                .filter(|key| {
+                    // Skip glyph keys no panel renders via `get` (painted now).
+                    !(GLYPH_KEYS.contains(key)
+                        && !sources.contains(&format!("get(StrKey::{key:?})")))
+                })
+                .filter_map(|key| {
+                    let missing: Vec<char> = strings
+                        .get(*key)
+                        .chars()
+                        .filter(|c| !c.is_ascii())
+                        .filter(|c| !fonts.has_glyph(&font, *c))
+                        .collect();
+                    (!missing.is_empty()).then_some((*key, missing))
+                })
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            bad.is_empty(),
+            "UI scale {scale}: frozen copy renders glyph-fallback boxes: {bad:?}"
+        );
+    }
+}
+
+/// AccessKit nodes whose label equals `label`, from a rendered frame.
+fn labeled_nodes<'a>(out: &'a egui::FullOutput, label: &str) -> Vec<&'a egui::accesskit::Node> {
+    let update = out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .expect("accesskit tree");
+    update
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some(label))
+        .map(|(_, node)| node)
+        .collect()
+}
+
+/// UX-03 acceptance: every icon-only action in the Layers & Look rail has an
+/// AccessKit name (frozen keys) and a ≥28×28 response rect — the drag handle
+/// and both menu buttons included (the plan's hit-target audit).
+#[test]
+fn ux03_layer_rail_icon_controls_are_named_and_28px() {
+    let (mut ctrl, _tmp) = controller("ux03-layer-a11y");
+    ctrl.instantiate_layer("tint-color").expect("layer");
+    let vm = ctrl.build_view_model(10);
+    let strings = StringTable::new();
+    let manifests = vec![fixture_manifest("tint-color")];
+    let folded = folded(0, &[]);
+
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0))),
+        ..Default::default()
+    };
+    let frame = ctx.run_ui(input, |ui| {
+        super::layer_stack::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &manifests,
+            &folded,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+
+    for (label, count) in [("Drag", 1usize), ("Layer menu", 1), ("Look menu", 1)] {
+        let nodes = labeled_nodes(&frame, label);
+        assert!(
+            nodes.len() >= count,
+            "{label}: expected ≥{count} named node(s), got {}",
+            nodes.len()
+        );
+        for node in nodes {
+            let b = node.bounds().expect("named icon control has bounds");
+            assert!(
+                b.x1 - b.x0 >= 27.5 && b.y1 - b.y0 >= 27.5,
+                "{label}: response rect {:?} is below the 28×28 minimum",
+                b
+            );
+        }
+    }
+}
+
+/// UX-03 acceptance: the diagnostics drawer chevron is an icon-only control
+/// with a frozen AccessKit name and a ≥28×28 response rect inside the 28 px
+/// strip.
+#[test]
+fn ux03_diagnostics_chevron_is_named_and_28px() {
+    let (mut ctrl, _tmp) = controller("ux03-diag-a11y");
+    let vm = ctrl.build_view_model(10);
+    let strings = StringTable::new();
+    let folded = folded(0, &[]);
+    let data = DiagnosticsBarData::default();
+
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let mut state = DiagnosticsPanelState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<super::diagnostics::DiagnosticsAction> = Vec::new();
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0))),
+        ..Default::default()
+    };
+    let frame = ctx.run_ui(input, |ui| {
+        super::diagnostics::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &[],
+            &folded,
+            &data,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+
+    let nodes = labeled_nodes(&frame, "Expand");
+    assert_eq!(nodes.len(), 1, "closed drawer shows one Expand control");
+    let b = nodes[0].bounds().expect("named icon control has bounds");
+    assert!(
+        b.x1 - b.x0 >= 27.5 && b.y1 - b.y0 >= 27.5,
+        "Expand rect {:?} is below the 28×28 minimum",
+        b
+    );
+}
+
+/// UX-03 hit-target audit: the gizmo corner handles keep their 8 px visible
+/// square but their hit/tooltip zone is ≥28×28 points on BOTH axes at every
+/// well geometry, and each handle exposes the frozen `A11yResize` name.
+#[test]
+fn ux03_gizmo_handles_have_28px_hit_targets_and_names() {
+    // Pure radius math across well geometries and UI scales.
+    for (w, h) in [
+        (240.0_f32, 200.0),
+        (1024.0, 576.0),
+        (1920.0, 1080.0),
+        (3840.0, 2160.0),
+    ] {
+        let well = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+        let r = super::viewport::normalized_handle_radius(well);
+        assert!(
+            2.0 * r * w.min(h) >= 28.0 - 1e-3 && 2.0 * r * w.max(h) >= 28.0 - 1e-3,
+            "well {w}×{h}: hit box {}×{} < 28×28",
+            2.0 * r * w,
+            2.0 * r * h
+        );
+    }
+
+    // Rendered tree: one selected gizmo → four named Resize handles.
+    use crate::app::view_model::{ViewportGizmo, ViewportView};
+    let strings = StringTable::new();
+    let gizmo = ViewportGizmo {
+        instance_id: 9,
+        label: String::new(),
+        selected: true,
+        rect: [0.3, 0.3, 0.3, 0.3],
+        min_pos: [-0.5, -0.5],
+        max_pos: [1.0, 1.0],
+        min_size: [0.05, 0.05],
+        max_size: [1.0, 1.0],
+        aspect_locked: true,
+        pos_param_name: "position".into(),
+        size_param_name: "size".into(),
+    };
+    let vm = UiViewModel {
+        viewport: ViewportView {
+            gizmos: vec![gizmo],
+        },
+        ..Default::default()
+    };
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let source = super::viewport::ViewportSource::Connecting;
+    let view_ctx = super::viewport::ViewportCtx {
+        source: &source,
+        mirror_preview: false,
+        mirror_output: false,
+        compare_hold: false,
+        cadence: super::viewport::CadencePill::Idle,
+    };
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 768.0))),
+        ..Default::default()
+    };
+    let frame = ctx.run_ui(input, |ui| {
+        let _ = super::viewport::viewport(
+            ui,
+            &strings,
+            &vm,
+            &view_ctx,
+            &mut super::PanelOut::default(),
+        );
+    });
+    let nodes = labeled_nodes(&frame, "Resize");
+    assert_eq!(nodes.len(), 4, "four corner handles, each named Resize");
 }

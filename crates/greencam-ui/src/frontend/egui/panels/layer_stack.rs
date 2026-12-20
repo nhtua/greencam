@@ -102,14 +102,12 @@ pub struct LayerStackState {
     pub last_announcement: Option<String>,
 }
 
-/// Pictographic glyphs (icons, not localized copy — the frozen key set
-/// documents "glyph drawn by the panel" for anchors and disclosures).
-const GLYPH_DRAG_HANDLE: &str = "⠿";
-const GLYPH_MENU: &str = "⋯";
+/// Pictographic glyph kept as text: `*` (dirty marker) — ASCII, renders in
+/// every font in the chain. Every other former panel glyph (⠿ ⋯ ▲ ▼ ▾) is
+/// UX-03: it rendered as a fallback box in the proportional font chain, so
+/// those icons are now painted vectors from [`theme`] (see the Task 5
+/// commit message for the full inventory).
 const GLYPH_DIRTY: &str = "*";
-const GLYPH_FOREGROUND: &str = "▲";
-const GLYPH_BACKGROUND: &str = "▼";
-const GLYPH_POPOVER: &str = "▾";
 
 /// Humanize a plugin slug for display (`tint-color` → `Tint Color`). The
 /// controller's humanizer is private and `PluginManifest` carries no title
@@ -350,9 +348,21 @@ fn look_header(
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.menu_button(GLYPH_MENU, |ui| {
-                look_actions(ui, strings, &current, dirty, state, out);
-            });
+            // UX-03: painted three-dot menu icon (the `⋯` glyph was a
+            // fallback box), ≥28×28 target, visible tooltip + AccessKit name
+            // (frozen `A11yLookMenu`, Task 5 freeze extension).
+            let name = strings.get(StrKey::A11yLookMenu);
+            theme::icon_menu_button(
+                ui,
+                Id::new("look_menu"),
+                theme::Icon::MenuDots,
+                theme::TEXT_SECONDARY,
+                name,
+                name,
+                |ui| {
+                    look_actions(ui, strings, &current, dirty, state, out);
+                },
+            );
         });
     });
 
@@ -532,16 +542,27 @@ fn stack_controls(
     ui.horizontal(|ui| {
         ui.strong(strings.layer_count(total, enabled));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let mut add_btn = ui.add_enabled(
-                !at_cap,
-                Button::new(format!(
-                    "{} {GLYPH_POPOVER}",
-                    strings.get(StrKey::ActionAddLayer)
-                )),
-            );
+            // UX-03: the `▾` glyph was a fallback box — the disclosure chevron
+            // is painted at the button's trailing edge instead; the label
+            // stays plain text.
+            let mut add_btn =
+                ui.add_enabled(!at_cap, Button::new(strings.get(StrKey::ActionAddLayer)));
             if at_cap {
                 add_btn = add_btn.on_hover_text(strings.get(StrKey::MaxLayersReached));
             }
+            let chevron = Rect::from_center_size(
+                add_btn.rect.right_center() - vec2(theme::spacing::MD, 0.0),
+                vec2(
+                    theme::spacing::SM + theme::spacing::XS,
+                    theme::spacing::SM + theme::spacing::XS,
+                ),
+            );
+            theme::paint_icon(
+                &ui.painter_at(chevron),
+                chevron,
+                theme::Icon::ChevronDown,
+                theme::TEXT_SECONDARY,
+            );
             if add_btn.clicked() {
                 state.add_popover_open = !state.add_popover_open;
             }
@@ -656,13 +677,19 @@ fn layer_list(
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<LayerStackAction>,
 ) {
-    ui.colored_label(
-        theme::TEXT_MUTED,
-        format!(
-            "{GLYPH_FOREGROUND} {}",
-            strings.get(StrKey::AnchorForeground)
-        ),
-    );
+    // UX-03: the anchor glyphs (▲/▼) were fallback boxes — painted triangles
+    // next to the plain-text labels, which stay readable if an icon fails
+    // (the labels are the anchor; the triangle is decoration).
+    ui.horizontal(|ui| {
+        let anchor_icon = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover()).1;
+        theme::paint_icon(
+            &ui.painter_at(anchor_icon.rect),
+            anchor_icon.rect,
+            theme::Icon::TriangleUp,
+            theme::TEXT_MUTED,
+        );
+        ui.colored_label(theme::TEXT_MUTED, strings.get(StrKey::AnchorForeground));
+    });
 
     let mut row_rects: Vec<(u64, Rect)> = Vec::new();
     for (index, row) in vm.layers.iter().enumerate() {
@@ -693,13 +720,16 @@ fn layer_list(
         }
     }
 
-    ui.colored_label(
-        theme::TEXT_MUTED,
-        format!(
-            "{GLYPH_BACKGROUND} {}",
-            strings.get(StrKey::AnchorBackground)
-        ),
-    );
+    ui.horizontal(|ui| {
+        let anchor_icon = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover()).1;
+        theme::paint_icon(
+            &ui.painter_at(anchor_icon.rect),
+            anchor_icon.rect,
+            theme::Icon::TriangleDown,
+            theme::TEXT_MUTED,
+        );
+        ui.colored_label(theme::TEXT_MUTED, strings.get(StrKey::AnchorBackground));
+    });
     state.last_row_rects = row_rects;
 }
 
@@ -763,13 +793,34 @@ fn layer_row(
         .show(ui, |ui| {
             // --- Line 1: handle, switch, name, cost badge, ⋯ menu ---
             ui.horizontal(|ui| {
-                // Drag handle (⠿) — pointer reorder with an insertion bar.
-                let handle = ui.colored_label(theme::TEXT_MUTED, GLYPH_DRAG_HANDLE);
-                let drag = ui.interact(
-                    handle.rect,
-                    Id::new(("drag", row.instance_id)),
+                // UX-03: drag handle — painted grip dots (the `⠿` glyph was a
+                // fallback box), a ≥28×28 response rect, visible tooltip and
+                // AccessKit name (frozen `A11yDrag`). Pointer reorder keeps
+                // the insertion bar.
+                let (handle_rect, drag_resp) = ui.allocate_exact_size(
+                    vec2(theme::MIN_HIT_TARGET, theme::MIN_HIT_TARGET),
                     Sense::drag(),
                 );
+                theme::paint_icon(
+                    &ui.painter_at(handle_rect),
+                    handle_rect,
+                    theme::Icon::DragGrip,
+                    theme::TEXT_MUTED,
+                );
+                let drag_name = strings.get(StrKey::A11yDrag);
+                let drag = drag_resp.on_hover_text(drag_name);
+                let drag_enabled = drag.enabled();
+                drag.widget_info(|| egui::WidgetInfo {
+                    typ: egui::WidgetType::Other,
+                    enabled: drag_enabled,
+                    label: Some(drag_name.to_owned()),
+                    current_text_value: None,
+                    prev_text_value: None,
+                    selected: None,
+                    value: None,
+                    text_selection: None,
+                    hint_text: None,
+                });
                 if drag.drag_started() {
                     state.dragging = Some((row.instance_id, index));
                 }
@@ -839,21 +890,32 @@ fn layer_row(
                     .on_hover_text(name.as_str());
                 }
 
-                // Right-aligned cost badge + ⋯ menu.
+                // Right-aligned cost badge + menu button. UX-03: painted
+                // three-dot icon (the `⋯` glyph was a fallback box), ≥28×28
+                // target, frozen `A11yLayerMenu` name + visible tooltip.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.menu_button(GLYPH_MENU, |ui| {
-                        row_menu(
-                            ui,
-                            row,
-                            index,
-                            total,
-                            strings,
-                            state,
-                            name.as_str(),
-                            out,
-                            actions,
-                        );
-                    });
+                    let menu_name = strings.get(StrKey::A11yLayerMenu);
+                    theme::icon_menu_button(
+                        ui,
+                        Id::new(("row_menu_button", row.instance_id)),
+                        theme::Icon::MenuDots,
+                        theme::TEXT_SECONDARY,
+                        menu_name,
+                        menu_name,
+                        |ui| {
+                            row_menu(
+                                ui,
+                                row,
+                                index,
+                                total,
+                                strings,
+                                state,
+                                name.as_str(),
+                                out,
+                                actions,
+                            );
+                        },
+                    );
                     if row.enabled && !missing {
                         if let Some(badge) = folded.layer(row.instance_id) {
                             let ms = badge.median_ns as f32 / 1_000_000.0;

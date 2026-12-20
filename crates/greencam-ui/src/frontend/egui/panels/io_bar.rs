@@ -335,6 +335,11 @@ fn sink_selector(
 /// remediation row / GPU banner carries the labelled action (UX-01 dead end
 /// removed: never a blank disabled placeholder). `Cta::Starting` renders the
 /// frozen `"Starting…"` label as a neutral, non-interactive progress state.
+///
+/// UX-03: the CTA marks (▶ ■ ✕ ↻) are painted vectors — the runtime font
+/// chain covers ■ and ↻ but NOT ▶ or ✕ (both were fallback boxes), and a
+/// mixed painted/glyph CTA row would be visually inconsistent, so all four
+/// are painted. The §4.1 matrix labels (`▶ Start` …) keep their semantics.
 fn cta_button(
     ui: &mut egui::Ui,
     controller: &AppController,
@@ -347,39 +352,34 @@ fn cta_button(
         // placeholder). The Remediation Sub-Row / GPU banner owns the action.
         return;
     };
-    let button = match cta {
-        Cta::Start => egui::Button::new(
-            egui::RichText::new(format!(
-                "{} {}",
-                strings.get(StrKey::GlyphPlay),
-                strings.get(key)
-            ))
-            .color(theme::ACCENT_SIGNAL_ON),
-        )
-        .fill(theme::ACCENT_SIGNAL),
-        Cta::Stop => egui::Button::new(format!(
-            "{} {}",
-            strings.get(StrKey::GlyphStopSquare),
-            strings.get(key)
-        ))
-        .fill(theme::BG_SURFACE)
-        .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG)),
-        Cta::StopRetrying => egui::Button::new(
-            egui::RichText::new(format!(
-                "{} {}",
-                strings.get(StrKey::GlyphCross),
-                strings.get(key)
-            ))
-            .color(theme::STATE_WARN_ON),
-        )
-        .fill(theme::STATE_WARN),
-        Cta::Starting => egui::Button::new(format!(
-            "{} {}",
-            strings.get(StrKey::GlyphSpinner),
-            strings.get(key)
-        ))
-        .fill(theme::BG_SURFACE)
-        .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG)),
+    let label = strings.get(key);
+    let (icon, icon_color, button) = match cta {
+        Cta::Start => (
+            theme::Icon::Play,
+            theme::ACCENT_SIGNAL_ON,
+            egui::Button::new(egui::RichText::new(label).color(theme::ACCENT_SIGNAL_ON))
+                .fill(theme::ACCENT_SIGNAL),
+        ),
+        Cta::Stop => (
+            theme::Icon::StopSquare,
+            theme::TEXT_SECONDARY,
+            egui::Button::new(label)
+                .fill(theme::BG_SURFACE)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG)),
+        ),
+        Cta::StopRetrying => (
+            theme::Icon::Cross,
+            theme::STATE_WARN_ON,
+            egui::Button::new(egui::RichText::new(label).color(theme::STATE_WARN_ON))
+                .fill(theme::STATE_WARN),
+        ),
+        Cta::Starting => (
+            theme::Icon::Spinner,
+            theme::TEXT_SECONDARY,
+            egui::Button::new(label)
+                .fill(theme::BG_SURFACE)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG)),
+        ),
         Cta::None => return,
     };
     if cta == Cta::Starting {
@@ -388,10 +388,11 @@ fn cta_button(
         // live) or the failed state's presentation, so it is never a dead
         // end. Non-clickable keeps no Stop/Start command racing the
         // in-flight activation.
-        ui.add_enabled(false, button);
+        let _ = theme::icon_text_button(ui, false, button, icon, icon_color, label);
         return;
     }
-    if ui.add(button).clicked() {
+    let resp = theme::icon_text_button(ui, true, button, icon, icon_color, label);
+    if resp.clicked() {
         match cta_command(cta) {
             Some(command) => out.command(command),
             None => match cta {
@@ -406,6 +407,10 @@ fn cta_button(
 /// The status tally pill (ui-ux §4.1 7-state matrix) + the retry countdown
 /// (`state.info.text`; countdown ticks are never AccessKit-announced,
 /// ui-ux §5).
+///
+/// UX-03: the tally marks are painted vectors — `●`/`▲`/`⊘` did not render in
+/// the proportional font chain (fallback boxes) and `○`/`↻`/`⚠` would be
+/// visually inconsistent beside them, so the whole set is painted.
 fn tally_pill(
     ui: &mut egui::Ui,
     controller: &AppController,
@@ -413,19 +418,42 @@ fn tally_pill(
     ctx: &IoBarCtx<'_>,
 ) {
     let (glyph_key, label, color) = tally_for(controller, strings, ctx);
-    let text = format!("{} {}", strings.get(glyph_key), label);
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(text)
-                .color(color)
-                .font(theme::caption_font()),
-        )
-        .truncate(),
-    );
+    let icon = tally_icon(glyph_key);
+    ui.horizontal(|ui| {
+        let mark = ui
+            .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover())
+            .1;
+        theme::paint_icon(&ui.painter_at(mark.rect), mark.rect, icon, color);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(label)
+                    .color(color)
+                    .font(theme::caption_font()),
+            )
+            .truncate(),
+        );
+    });
     if let Some(seconds) = controller.retry_countdown(ctx.now_ms) {
         ui.small(
             egui::RichText::new(strings.retry_countdown(seconds)).color(theme::STATE_INFO_TEXT),
         );
+    }
+}
+
+/// UX-03: the painted mark for a tally glyph key (the pure [`tally_for`]
+/// matrix decision is unchanged — only the rendering moved from font glyphs
+/// to vector primitives).
+#[must_use]
+pub fn tally_icon(key: StrKey) -> theme::Icon {
+    match key {
+        StrKey::GlyphDot => theme::Icon::Dot,
+        StrKey::GlyphCircle => theme::Icon::Circle,
+        StrKey::GlyphWarn => theme::Icon::TriangleUp,
+        StrKey::GlyphDenied => theme::Icon::Denied,
+        StrKey::GlyphSpinner => theme::Icon::Spinner,
+        // `⚠ GPU Recovered` — the painted warning triangle carries the same
+        // semantics as the glyph it replaces.
+        _ => theme::Icon::TriangleUp,
     }
 }
 

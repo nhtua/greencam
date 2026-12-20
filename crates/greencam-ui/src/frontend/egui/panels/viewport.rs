@@ -147,7 +147,7 @@ pub fn viewport(
     // combinations (and under Compare-hold's CameraBase source).
     let mirrored = display_mirrored(ctx.mirror_preview, ctx.mirror_output, ctx.compare_hold);
     if let Some(rect) = well_rect {
-        gizmo_overlay(ui, vm, rect, mirrored, response, out);
+        gizmo_overlay(ui, strings, vm, rect, mirrored, response, out);
     }
     let _ = response;
     ViewportOutput {
@@ -186,6 +186,9 @@ fn viewport_toolbar(
 /// The shell owns the governor and supplies its state each frame via
 /// [`ViewportCtx::cadence`] (framework-blind numbers, keyed formatting
 /// masks only).
+///
+/// UX-03: the shed warning mark (▲) is a painted vector — the glyph was a
+/// fallback box in the proportional font chain.
 fn cadence_pill(ui: &mut egui::Ui, strings: &StringTable, pill: CadencePill) {
     let (text, color) = match pill {
         CadencePill::Live { fps, frame_ms } => (
@@ -193,11 +196,7 @@ fn cadence_pill(ui: &mut egui::Ui, strings: &StringTable, pill: CadencePill) {
             theme::STATE_INFO_TEXT,
         ),
         CadencePill::Shed { fps } => (
-            format!(
-                "{} {fps} fps ({})",
-                strings.get(StrKey::GlyphWarn),
-                strings.get(StrKey::CadenceShedSuffix)
-            ),
+            format!("{fps} fps ({})", strings.get(StrKey::CadenceShedSuffix)),
             theme::STATE_WARN_TEXT,
         ),
         CadencePill::Idle => (
@@ -205,14 +204,27 @@ fn cadence_pill(ui: &mut egui::Ui, strings: &StringTable, pill: CadencePill) {
             theme::TEXT_MUTED,
         ),
     };
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(text)
-                .color(color)
-                .font(theme::mono_font()),
-        )
-        .truncate(),
-    );
+    ui.horizontal(|ui| {
+        if matches!(pill, CadencePill::Shed { .. }) {
+            let mark = ui
+                .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover())
+                .1;
+            theme::paint_icon(
+                &ui.painter_at(mark.rect),
+                mark.rect,
+                theme::Icon::TriangleUp,
+                color,
+            );
+        }
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(text)
+                    .color(color)
+                    .font(theme::mono_font()),
+            )
+            .truncate(),
+        );
+    });
 }
 
 /// `Guides` toggle (rule-of-thirds + 90% title-safe vector lines). The
@@ -431,6 +443,7 @@ fn video_well(
 
 fn gizmo_overlay(
     ui: &mut egui::Ui,
+    strings: &StringTable,
     vm: &UiViewModel,
     well: egui::Rect,
     mirrored: bool,
@@ -441,7 +454,7 @@ fn gizmo_overlay(
     if gizmos.is_empty() {
         return;
     }
-    let handle_radius = normalized_handle_radius(well, ui.ctx().pixels_per_point());
+    let handle_radius = normalized_handle_radius(well);
 
     // --- Selection click (foreground-first hit-test) ---
     if response.clicked() && !response.dragged() {
@@ -559,6 +572,33 @@ fn gizmo_overlay(
                     egui::Stroke::new(2.0, theme::FOCUS_RING),
                     egui::StrokeKind::Middle,
                 );
+                // UX-03 hit-target audit: the VISIBLE handle stays 8×8, but
+                // its hover/tooltip zone is the full ≥28×28 target with a
+                // visible tooltip + AccessKit name (frozen `A11yResize`).
+                // Sense::hover never steals the well's click/drag.
+                let hit_rect = egui::Rect::from_center_size(
+                    center,
+                    egui::vec2(theme::MIN_HIT_TARGET, theme::MIN_HIT_TARGET),
+                );
+                let hover = ui.interact(
+                    hit_rect,
+                    egui::Id::new(("gizmo_handle", gizmo.instance_id, handle)),
+                    egui::Sense::hover(),
+                );
+                let resize_name = strings.get(StrKey::A11yResize);
+                let hover = hover.on_hover_text(resize_name);
+                let hover_enabled = hover.enabled();
+                hover.widget_info(|| egui::WidgetInfo {
+                    typ: egui::WidgetType::Other,
+                    enabled: hover_enabled,
+                    label: Some(resize_name.to_owned()),
+                    current_text_value: None,
+                    prev_text_value: None,
+                    selected: None,
+                    value: None,
+                    text_selection: None,
+                    hint_text: None,
+                });
             }
         } else {
             painter.rect_stroke(
@@ -577,10 +617,16 @@ fn drag_key() -> egui::Id {
     egui::Id::new("greencam.viewport.gizmo_drag")
 }
 
-/// 8 logical px handles → normalized output units (scale-aware).
-fn normalized_handle_radius(well: egui::Rect, pixels_per_point: f32) -> f32 {
-    let logical_px = HANDLE_SIZE_PX * pixels_per_point;
-    (logical_px / well.width().max(1.0)).max(viewport_math::default_handle_radius() / 4.0)
+/// 8 logical px visible handles → normalized output units. UX-03 hit-target
+/// audit: the hit box is ≥ [`theme::MIN_HIT_TARGET`]×[`theme::MIN_HIT_TARGET`]
+/// *points* on BOTH axes (the normalized radius is shared, so it derives from
+/// the well's SHORT edge — `2 × r × edge ≥ 28` for every edge ≥ short). The
+/// design's 28 px is logical points (like every button's `min_size`), so the
+/// radius no longer scales with `pixels_per_point`; the floor keeps tiny
+/// wells from shrinking targets below the viewport-math default.
+pub(crate) fn normalized_handle_radius(well: egui::Rect) -> f32 {
+    let short_edge = well.width().min(well.height()).max(1.0);
+    (theme::MIN_HIT_TARGET / 2.0 / short_edge).max(viewport_math::default_handle_radius() / 4.0)
 }
 
 /// Pointer position → preview-normalized UV (y-down, [0..1]²).

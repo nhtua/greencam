@@ -13,7 +13,7 @@
 //! heaviest-layer detail) + collapsible 188 px drawer (`Timing | Engine |
 //! Plugins` tabs at `< 1440 px`, 3 columns at `≥ 1440 px`).
 
-use egui::{Align, Frame, Id, Label, Layout, Margin, ScrollArea, Sense, Ui};
+use egui::{vec2, Align, Frame, Id, Label, Layout, Margin, ScrollArea, Sense, Ui};
 
 use greencam_core::budget::SYSTEM_GATE_RAW_YUV_P95_NS;
 use greencam_core::{StageId, StageSummary};
@@ -93,15 +93,13 @@ pub struct DiagnosticsPanelState {
     pub gate_pill_expanded: bool,
 }
 
-/// Pictographic glyphs (icons, not localized copy).
-const GLYPH_OK: &str = "●";
-const GLYPH_NEAR: &str = "▲";
-const GLYPH_OVER: &str = "✕";
-const GLYPH_EXPAND: &str = "▾";
-const GLYPH_COLLAPSE: &str = "▴";
-
 /// Render the diagnostics bar (and the drawer below it when open) into
 /// `ui` (`ui-ux` §4.6). The shell positions the strip at the window bottom.
+///
+/// UX-03: the status glyphs (● ▲ ✕ ▾ ▴) were fallback boxes in the
+/// proportional font chain — the gate-pill status marks and the drawer
+/// chevrons are painted vectors from [`theme`] now (see the Task 5 commit
+/// message for the full inventory).
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     ui: &mut Ui,
@@ -150,10 +148,10 @@ fn render_bar(
 ) {
     Frame::new()
         .fill(theme::BG_CHROME)
-        .inner_margin(Margin::symmetric(
-            theme::spacing::SM as i8,
-            theme::spacing::XS as i8,
-        ))
+        // UX-03: zero vertical margin — the 28 px chevron button IS the strip
+        // height (`BAR_HEIGHT`), so the icon-only control keeps its ≥28×28
+        // response rect without growing the strip.
+        .inner_margin(Margin::symmetric(theme::spacing::SM as i8, 0))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 // Explicit truncation priority: capture summary → VRAM →
@@ -169,11 +167,27 @@ fn render_bar(
                     ui.colored_label(theme::TEXT_SECONDARY, strings.ui_delta_label(ms));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let chevron = ui.small_button(if drawer_open {
-                        GLYPH_COLLAPSE
-                    } else {
-                        GLYPH_EXPAND
-                    });
+                    // UX-03: painted chevron, ≥28×28 target, frozen name +
+                    // visible tooltip (A11yExpand / A11yCollapse).
+                    let chevron = theme::icon_button(
+                        ui,
+                        if drawer_open {
+                            theme::Icon::ChevronUp
+                        } else {
+                            theme::Icon::ChevronDown
+                        },
+                        theme::TEXT_SECONDARY,
+                        strings.get(if drawer_open {
+                            StrKey::A11yCollapse
+                        } else {
+                            StrKey::A11yExpand
+                        }),
+                        strings.get(if drawer_open {
+                            StrKey::A11yCollapse
+                        } else {
+                            StrKey::A11yExpand
+                        }),
+                    );
                     if chevron.clicked() {
                         actions.push(DiagnosticsAction::SetDrawerOpen { open: !drawer_open });
                     }
@@ -209,13 +223,22 @@ fn gate_pill(
     };
     let used_ms = gate.p95_ns as f32 / 1_000_000.0;
     let budget_ms = gate.budget_ns as f32 / 1_000_000.0;
-    let (glyph, color) = match gate.status {
-        GateStatus::Ok => (GLYPH_OK, theme::ACCENT_SIGNAL_TEXT),
-        GateStatus::NearBudget => (GLYPH_NEAR, theme::STATE_WARN_TEXT),
-        GateStatus::OverBudget => (GLYPH_OVER, theme::STATE_ERROR_TEXT),
+    // UX-03: painted status mark (filled dot / warning triangle / cross —
+    // the ● ▲ ✕ glyphs were fallback boxes) beside the plain-text pill copy.
+    let (icon, color) = match gate.status {
+        GateStatus::Ok => (theme::Icon::Dot, theme::ACCENT_SIGNAL_TEXT),
+        GateStatus::NearBudget => (theme::Icon::TriangleUp, theme::STATE_WARN_TEXT),
+        GateStatus::OverBudget => (theme::Icon::Cross, theme::STATE_ERROR_TEXT),
     };
     let text = strings.gate_pill(gate.status, used_ms, budget_ms, class);
-    let resp = ui.colored_label(color, format!("{glyph} {text}"));
+    // The whole pill (mark + text) is the click target when Over.
+    let resp = ui
+        .horizontal(|ui| {
+            let mark = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover()).1;
+            theme::paint_icon(&ui.painter_at(mark.rect), mark.rect, icon, color);
+            ui.colored_label(color, text)
+        })
+        .response;
 
     if gate.status == GateStatus::OverBudget {
         let interact = ui.interact(resp.rect, Id::new("gate_pill"), Sense::click());

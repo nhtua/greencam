@@ -156,16 +156,33 @@ fn remediation_row(
                         .show(ui, |ui| {
                             ui.monospace(command.clone());
                         });
-                    let copy_label = if ctx.copied_feedback {
-                        format!(
-                            "{} {}",
-                            strings.get(StrKey::GlyphCheck),
-                            strings.get(StrKey::FeedbackCopied)
+                    // UX-03 (Task 5): the `Copied` feedback mark is a
+                    // painted vector — the spec copy prefixed it with `✓`,
+                    // and U+2713 has no glyph in any bundled font. The
+                    // button keeps its text label (its AccessKit name),
+                    // carries a visible tooltip, and holds the ≥28×28
+                    // minimum hit rect.
+                    let copy_name = strings.get(StrKey::ActionCopy);
+                    let copy_text = if ctx.copied_feedback {
+                        strings.get(StrKey::FeedbackCopied)
+                    } else {
+                        strings.get(StrKey::ActionCopy)
+                    };
+                    let button = egui::Button::new(copy_text)
+                        .min_size(egui::vec2(theme::MIN_HIT_TARGET, theme::MIN_HIT_TARGET));
+                    let resp = if ctx.copied_feedback {
+                        theme::icon_text_button(
+                            ui,
+                            true,
+                            button,
+                            theme::Icon::Check,
+                            theme::TEXT_SECONDARY,
+                            copy_text,
                         )
                     } else {
-                        strings.get(StrKey::ActionCopy).to_owned()
+                        ui.add(button)
                     };
-                    if ui.button(copy_label).clicked() {
+                    if resp.on_hover_text(copy_name).clicked() {
                         out.intent(PanelIntent::CopyCommand(command));
                     }
                 }
@@ -258,15 +275,25 @@ fn gpu_banner(
                     }
                 }
                 GpuBannerPhase::Recovered => {
-                    ui.colored_label(
-                        theme::STATE_WARN_TEXT,
-                        egui::RichText::new(format!(
-                            "{} {}",
-                            strings.get(StrKey::GlyphAlert),
-                            strings.get(StrKey::BannerGpuRecovered)
-                        ))
-                        .font(theme::body_font()),
-                    );
+                    // UX-03 (Task 5): the `⚠` glyph is a fallback box —
+                    // painted warning triangle beside the plain-text copy,
+                    // matching every other warn mark in the app.
+                    ui.horizontal(|ui| {
+                        let mark = ui
+                            .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover())
+                            .1;
+                        theme::paint_icon(
+                            &ui.painter_at(mark.rect),
+                            mark.rect,
+                            theme::Icon::TriangleUp,
+                            theme::STATE_WARN_TEXT,
+                        );
+                        ui.colored_label(
+                            theme::STATE_WARN_TEXT,
+                            egui::RichText::new(strings.get(StrKey::BannerGpuRecovered))
+                                .font(theme::body_font()),
+                        );
+                    });
                     // Any shader trapped ≥ 2 times escalates the copy
                     // (spec §6.6) — trap counts come from the controller.
                     let trapped = vm
@@ -310,10 +337,17 @@ fn browser_advisory_toast(ui: &mut egui::Ui, strings: &StringTable, out: &mut Pa
                 )
                 .wrap_mode(egui::TextWrapMode::Extend),
             );
-            if ui
-                .button(egui::RichText::new(strings.get(StrKey::GlyphCross)))
-                .clicked()
-            {
+            // UX-03 (Task 5): icon-only dismiss — painted cross (the `✕`
+            // glyph is a fallback box), ≥28×28 target, visible tooltip +
+            // AccessKit name (frozen `A11yClose`).
+            let dismiss = theme::icon_button(
+                ui,
+                theme::Icon::Cross,
+                theme::TEXT_SECONDARY,
+                strings.get(StrKey::A11yClose),
+                strings.get(StrKey::A11yClose),
+            );
+            if dismiss.clicked() {
                 out.intent(PanelIntent::DismissBrowserAdvisory);
             }
         });
