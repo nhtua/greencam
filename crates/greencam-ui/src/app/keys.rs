@@ -509,4 +509,10 @@ pub enum StrKey {
     /// `"Resize"` — visible tooltip + AccessKit name for the viewport gizmo
     /// corner handles (inventory gap: no resize affordance key existed).
     A11yResize,
+    // ---- M5 UX remediation Task 12 (UX-09; additive — lead-approved) ----
+    /// Non-blocking explanation when "Fit window to preview" cannot produce
+    /// an exact fit (work-area clamp or the WM outcome); the preview stays
+    /// centered (Task 10 center-fit fallback). Lead-approved additive key
+    /// (T5 `A11yLookMenu`/`A11yResize` precedent).
+    WindowFitLimited,
 }

@@ -2427,6 +2427,111 @@ fn humanize(plugin_id: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+// ---------------------------------------------------------------------------
+// UX-09 (Task 12): "Fit window to preview" window geometry
+// ---------------------------------------------------------------------------
+
+/// Inputs for the one-shot window-fit computation. Sizes are PHYSICAL
+/// pixels except the chrome (egui points — the shell's layout constants) and
+/// the UI scale (read from the controller's own [`DeviceViewPrefs`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowFitInput {
+    /// Current window inner size, physical pixels.
+    pub inner_px: (u32, u32),
+    /// OS display scale (`Window::scale_factor`).
+    pub os_scale: f32,
+    /// ACTUAL output aspect (width, height in pixels — the ratio only): the
+    /// negotiated capture dims the compositor target shares.
+    pub output_aspect_px: (u32, u32),
+    /// Chrome subtracted from the window WIDTH, egui points: the current
+    /// tier's visible rails (Wide/Standard: left+right; Compact: right only;
+    /// Narrow: the 28 px drawer gutter) — never a tier switch.
+    pub chrome_w_pts: f32,
+    /// Chrome subtracted from the window HEIGHT, egui points: I/O bar +
+    /// persistent banner + diagnostics strip/drawer + viewport toolbar.
+    pub chrome_h_pts: f32,
+    /// Monitor usable work area, physical pixels; `None` = no clamp bound
+    /// (winit 0.30 reports no monitor on Wayland).
+    pub work_area_px: Option<(u32, u32)>,
+}
+
+/// The computed one-shot target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowFitTarget {
+    /// Target inner width, physical pixels (what `window.rs` requests once).
+    pub width_px: u32,
+    /// Target inner height, physical pixels.
+    pub height_px: u32,
+    /// `true` when an exact aspect fit is impossible — the work-area clamp
+    /// applied, or the window has no usable stage. The shell shows the
+    /// non-blocking explanation; center-fit (Task 10) remains the fallback.
+    pub imprecise: bool,
+}
+
+impl AppController {
+    /// UX-09 (Task 12): plan the "Fit window to preview" target — the
+    /// NEAREST inner size to the current window whose viewport stage matches
+    /// the output aspect (no avoidable letterbox), clamped to the monitor
+    /// work area. The math: the target stage lies on the line
+    /// `{stage_w = aspect · stage_h}`; the nearest point to the current stage
+    /// is its Euclidean projection (chrome offsets are a translation, so the
+    /// window-space distance is identical, and uniform scale commutes with
+    /// the projection — the whole computation runs in physical pixels).
+    ///
+    /// PURE: never mutates device prefs, the Look draft, the dirty state, or
+    /// the undo ring, and never touches camera/output resolution or aspect
+    /// mode (acceptance: "dirty state and output config untouched"). The UI
+    /// scale comes from the controller's own prefs; the OS scale and work
+    /// area are supplied by the windowed shell.
+    pub fn plan_window_fit(&self, input: &WindowFitInput) -> WindowFitTarget {
+        let scale = input.os_scale * self.prefs().ui_scale;
+        let chrome_w = input.chrome_w_pts * scale;
+        let chrome_h = input.chrome_h_pts * scale;
+        let inner_w = input.inner_px.0 as f32;
+        let inner_h = input.inner_px.1 as f32;
+        let stage_w = inner_w - chrome_w;
+        let stage_h = inner_h - chrome_h;
+        if !(stage_w > 0.0 && stage_h > 0.0) {
+            // No usable stage (window smaller than its own chrome): keep the
+            // current size and report the exact fit impossible.
+            return WindowFitTarget {
+                width_px: input.inner_px.0.max(1),
+                height_px: input.inner_px.1.max(1),
+                imprecise: true,
+            };
+        }
+        let aspect =
+            (input.output_aspect_px.0.max(1) as f32) / (input.output_aspect_px.1.max(1) as f32);
+        // Projection of the current stage onto the aspect line: the
+        // residual (stage_w', stage_h') satisfies stage_w' = aspect·stage_h'
+        // and is orthogonal to the line direction (aspect, 1).
+        let target_h = (aspect * stage_w + stage_h) / (aspect * aspect + 1.0);
+        let mut width = aspect * target_h + chrome_w;
+        let mut height = target_h + chrome_h;
+        let mut imprecise = false;
+        if let Some((work_w, work_h)) = input.work_area_px {
+            let work_w = work_w as f32;
+            let work_h = work_h as f32;
+            // Per-axis clamp: a clamped axis leaves unavoidable letterbox —
+            // the honest WM fallback (Review Focus #4), never a retry.
+            if width > work_w {
+                width = work_w.max(1.0);
+                imprecise = true;
+            }
+            if height > work_h {
+                height = work_h.max(1.0);
+                imprecise = true;
+            }
+        }
+        WindowFitTarget {
+            width_px: width.round().max(1.0) as u32,
+            height_px: height.round().max(1.0) as u32,
+            imprecise,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4003,5 +4108,293 @@ mod tests {
         let revision = c.vm_revision();
         c.set_mirror_output(true);
         assert_eq!(c.vm_revision(), revision);
+    }
+
+    // ---- UX-09 (Task 12): "Fit window to preview" window geometry ----
+    //
+    // The target-size math is headless here; the shell (panels/mod.rs)
+    // supplies the per-tier chrome widths/heights (visible rails + gutter,
+    // I/O bar + banner + diagnostics + viewport toolbar) and window.rs
+    // supplies the OS scale + monitor work area. Every target must make the
+    // viewport stage match the output aspect (no avoidable letterbox) while
+    // staying the NEAREST inner size to the current window, and the action
+    // must never touch device prefs, the Look draft, or the dirty state.
+
+    /// Chrome heights for the closed-diagnostics case: I/O bar 48 + banner 0
+    /// + diagnostics bar 28 + viewport toolbar 28 (the shell's constants).
+    const FIT_CHROME_H: f32 = 104.0;
+
+    fn fit_input(
+        inner_px: (u32, u32),
+        os_scale: f32,
+        aspect: (u32, u32),
+        chrome_w_pts: f32,
+        chrome_h_pts: f32,
+        work_area_px: Option<(u32, u32)>,
+    ) -> WindowFitInput {
+        WindowFitInput {
+            inner_px,
+            os_scale,
+            output_aspect_px: aspect,
+            chrome_w_pts,
+            chrome_h_pts,
+            work_area_px,
+        }
+    }
+
+    /// The stage aspect a target produces: subtract the chrome (converted to
+    /// physical px by OS × UI scale) and compare width:height against the
+    /// output aspect.
+    fn stage_aspect(target: &WindowFitTarget, input: &WindowFitInput, ui_scale: f32) -> f32 {
+        let scale = input.os_scale * ui_scale;
+        let w = target.width_px as f32 - input.chrome_w_pts * scale;
+        let h = target.height_px as f32 - input.chrome_h_pts * scale;
+        w / h
+    }
+
+    /// One physical window (1600×1000, OS scale 1.0); the UI scale moves the
+    /// effective logical width across all four tiers, and the chrome follows
+    /// each tier's currently visible rails (never a tier switch): Wide/
+    /// Standard 280+300 rails, Compact right rail only, Narrow the 28 px
+    /// drawer gutter. Every target must land the stage on the output aspect
+    /// AND be the nearest inner size (window-space delta orthogonal to the
+    /// aspect-constraint direction).
+    #[test]
+    fn ux12_fit_window_target_matches_output_aspect_at_every_scale_and_tier() {
+        let cases: [(f32, f32); 4] = [
+            (1.0, 580.0),  // 1600 pts → Wide
+            (1.25, 580.0), // 1280 pts → Standard
+            (1.5, 300.0),  // 1066 pts → Compact
+            (2.0, 28.0),   // 800 pts  → Narrow
+        ];
+        let (mut c, _tmp) = controller("fit-scales");
+        let a = 1920.0 / 1080.0;
+        for (ui_scale, chrome_w) in cases {
+            let mut prefs = c.prefs().clone();
+            prefs.ui_scale = ui_scale;
+            c.apply_device_prefs(prefs).expect("apply ui_scale");
+            let input = fit_input(
+                (1600, 1000),
+                1.0,
+                (1920, 1080),
+                chrome_w,
+                FIT_CHROME_H,
+                None,
+            );
+            let target = c.plan_window_fit(&input);
+            assert!(!target.imprecise, "scale {ui_scale}: exact fit is possible");
+            let got = stage_aspect(&target, &input, ui_scale);
+            assert!(
+                (got - a).abs() < 5e-3,
+                "scale {ui_scale}: stage aspect {got:.4} != output aspect {a:.4} (letterbox)"
+            );
+            // Nearest-target property: the projection residual is orthogonal
+            // to the constraint direction (a, 1) in window space.
+            let dot = (target.width_px as f32 - 1600.0) * a + (target.height_px as f32 - 1000.0);
+            assert!(
+                dot.abs() < 2.0,
+                "scale {ui_scale}: target is not the nearest fit (dot {dot:.2})"
+            );
+        }
+    }
+
+    /// Custom (user-dragged) rail widths shift the target: the shell clamps
+    /// them to 240..360 / 260..400, so both extremes give chrome 640 instead
+    /// of the default 580 — the aspect still lands exactly, and the target
+    /// matches the hand-computed Euclidean projection.
+    #[test]
+    fn ux12_fit_window_custom_rail_widths_shift_the_target() {
+        let (mut c, _tmp) = controller("fit-rails");
+        let mut prefs = c.prefs().clone();
+        prefs.rail_widths = [240, 400];
+        c.apply_device_prefs(prefs).expect("apply rails");
+        let input = fit_input((1600, 1000), 1.0, (1920, 1080), 640.0, FIT_CHROME_H, None);
+        let target = c.plan_window_fit(&input);
+        assert!(!target.imprecise);
+        let a = 1920.0 / 1080.0;
+        let got = stage_aspect(&target, &input, 1.0);
+        assert!(
+            (got - a).abs() < 5e-3,
+            "custom rails: stage aspect {got:.4}"
+        );
+        // Projection: stage (960, 896) → height 625.57 → (1752.1, 729.6).
+        assert!(
+            (target.width_px as f32 - 1752.1).abs() < 1.0
+                && (target.height_px as f32 - 729.6).abs() < 1.0,
+            "custom-rail target off the projection: {target:?}"
+        );
+    }
+
+    /// Work-area clamping is per axis and flags the exact fit impossible
+    /// (the shell explains via the toast overlay); a roomy work area leaves
+    /// the exact target untouched.
+    #[test]
+    fn ux12_fit_window_clamps_to_the_work_area_and_reports_imprecise() {
+        let (c, _tmp) = controller("fit-clamp");
+        // Wide-tier projection target: (1737.7, 755.2) physical px.
+        let exact = c.plan_window_fit(&fit_input(
+            (1600, 1000),
+            1.0,
+            (1920, 1080),
+            580.0,
+            FIT_CHROME_H,
+            None,
+        ));
+        assert!(!exact.imprecise);
+        assert!((exact.width_px as f32 - 1737.7).abs() < 1.0, "{exact:?}");
+        assert!((exact.height_px as f32 - 755.2).abs() < 1.0, "{exact:?}");
+
+        // Width beyond the work area: clamped, imprecise.
+        let clamped = c.plan_window_fit(&fit_input(
+            (1600, 1000),
+            1.0,
+            (1920, 1080),
+            580.0,
+            FIT_CHROME_H,
+            Some((1400, 900)),
+        ));
+        assert!(clamped.imprecise);
+        assert_eq!(clamped.width_px, 1400);
+        assert_eq!(clamped.height_px, 755);
+
+        // Both axes beyond: both clamp.
+        let clamped2 = c.plan_window_fit(&fit_input(
+            (1600, 1000),
+            1.0,
+            (1920, 1080),
+            580.0,
+            FIT_CHROME_H,
+            Some((1400, 700)),
+        ));
+        assert!(clamped2.imprecise);
+        assert_eq!(clamped2.width_px, 1400);
+        assert_eq!(clamped2.height_px, 700);
+
+        // Roomy work area: unchanged, still exact.
+        let free = c.plan_window_fit(&fit_input(
+            (1600, 1000),
+            1.0,
+            (1920, 1080),
+            580.0,
+            FIT_CHROME_H,
+            Some((2000, 1200)),
+        ));
+        assert!(!free.imprecise);
+        assert_eq!(free.width_px, exact.width_px);
+        assert_eq!(free.height_px, exact.height_px);
+    }
+
+    /// The action never mutates device prefs, the Look draft, the dirty
+    /// state, or the output config (resolution / aspect mode) — a dirty
+    /// draft with non-default prefs stays exactly as it was.
+    #[test]
+    fn ux12_fit_window_never_touches_prefs_dirty_or_output_config() {
+        let (mut c, _tmp) = controller("fit-invariants");
+        c.instantiate_layer("image-sticker").expect("layer");
+        assert!(c.is_dirty());
+        let mut prefs = c.prefs().clone();
+        prefs.rail_widths = [300, 350];
+        prefs.diagnostics_open = true;
+        prefs.ui_scale = 1.5;
+        prefs.output_resolution = 720;
+        prefs.aspect_fill = true;
+        c.apply_device_prefs(prefs).expect("apply prefs");
+        let before_prefs = c.prefs().clone();
+        let before_dirty = c.is_dirty();
+        let before_revision = c.vm_revision();
+
+        // Open diagnostics chrome: 48 + 0 + 188 + 28 = 264.
+        c.plan_window_fit(&fit_input(
+            (1600, 1000),
+            1.0,
+            (1920, 1080),
+            650.0,
+            FIT_CHROME_H + 160.0,
+            None,
+        ));
+
+        assert_eq!(
+            c.prefs(),
+            &before_prefs,
+            "device prefs untouched by the action"
+        );
+        assert_eq!(c.is_dirty(), before_dirty, "Look dirty state untouched");
+        assert_eq!(
+            c.vm_revision(),
+            before_revision,
+            "no view-model rebuild from the action"
+        );
+        assert_eq!(c.prefs().output_resolution, 720, "output config untouched");
+        assert!(c.prefs().aspect_fill, "aspect mode untouched");
+    }
+
+    /// Re-fitting a window already AT the target is a fixed point (≤ 1
+    /// physical px of rounding drift) — the single-shot request never walks.
+    #[test]
+    fn ux12_fit_window_is_idempotent_on_an_already_fitted_window() {
+        let (c, _tmp) = controller("fit-idempotent");
+        let first = c.plan_window_fit(&fit_input(
+            (1600, 1000),
+            1.0,
+            (1920, 1080),
+            580.0,
+            FIT_CHROME_H,
+            None,
+        ));
+        let second = c.plan_window_fit(&fit_input(
+            (first.width_px, first.height_px),
+            1.0,
+            (1920, 1080),
+            580.0,
+            FIT_CHROME_H,
+            None,
+        ));
+        assert!(!second.imprecise);
+        assert!(
+            second.width_px.abs_diff(first.width_px) <= 1
+                && second.height_px.abs_diff(first.height_px) <= 1,
+            "idempotence drift: {first:?} → {second:?}"
+        );
+    }
+
+    /// A window smaller than its own chrome has no usable stage: keep the
+    /// current size and flag the exact fit impossible (the shell explains).
+    #[test]
+    fn ux12_fit_window_keeps_size_when_the_window_is_smaller_than_its_chrome() {
+        let (c, _tmp) = controller("fit-degenerate");
+        let target = c.plan_window_fit(&fit_input(
+            (100, 50),
+            1.0,
+            (1920, 1080),
+            580.0,
+            FIT_CHROME_H,
+            None,
+        ));
+        assert_eq!(target.width_px, 100);
+        assert_eq!(target.height_px, 50);
+        assert!(target.imprecise);
+    }
+
+    /// UX-09's evidence case: a tall (portrait) capture. The nearest target
+    /// grows the window's height instead of letterboxing the stage.
+    #[test]
+    fn ux12_fit_window_targets_tall_output_without_letterbox() {
+        let (c, _tmp) = controller("fit-tall");
+        let input = fit_input((1600, 1000), 1.0, (1080, 1920), 580.0, FIT_CHROME_H, None);
+        let target = c.plan_window_fit(&input);
+        assert!(!target.imprecise);
+        let a = 1080.0 / 1920.0;
+        let got = stage_aspect(&target, &input, 1.0);
+        assert!(
+            (got - a).abs() < 5e-3,
+            "tall output: stage aspect {got:.4} != {a:.4}"
+        );
+        assert!(
+            target.height_px > 1000,
+            "a portrait stage needs a taller window: {target:?}"
+        );
+        // Projection: stage (1020, 896) → height 1116.5 → (1207.9, 1220.5).
+        assert!((target.width_px as f32 - 1207.9).abs() < 1.5, "{target:?}");
+        assert!((target.height_px as f32 - 1220.5).abs() < 1.5, "{target:?}");
     }
 }

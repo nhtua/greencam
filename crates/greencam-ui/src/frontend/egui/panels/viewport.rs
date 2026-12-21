@@ -206,6 +206,10 @@ fn viewport_toolbar(
                     output_fit_menu(ui, strings, ctx.output_fit, out);
                 } else {
                     output_fit_controls(ui, strings, ctx.output_fit, out);
+                    // UX-09 (Task 12): the explicit auto-fit action beside
+                    // the output-fit control (inline in the wide tiers; the
+                    // narrow tier carries it inside the overflow menu).
+                    fit_window_button(ui, strings, out);
                 }
             });
         });
@@ -367,7 +371,23 @@ fn output_fit_menu(
 ) {
     ui.menu_button(strings.get(StrKey::OutputFitLabel), |ui| {
         output_fit_radios(ui, strings, active_fill, out);
+        // UX-09 (Task 12): the auto-fit action lives inside the SAME labelled
+        // overflow menu (lead-approved: a separate menu button would be
+        // redundant). The egui 0.35 menu default `CloseOnClick` dismisses the
+        // popup when the item is clicked.
+        if ui.button(strings.get(StrKey::FitWindowToPreview)).clicked() {
+            out.intent(PanelIntent::FitWindowToPreview);
+        }
     });
+}
+
+/// UX-09 (Task 12): "Fit window to preview" — emits the one-shot window-fit
+/// intent; the shell arms the request and the windowed frontend requests the
+/// resize ONCE (clamped to the monitor bound; center-fit stays the fallback).
+fn fit_window_button(ui: &mut egui::Ui, strings: &StringTable, out: &mut PanelOut) {
+    if ui.button(strings.get(StrKey::FitWindowToPreview)).clicked() {
+        out.intent(PanelIntent::FitWindowToPreview);
+    }
 }
 
 /// The two output-fit radios (Fit / Fill); clicking an inactive one emits
@@ -1483,6 +1503,202 @@ mod tests {
                 )
                 .is_some(),
             "opening the overflow menu exposes both output-fit radios"
+        );
+    }
+
+    /// UX-09 (Task 12): the viewport toolbar exposes "Fit window to preview"
+    /// (frozen `FitWindowToPreview` copy) — an inline button in the
+    /// wide/standard/compact tiers, an item inside the labelled overflow menu
+    /// in the narrow tier (egui 0.35 menu default `CloseOnClick` dismisses
+    /// the popup on click). Clicking emits `PanelIntent::FitWindowToPreview`.
+    #[test]
+    fn ux12_toolbar_exposes_fit_window_action() {
+        let strings = StringTable::new();
+        let live = ViewportSource::Live(ViewportPreview {
+            texture_id: egui::TextureId::User(1),
+            width: 1920,
+            height: 1080,
+        });
+        let egui_ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&egui_ctx);
+        egui_ctx.enable_accesskit();
+
+        // Inline tiers (wide/standard/compact): the button renders inline.
+        let ctx_wide = ViewportCtx {
+            source: &live,
+            mirror_preview: false,
+            mirror_output: false,
+            compare_hold: false,
+            cadence: CadencePill::Idle,
+            output_fit: false,
+            narrow: false,
+        };
+        let mut out1 = PanelOut::default();
+        let frame1 = testutil::headless_in(&egui_ctx, 1440.0, 900.0, 1.0, Vec::new(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = viewport(ui, &strings, &UiViewModel::default(), &ctx_wide, &mut out1);
+            });
+        });
+        let button = node_rect(
+            &frame1,
+            egui::accesskit::Role::Button,
+            "Fit window to preview",
+        )
+        .expect("the toolbar renders the frozen Fit window to preview button");
+        assert!(button.width() > 0.0, "the button has real area: {button:?}");
+
+        // Click: the pointer hovers in its own frame first (egui 0.35 quirk),
+        // then clicks — the window-fit intent fires.
+        let _hover = testutil::headless_in(
+            &egui_ctx,
+            1440.0,
+            900.0,
+            1.0,
+            vec![egui::Event::PointerMoved(button.center())],
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = viewport(ui, &strings, &UiViewModel::default(), &ctx_wide, &mut out1);
+                });
+            },
+        );
+        let mut out2 = PanelOut::default();
+        let _frame2 = testutil::headless_in(
+            &egui_ctx,
+            1440.0,
+            900.0,
+            1.0,
+            testutil::pointer_click(button.center()),
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = viewport(ui, &strings, &UiViewModel::default(), &ctx_wide, &mut out2);
+                });
+            },
+        );
+        assert!(
+            out2.intents
+                .iter()
+                .any(|i| matches!(i, PanelIntent::FitWindowToPreview)),
+            "clicking the button emits the window-fit intent: {:?}",
+            out2.intents
+        );
+
+        // Narrow tier: no inline button — the labelled overflow menu carries
+        // the action as an item (the menu opens on the click frame).
+        let ctx_narrow = ViewportCtx {
+            source: &live,
+            mirror_preview: false,
+            mirror_output: false,
+            compare_hold: false,
+            cadence: CadencePill::Idle,
+            output_fit: false,
+            narrow: true,
+        };
+        let mut out3 = PanelOut::default();
+        let frame3 = testutil::headless_in(&egui_ctx, 932.0, 618.0, 1.0, Vec::new(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = viewport(
+                    ui,
+                    &strings,
+                    &UiViewModel::default(),
+                    &ctx_narrow,
+                    &mut out3,
+                );
+            });
+        });
+        assert!(
+            node_rect(
+                &frame3,
+                egui::accesskit::Role::Button,
+                "Fit window to preview"
+            )
+            .is_none(),
+            "the narrow tier does not render the button inline"
+        );
+        let menu = node_rect(&frame3, egui::accesskit::Role::Button, "Output fit")
+            .expect("the narrow tier labels the overflow menu with OutputFitLabel");
+        let mut out4 = PanelOut::default();
+        let _frame4 = testutil::headless_in(
+            &egui_ctx,
+            932.0,
+            618.0,
+            1.0,
+            testutil::pointer_click(menu.center()),
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = viewport(
+                        ui,
+                        &strings,
+                        &UiViewModel::default(),
+                        &ctx_narrow,
+                        &mut out4,
+                    );
+                });
+            },
+        );
+        // The popup's position SETTLES one frame after it opens (egui sizes
+        // it from the previous frame's response, then re-anchors) — one
+        // eventless frame keeps it open (`keep_popup_open`) and lets the
+        // position stabilize; the item rect read here is the settled one.
+        let settle = testutil::headless_in(&egui_ctx, 932.0, 618.0, 1.0, Vec::new(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = viewport(
+                    ui,
+                    &strings,
+                    &UiViewModel::default(),
+                    &ctx_narrow,
+                    &mut out4,
+                );
+            });
+        });
+        let item = node_rect(
+            &settle,
+            egui::accesskit::Role::Button,
+            "Fit window to preview",
+        )
+        .expect("the overflow menu exposes the fit-window action");
+        let _hover = testutil::headless_in(
+            &egui_ctx,
+            932.0,
+            618.0,
+            1.0,
+            vec![egui::Event::PointerMoved(item.center())],
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = viewport(
+                        ui,
+                        &strings,
+                        &UiViewModel::default(),
+                        &ctx_narrow,
+                        &mut out4,
+                    );
+                });
+            },
+        );
+        let mut out5 = PanelOut::default();
+        let _frame5 = testutil::headless_in(
+            &egui_ctx,
+            932.0,
+            618.0,
+            1.0,
+            testutil::pointer_click(item.center()),
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = viewport(
+                        ui,
+                        &strings,
+                        &UiViewModel::default(),
+                        &ctx_narrow,
+                        &mut out5,
+                    );
+                });
+            },
+        );
+        assert!(
+            out5.intents
+                .iter()
+                .any(|i| matches!(i, PanelIntent::FitWindowToPreview)),
+            "clicking the menu item emits the window-fit intent: {:?}",
+            out5.intents
         );
     }
 }

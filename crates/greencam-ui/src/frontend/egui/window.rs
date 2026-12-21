@@ -67,7 +67,7 @@ use winit::{
 };
 
 use crate::app::command::UiCommand;
-use crate::app::controller::AppController;
+use crate::app::controller::{AppController, WindowFitInput};
 use crate::app::diagnostics::{FrameTotals, GateEvaluation, LayerCostSample, TimingSourceKind};
 use crate::app::i18n::StringTable;
 use crate::app::keys::StrKey;
@@ -80,7 +80,7 @@ use crate::app::PipelinePort;
 use crate::frontend::egui::panels::diagnostics::DiagnosticsBarData;
 use crate::frontend::egui::panels::io_bar::{CameraOption, CaptureModeOption, SinkOption};
 use crate::frontend::egui::panels::viewport::{CadencePill, ViewportPreview};
-use crate::frontend::egui::panels::{ShellData, ShellPass, StudioShell};
+use crate::frontend::egui::panels::{ShellData, ShellPass, StudioShell, WindowFitRequest};
 use crate::frontend::egui::renderer::{preview_texture_id, EguiWgpu31Renderer, ScreenDescriptor};
 use crate::frontend::egui::theme;
 use crate::surface::{
@@ -474,6 +474,18 @@ impl EguiFrontend {
         self.shell.take_reprobe()
     }
 
+    /// Drain the shell's one-shot window-fit request (UX-09 / Task 12:
+    /// viewport toolbar "Fit window to preview").
+    pub fn take_window_fit(&mut self) -> Option<WindowFitRequest> {
+        self.shell.take_window_fit()
+    }
+
+    /// Arm the non-blocking "fit limited" explanation toast (UX-09 / Task 12:
+    /// the work-area clamp or the WM outcome made an exact fit impossible).
+    pub fn arm_window_fit_explained(&mut self) {
+        self.shell.arm_window_fit_explained()
+    }
+
     /// Drain the effects the shell dispatch produced this tick.
     pub fn take_effects(&mut self) -> Vec<AppEffect> {
         std::mem::take(&mut self.pending_effects)
@@ -816,6 +828,10 @@ struct Studio {
     last_sink_state: SinkState,
     preview_slot: PreviewSlot,
     capture_dims: (u32, u32),
+    /// UX-09 (Task 12): the physical size the last one-shot window-fit
+    /// request asked for; the next `Resized` consumes it (mismatch beyond
+    /// rounding = the WM clamped further → explain once, never retry).
+    pending_fit_target: Option<(u32, u32)>,
     first_frame: bool,
     last_render_ms: f32,
     /// Finding F14: per-frame production diagnostics (reused buffers — the
@@ -1061,6 +1077,7 @@ impl Studio {
             last_sink_state: SinkState::Ready,
             preview_slot: PreviewSlot::TargetA,
             capture_dims: initial_capture_dims(&prefs),
+            pending_fit_target: None,
             first_frame: false,
             last_render_ms: 0.0,
             diag: FrameDiag::default(),
@@ -1148,6 +1165,18 @@ impl Studio {
                 // requested the repaint that re-tessellates at the new size.
                 self.presenter
                     .reconfigure_for_size((size.width, size.height));
+                // UX-09 (Task 12): consume the one-shot window-fit request —
+                // ANY `Resized` clears the pending target (single-shot, never
+                // retried). A size beyond rounding drift means the WM clamped
+                // the request further: explain once via the toast overlay;
+                // the centered stage (Task 10) remains the fallback.
+                if let Some(target) = self.pending_fit_target.take() {
+                    let off = (i64::from(size.width) - i64::from(target.0)).abs()
+                        + (i64::from(size.height) - i64::from(target.1)).abs();
+                    if off > 2 {
+                        self.frontend.arm_window_fit_explained();
+                    }
+                }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 // F33: physical size is unchanged, so no surface reconfigure;
@@ -1158,6 +1187,71 @@ impl Studio {
         }
         if repaint {
             self.ctx.request_repaint();
+        }
+    }
+
+    /// UX-09 (Task 12): apply the one-shot window-fit request — the controller
+    /// geometry computes the NEAREST inner size whose viewport stage matches
+    /// the output aspect, clamped to the monitor bound; request it ONCE and
+    /// remember the target so the next `Resized` can detect a WM clamp
+    /// (explained once, never retried). An already-fitted window is a no-op.
+    fn apply_window_fit(&mut self, req: &WindowFitRequest, event_loop: &ActiveEventLoop) {
+        let inner = self.window.inner_size();
+        let os_scale = self.window.scale_factor() as f32;
+        // winit 0.30 exposes NO work-area API (MonitorHandle has only the full
+        // monitor `size()`); the primary monitor's physical size is the best
+        // available clamp bound. Wayland reports no monitor → no clamp.
+        let work_area = event_loop
+            .primary_monitor()
+            .map(|monitor| monitor.size())
+            .map(|size| (size.width, size.height));
+        let target = self.frontend.with_controller(|ctrl| {
+            ctrl.plan_window_fit(&WindowFitInput {
+                inner_px: (inner.width, inner.height),
+                os_scale,
+                output_aspect_px: req.output_aspect_px,
+                chrome_w_pts: req.chrome_w_pts,
+                chrome_h_pts: req.chrome_h_pts,
+                work_area_px: work_area,
+            })
+        });
+        let same = target.width_px.abs_diff(inner.width) <= 1
+            && target.height_px.abs_diff(inner.height) <= 1;
+        if same && !target.imprecise {
+            // Already fitted: no request, no toast (idempotent, no loop).
+            return;
+        }
+        if target.imprecise {
+            // Clamped to the monitor bound (or a degenerate window smaller
+            // than its chrome): explain once; center-fit (Task 10) remains
+            // the fallback.
+            self.frontend.arm_window_fit_explained();
+        }
+        if !same {
+            // ONE request — the single-shot contract (never retried).
+            match self
+                .window
+                .request_inner_size(winit::dpi::PhysicalSize::new(
+                    target.width_px,
+                    target.height_px,
+                )) {
+                Some(applied) => {
+                    // Immediate-apply platform: the size landed (or was
+                    // refused — then the returned size is the current one).
+                    // No `Resized` is expected, so nothing pends; a refused
+                    // request beyond rounding drift explains once.
+                    let off = (i64::from(applied.width) - i64::from(target.width_px)).abs()
+                        + (i64::from(applied.height) - i64::from(target.height_px)).abs();
+                    if off > 2 {
+                        self.frontend.arm_window_fit_explained();
+                    }
+                }
+                None => {
+                    // X11/Wayland: the outcome arrives on the next `Resized`
+                    // (consumed there — single-shot).
+                    self.pending_fit_target = Some((target.width_px, target.height_px));
+                }
+            }
         }
     }
 
@@ -1428,6 +1522,13 @@ impl Studio {
         // 6. Effects the shell/studio produced.
         let effects = self.frontend.take_effects();
         self.dispatch_effects(effects, event_loop);
+
+        // 6b. UX-09 (Task 12): drain the viewport toolbar's one-shot window-fit
+        // request — compute the nearest aspect-matching size, clamp, request
+        // ONCE. The outcome lands on the next `Resized`; never retried.
+        if let Some(req) = self.frontend.take_window_fit() {
+            self.apply_window_fit(&req, event_loop);
+        }
 
         // 7. Present (tick 2 of the AM-29 submit model). Finding 41: only a
         // successful present counts toward FPS — a failed acquisition

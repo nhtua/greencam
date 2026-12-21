@@ -69,6 +69,11 @@ pub enum PanelIntent {
     /// Viewport toolbar `Compare (\)` hold-to-compare (press = `true`,
     /// release = `false`).
     SetCompareHold(bool),
+    /// UX-09 (Task 12): "Fit window to preview" — one-shot window resize to
+    /// the output aspect (appended LAST; lead-approved extension: panels emit
+    /// only frozen `UiCommand`/`PanelIntent`, no window-fit variant existed,
+    /// and `AppEffect` is spec §6.3-frozen).
+    FitWindowToPreview,
 }
 
 /// One panel pass's output: frozen [`UiCommand`]s plus the shell-translated
@@ -598,6 +603,26 @@ const INSP_SCROLL_SALT: &str = "ux07.inspector_scroll";
 const RAIL_PADDING: egui::Margin =
     egui::Margin::same(crate::frontend::egui::theme::spacing::SM as i8);
 
+/// UX-09 (Task 12): shell-side measurements for the one-shot window-fit
+/// request armed by the viewport toolbar. The windowed frontend combines
+/// these with the window's physical facts (inner size, OS scale, monitor
+/// bound) and the controller's
+/// [`crate::app::controller::AppController::plan_window_fit`] geometry, then
+/// requests the resize ONCE (never retried).
+#[derive(Clone, Copy, Debug)]
+pub struct WindowFitRequest {
+    /// Visible rails / drawer gutter width, egui points, for the CURRENT
+    /// tier (Wide/Standard: both rails; Compact: right rail only; Narrow:
+    /// the 28 px gutter) — never a tier switch.
+    pub chrome_w_pts: f32,
+    /// I/O bar + persistent banner + diagnostics strip/drawer + viewport
+    /// toolbar, egui points.
+    pub chrome_h_pts: f32,
+    /// ACTUAL output aspect (width, height pixels — the ratio only): the
+    /// negotiated capture dims the compositor target shares.
+    pub output_aspect_px: (u32, u32),
+}
+
 /// Persistent shell state across frames (owned by the Task 11 frontend).
 #[derive(Debug)]
 pub struct StudioShell {
@@ -677,6 +702,22 @@ pub struct StudioShell {
     start: std::time::Instant,
     /// Last rendered pass start (cadence-pill placeholder fps).
     last_pass: Option<std::time::Instant>,
+    /// UX-09 (Task 12): layout tier measured in the last render pass — the
+    /// window-fit chrome depends on it (never a tier switch). `None` before
+    /// the first pass (the toolbar button cannot exist yet).
+    last_layout: Option<ShellLayout>,
+    /// UX-09 (Task 12): measured persistent-banner height (points) from the
+    /// last render pass — banner chrome for the window-fit math (toasts are
+    /// out-of-flow, Task 11: they are NOT chrome).
+    last_banner_height: f32,
+    /// UX-09 (Task 12): one-shot window-fit request armed by the viewport
+    /// toolbar; the windowed frontend drains it via [`Self::take_window_fit`]
+    /// (the `take_reprobe` precedent).
+    pending_window_fit: Option<WindowFitRequest>,
+    /// UX-09 (Task 12): expiry of the "fit limited" explanation toast (4 s,
+    /// same pattern as [`Self::notice_until`]); rendered through the Task 11
+    /// overlay via the notice slot — zero new chrome.
+    fit_explained_until: Option<std::time::Instant>,
 }
 
 impl Default for StudioShell {
@@ -716,6 +757,10 @@ impl StudioShell {
             last_gate: None,
             start: std::time::Instant::now(),
             last_pass: None,
+            last_layout: None,
+            last_banner_height: 0.0,
+            pending_window_fit: None,
+            fit_explained_until: None,
         }
     }
 
@@ -729,6 +774,22 @@ impl StudioShell {
     /// periodic probe).
     pub fn take_reprobe(&mut self) -> bool {
         std::mem::take(&mut self.want_reprobe)
+    }
+
+    /// Drain the one-shot window-fit request (UX-09 / Task 12: viewport
+    /// toolbar "Fit window to preview"). The windowed frontend combines it
+    /// with the window's physical facts and requests the resize ONCE.
+    pub fn take_window_fit(&mut self) -> Option<WindowFitRequest> {
+        self.pending_window_fit.take()
+    }
+
+    /// Arm the non-blocking "fit limited" explanation (UX-09 / Task 12, 4 s —
+    /// same lifetime as [`Self::notice_until`]): the work-area clamp or the
+    /// WM outcome made an exact fit impossible; center-fit (Task 10) remains
+    /// the fallback. Routed through the notice slot of the Task 11 overlay.
+    pub fn arm_window_fit_explained(&mut self) {
+        self.fit_explained_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
     }
 
     /// Record one rendered frame's production diagnostics (finding F14).
@@ -860,6 +921,20 @@ impl StudioShell {
                 None
             }
         });
+        // UX-09 (Task 12): the window-fit explanation rides the notice slot —
+        // the same 4 s overlay, zero new chrome. It appears when the work-area
+        // clamp or the WM outcome made an exact fit impossible; the preview
+        // stays centered (Task 10 center-fit fallback).
+        let notice_text = notice_text.or_else(|| {
+            if self
+                .fit_explained_until
+                .is_some_and(|until| std::time::Instant::now() < until)
+            {
+                Some(strings.get(StrKey::WindowFitLimited).to_owned())
+            } else {
+                None
+            }
+        });
         // Finding 35: the browser-cache advisory fires on the first
         // transition INTO `Ready` with a live virtual camera while the
         // user has not dismissed it yet (ui-ux §4.2; Dismiss persists
@@ -916,6 +991,11 @@ impl StudioShell {
             );
             banner_ui.min_rect().height()
         };
+        // UX-09 (Task 12): persist the tier + measured banner height so
+        // `dispatch_intent` can compute the window-fit chrome without
+        // re-measuring (the button only exists after a rendered pass).
+        self.last_layout = Some(layout);
+        self.last_banner_height = banner_height;
 
         // --- [5] Diagnostics bar / drawer (full width, bottom) ---
         let diag_open = ctrl.prefs().diagnostics_open;
@@ -1931,6 +2011,36 @@ impl StudioShell {
             PanelIntent::SetCompareHold(hold) => {
                 self.compare_hold = hold;
             }
+            PanelIntent::FitWindowToPreview => {
+                // UX-09 (Task 12): one-shot window resize — arm the request
+                // with the CURRENT tier's visible chrome (never a tier
+                // switch); window.rs combines it with the window's physical
+                // facts and requests the resize ONCE. Never touches device
+                // prefs, the Look draft, or the output config.
+                if let Some(layout) = self.last_layout {
+                    let prefs = ctrl.prefs();
+                    let (left_w, right_w) = Self::rail_widths(prefs);
+                    let chrome_w_pts = match layout {
+                        ShellLayout::Wide | ShellLayout::Standard => left_w + right_w,
+                        ShellLayout::Compact => right_w,
+                        ShellLayout::Narrow => NARROW_GUTTER_WIDTH,
+                    };
+                    let diag_h = if prefs.diagnostics_open {
+                        diagnostics::DRAWER_HEIGHT
+                    } else {
+                        diagnostics::BAR_HEIGHT
+                    };
+                    let chrome_h_pts = IO_BAR_HEIGHT
+                        + self.last_banner_height
+                        + diag_h
+                        + viewport::VIEWPORT_TOOLBAR_HEIGHT;
+                    self.pending_window_fit = Some(WindowFitRequest {
+                        chrome_w_pts,
+                        chrome_h_pts,
+                        output_aspect_px: self.capture_dims,
+                    });
+                }
+            }
         }
     }
 
@@ -2294,6 +2404,90 @@ mod shell_tests {
             effects.is_empty(),
             "idle sink/resolution changes must not touch the output thread: {effects:?}"
         );
+    }
+
+    /// UX-09 (Task 12): the FitWindowToPreview intent arms a ONE-SHOT
+    /// window-fit request with the CURRENT tier's visible chrome — never a
+    /// tier switch: Wide/Standard both rails, Compact right rail only, Narrow
+    /// the 28 px gutter; height = I/O bar + measured banner + diagnostics +
+    /// viewport toolbar. The request drains once via `take_window_fit`;
+    /// device prefs, the Look draft, and the output config stay untouched;
+    /// no effects leave the shell.
+    #[test]
+    fn ux12_dispatch_arms_window_fit_with_tier_chrome() {
+        let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+        let mut prefs = ctrl.prefs().clone();
+        prefs.rail_widths = [300, 350];
+        let _ = ctrl.apply_device_prefs(prefs);
+        let res_before = ctrl.prefs().output_resolution;
+        let (left, right) = (300.0, 350.0);
+        let base_chrome_h =
+            IO_BAR_HEIGHT + 0.0 + diagnostics::BAR_HEIGHT + viewport::VIEWPORT_TOOLBAR_HEIGHT;
+
+        for (tier, expected_w) in [
+            (ShellLayout::Wide, left + right),
+            (ShellLayout::Standard, left + right),
+            (ShellLayout::Compact, right),
+            (ShellLayout::Narrow, NARROW_GUTTER_WIDTH),
+        ] {
+            let mut shell = StudioShell::new();
+            shell.last_layout = Some(tier);
+            shell.last_banner_height = 0.0;
+            let mut effects = Vec::new();
+            shell.dispatch_intent(&mut ctrl, PanelIntent::FitWindowToPreview, &mut effects);
+            assert!(
+                effects.is_empty(),
+                "window fit emits no effects: {effects:?}"
+            );
+            let req = shell
+                .pending_window_fit
+                .expect("the intent arms the one-shot window-fit request");
+            assert_eq!(req.chrome_w_pts, expected_w, "{tier:?} tier chrome width");
+            assert_eq!(
+                req.chrome_h_pts, base_chrome_h,
+                "{tier:?} tier chrome height"
+            );
+            assert_eq!(
+                req.output_aspect_px,
+                (1920, 1080),
+                "aspect = the negotiated capture dims"
+            );
+            // Single-shot drain: the request is consumed exactly once.
+            assert!(
+                shell.take_window_fit().is_some(),
+                "take_window_fit drains the request"
+            );
+            assert!(
+                shell.take_window_fit().is_none(),
+                "the request never re-arms (no retry loop)"
+            );
+            // Invariants: prefs / dirty / output config untouched.
+            assert!(!ctrl.is_dirty(), "window fit never marks the Look dirty");
+            assert_eq!(ctrl.prefs().rail_widths, [300, 350], "rail prefs untouched");
+            assert_eq!(
+                ctrl.prefs().output_resolution,
+                res_before,
+                "output config untouched"
+            );
+        }
+
+        // The measured banner height + an open diagnostics drawer feed the
+        // chrome height; the Wide tier keeps both rails.
+        let mut shell = StudioShell::new();
+        shell.last_layout = Some(ShellLayout::Wide);
+        shell.last_banner_height = 30.0;
+        let mut prefs = ctrl.prefs().clone();
+        prefs.diagnostics_open = true;
+        let _ = ctrl.apply_device_prefs(prefs);
+        let mut effects = Vec::new();
+        shell.dispatch_intent(&mut ctrl, PanelIntent::FitWindowToPreview, &mut effects);
+        let req = shell.pending_window_fit.expect("armed");
+        assert_eq!(
+            req.chrome_h_pts,
+            IO_BAR_HEIGHT + 30.0 + diagnostics::DRAWER_HEIGHT + viewport::VIEWPORT_TOOLBAR_HEIGHT,
+            "measured banner + drawer feed the chrome height"
+        );
+        assert_eq!(req.chrome_w_pts, left + right, "Wide tier keeps both rails");
     }
 
     /// F6 cycles the region focus forward and backward through all five.
