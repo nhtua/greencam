@@ -1150,6 +1150,8 @@ fn ux03_gizmo_handles_have_28px_hit_targets_and_names() {
         mirror_output: false,
         compare_hold: false,
         cadence: super::viewport::CadencePill::Idle,
+        output_fit: false,
+        narrow: false,
     };
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 768.0))),

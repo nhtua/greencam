@@ -34,7 +34,9 @@ pub enum PanelIntent {
     SetCaptureMode { fps: u32, mjpg: bool },
     /// Output Resolution segmented control (`360` / `720` / `1080`).
     SetOutputResolution(u32),
-    /// Aspect `Fit | Fill` segmented control (`true` = Fill).
+    /// Output-side fit radio (`false` = Fit whole frame, `true` = Fill
+    /// center-crop) — UX-09 (Task 10): labelled output-side in both the
+    /// viewport toolbar and the io_bar popover.
     SetAspectFill(bool),
     /// `Mirror Preview (self-view only)` toggle.
     SetMirrorPreview(bool),
@@ -506,6 +508,11 @@ pub struct ShellPass {
     /// Viewport video-well rect (the handler composites the preview quad
     /// there; `None` when the toolbar claimed the whole area).
     pub video_well: Option<Rect>,
+    /// UX-09 (Task 10): the WHOLE available stage rect the video well was
+    /// laid out into this pass — `bg.viewport` is painted across it and the
+    /// fitted output rect centers inside (test seam: letterbox balance in
+    /// the wide/compact tiers).
+    pub viewport_stage_rect: Option<Rect>,
     /// UX-06: narrow-tier drawer-toggle response rect (`None` in every other
     /// tier) — the toggle button's interactive rect; it must never overlap
     /// the viewport's toolbar content.
@@ -1040,6 +1047,11 @@ impl StudioShell {
         // renderer records into `pass` (no hardcoded duplicate).
         let (left_w, right_w) = Self::rail_widths(prefs);
         let mirror_preview = prefs.mirror_preview;
+        // UX-09 (Task 10): the output-side fit preference + tier awareness
+        // for the toolbar's Output fit control (inline beside Guides/Compare;
+        // a labelled overflow menu in the narrow tier).
+        let output_fit = prefs.aspect_fill;
+        let narrow_tier = matches!(layout, ShellLayout::Narrow);
 
         match layout {
             ShellLayout::Wide | ShellLayout::Standard => {
@@ -1062,6 +1074,8 @@ impl StudioShell {
                     mirror_preview,
                     mirror_output,
                     compare_hold,
+                    output_fit,
+                    narrow_tier,
                     center,
                     pass,
                 );
@@ -1090,6 +1104,8 @@ impl StudioShell {
                     mirror_preview,
                     mirror_output,
                     compare_hold,
+                    output_fit,
+                    narrow_tier,
                     center,
                     pass,
                 );
@@ -1154,6 +1170,8 @@ impl StudioShell {
                     mirror_preview,
                     mirror_output,
                     compare_hold,
+                    output_fit,
+                    narrow_tier,
                     viewport_rect,
                     pass,
                 );
@@ -1443,6 +1461,8 @@ impl StudioShell {
         mirror_preview: bool,
         mirror_output: bool,
         compare_hold: bool,
+        output_fit: bool,
+        narrow: bool,
         rect: Rect,
         pass: &mut ShellPass,
     ) {
@@ -1458,9 +1478,12 @@ impl StudioShell {
             mirror_output,
             compare_hold,
             cadence: data.cadence,
+            output_fit,
+            narrow,
         };
         let out = viewport::viewport(&mut vp, strings, vm, &ctx, &mut pass.out);
         pass.video_well = out.video_well;
+        pass.viewport_stage_rect = Some(out.stage);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2138,6 +2161,53 @@ mod shell_tests {
                 });
                 let effects = shell.dispatch(&mut ctrl, &mut pass);
                 assert!(effects.is_empty(), "empty controller must emit no effects");
+            }
+        }
+    }
+
+    /// UX-09 (Task 10) acceptance: in the REAL shell layout the fitted output
+    /// rect centers inside the painted stage — the opposing letterbox areas
+    /// balance within 1 physical pixel (T6 pattern: pt = phys ÷ scale) — and
+    /// the well keeps the source aspect and stays inside the stage, across the
+    /// acceptance size × scale matrix. Source aspect: the 16:9 fallback (no
+    /// preview in `shell_data`).
+    #[test]
+    fn ux10_shell_centers_the_well_in_the_painted_stage() {
+        for (width, height) in testutil::SIZES {
+            for scale in testutil::SCALES {
+                let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+                let vm = ctrl.build_view_model(0);
+                let data = shell_data();
+                let ctx = egui::Context::default();
+                crate::frontend::egui::theme::apply(&ctx);
+                let mut shell = StudioShell::new();
+                let mut pass = ShellPass::default();
+                let _ = testutil::headless_root(&ctx, width, height, scale, Vec::new(), |ui| {
+                    shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+                });
+                let note = format!("{width}×{height} @ {scale}");
+                let stage = pass
+                    .viewport_stage_rect
+                    .unwrap_or_else(|| panic!("the stage rect is recorded at {note}"));
+                let well = pass
+                    .video_well
+                    .unwrap_or_else(|| panic!("the well rect at {note}"));
+                assert!(
+                    stage.contains_rect(well),
+                    "the well {well:?} stays inside the stage {stage:?} at {note}"
+                );
+                let aspect = well.width() / well.height();
+                assert!(
+                    (aspect - 16.0 / 9.0).abs() < 0.01,
+                    "the well keeps the 16:9 source aspect ({aspect:.4}) at {note}"
+                );
+                let dx = ((well.min.x - stage.min.x) - (stage.max.x - well.max.x)).abs();
+                let dy = ((well.min.y - stage.min.y) - (stage.max.y - well.max.y)).abs();
+                assert!(
+                    dx * scale <= 1.0 && dy * scale <= 1.0,
+                    "opposing letterbox areas balance within 1 physical px \
+                     (dx={dx:.3} pt, dy={dy:.3} pt @ scale {scale}) at {note}"
+                );
             }
         }
     }

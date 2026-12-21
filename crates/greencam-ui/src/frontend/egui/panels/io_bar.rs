@@ -306,9 +306,16 @@ fn camera_output_popover(
             }
         });
 
-        // Aspect Fit | Fill.
+        // Output fit — the OUTPUT-side preference
+        // (`DeviceViewPrefs::aspect_fill`); UX-09 (Task 10) relabel:
+        // labelled as output-side, never presented as preview-only zoom.
+        // Fill crops, never stretches.
+        ui.small(egui::RichText::new(strings.get(StrKey::OutputFitLabel)).weak());
         ui.horizontal(|ui| {
-            for (fill, key) in [(false, StrKey::SegmentFit), (true, StrKey::SegmentFill)] {
+            for (fill, key) in [
+                (false, StrKey::OutputFitContain),
+                (true, StrKey::OutputFitCover),
+            ] {
                 let active = controller.prefs().aspect_fill == fill;
                 let mut selected = active;
                 if ui
@@ -1104,6 +1111,146 @@ mod tests {
         assert!(
             wide.width() > 150.0 && wide.width() < 1024.0,
             "an overlong name must truncate inside the bar, not expand: {wide:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // UX-09 (Task 10): output-side fit relabel in the popover
+    // -------------------------------------------------------------------------
+
+    /// The bounds of the first node with the given role whose text equals
+    /// `text` — controls carry text in `label`, Label-role widgets in
+    /// `value` (accesskit convention, same as the shell tests' reader).
+    fn node_rect(out: &egui::FullOutput, role: egui::accesskit::Role, text: &str) -> egui::Rect {
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit tree");
+        update
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == role)
+            .find(|(_, node)| node.label().or(node.value()) == Some(text))
+            .map(|(_, node)| node.bounds().expect("node has bounds"))
+            .map(|b| {
+                egui::Rect::from_two_pos(
+                    egui::pos2(b.x0 as f32, b.y0 as f32),
+                    egui::pos2(b.x1 as f32, b.y1 as f32),
+                )
+            })
+            .unwrap_or_else(|| panic!("no {role:?} node with text {text:?}"))
+    }
+
+    /// UX-09 (Task 10) acceptance: the Camera & Output popover's aspect
+    /// control is labelled OUTPUT-side — the frozen `OutputFitLabel` section
+    /// label plus the frozen "Fit (whole frame)" / "Fill (center-crop)"
+    /// radios (never the bare "Fit"/"Fill" segment labels) — and clicking
+    /// Fill emits the output-side `SetAspectFill(true)`. This popover path
+    /// was never exercised by a test before Task 10.
+    #[test]
+    fn ux10_popover_aspect_fit_is_labelled_output_side() {
+        let strings = StringTable::new();
+        let (cameras, modes, sinks) = options();
+        let state = SinkState::Ready;
+        let (_dir, controller, _shared) = testutil::controller(state.clone());
+        let c = ctx(&cameras, &modes, &sinks, &state);
+        assert!(
+            !controller.prefs().aspect_fill,
+            "fresh controller starts on Fit (whole frame)"
+        );
+
+        // One context across frames: the popover's open state persists.
+        let egui_ctx = egui::Context::default();
+        theme::apply(&egui_ctx);
+        egui_ctx.enable_accesskit();
+
+        // Frame 1: the trigger button exists.
+        let mut out1 = PanelOut::default();
+        let frame1 = testutil::headless_in(&egui_ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            io_bar(ui, &controller, &strings, &c, &mut out1);
+        });
+        let trigger = node_rect(&frame1, egui::accesskit::Role::Button, "⚙ Camera & Output");
+
+        // Frame 2: click the trigger — the popover opens in the same frame.
+        let mut out2 = PanelOut::default();
+        let frame2 = testutil::headless_in(
+            &egui_ctx,
+            1024.0,
+            768.0,
+            1.0,
+            testutil::pointer_click(trigger.center()),
+            |ui| {
+                io_bar(ui, &controller, &strings, &c, &mut out2);
+            },
+        );
+        // Output-side section label (frozen OutputFitLabel).
+        let _section = node_rect(&frame2, egui::accesskit::Role::Label, "Output fit");
+        let contain = node_rect(
+            &frame2,
+            egui::accesskit::Role::RadioButton,
+            "Fit (whole frame)",
+        );
+        let cover = node_rect(
+            &frame2,
+            egui::accesskit::Role::RadioButton,
+            "Fill (center-crop)",
+        );
+        assert!(
+            contain.width() > 0.0 && cover.width() > 0.0,
+            "both output-fit radios are rendered"
+        );
+        // The bare segment labels are gone from the popover.
+        let update = frame2
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit tree");
+        for bare in ["Fit", "Fill"] {
+            assert!(
+                !update
+                    .nodes
+                    .iter()
+                    .filter(|(_, node)| node.role() == egui::accesskit::Role::RadioButton)
+                    .any(|(_, node)| node.label() == Some(bare)),
+                "the bare {bare:?} segment label must be gone from the popover"
+            );
+        }
+
+        // The pointer must ARRIVE over the radio in its own frame before the
+        // click frame — a real pointer hovers before clicking; the
+        // single-frame teleport is a headless artifact that egui's popup
+        // hit-test does not register (verified empirically: hover-then-click
+        // fires the intent, a same-frame move+press+release does not).
+        let _hover = testutil::headless_in(
+            &egui_ctx,
+            1024.0,
+            768.0,
+            1.0,
+            vec![egui::Event::PointerMoved(cover.center())],
+            |ui| {
+                io_bar(ui, &controller, &strings, &c, &mut PanelOut::default());
+            },
+        );
+
+        // Click Fill (center-crop) — the output-side intent fires.
+        let mut out3 = PanelOut::default();
+        let _frame3 = testutil::headless_in(
+            &egui_ctx,
+            1024.0,
+            768.0,
+            1.0,
+            testutil::pointer_click(cover.center()),
+            |ui| {
+                io_bar(ui, &controller, &strings, &c, &mut out3);
+            },
+        );
+        assert!(
+            out3.intents
+                .iter()
+                .any(|i| matches!(i, PanelIntent::SetAspectFill(true))),
+            "clicking Fill (center-crop) emits the output-side intent: {:?}",
+            out3.intents
         );
     }
 }

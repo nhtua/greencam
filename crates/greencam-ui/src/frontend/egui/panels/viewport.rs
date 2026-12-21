@@ -89,6 +89,14 @@ pub struct ViewportCtx<'a> {
     pub compare_hold: bool,
     /// Cadence governor state for the toolbar pill.
     pub cadence: CadencePill,
+    /// UX-09 (Task 10): the OUTPUT-side fit preference
+    /// (`DeviceViewPrefs::aspect_fill`) — `false` = Fit (whole frame),
+    /// `true` = Fill (center-crop). The toolbar exposes it as output-side;
+    /// never presented as preview-only zoom. Fill crops, never stretches.
+    pub output_fit: bool,
+    /// UX-09 (Task 10): `true` only in the narrow tier — the toolbar
+    /// collapses the Output fit control into a labelled overflow menu.
+    pub narrow: bool,
 }
 
 /// Finding 35: the well's ACTUAL display flip — the flag every gizmo
@@ -113,11 +121,25 @@ pub const fn display_mirrored(
 }
 
 /// What the shell needs back from one viewport pass.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct ViewportOutput {
-    /// Screen rect of the video well (`None` when the toolbar claimed the
-    /// whole area); the shell composites the zero-copy preview quad here.
+    /// Screen rect of the video well — the CENTERED fitted output rect
+    /// (`None` when the toolbar claimed the whole area); the shell
+    /// composites the zero-copy preview quad here.
     pub video_well: Option<egui::Rect>,
+    /// UX-09 (Task 10): the WHOLE available stage rect the well was laid
+    /// out into — painted with `bg.viewport`, with the fitted output rect
+    /// centered inside it (test seam: letterbox balance).
+    pub stage: egui::Rect,
+}
+
+impl Default for ViewportOutput {
+    fn default() -> Self {
+        Self {
+            video_well: None,
+            stage: egui::Rect::NOTHING,
+        }
+    }
 }
 
 /// Pointer-driven gizmo interaction state (persisted in egui `UserData`
@@ -140,7 +162,7 @@ pub fn viewport(
     out: &mut PanelOut,
 ) -> ViewportOutput {
     viewport_toolbar(ui, strings, ctx, out);
-    let (well_rect, response) = video_well(ui, strings, vm, ctx, out);
+    let (well_rect, stage_rect, response) = video_well(ui, strings, vm, ctx, out);
     // Finding 35: gizmo projection/hit/drag use the well's ACTUAL display
     // flip (render-time mirror_output ⊕ draw-time mirror_preview), never the
     // raw `mirror_preview` — the handles stay aligned across all four flag
@@ -152,6 +174,7 @@ pub fn viewport(
     let _ = response;
     ViewportOutput {
         video_well: well_rect,
+        stage: stage_rect,
     }
 }
 
@@ -177,6 +200,13 @@ fn viewport_toolbar(
                 ui.spacing_mut().item_spacing.x = theme::spacing::SM;
                 compare_button(ui, strings, out);
                 guides_toggle(ui, strings, out);
+                // UX-09 (Task 10): Output fit beside Guides/Compare — a
+                // labelled overflow menu in the narrow tier.
+                if ctx.narrow {
+                    output_fit_menu(ui, strings, ctx.output_fit, out);
+                } else {
+                    output_fit_controls(ui, strings, ctx.output_fit, out);
+                }
             });
         });
     });
@@ -309,19 +339,77 @@ fn compare_button(ui: &mut egui::Ui, strings: &StringTable, out: &mut PanelOut) 
     }
 }
 
+/// UX-09 (Task 10): Output fit — `Fit (whole frame)` / `Fill (center-crop)`
+/// beside Guides/Compare. The preference is OUTPUT-side
+/// (`DeviceViewPrefs::aspect_fill`), labelled as such; never presented as
+/// preview-only zoom. Fill crops, never stretches (Android Media3
+/// Fit-by-default ruling in the review). Reuses the existing
+/// [`PanelIntent::SetAspectFill`] — no new intent, no new StrKey.
+fn output_fit_controls(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    active_fill: bool,
+    out: &mut PanelOut,
+) {
+    ui.horizontal(|ui| {
+        ui.small(egui::RichText::new(strings.get(StrKey::OutputFitLabel)).weak());
+        output_fit_radios(ui, strings, active_fill, out);
+    });
+}
+
+/// UX-09 (Task 10): narrow tier — the same output-side control collapses
+/// into a LABELLED overflow menu (frozen `OutputFitLabel` as its name).
+fn output_fit_menu(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    active_fill: bool,
+    out: &mut PanelOut,
+) {
+    ui.menu_button(strings.get(StrKey::OutputFitLabel), |ui| {
+        output_fit_radios(ui, strings, active_fill, out);
+    });
+}
+
+/// The two output-fit radios (Fit / Fill); clicking an inactive one emits
+/// the output-side [`PanelIntent::SetAspectFill`].
+fn output_fit_radios(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    active_fill: bool,
+    out: &mut PanelOut,
+) {
+    for (fill, key) in [
+        (false, StrKey::OutputFitContain),
+        (true, StrKey::OutputFitCover),
+    ] {
+        let active = active_fill == fill;
+        let mut selected = active;
+        if ui
+            .radio_value(&mut selected, true, strings.get(key))
+            .clicked()
+            && !active
+        {
+            out.intent(PanelIntent::SetAspectFill(fill));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Video well
 // ---------------------------------------------------------------------------
 
-/// Allocate + paint the video well; returns its rect (`None` when the well
-/// got zero space) and the well's interaction response.
+/// Allocate + paint the video well; returns the CENTERED fitted output
+/// rect, the whole available stage rect, and the well's interaction
+/// response — the response lives on the CENTERED rect, never the enlarged
+/// stage allocation (letterbox clicks must not map into [0,1] UVs and
+/// mis-hit the gizmos).
 fn video_well(
     ui: &mut egui::Ui,
     strings: &StringTable,
     _vm: &UiViewModel,
     ctx: &ViewportCtx<'_>,
     _out: &mut PanelOut,
-) -> (Option<egui::Rect>, egui::Response) {
+) -> (Option<egui::Rect>, egui::Rect, egui::Response) {
     let available = ui.available_size();
     let (width, height) = match ctx.source {
         ViewportSource::Live(preview) => (
@@ -338,19 +426,34 @@ fn video_well(
     // Aspect-locked fit inside the available area.
     let scale = (usable.x / width).min(usable.y / height).max(0.0);
     let size = egui::vec2((width * scale).max(1.0), (height * scale).max(1.0));
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
-    let painter = ui.painter_at(rect);
+    // UX-09 (Task 10): paint the WHOLE available stage with the neutral
+    // viewport token and center the fitted output rect inside it — the
+    // opposing letterbox areas balance (acceptance: within 1 physical px).
+    let (_stage_id, stage_rect) = ui.allocate_space(available);
+    let fitted = egui::Rect::from_min_size(
+        stage_rect.min
+            + egui::vec2(
+                ((stage_rect.width() - size.x) * 0.5).max(0.0),
+                ((stage_rect.height() - size.y) * 0.5).max(0.0),
+            ),
+        size,
+    );
+    let painter = ui.painter_at(stage_rect);
 
-    // `bg.viewport` well + 1 px hairline border (physical-pixel crisp,
-    // OPEN-UI-5).
-    painter.rect_filled(rect, 0.0, theme::BG_VIEWPORT);
+    // `bg.viewport` stage + 1 px hairline around the ACTUAL output
+    // (physical-pixel crisp, OPEN-UI-5).
+    painter.rect_filled(stage_rect, 0.0, theme::BG_VIEWPORT);
     let hairline = theme::physical_hairline(1.0, ui.ctx().pixels_per_point());
     painter.rect_stroke(
-        rect,
+        fitted,
         0.0,
         egui::Stroke::new(hairline, theme::BORDER_SUBTLE),
         egui::StrokeKind::Inside,
     );
+    // The interaction response stays on the CENTERED rect (stable id, not
+    // the auto id of a cursor allocation) — T5's gizmos are fully
+    // well-relative, so centering preserves their alignment.
+    let response = ui.interact(fitted, well_key(), egui::Sense::click_and_drag());
 
     match ctx.source {
         ViewportSource::Live(preview) => {
@@ -364,7 +467,7 @@ fn video_well(
                     preview.texture_id,
                     egui::vec2(preview.width as f32, preview.height as f32),
                 )))
-                .max_size(rect.size());
+                .max_size(fitted.size());
             response.widget_info(|| {
                 let mirrored = if ctx.mirror_preview {
                     format!(", {}", strings.get(StrKey::A11yMirroredSuffix))
@@ -390,7 +493,7 @@ fn video_well(
                     hint_text: None,
                 }
             });
-            ui.put(rect.shrink(hairline), image);
+            ui.put(fitted.shrink(hairline), image);
         }
         ViewportSource::Connecting | ViewportSource::NoCamera => {
             let key = match ctx.source {
@@ -398,7 +501,7 @@ fn video_well(
                 _ => StrKey::PlaceholderConnecting,
             };
             painter.text(
-                rect.center(),
+                fitted.center(),
                 egui::Align2::CENTER_CENTER,
                 strings.get(key),
                 theme::body_font(),
@@ -414,7 +517,7 @@ fn video_well(
         .ctx()
         .data(|d| d.get_temp::<bool>(guides_key()).unwrap_or(false))
     {
-        draw_guides(&painter, rect, hairline);
+        draw_guides(&painter, fitted, hairline);
     }
 
     if divergent {
@@ -426,7 +529,7 @@ fn video_well(
             StrKey::MirrorDivergentCaptionReversed
         };
         ui.painter().text(
-            egui::pos2(rect.center().x, rect.max.y + caption_h / 2.0),
+            egui::pos2(fitted.center().x, fitted.max.y + caption_h / 2.0),
             egui::Align2::CENTER_CENTER,
             strings.get(key),
             theme::caption_font(),
@@ -434,7 +537,14 @@ fn video_well(
         );
     }
 
-    (Some(rect), response)
+    (Some(fitted), stage_rect, response)
+}
+
+/// Stable interaction key for the centered well (allowlisted non-displayed
+/// `Id` per the `string_table_lint` contract) — stable across frames and
+/// layout shifts, unlike the auto id of the old top-left allocation.
+fn well_key() -> egui::Id {
+    egui::Id::new("greencam.viewport.well")
 }
 
 // ---------------------------------------------------------------------------
@@ -770,6 +880,8 @@ mod tests {
                             fps: 59.8,
                             frame_ms: 6.2,
                         },
+                        output_fit: false,
+                        narrow: false,
                     };
                     for (width, height) in testutil::SIZES {
                         for scale in testutil::SCALES {
@@ -949,6 +1061,8 @@ mod tests {
             mirror_output: false,
             compare_hold: false,
             cadence: CadencePill::Idle,
+            output_fit: false,
+            narrow: false,
         };
         assert_ne!(ctx_divergent.mirror_preview, ctx_divergent.mirror_output);
         let ctx_agreeing = ViewportCtx {
@@ -957,6 +1071,8 @@ mod tests {
             mirror_output: true,
             compare_hold: false,
             cadence: CadencePill::Idle,
+            output_fit: false,
+            narrow: false,
         };
         assert_eq!(ctx_agreeing.mirror_preview, ctx_agreeing.mirror_output);
     }
@@ -982,6 +1098,8 @@ mod tests {
                 mirror_output: false,
                 compare_hold: false,
                 cadence: CadencePill::Idle,
+                output_fit: false,
+                narrow: false,
             };
             let output = testutil::headless_in(&ctx, 1280.0, 720.0, 1.0, Vec::new(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
@@ -1008,6 +1126,363 @@ mod tests {
             counts[1] - counts[0] >= 5,
             "expected thirds + title-safe primitives, delta={}",
             counts[1] - counts[0]
+        );
+    }
+
+    /// The single `bg.viewport`-filled rect in a rendered frame — the painted
+    /// stage. UX-09 (Task 10): the WHOLE available stage is painted with the
+    /// neutral viewport token, so exactly one such rect exists and it is the
+    /// stage the fitted output rect centers inside.
+    fn painted_stage(out: &egui::FullOutput) -> egui::Rect {
+        let painted: Vec<egui::Rect> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.fill == theme::BG_VIEWPORT => Some(r.rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(painted.len(), 1, "exactly one bg.viewport stage fill");
+        painted[0]
+    }
+
+    /// UX-09 (Task 10) acceptance: the fitted output rect centers inside the
+    /// painted stage — the opposing letterbox areas balance within 1 PHYSICAL
+    /// pixel (T6 pattern: pt = phys ÷ scale, asserted as |Δpt| · scale ≤ 1) —
+    /// the well keeps the source aspect, and stays inside the stage. Stage
+    /// shapes: wide (horizontal letterbox vs 16:9) and tall (vertical).
+    #[test]
+    fn ux10_well_is_centered_in_the_painted_stage() {
+        let strings = StringTable::new();
+        let live = ViewportSource::Live(ViewportPreview {
+            texture_id: egui::TextureId::User(1),
+            width: 1920,
+            height: 1080,
+        });
+        let stages = [(1280.0, 720.0), (700.0, 900.0)];
+        for (width, height) in stages {
+            for scale in testutil::SCALES {
+                let ctx = ViewportCtx {
+                    source: &live,
+                    mirror_preview: false,
+                    mirror_output: false,
+                    compare_hold: false,
+                    cadence: CadencePill::Idle,
+                    output_fit: false,
+                    narrow: false,
+                };
+                let mut captured: Option<egui::Rect> = None;
+                let mut out = PanelOut::default();
+                let result = testutil::headless(width, height, scale, Vec::new(), |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let output =
+                            viewport(ui, &strings, &UiViewModel::default(), &ctx, &mut out);
+                        captured = output.video_well;
+                    });
+                });
+                let note = format!("{width}×{height} @{scale}");
+                let stage = painted_stage(&result);
+                let well_rect = captured.unwrap_or_else(|| panic!("well rendered at {note}"));
+                assert!(
+                    stage.contains_rect(well_rect),
+                    "well {well_rect:?} stays inside the stage {stage:?} at {note}"
+                );
+                let aspect = well_rect.width() / well_rect.height();
+                assert!(
+                    (aspect - 1920.0 / 1080.0).abs() < 0.01,
+                    "well keeps the source aspect ({aspect:.4}) at {note}"
+                );
+                let dx = ((well_rect.min.x - stage.min.x) - (stage.max.x - well_rect.max.x)).abs();
+                let dy = ((well_rect.min.y - stage.min.y) - (stage.max.y - well_rect.max.y)).abs();
+                assert!(
+                    dx * scale <= 1.0 && dy * scale <= 1.0,
+                    "opposing letterbox areas balance within 1 physical px \
+                     (dx={dx:.3} pt, dy={dy:.3} pt @scale {scale}) at {note}"
+                );
+                assert!(
+                    well_rect.width() < stage.width() - 1.0
+                        || well_rect.height() < stage.height() - 1.0,
+                    "a 16:9 frame in a non-16:9 stage letterboxes at {note}"
+                );
+            }
+        }
+    }
+
+    /// UX-09 (Task 10) acceptance: gizmo projection stays aligned after
+    /// centering — a click at a position where the layer is VISIBLE (the
+    /// stage center, inside the centered well) hits the layer, and a click in
+    /// the letterbox band never maps into [0,1] UVs to mis-hit the gizmo
+    /// (the interaction response stays on the CENTERED rect, not the enlarged
+    /// stage allocation).
+    #[test]
+    fn ux10_gizmo_projection_stays_aligned_after_centering() {
+        let strings = StringTable::new();
+        let live = ViewportSource::Live(ViewportPreview {
+            texture_id: egui::TextureId::User(1),
+            width: 1920,
+            height: 1080,
+        });
+        // Full-frame layer: a naive stage-wide response would mis-hit it from
+        // ANY letterbox click (the UV maps inside [0,1]² over the stage).
+        let vm = vm_with(vec![gizmo(9, [0.0, 0.0, 1.0, 1.0], false)]);
+        let ctx = ViewportCtx {
+            source: &live,
+            mirror_preview: false,
+            mirror_output: false,
+            compare_hold: false,
+            cadence: CadencePill::Idle,
+            output_fit: false,
+            narrow: false,
+        };
+        let egui_ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&egui_ctx);
+
+        // Frame 1: establish the rects; recover the painted stage.
+        let mut out1 = PanelOut::default();
+        let result = testutil::headless_in(&egui_ctx, 1280.0, 720.0, 1.0, Vec::new(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = viewport(ui, &strings, &vm, &ctx, &mut out1);
+            });
+        });
+        let stage = painted_stage(&result);
+
+        // Frame 2: click the stage center — where the layer is visible under
+        // the centered well — must select it.
+        let mut out2 = PanelOut::default();
+        let _ = testutil::headless_in(
+            &egui_ctx,
+            1280.0,
+            720.0,
+            1.0,
+            testutil::pointer_click(stage.center()),
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = viewport(ui, &strings, &vm, &ctx, &mut out2);
+                });
+            },
+        );
+        assert!(
+            out2.commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::SelectLayer(Some(9)))),
+            "click on the visible position hits the layer: {:?}",
+            out2.commands
+        );
+
+        // Frame 3: click inside the letterbox band (stage trailing edge, off
+        // the centered well) — must emit NO selection command: the response
+        // lives on the centered rect, so letterbox clicks never reach the
+        // gizmo hit-test.
+        let letterbox = egui::pos2(stage.max.x - 2.0, stage.center().y);
+        let mut out3 = PanelOut::default();
+        let _ = testutil::headless_in(
+            &egui_ctx,
+            1280.0,
+            720.0,
+            1.0,
+            testutil::pointer_click(letterbox),
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = viewport(ui, &strings, &vm, &ctx, &mut out3);
+                });
+            },
+        );
+        assert!(
+            !out3
+                .commands
+                .iter()
+                .any(|c| matches!(c, UiCommand::SelectLayer(_))),
+            "letterbox clicks must not mis-hit the gizmo: {:?}",
+            out3.commands
+        );
+    }
+
+    /// The bounds of the first node with the given role whose text equals
+    /// `text` — controls carry text in `label`, Label-role widgets in
+    /// `value` (accesskit convention).
+    fn node_rect(
+        out: &egui::FullOutput,
+        role: egui::accesskit::Role,
+        text: &str,
+    ) -> Option<egui::Rect> {
+        out.platform_output
+            .accesskit_update
+            .as_ref()?
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == role)
+            .find(|(_, node)| node.label().or(node.value()) == Some(text))
+            .map(|(_, node)| node.bounds().expect("node has bounds"))
+            .map(|b| {
+                egui::Rect::from_two_pos(
+                    egui::pos2(b.x0 as f32, b.y0 as f32),
+                    egui::pos2(b.x1 as f32, b.y1 as f32),
+                )
+            })
+    }
+
+    /// UX-09 (Task 10) acceptance: the viewport toolbar exposes the
+    /// output-side Fit/Fill control — the frozen `OutputFitLabel` +
+    /// "Fit (whole frame)" / "Fill (center-crop)" radios inline in the
+    /// wide/standard/compact tiers, collapsing into a LABELLED overflow menu
+    /// in the narrow tier. Clicking Fill emits the output-side
+    /// `SetAspectFill(true)` — reusing the existing intent and frozen StrKeys.
+    #[test]
+    fn ux10_toolbar_exposes_output_fit_controls() {
+        let strings = StringTable::new();
+        let live = ViewportSource::Live(ViewportPreview {
+            texture_id: egui::TextureId::User(1),
+            width: 1920,
+            height: 1080,
+        });
+        let egui_ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&egui_ctx);
+        egui_ctx.enable_accesskit();
+
+        // Inline tiers (wide/standard/compact): label + both radios.
+        let ctx_wide = ViewportCtx {
+            source: &live,
+            mirror_preview: false,
+            mirror_output: false,
+            compare_hold: false,
+            cadence: CadencePill::Idle,
+            output_fit: false,
+            narrow: false,
+        };
+        let mut out1 = PanelOut::default();
+        let frame1 = testutil::headless_in(&egui_ctx, 1440.0, 900.0, 1.0, Vec::new(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = viewport(ui, &strings, &UiViewModel::default(), &ctx_wide, &mut out1);
+            });
+        });
+        assert!(
+            node_rect(&frame1, egui::accesskit::Role::Label, "Output fit").is_some(),
+            "the frozen OutputFitLabel heads the inline control"
+        );
+        let cover = node_rect(
+            &frame1,
+            egui::accesskit::Role::RadioButton,
+            "Fill (center-crop)",
+        )
+        .expect("the Fill (center-crop) radio renders inline");
+        assert!(
+            node_rect(
+                &frame1,
+                egui::accesskit::Role::RadioButton,
+                "Fit (whole frame)"
+            )
+            .is_some(),
+            "the Fit (whole frame) radio renders inline"
+        );
+        assert!(
+            cover.width() > 0.0,
+            "the Fill radio has real area: {cover:?}"
+        );
+
+        // Click Fill — the pointer arrives in its own frame first (a real
+        // pointer hovers before clicking), then clicks: the output-side
+        // intent fires.
+        let _hover = testutil::headless_in(
+            &egui_ctx,
+            1440.0,
+            900.0,
+            1.0,
+            vec![egui::Event::PointerMoved(cover.center())],
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = viewport(ui, &strings, &UiViewModel::default(), &ctx_wide, &mut out1);
+                });
+            },
+        );
+        let mut out2 = PanelOut::default();
+        let _frame2 = testutil::headless_in(
+            &egui_ctx,
+            1440.0,
+            900.0,
+            1.0,
+            testutil::pointer_click(cover.center()),
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = viewport(ui, &strings, &UiViewModel::default(), &ctx_wide, &mut out2);
+                });
+            },
+        );
+        assert!(
+            out2.intents
+                .iter()
+                .any(|i| matches!(i, PanelIntent::SetAspectFill(true))),
+            "clicking Fill (center-crop) emits the output-side intent: {:?}",
+            out2.intents
+        );
+
+        // Narrow tier: the control collapses into a labelled overflow menu —
+        // the menu button carries the frozen OutputFitLabel, no radio renders
+        // inline; clicking the button opens the menu with both radios.
+        let ctx_narrow = ViewportCtx {
+            source: &live,
+            mirror_preview: false,
+            mirror_output: false,
+            compare_hold: false,
+            cadence: CadencePill::Idle,
+            output_fit: false,
+            narrow: true,
+        };
+        let mut out3 = PanelOut::default();
+        let frame3 = testutil::headless_in(&egui_ctx, 932.0, 618.0, 1.0, Vec::new(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = viewport(
+                    ui,
+                    &strings,
+                    &UiViewModel::default(),
+                    &ctx_narrow,
+                    &mut out3,
+                );
+            });
+        });
+        let menu = node_rect(&frame3, egui::accesskit::Role::Button, "Output fit")
+            .expect("the narrow tier labels the overflow menu with OutputFitLabel");
+        assert!(
+            node_rect(
+                &frame3,
+                egui::accesskit::Role::RadioButton,
+                "Fill (center-crop)"
+            )
+            .is_none(),
+            "the narrow tier does not render the radios inline"
+        );
+        let mut out4 = PanelOut::default();
+        let frame4 = testutil::headless_in(
+            &egui_ctx,
+            932.0,
+            618.0,
+            1.0,
+            testutil::pointer_click(menu.center()),
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = viewport(
+                        ui,
+                        &strings,
+                        &UiViewModel::default(),
+                        &ctx_narrow,
+                        &mut out4,
+                    );
+                });
+            },
+        );
+        assert!(
+            node_rect(
+                &frame4,
+                egui::accesskit::Role::RadioButton,
+                "Fit (whole frame)"
+            )
+            .is_some()
+                && node_rect(
+                    &frame4,
+                    egui::accesskit::Role::RadioButton,
+                    "Fill (center-crop)"
+                )
+                .is_some(),
+            "opening the overflow menu exposes both output-fit radios"
         );
     }
 }
