@@ -742,13 +742,63 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
   Rejected by the review, do not implement: stretch-to-fill, crop-by-default, blurred background
   artwork, letterbox decoration.
 * **Acceptance criteria:**
-  - [ ] Tests: opposing UI letterbox areas balanced within 1 physical px; output-side Fit preserves
+  - [x] Tests: opposing UI letterbox areas balanced within 1 physical px; output-side Fit preserves
         the whole source and the stage shows the whole output; Fill is explicit center-crop; gizmo
         projection stays aligned after centering (hit-test coords updated).
 * **Verification:** `cargo test -p greencam-ui --all-features viewport`
 * **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/{viewport.rs,io_bar.rs,mod.rs}`,
   `docs/modules/m5-desktop-ui/ui-ux.md`
 * **Estimated scope:** M (4 files incl. doc amendment)
+
+**Task 10 results (2026-12-20, merged `d50730f`, worktree base `4c3fbf5`):**
+
+* **Files:** `viewport.rs` +513/−24 (incl. tests), `io_bar.rs` +151, `mod.rs` +72, `tests.rs` +2,
+  `ui-ux.md` net-zero (+718/−24). **Deviation:** `panels/tests.rs` is not in the plan's file list —
+  +2 lines, a mechanical compile fix (its ViewportCtx construction site gained the two planned
+  fields `output_fit: false, narrow: false`); lead-approved extension, nothing else touched.
+* **Stage centering:** the whole available area is painted with `bg.viewport`; the fitted output rect
+  is centered on both axes with a hairline around the actual output. The interaction response stays
+  on the CENTERED rect (stable `well_key` id) — the audit's critical advisory honored: letterbox
+  clicks never map into [0,1] UVs, so T5's well-relative gizmos stay aligned.
+* **Output fit exposure:** the toolbar shows output-side **Output fit: Fit (whole frame) / Fill
+  (center-crop)** beside Guides/Compare, collapsing into a LABELLED overflow menu in narrow tiers;
+  the io_bar popover's aspect control is relabelled output-side — with the FIRST-EVER popover
+  interaction test (it had none before). No new intents, no new StrKeys: `SetAspectFill` + the
+  frozen `OutputFitLabel`/`OutputFitContain`/`OutputFitCover` reused. `controller.rs`/`persistence.rs`
+  untouched (the preference already exists — the task only labels it as output-side).
+* **ui-ux.md §4.4 amended same-commit, NET-ZERO:** `:203-204` replaced in place; file still 252
+  lines, single hunk at `:200-208` (lead-verified); `:230` untouched (Task 13's site); metadata date
+  untouched; no citation re-anchor triggered.
+* **Tests (5 new):** `ux10_well_is_centered_in_the_painted_stage` (viewport.rs:1155 — letterbox
+  balance ≤1 physical px over stages 1280×720 + 700×900 × SCALES; well aspect == source; well ⊆
+  stage); `ux10_gizmo_projection_stays_aligned_after_centering` (:1218 — a stage-center click hits
+  the full-frame layer; a letterbox click emits NO selection); `ux10_toolbar_exposes_output_fit_controls`
+  (:1331 — inline label+radios wide; Fill click → `SetAspectFill(true)`; narrow → labelled menu
+  button, radios not inline, menu opens with both); `ux10_popover_aspect_fit_is_labelled_output_side`
+  (io_bar.rs:1152 — `OutputFitLabel` section + frozen radio labels, bare "Fit"/"Fill" gone, Fill
+  click → `SetAspectFill(true)`); `ux10_shell_centers_the_well_in_the_painted_stage` (mod.rs:2175 —
+  real shell, SIZES×SCALES, via the `viewport_stage_rect` seam). ux10 filter: 8 passed (5 new +
+  T11's 3 untouched and passing).
+* **Re-derived anchors:** `ViewportCtx.output_fit` :96 / `.narrow` :99; `ViewportOutput{video_well,
+  stage}` :125; `output_fit_controls` :348; `output_fit_menu` :362; `video_well` :406; `well_key`
+  :546; io_bar popover relabel :309-329; `ShellPass.viewport_stage_rect` :515; `render_viewport`
+  :1456 (seam set :1486); `SetAspectFill` doc :37-39; ui-ux.md §4.4 :199-212.
+* **TDD note (honest):** centering was red-first (2 failing tests before implementation); the
+  toolbar + popover acceptance tests were written after their implementation and pass against it.
+* **Recorded flags:** (1) `cargo bench` NOT run — no hot-path crate touched (UI panel layout only).
+  (2) Fill center-crop MATH is GPU-side (`compute_aspect_uv_scale_offset` targets.rs, already
+  tested) — the UI emits the intent; nothing reimplemented. (3) **egui 0.35 headless quirk:** a
+  single-frame pointer teleport (move+press+release) does NOT register clicks on radios inside
+  popups; tests use a hover frame then a click frame — a faithful simulation of a real pointer
+  (which hovers before clicking). Real-app pointer streams are unaffected; carry this into Task
+  12/13 popover/menu tests. (4) The `panels/tests.rs` extension was lead-approved.
+* **Non-regression:** T5 (gizmo alignment + all viewport tests), T8 (ux04), T9 (ux09), T11 (ux10
+  toast/Escape/focus) all green in the full workspace run.
+* **Gates:** implementer ran the full serial suite on the committed tree: fmt (after `cargo fmt
+  --all`); clippy `-D warnings` 0; workspace serial exit 0 (greencam-ui lib 253 passed, no flakes);
+  check-docs 34/0/0; rayloc clean (hook re-ran at commit). The merged tree `d50730f` is
+  byte-identical to that gate tree; lead re-verified fmt + ux10 8/0 + viewport 22/0 + check-docs +
+  rayloc at commit.
 
 #### Task 11: Zero-height banner child; toast overlay; GPU banner auto-dismiss (UX-10, consolidates C1/I3/S3/E1/E2)
 
