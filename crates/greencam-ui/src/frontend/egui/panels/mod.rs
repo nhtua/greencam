@@ -262,6 +262,39 @@ pub(crate) mod testutil {
         })
     }
 
+    /// One pass on an existing context WITHOUT the CentralPanel frame: the
+    /// root ui's `max_rect` is exactly the logical screen rect, so tier
+    /// thresholds key on the passed width exactly (Task 6's boundary-test
+    /// pattern — `headless_in`'s 8 px panel margin would shift 1024 → 1008).
+    pub fn headless_root(
+        ctx: &egui::Context,
+        width: f32,
+        height: f32,
+        scale: f32,
+        events: Vec<egui::Event>,
+        draw: impl FnOnce(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(width, height),
+            )),
+            events,
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(ctx.viewport_id())
+            .or_default()
+            .native_pixels_per_point = Some(scale);
+        let mut draw = Some(draw);
+        ctx.run_ui(input, move |ui| {
+            if let Some(draw) = draw.take() {
+                draw(ui);
+            }
+        })
+    }
+
     /// The acceptance matrix: both required window sizes × three scales.
     pub const SIZES: [(f32, f32); 2] = [(1024.0, 768.0), (1440.0, 900.0)];
     pub const SCALES: [f32; 3] = [1.0, 1.5, 2.0];
@@ -483,6 +516,28 @@ pub struct ShellPass {
     /// UX-06: narrow-tier open-drawer overlay rect (`None` when the rails
     /// are closed or in every other tier).
     pub narrow_drawer_rect: Option<Rect>,
+    /// UX-07: Layers pane rect this pass — the rect the Layers content is
+    /// laid out into (`None` when the narrow drawer is closed).
+    pub layer_pane_rect: Option<Rect>,
+    /// UX-07: Inspector pane rect this pass (`None` when the narrow drawer
+    /// is closed).
+    pub inspector_pane_rect: Option<Rect>,
+    /// UX-07: viewport pane rect this pass (every tier; excludes the narrow
+    /// gutter).
+    pub viewport_pane_rect: Option<Rect>,
+    /// UX-07: the compact splitter band's rect (every other tier: `None`).
+    pub compact_split_band_rect: Option<Rect>,
+    /// UX-07: the rect the F6/Cmd+digit focus ring was painted around this
+    /// pass (test seam: the ring must land on the real pane rect).
+    pub focus_ring_rect: Option<Rect>,
+    /// UX-07: Layers ScrollArea vertical offset — `> 0` proves the pane has
+    /// scrollable content (egui clamps the offset to the content overflow).
+    pub layers_scroll_offset: f32,
+    /// UX-07: Inspector ScrollArea vertical offset.
+    pub inspector_scroll_offset: f32,
+    /// UX-07: persist this compact-split ratio when a splitter drag stopped
+    /// (dispatch applies it off-cadence; `None` otherwise).
+    pub compact_split_persist: Option<f32>,
     /// `Cmd/Ctrl+Z` request (dispatch calls `AppController::undo`).
     pub want_undo: bool,
     /// Redo request (`Cmd/Ctrl+Shift+Z` / `Ctrl+Y`).
@@ -499,6 +554,31 @@ const IO_BAR_HEIGHT: f32 = 48.0;
 /// drawer toggle; UX-06 — reserved beside the viewport, never painted
 /// over toolbar content).
 const NARROW_GUTTER_WIDTH: f32 = 28.0;
+
+/// UX-07: compact-splitter band height (ui-ux §4 hit-target floor: 28 px).
+const SPLIT_BAND_H: f32 = 28.0;
+
+/// UX-07: clamp for the compact Layers/Inspector split ratio (persisted or
+/// defaulted) — both panes always keep a usable share of the column.
+const SPLIT_RATIO_MIN: f32 = 0.2;
+const SPLIT_RATIO_MAX: f32 = 0.8;
+
+/// UX-07: minimum pane height for the narrow drawer's two stacked panes.
+const DRAWER_MIN_PANE_H: f32 = 120.0;
+
+// UX-07: calibrated Layers-content model — headless measurement at 300 px
+// rail width, scale 1.0 (n=0/1/2/4/8/16/32 measured 148/157/210/316/528/952/
+// 1800 px): chrome ≈ 104 px with ≥ 1 layer, ≈ 53 px per row, 148 px empty.
+// Drives the content-aware default split so a 1-layer rail never claims half
+// the column (UX-07 blank-area finding).
+const LAYERS_CHROME_H: f32 = 104.0;
+const LAYER_ROW_H: f32 = 53.0;
+const LAYERS_EMPTY_H: f32 = 148.0;
+
+// UX-07: stable ScrollArea ids — the Layers/Inspector panes keep scroll
+// position across tiers and window resizes (same logical pane everywhere).
+const LAYERS_SCROLL_SALT: &str = "ux07.layers_scroll";
+const INSP_SCROLL_SALT: &str = "ux07.inspector_scroll";
 
 /// Persistent shell state across frames (owned by the Task 11 frontend).
 #[derive(Debug)]
@@ -517,6 +597,10 @@ pub struct StudioShell {
     pub compare_hold: bool,
     /// Narrow-layout rail drawer visibility (the 28 px toggle).
     pub rails_open: bool,
+    /// UX-07: live compact-split drag override — the ratio while the
+    /// splitter band is dragged; `None` = persisted/content-aware default.
+    /// Dispatch clears it after persisting a stopped drag.
+    compact_split_drag: Option<f32>,
     /// `✓ Copied` feedback deadline (2 s, ui-ux §4.2).
     pub copied_until: Option<std::time::Instant>,
     /// Plugin id whose Add Layer failed to instantiate (final-review
@@ -589,6 +673,7 @@ impl StudioShell {
             viewport_guides: false,
             compare_hold: false,
             rails_open: false,
+            compact_split_drag: None,
             copied_until: None,
             add_failed_plugin: None,
             notice_until: None,
@@ -829,6 +914,7 @@ impl StudioShell {
             layout,
             pass,
             rails_open,
+            &mut self.compact_split_drag,
             ctrl.mirror_output(),
             self.compare_hold,
             layer_stack,
@@ -849,8 +935,10 @@ impl StudioShell {
             pass,
         );
 
-        // Region-focus highlight (1 px ring: F6 / Cmd+digit feedback).
-        Self::paint_region_focus(ui, io_rect, banner_height, mid, diag_rect, layout, *region);
+        // Region-focus highlight (1 px ring: F6 / Cmd+digit feedback). The
+        // ring rects come from the pass (UX-07: same geometry the renderer
+        // laid out, not a hardcoded duplicate).
+        Self::paint_region_focus(ui, pass, io_rect, banner_height, diag_rect, layout, *region);
 
         // --- Quit modal (top-modal layer; renders nothing when clean) ---
         if *close_requested {
@@ -887,14 +975,16 @@ impl StudioShell {
         layout: ShellLayout,
         pass: &mut ShellPass,
         rails_open: &mut bool,
+        split_drag: &mut Option<f32>,
         mirror_output: bool,
         compare_hold: bool,
         stack: &mut layer_stack::LayerStackState,
         inspector_state: &mut inspector::InspectorState,
     ) {
         let prefs = ctrl.prefs();
-        let left_w = prefs.rail_widths[0].clamp(240, 360) as f32;
-        let right_w = prefs.rail_widths[1].clamp(260, 400) as f32;
+        // UX-07: the ONE width source — the F6 ring reads the same rects the
+        // renderer records into `pass` (no hardcoded duplicate).
+        let (left_w, right_w) = Self::rail_widths(prefs);
         let mirror_preview = prefs.mirror_preview;
 
         match layout {
@@ -908,6 +998,7 @@ impl StudioShell {
                     egui::pos2(left.max.x, mid.min.y),
                     Vec2::new((right.min.x - left.max.x).max(0.0), mid.height()),
                 );
+                pass.viewport_pane_rect = Some(center);
                 Self::render_layers(ui, ctrl, vm, strings, manifests, folded, left, stack, pass);
                 Self::render_viewport(
                     ui,
@@ -924,7 +1015,10 @@ impl StudioShell {
             }
             ShellLayout::Compact => {
                 // Single right-hand studio column split vertically: Layers
-                // (top) + Inspector (bottom); the viewport grows.
+                // (top) + Inspector (bottom); the viewport grows. UX-07: the
+                // split is ratio-driven — live drag → persisted → content-
+                // aware default — with a 28 px splitter band tiling the
+                // column (never an overlay).
                 let right = Rect::from_min_size(
                     egui::pos2(mid.max.x - right_w, mid.min.y),
                     Vec2::new(right_w, mid.height()),
@@ -933,7 +1027,7 @@ impl StudioShell {
                     mid.min,
                     Vec2::new((right.min.x - mid.min.x).max(0.0), mid.height()),
                 );
-                let split = right.min.y + right.height() / 2.0;
+                pass.viewport_pane_rect = Some(center);
                 Self::render_viewport(
                     ui,
                     vm,
@@ -945,6 +1039,16 @@ impl StudioShell {
                     center,
                     pass,
                 );
+                let avail = (right.height() - SPLIT_BAND_H).max(1.0);
+                let default_ratio = (Self::layers_content_estimate(vm.layers.len()) / avail)
+                    .clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX);
+                let start_ratio = prefs
+                    .compact_split_ratio
+                    .unwrap_or(default_ratio)
+                    .clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX);
+                let live_ratio = split_drag.unwrap_or(start_ratio);
+                let (layers_rect, band_rect, inspector_rect) =
+                    Self::compact_split(right, live_ratio);
                 Self::render_layers(
                     ui,
                     ctrl,
@@ -952,8 +1056,17 @@ impl StudioShell {
                     strings,
                     manifests,
                     folded,
-                    Rect::from_min_size(right.min, Vec2::new(right_w, split - right.min.y)),
+                    layers_rect,
                     stack,
+                    pass,
+                );
+                Self::render_split_band(
+                    ui,
+                    band_rect,
+                    right.height(),
+                    start_ratio,
+                    split_drag,
+                    strings,
                     pass,
                 );
                 Self::render_inspector(
@@ -961,10 +1074,7 @@ impl StudioShell {
                     ctrl,
                     vm,
                     strings,
-                    Rect::from_min_size(
-                        egui::pos2(right.min.x, split),
-                        Vec2::new(right_w, right.max.y - split),
-                    ),
+                    inspector_rect,
                     inspector_state,
                     pass,
                 );
@@ -977,6 +1087,11 @@ impl StudioShell {
                 // scrolling interiors.
                 let (gutter, viewport_rect) = Self::narrow_rects(mid);
                 pass.narrow_viewport_rect = Some(viewport_rect);
+                // UX-07 (Task 6 carryover): the viewport pane rect excludes
+                // the 28 px gutter — the F6 ring lands here when the drawer
+                // is closed (the old `rail_rect` returned `mid`, ringing the
+                // gutter too).
+                pass.viewport_pane_rect = Some(viewport_rect);
                 Self::render_viewport(
                     ui,
                     vm,
@@ -1022,16 +1137,45 @@ impl StudioShell {
                         Vec2::new(viewport_rect.width().clamp(0.0, 360.0), mid.height()),
                     );
                     pass.narrow_drawer_rect = Some(drawer);
-                    let mut drawer_ui = ui.new_child(UiBuilder::new().max_rect(drawer));
-                    egui::ScrollArea::vertical()
-                        .id_salt("greencam.narrow_rails")
-                        .max_height(drawer.height())
-                        .show(&mut drawer_ui, |ui| {
+                    // UX-07: TWO independent stacked scroll panes (content-
+                    // aware split, no splitter widget in the drawer).
+                    let layers_h = Self::layers_content_estimate(vm.layers.len()).clamp(
+                        DRAWER_MIN_PANE_H,
+                        (drawer.height() - DRAWER_MIN_PANE_H).max(DRAWER_MIN_PANE_H),
+                    );
+                    let layers_rect =
+                        Rect::from_min_size(drawer.min, Vec2::new(drawer.width(), layers_h));
+                    let inspector_rect = Rect::from_min_size(
+                        egui::pos2(drawer.min.x, drawer.min.y + layers_h),
+                        Vec2::new(drawer.width(), (drawer.height() - layers_h).max(1.0)),
+                    );
+                    pass.layer_pane_rect = Some(layers_rect);
+                    pass.inspector_pane_rect = Some(inspector_rect);
+                    let mut layers_ui = ui.new_child(UiBuilder::new().max_rect(layers_rect));
+                    let layers_out = egui::ScrollArea::vertical()
+                        .id_salt(LAYERS_SCROLL_SALT)
+                        .auto_shrink([false, false])
+                        .show(&mut layers_ui, |content| {
                             Self::layers_content(
-                                ui, ctrl, vm, strings, manifests, folded, stack, pass,
+                                content, ctrl, vm, strings, manifests, folded, stack, pass,
                             );
-                            Self::inspector_content(ui, ctrl, vm, strings, inspector_state, pass);
                         });
+                    pass.layers_scroll_offset = layers_out.state.offset.y;
+                    let mut inspector_ui = ui.new_child(UiBuilder::new().max_rect(inspector_rect));
+                    let inspector_out = egui::ScrollArea::vertical()
+                        .id_salt(INSP_SCROLL_SALT)
+                        .auto_shrink([false, false])
+                        .show(&mut inspector_ui, |content| {
+                            Self::inspector_content(
+                                content,
+                                ctrl,
+                                vm,
+                                strings,
+                                inspector_state,
+                                pass,
+                            );
+                        });
+                    pass.inspector_scroll_offset = inspector_out.state.offset.y;
                 }
             }
         }
@@ -1049,8 +1193,18 @@ impl StudioShell {
         stack: &mut layer_stack::LayerStackState,
         pass: &mut ShellPass,
     ) {
+        // UX-07: record the pane rect for the F6 ring; scroll the content
+        // independently of the sibling pane (auto-shrink off so the pane
+        // tiles its rect exactly — clipped content scrolls, never panics).
+        pass.layer_pane_rect = Some(rect);
         let mut rail = ui.new_child(UiBuilder::new().max_rect(rect));
-        Self::layers_content(&mut rail, ctrl, vm, strings, manifests, folded, stack, pass);
+        let out = egui::ScrollArea::vertical()
+            .id_salt(LAYERS_SCROLL_SALT)
+            .auto_shrink([false, false])
+            .show(&mut rail, |content| {
+                Self::layers_content(content, ctrl, vm, strings, manifests, folded, stack, pass);
+            });
+        pass.layers_scroll_offset = out.state.offset.y;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1086,8 +1240,113 @@ impl StudioShell {
         state: &mut inspector::InspectorState,
         pass: &mut ShellPass,
     ) {
+        // UX-07: independent vertical scrolling for the Inspector pane.
+        pass.inspector_pane_rect = Some(rect);
         let mut rail = ui.new_child(UiBuilder::new().max_rect(rect));
-        Self::inspector_content(&mut rail, ctrl, vm, strings, state, pass);
+        let out = egui::ScrollArea::vertical()
+            .id_salt(INSP_SCROLL_SALT)
+            .auto_shrink([false, false])
+            .show(&mut rail, |content| {
+                Self::inspector_content(content, ctrl, vm, strings, state, pass);
+            });
+        pass.inspector_scroll_offset = out.state.offset.y;
+    }
+
+    /// UX-07: persisted rail widths clamped to the ui-ux tier bounds — the
+    /// ONE source both `render_middle` and the recorded pane rects use.
+    fn rail_widths(prefs: &crate::app::persistence::DeviceViewPrefs) -> (f32, f32) {
+        let left = prefs.rail_widths[0].clamp(240, 360) as f32;
+        let right = prefs.rail_widths[1].clamp(260, 400) as f32;
+        (left, right)
+    }
+
+    /// UX-07: content-aware estimate of the Layers rail's natural rendered
+    /// height (calibration in the constants block; measured headless at
+    /// 300 px rail width, scale 1.0).
+    fn layers_content_estimate(layer_count: usize) -> f32 {
+        if layer_count == 0 {
+            LAYERS_EMPTY_H
+        } else {
+            LAYERS_CHROME_H + LAYER_ROW_H * layer_count as f32
+        }
+    }
+
+    /// UX-07: exact-tiling compact split — Layers | 28 px band | Inspector
+    /// tile the column with no gaps or overlaps; the Inspector takes the
+    /// remainder, so the tiling is exact for any ratio.
+    fn compact_split(col: Rect, ratio: f32) -> (Rect, Rect, Rect) {
+        let ratio = ratio.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX);
+        let avail = (col.height() - SPLIT_BAND_H).max(1.0);
+        let layers_h = (avail * ratio).max(1.0);
+        let layers = Rect::from_min_size(col.min, Vec2::new(col.width(), layers_h));
+        let band = Rect::from_min_size(
+            egui::pos2(col.min.x, layers.max.y),
+            Vec2::new(col.width(), SPLIT_BAND_H),
+        );
+        let inspector = Rect::from_min_size(
+            egui::pos2(col.min.x, band.max.y),
+            Vec2::new(col.width(), (col.max.y - band.max.y).max(1.0)),
+        );
+        (layers, band, inspector)
+    }
+
+    /// UX-07: the compact splitter band — a 28 px LAYOUT band (tiles the
+    /// column, never an overlay), hairline + centered grip, frozen
+    /// `A11yResize` tooltip + AccessKit name (the gizmo-handle pattern).
+    /// Dragging accumulates `drag_delta` into the live ratio; a stopped drag
+    /// asks dispatch to persist it (off-cadence, never dirty).
+    fn render_split_band(
+        ui: &egui::Ui,
+        band: Rect,
+        col_height: f32,
+        start_ratio: f32,
+        split_drag: &mut Option<f32>,
+        strings: &StringTable,
+        pass: &mut ShellPass,
+    ) {
+        pass.compact_split_band_rect = Some(band);
+        let response = ui.interact(
+            band,
+            egui::Id::new("ux07.compact_splitter"),
+            egui::Sense::drag(),
+        );
+        {
+            let painter = ui.painter();
+            let mid_y = band.center().y;
+            painter.line_segment(
+                [egui::pos2(band.min.x, mid_y), egui::pos2(band.max.x, mid_y)],
+                egui::Stroke::new(1.0, crate::frontend::egui::theme::BORDER_SUBTLE),
+            );
+            let grip =
+                Rect::from_center_size(egui::pos2(band.center().x, mid_y), Vec2::new(24.0, 4.0));
+            painter.rect_filled(grip, 2.0, crate::frontend::egui::theme::BG_SURFACE_HOVER);
+        }
+        let resize_name = strings.get(StrKey::A11yResize);
+        let response = response.on_hover_text(resize_name);
+        let enabled = response.enabled();
+        response.widget_info(|| egui::WidgetInfo {
+            typ: egui::WidgetType::Other,
+            enabled,
+            label: Some(resize_name.to_owned()),
+            current_text_value: None,
+            prev_text_value: None,
+            selected: None,
+            value: None,
+            text_selection: None,
+            hint_text: None,
+        });
+        if response.dragged() {
+            let base = split_drag.unwrap_or(start_ratio);
+            *split_drag = Some(
+                (base + response.drag_delta().y / col_height.max(1.0))
+                    .clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX),
+            );
+        }
+        if response.drag_stopped() {
+            if let Some(ratio) = *split_drag {
+                pass.compact_split_persist = Some(ratio);
+            }
+        }
     }
 
     fn inspector_content(
@@ -1166,84 +1425,50 @@ impl StudioShell {
         );
     }
 
+    /// UX-07: the region-focus ring, derived from the rects `render_middle`
+    /// recorded into `pass` this frame — the ring lands on the REAL pane rect
+    /// at every tier/scale (persisted widths, live split ratio, narrow gutter
+    /// exclusion). The painted rect is recorded for headless tests.
     #[allow(clippy::too_many_arguments)]
     fn paint_region_focus(
         ui: &egui::Ui,
+        pass: &mut ShellPass,
         io_rect: Rect,
         banner_height: f32,
-        mid: Rect,
         diag_rect: Rect,
         layout: ShellLayout,
         region: StudioRegion,
     ) {
         let stroke = egui::Stroke::new(1.0, crate::frontend::egui::theme::FOCUS_RING);
-        match region {
-            StudioRegion::IoBar => {
-                let io = Rect::from_min_size(
-                    io_rect.min,
-                    Vec2::new(io_rect.width(), io_rect.height() + banner_height),
-                );
-                ui.painter()
-                    .rect_stroke(io, 0.0, stroke, egui::StrokeKind::Middle);
-            }
-            StudioRegion::Diagnostics => {
-                ui.painter()
-                    .rect_stroke(diag_rect, 0.0, stroke, egui::StrokeKind::Middle);
-            }
+        let ring = match region {
+            StudioRegion::IoBar => Some(Rect::from_min_size(
+                io_rect.min,
+                Vec2::new(io_rect.width(), io_rect.height() + banner_height),
+            )),
+            StudioRegion::Diagnostics => Some(diag_rect),
             StudioRegion::Layers | StudioRegion::Inspector | StudioRegion::Viewport => {
-                if let Some(rect) = Self::rail_rect(mid, layout, region) {
-                    ui.painter()
-                        .rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Middle);
-                }
-            }
-        }
-    }
-
-    /// The focused rail/viewport rect for the current tier (matches the
-    /// geometry `render_middle` lays out; the narrow collapsed state is the
-    /// viewport — the toggle owns focus there).
-    fn rail_rect(mid: Rect, layout: ShellLayout, region: StudioRegion) -> Option<Rect> {
-        let left_w = 280.0;
-        let right_w = 300.0;
-        match layout {
-            ShellLayout::Wide | ShellLayout::Standard => {
-                let left = Rect::from_min_size(mid.min, Vec2::new(left_w, mid.height()));
-                let right = Rect::from_min_size(
-                    egui::pos2(mid.max.x - right_w, mid.min.y),
-                    Vec2::new(right_w, mid.height()),
-                );
-                let center = Rect::from_min_size(
-                    egui::pos2(left.max.x, mid.min.y),
-                    Vec2::new((right.min.x - left.max.x).max(0.0), mid.height()),
-                );
-                Some(match region {
-                    StudioRegion::Layers => left,
-                    StudioRegion::Inspector => right,
-                    _ => center,
+                let pane = match region {
+                    StudioRegion::Layers => pass.layer_pane_rect,
+                    StudioRegion::Inspector => pass.inspector_pane_rect,
+                    _ => pass.viewport_pane_rect,
+                };
+                // UX-07 (Task 6 carryover): the narrow tier's collapsed state
+                // has no rail rects — the ring lands on the viewport rect,
+                // which excludes the 28 px gutter (the old `rail_rect`
+                // returned `mid`, ringing the gutter too).
+                let narrow_collapsed =
+                    layout == ShellLayout::Narrow && pass.narrow_drawer_rect.is_none();
+                pane.or(if narrow_collapsed {
+                    pass.viewport_pane_rect
+                } else {
+                    None
                 })
             }
-            ShellLayout::Compact => {
-                let right = Rect::from_min_size(
-                    egui::pos2(mid.max.x - right_w, mid.min.y),
-                    Vec2::new(right_w, mid.height()),
-                );
-                let center = Rect::from_min_size(
-                    mid.min,
-                    Vec2::new((right.min.x - mid.min.x).max(0.0), mid.height()),
-                );
-                let split = right.min.y + right.height() / 2.0;
-                Some(match region {
-                    StudioRegion::Layers => {
-                        Rect::from_min_size(right.min, Vec2::new(right_w, split - right.min.y))
-                    }
-                    StudioRegion::Inspector => Rect::from_min_size(
-                        egui::pos2(right.min.x, split),
-                        Vec2::new(right_w, right.max.y - split),
-                    ),
-                    _ => center,
-                })
-            }
-            ShellLayout::Narrow => Some(mid),
+        };
+        if let Some(rect) = ring {
+            ui.painter()
+                .rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Middle);
+            pass.focus_ring_rect = Some(rect);
         }
     }
 
@@ -1402,6 +1627,15 @@ impl StudioShell {
         }
         for cmd in std::mem::take(&mut pass.diag_commands) {
             self.apply_cmd(ctrl, cmd, &mut effects);
+        }
+        // UX-07: a stopped compact-splitter drag persists the ratio
+        // off-cadence (device prefs are never dirty-tracked) and clears the
+        // live drag override so the next frame reads the persisted value.
+        if let Some(ratio) = std::mem::take(&mut pass.compact_split_persist) {
+            let mut prefs = ctrl.prefs().clone();
+            prefs.compact_split_ratio = Some(ratio);
+            let _ = ctrl.apply_device_prefs(prefs);
+            self.compact_split_drag = None;
         }
         for intent in std::mem::take(&mut pass.out.intents) {
             self.dispatch_intent(ctrl, intent, &mut effects);
@@ -2471,6 +2705,651 @@ mod shell_tests {
         assert!(
             shell.settings_notice_until.is_some(),
             "an 8 s deadline is set"
+        );
+    }
+
+    // ---- UX-07 (Task 7): compact split / scroll / focus geometry ----
+
+    /// Wheel-down events over a point (Point unit, sub-8 px delta = egui's
+    /// single-frame smooth path — deterministic headless scrolling).
+    fn wheel_down_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -6.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]
+    }
+
+    /// UX-07: the content-aware estimate tracks the REAL rendered Layers
+    /// content height (calibration guard — the constants block documents the
+    /// headless measurement; this fails if the rail's chrome/row height
+    /// drifts and the default split goes stale).
+    #[test]
+    fn ux07_layers_content_estimate_matches_rendered_height() {
+        let manifests = [
+            fixture_manifest("tint-color"),
+            fixture_manifest("image-sticker"),
+        ];
+        for n in [0usize, 1, 8, 32] {
+            let (_dir, mut ctrl) = controller_with_manifests();
+            for i in 0..n {
+                let id = if i % 2 == 0 {
+                    "tint-color"
+                } else {
+                    "image-sticker"
+                };
+                ctrl.instantiate_layer(id).expect("instantiate");
+            }
+            let vm = ctrl.build_view_model(0);
+            let ctx = egui::Context::default();
+            crate::frontend::egui::theme::apply(&ctx);
+            let mut agg = crate::app::diagnostics::DiagnosticsAggregator::new();
+            let folded = agg.fold(
+                std::time::Instant::now(),
+                crate::app::diagnostics::CaptureClass::RawYuv,
+            );
+            let mut shell = StudioShell::new();
+            let mut pass = ShellPass::default();
+            let mut h = 0.0f32;
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut rail = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    Vec2::new(300.0, 4000.0),
+                )));
+                StudioShell::layers_content(
+                    &mut rail,
+                    &ctrl,
+                    &vm,
+                    ctrl.strings(),
+                    &manifests,
+                    folded,
+                    &mut shell.layer_stack,
+                    &mut pass,
+                );
+                h = rail.min_rect().height();
+            });
+            let est = StudioShell::layers_content_estimate(n);
+            assert!(
+                (h - est).abs() < 4.0,
+                "n={n}: rendered {h:.1} px vs estimate {est:.1} px"
+            );
+        }
+    }
+
+    /// UX-07 (blank-area + clipped findings): 32 layers in the compact tier —
+    /// the Layers pane SCROLLS (wheel → offset > 0) instead of clipping.
+    #[test]
+    fn ux07_compact_layers_pane_scrolls_with_32_layers() {
+        let manifests = [
+            fixture_manifest("tint-color"),
+            fixture_manifest("image-sticker"),
+        ];
+        let (_dir, mut ctrl) = controller_with_manifests();
+        for i in 0..32 {
+            let id = if i % 2 == 0 {
+                "tint-color"
+            } else {
+                "image-sticker"
+            };
+            ctrl.instantiate_layer(id).expect("instantiate");
+        }
+        let vm = ctrl.build_view_model(0);
+        let data = shell_data();
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let mut shell = StudioShell::new();
+
+        // Frame 1: lay out the compact column, record the Layers pane rect.
+        let mut pass = ShellPass::default();
+        let mut layers_rect = Rect::ZERO;
+        let _ = testutil::headless_root(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &manifests, &mut pass);
+            layers_rect = pass
+                .layer_pane_rect
+                .expect("compact tier records the Layers pane");
+        });
+
+        // Frame 2: wheel down over the pane → the offset grows.
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(
+            &ctx,
+            1024.0,
+            768.0,
+            1.0,
+            wheel_down_at(layers_rect.center()),
+            |ui| {
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &manifests, &mut pass);
+            },
+        );
+        assert!(
+            pass.layers_scroll_offset > 0.0,
+            "32 layers must scroll the Layers pane (offset {})",
+            pass.layers_scroll_offset
+        );
+    }
+
+    /// UX-07: the Inspector pane scrolls INDEPENDENTLY — wheeling it leaves
+    /// the Layers pane's offset untouched (and vice versa). 32 image-sticker
+    /// layers with one selected keep the Inspector pane content-overflowing
+    /// (the sticker parameter view is ~400 px; the pane is ratio-clamped to
+    /// ~130 px at 1024×768).
+    #[test]
+    fn ux07_compact_inspector_pane_scrolls_independently() {
+        let (_dir, mut ctrl) = controller_with_manifests();
+        let mut selected = None;
+        for _ in 0..32 {
+            let id = ctrl
+                .instantiate_layer("image-sticker")
+                .expect("instantiate");
+            if selected.is_none() {
+                selected = Some(id);
+            }
+        }
+        ctrl.apply(UiCommand::SelectLayer(selected));
+        let vm = ctrl.build_view_model(0);
+        let data = shell_data();
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let mut shell = StudioShell::new();
+
+        // Frame 1: record both pane rects.
+        let mut pass = ShellPass::default();
+        let mut layers_rect = Rect::ZERO;
+        let mut inspector_rect = Rect::ZERO;
+        let _ = testutil::headless_root(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+            layers_rect = pass.layer_pane_rect.expect("Layers pane");
+            inspector_rect = pass.inspector_pane_rect.expect("Inspector pane");
+        });
+
+        // Frame 2: wheel over the INSPECTOR pane only.
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(
+            &ctx,
+            1024.0,
+            768.0,
+            1.0,
+            wheel_down_at(inspector_rect.center()),
+            |ui| {
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+            },
+        );
+        assert!(
+            pass.inspector_scroll_offset > 0.0,
+            "the Inspector pane must scroll (offset {})",
+            pass.inspector_scroll_offset
+        );
+        assert_eq!(
+            pass.layers_scroll_offset, 0.0,
+            "the Layers pane stays put while the Inspector scrolls (independence)"
+        );
+        assert!(
+            layers_rect.height() > 0.0 && inspector_rect.height() > 0.0,
+            "both panes keep real area (sanity: {} / {})",
+            layers_rect.height(),
+            inspector_rect.height()
+        );
+        // Independence: the wheel was consumed by the hovered pane; the
+        // Layers pane (not hovered) did not move.
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(
+            &ctx,
+            1024.0,
+            768.0,
+            1.0,
+            wheel_down_at(layers_rect.center()),
+            |ui| {
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+            },
+        );
+        assert!(
+            pass.layers_scroll_offset > 0.0,
+            "the Layers pane scrolls under its own wheel (offset {})",
+            pass.layers_scroll_offset
+        );
+    }
+
+    /// UX-07 (blank-area finding): ONE layer in the compact tier — the
+    /// content-aware default gives the Layers pane only what its content
+    /// needs (never half the column), and the panes + band tile exactly.
+    #[test]
+    fn ux07_compact_default_split_is_content_aware() {
+        let (_dir, mut ctrl) = controller_with_manifests();
+        ctrl.instantiate_layer("tint-color").expect("instantiate");
+        let vm = ctrl.build_view_model(0);
+        let data = shell_data();
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let mut shell = StudioShell::new();
+
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        let layers = pass.layer_pane_rect.expect("Layers pane");
+        let inspector = pass.inspector_pane_rect.expect("Inspector pane");
+        let band = pass.compact_split_band_rect.expect("splitter band");
+        assert!(
+            layers.height() < 0.5 * (layers.height() + inspector.height()),
+            "1 layer must not claim half the column (layers {} vs inspector {})",
+            layers.height(),
+            inspector.height()
+        );
+        // The pane fits its content — no large blank area below the rows.
+        let est = StudioShell::layers_content_estimate(vm.layers.len());
+        assert!(
+            layers.height() <= est + 2.0,
+            "the pane must not overshoot the 1-layer content (pane {} vs estimate {est:.1})",
+            layers.height()
+        );
+        // Exact tiling: Layers | band | Inspector, no gaps or overlaps.
+        assert_eq!(band.height(), SPLIT_BAND_H);
+        assert_eq!(
+            layers.max.y, band.min.y,
+            "no gap between Layers and the band"
+        );
+        assert_eq!(
+            band.max.y, inspector.min.y,
+            "no gap between the band and Inspector"
+        );
+    }
+
+    /// UX-07: a persisted split ratio drives the render exactly, the panes
+    /// tile the column, and the F6 ring lands on the Layers pane.
+    #[test]
+    fn ux07_persisted_split_ratio_tiles_and_rings() {
+        let (_dir, mut ctrl) = controller_with_manifests();
+        let mut prefs = ctrl.prefs().clone();
+        prefs.compact_split_ratio = Some(0.62);
+        let _ = ctrl.apply_device_prefs(prefs);
+        let vm = ctrl.build_view_model(0);
+        let data = shell_data();
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let mut shell = StudioShell::new();
+        shell.region = StudioRegion::Layers;
+
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        let layers = pass.layer_pane_rect.expect("Layers pane");
+        let inspector = pass.inspector_pane_rect.expect("Inspector pane");
+        let band = pass.compact_split_band_rect.expect("splitter band");
+        let ratio = layers.height() / (layers.height() + inspector.height());
+        assert!(
+            (ratio - 0.62).abs() < 0.001,
+            "persisted 0.62 must drive the split (got {ratio:.4})"
+        );
+        assert_eq!(band.height(), SPLIT_BAND_H);
+        assert_eq!(layers.max.y, band.min.y);
+        assert_eq!(band.max.y, inspector.min.y);
+        assert_eq!(
+            pass.focus_ring_rect,
+            Some(layers),
+            "the F6 ring lands on the rendered Layers pane"
+        );
+    }
+
+    /// UX-07 (F6 mismatch finding): the ring follows the PERSISTED rail
+    /// widths — [320, 340] in the wide tier, not the hardcoded 280/300.
+    #[test]
+    fn ux07_focus_ring_tracks_persisted_rail_widths() {
+        let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+        let mut prefs = ctrl.prefs().clone();
+        prefs.rail_widths = [320, 340];
+        let _ = ctrl.apply_device_prefs(prefs);
+        let vm = ctrl.build_view_model(0);
+        let data = shell_data();
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+
+        for (region, expected_w) in [
+            (StudioRegion::Layers, 320.0f32),
+            (StudioRegion::Inspector, 340.0f32),
+        ] {
+            let mut shell = StudioShell::new();
+            shell.region = region;
+            let mut pass = ShellPass::default();
+            let _ = testutil::headless_root(&ctx, 1475.0, 900.0, 1.0, Vec::new(), |ui| {
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+            });
+            let pane = match region {
+                StudioRegion::Layers => pass.layer_pane_rect,
+                _ => pass.inspector_pane_rect,
+            }
+            .expect("the wide tier records both pane rects");
+            assert_eq!(
+                pane.width(),
+                expected_w.clamp(240.0, 400.0),
+                "the rendered pane width follows the persisted rail width"
+            );
+            assert_eq!(
+                pass.focus_ring_rect,
+                Some(pane),
+                "the {region:?} ring lands on the rendered pane, not a hardcoded rect"
+            );
+        }
+    }
+
+    /// UX-07 (F6 mismatch + Task 6 carryover): the ring lands on the real
+    /// pane rect at EVERY tier × scale — including 2.0 (every capture is
+    /// narrow there) — and the narrow ring excludes the 28 px gutter. With
+    /// the drawer open, the ring lands on the drawer's Layers pane.
+    #[test]
+    fn ux07_focus_ring_matches_pane_at_every_tier_and_scale() {
+        let sizes = [
+            (1475.0, 900.0), // Wide @1.0
+            (1300.0, 768.0), // Standard @1.0
+            (1100.0, 700.0), // Compact @1.0
+            (1024.0, 768.0), // Compact boundary @1.0
+            (1023.0, 768.0), // Narrow boundary @1.0
+            (932.0, 618.0),  // Narrow @1.0
+        ];
+        for (phys_w, phys_h) in sizes {
+            for scale in [1.0, 1.5, 2.0] {
+                let (w, h) = (phys_w / scale, phys_h / scale);
+                let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+                let vm = ctrl.build_view_model(0);
+                let data = shell_data();
+                let ctx = egui::Context::default();
+                crate::frontend::egui::theme::apply(&ctx);
+                let note = format!("{phys_w}×{phys_h} @{scale} ({w:.0}×{h:.0} pts)");
+
+                // Frame 1: drawer closed (default).
+                let mut shell = StudioShell::new();
+                shell.region = StudioRegion::Layers;
+                let mut screen = Rect::ZERO;
+                let mut pass = ShellPass::default();
+                // Logical size + scale (Task 6 pattern): the renderer's tier
+                // keys on `w` exactly.
+                let _ = testutil::headless_root(&ctx, w, h, scale, Vec::new(), |ui| {
+                    screen = ui.max_rect();
+                    shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+                });
+                let ring = pass
+                    .focus_ring_rect
+                    .unwrap_or_else(|| panic!("every tier paints the ring at {note}"));
+                match ShellLayout::from_width(w) {
+                    ShellLayout::Narrow => {
+                        assert_eq!(
+                            ring,
+                            pass.narrow_viewport_rect.expect("narrow viewport rect"),
+                            "narrow closed: the ring is the viewport rect at {note}"
+                        );
+                        assert!(
+                            ring.min.x >= screen.min.x + NARROW_GUTTER_WIDTH - 0.5,
+                            "narrow ring must exclude the 28 px gutter at {note} (ring min.x {:?})",
+                            ring.min.x
+                        );
+                    }
+                    _ => {
+                        assert_eq!(
+                            ring,
+                            pass.layer_pane_rect.expect("pane rect"),
+                            "the ring is the rendered Layers pane at {note}"
+                        );
+                    }
+                }
+
+                // Frame 2 (narrow only): open the drawer → ring on its pane.
+                if ShellLayout::from_width(w) == ShellLayout::Narrow {
+                    let toggle = pass.narrow_toggle_rect.expect("narrow toggle");
+                    let mut pass = ShellPass::default();
+                    let _ = testutil::headless_root(
+                        &ctx,
+                        w,
+                        h,
+                        scale,
+                        testutil::pointer_click(toggle.center()),
+                        |ui| {
+                            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+                        },
+                    );
+                    assert!(shell.rails_open, "the drawer opens at {note}");
+                    assert_eq!(
+                        pass.focus_ring_rect,
+                        Some(pass.layer_pane_rect.expect("drawer Layers pane")),
+                        "narrow open: the ring lands on the drawer's Layers pane at {note}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// UX-07: the wide tier's Layers pane scrolls too (scrolling is for
+    /// EVERY tier, not just compact).
+    #[test]
+    fn ux07_wide_layers_pane_scrolls() {
+        let manifests = [
+            fixture_manifest("tint-color"),
+            fixture_manifest("image-sticker"),
+        ];
+        let (_dir, mut ctrl) = controller_with_manifests();
+        for i in 0..32 {
+            let id = if i % 2 == 0 {
+                "tint-color"
+            } else {
+                "image-sticker"
+            };
+            ctrl.instantiate_layer(id).expect("instantiate");
+        }
+        let vm = ctrl.build_view_model(0);
+        let data = shell_data();
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let mut shell = StudioShell::new();
+
+        let mut pass = ShellPass::default();
+        let mut layers_rect = Rect::ZERO;
+        let _ = testutil::headless_root(&ctx, 1475.0, 900.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &manifests, &mut pass);
+            layers_rect = pass
+                .layer_pane_rect
+                .expect("wide tier records the Layers pane");
+        });
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(
+            &ctx,
+            1475.0,
+            900.0,
+            1.0,
+            wheel_down_at(layers_rect.center()),
+            |ui| {
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &manifests, &mut pass);
+            },
+        );
+        assert!(
+            pass.layers_scroll_offset > 0.0,
+            "the wide Layers pane scrolls (offset {})",
+            pass.layers_scroll_offset
+        );
+    }
+
+    /// UX-07: the narrow drawer's two panes scroll independently.
+    #[test]
+    fn ux07_narrow_drawer_panes_scroll_independently() {
+        let (_dir, mut ctrl) = controller_with_manifests();
+        for _ in 0..32 {
+            ctrl.instantiate_layer("tint-color").expect("instantiate");
+        }
+        let vm = ctrl.build_view_model(0);
+        let data = shell_data();
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let mut shell = StudioShell::new();
+
+        // Frame 1: closed → record the toggle rect.
+        let mut pass = ShellPass::default();
+        let mut toggle = Rect::ZERO;
+        let _ = testutil::headless_root(&ctx, 932.0, 618.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+            toggle = pass.narrow_toggle_rect.expect("narrow toggle");
+        });
+
+        // Frame 2: open the drawer → record the pane rects.
+        let mut pass = ShellPass::default();
+        let mut layers_rect = Rect::ZERO;
+        let mut inspector_rect = Rect::ZERO;
+        let _ = testutil::headless_root(
+            &ctx,
+            932.0,
+            618.0,
+            1.0,
+            testutil::pointer_click(toggle.center()),
+            |ui| {
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+                layers_rect = pass.layer_pane_rect.expect("drawer Layers pane");
+                inspector_rect = pass.inspector_pane_rect.expect("drawer Inspector pane");
+            },
+        );
+        assert!(shell.rails_open);
+
+        // Frame 3: wheel over the drawer's Layers pane only.
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(
+            &ctx,
+            932.0,
+            618.0,
+            1.0,
+            wheel_down_at(layers_rect.center()),
+            |ui| {
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+            },
+        );
+        assert!(
+            pass.layers_scroll_offset > 0.0,
+            "the drawer Layers pane scrolls (offset {})",
+            pass.layers_scroll_offset
+        );
+        assert_eq!(
+            pass.inspector_scroll_offset, 0.0,
+            "the drawer Inspector pane is untouched (independence)"
+        );
+        assert!(
+            inspector_rect.height() > 0.0,
+            "the drawer Inspector pane keeps real area"
+        );
+    }
+
+    /// UX-07: dragging the compact splitter persists the ratio to disk
+    /// (off-cadence) and never dirties the Look draft.
+    #[test]
+    fn ux07_splitter_drag_persists_ratio() {
+        let (dir, mut ctrl) = controller_with_manifests();
+        let mut prefs = ctrl.prefs().clone();
+        prefs.compact_split_ratio = Some(0.5);
+        let _ = ctrl.apply_device_prefs(prefs);
+        let vm = ctrl.build_view_model(0);
+        let data = shell_data();
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let mut shell = StudioShell::new();
+
+        // Frame 1: lay out the compact column, record the band rect.
+        let mut pass = ShellPass::default();
+        let mut band = Rect::ZERO;
+        let _ = testutil::headless_root(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+            band = pass
+                .compact_split_band_rect
+                .expect("compact tier paints the splitter band");
+        });
+        let center = band.center();
+
+        // Frame 2: press on the band.
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(
+            &ctx,
+            1024.0,
+            768.0,
+            1.0,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            |ui| {
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+            },
+        );
+
+        // Frame 3: drag down 60 px → the live ratio grows.
+        let dragged = center + egui::vec2(0.0, 60.0);
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(
+            &ctx,
+            1024.0,
+            768.0,
+            1.0,
+            vec![egui::Event::PointerMoved(dragged)],
+            |ui| {
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+            },
+        );
+        assert!(
+            shell.compact_split_drag.is_some(),
+            "the drag drives the live split override"
+        );
+
+        // Frame 4: release → the stopped drag asks dispatch to persist.
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(
+            &ctx,
+            1024.0,
+            768.0,
+            1.0,
+            vec![
+                egui::Event::PointerMoved(dragged),
+                egui::Event::PointerButton {
+                    pos: dragged,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            |ui| {
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+            },
+        );
+        let persisted = pass
+            .compact_split_persist
+            .expect("the stopped drag persists the ratio");
+        assert!(
+            persisted > 0.5 && persisted <= SPLIT_RATIO_MAX,
+            "dragging down grows the ratio from 0.5 (got {persisted:.3})"
+        );
+
+        shell.dispatch(&mut ctrl, &mut pass);
+        assert_eq!(
+            ctrl.prefs().compact_split_ratio,
+            Some(persisted),
+            "dispatch applies the persisted ratio"
+        );
+        assert!(!ctrl.is_dirty(), "device prefs never dirty the Look draft");
+        assert!(
+            shell.compact_split_drag.is_none(),
+            "dispatch clears the live drag override"
+        );
+
+        // The ratio really is on disk.
+        let raw = std::fs::read_to_string(dir.path().join("config").join("settings.toml"))
+            .expect("settings.toml exists");
+        let file: toml::Value = toml::from_str(&raw).expect("settings parse");
+        let on_disk = file["prefs"]["compact_split_ratio"]
+            .as_float()
+            .expect("compact_split_ratio on disk");
+        assert!(
+            (on_disk - f64::from(persisted)).abs() < 1e-6,
+            "settings.toml carries the dragged ratio ({on_disk} vs {persisted:.6})"
         );
     }
 }

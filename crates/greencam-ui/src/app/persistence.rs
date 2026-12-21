@@ -144,6 +144,11 @@ pub struct DeviceViewPrefs {
     pub rail_widths: [u32; 2],
     /// Browser-cache advisory dismissed flag (ui-ux §4.2, persisted here).
     pub browser_advisory_seen: bool,
+    /// UX-07: persisted compact-tier Layers/Inspector split ratio — the
+    /// Layers pane's share of the column above the 28 px splitter band.
+    /// `None` = content-aware default (estimated from the layer count);
+    /// `Some(r)` = the last user-dragged ratio (clamped at render time).
+    pub compact_split_ratio: Option<f32>,
 }
 
 impl Default for DeviceViewPrefs {
@@ -163,6 +168,7 @@ impl Default for DeviceViewPrefs {
             diagnostics_open: false,
             rail_widths: [280, 300],
             browser_advisory_seen: false,
+            compact_split_ratio: None,
         }
     }
 }
@@ -199,6 +205,10 @@ impl<'de> Deserialize<'de> for DeviceViewPrefs {
             rail_widths: [u32; 2],
             #[serde(default)]
             browser_advisory_seen: bool,
+            // UX-07: old settings files (pre-Task 7) carry no such key —
+            // they load as the content-aware default (`None`).
+            #[serde(default)]
+            compact_split_ratio: Option<f32>,
         }
         let wire = Wire::deserialize(deserializer)?;
         Ok(Self {
@@ -216,6 +226,7 @@ impl<'de> Deserialize<'de> for DeviceViewPrefs {
             diagnostics_open: wire.diagnostics_open,
             rail_widths: wire.rail_widths,
             browser_advisory_seen: wire.browser_advisory_seen,
+            compact_split_ratio: wire.compact_split_ratio,
         })
     }
 }
@@ -775,6 +786,8 @@ mod tests {
             ui_scale: 1.5,
             rail_widths: [320, 240],
             browser_advisory_seen: true,
+            // UX-07: the dragged compact-split ratio round-trips.
+            compact_split_ratio: Some(0.62),
             ..DeviceViewPrefs::default()
         };
         store.save_settings(&prefs).expect("save settings");
@@ -783,6 +796,23 @@ mod tests {
         assert_eq!(issue, None);
         // Atomic write leaves no tmp residue.
         assert!(!store.settings_path().with_extension("toml.tmp").exists());
+    }
+
+    /// UX-07: a pre-Task-7 settings file (valid schema, no split-ratio key)
+    /// loads with the content-aware default — never a schema-drift reset.
+    #[test]
+    fn legacy_prefs_without_split_ratio_load_as_none() {
+        let tmp = TempDir::new("legacy-prefs");
+        let store = SettingsStore::with_root(tmp.path());
+        fs::write(
+            store.settings_path(),
+            "schema_version = 1\n[prefs]\ncapture_fps = 60\n",
+        )
+        .expect("write legacy file");
+        let (prefs, issue) = store.load_settings();
+        assert_eq!(issue, None, "a valid old file must not reset");
+        assert_eq!(prefs.compact_split_ratio, None);
+        assert_eq!(prefs.capture_fps, 60, "the old keys still load");
     }
 
     #[test]
