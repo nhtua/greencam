@@ -663,9 +663,15 @@ fn mini_preview(ui: &mut Ui, pos: [f32; 2], size: [f32; 2]) {
 // Global view (no layer selected)
 // ---------------------------------------------------------------------------
 
-/// Global AI Model / Mask-Quality view (ui-ux §4.5): model choice + RVM
-/// folder picker + informational M6 badge, mask quality segments, and the
-/// undoable `Reset All to Defaults` (frozen command).
+/// Global AI Model / Mask-Quality view (ui-ux §4.5). UX-11: inference is
+/// M6-only, so the future-AI controls live behind ONE collapsed disclosure
+/// labelled with the frozen "AI matting arrives in M6" key — camera, Start,
+/// and the layer-starter actions stay the primary onboarding path.
+/// Expanded, the controls render DISABLED until M6: the model radios stack
+/// vertically (the old horizontal row clipped the RVM label at 240/260 px
+/// rails), the weights picker only renders for RVM, and the informational
+/// M6 badge wraps. `Reset All to Defaults` — not an AI control — stays
+/// directly visible.
 fn global_view(
     ui: &mut Ui,
     strings: &StringTable,
@@ -673,60 +679,72 @@ fn global_view(
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<InspectorAction>,
 ) {
-    // AI Model section: MODNet (default) vs user-loaded RVM.
-    ui.strong(strings.get(StrKey::AiModelSection));
-    let mut is_rvm = ctrl.prefs().model_id == "rvm";
-    ui.horizontal(|ui| {
-        if ui
-            .radio_value(&mut is_rvm, false, strings.get(StrKey::ModelModnet))
-            .changed()
-        {
-            let mut prefs = ctrl.prefs().clone();
-            prefs.model_id = "modnet".to_owned();
-            actions.push(InspectorAction::ApplyDevicePrefs(prefs));
-        }
-        if ui
-            .radio_value(&mut is_rvm, true, strings.get(StrKey::ModelRvm))
-            .changed()
-        {
-            let mut prefs = ctrl.prefs().clone();
-            prefs.model_id = "rvm".to_owned();
-            actions.push(InspectorAction::ApplyDevicePrefs(prefs));
-        }
-    });
-    if ui
-        .small_button(strings.get(StrKey::ChooseRvmFolder))
-        .clicked()
-    {
-        actions.push(InspectorAction::ChooseRvmFolder);
-    }
-    // Informational M6 badge: inference is not active in M5.
-    ui.weak(strings.get(StrKey::ModelM6Badge));
+    ui.collapsing(strings.get(StrKey::AiMattingM6Notice), |ui| {
+        // Disabled until M6: every control below is greyed out and
+        // non-interactive (clicks emit nothing, prefs never change).
+        ui.add_enabled_ui(false, |ui| {
+            // AI Model section: MODNet (default) vs user-loaded RVM. The
+            // radios stack vertically — one per row — so no label clips at
+            // the minimum rail widths (UX-11).
+            ui.strong(strings.get(StrKey::AiModelSection));
+            let mut is_rvm = ctrl.prefs().model_id == "rvm";
+            if ui
+                .radio_value(&mut is_rvm, false, strings.get(StrKey::ModelModnet))
+                .changed()
+            {
+                let mut prefs = ctrl.prefs().clone();
+                prefs.model_id = "modnet".to_owned();
+                actions.push(InspectorAction::ApplyDevicePrefs(prefs));
+            }
+            if ui
+                .radio_value(&mut is_rvm, true, strings.get(StrKey::ModelRvm))
+                .changed()
+            {
+                let mut prefs = ctrl.prefs().clone();
+                prefs.model_id = "rvm".to_owned();
+                actions.push(InspectorAction::ApplyDevicePrefs(prefs));
+            }
+            // The weights picker only makes sense for RVM (UX-11: it used
+            // to render even with MODNet selected).
+            if is_rvm
+                && ui
+                    .small_button(strings.get(StrKey::ChooseRvmFolder))
+                    .clicked()
+            {
+                actions.push(InspectorAction::ChooseRvmFolder);
+            }
+            // Informational M6 badge: inference is not active in M5. The
+            // wrapping label keeps the long copy inside narrow rails.
+            ui.add(
+                egui::Label::new(egui::RichText::new(strings.get(StrKey::ModelM6Badge)).weak())
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
 
-    // Mask Quality section: Fast 256 vs Detailed 512.
-    ui.add_space(theme::spacing::SM);
-    ui.strong(strings.get(StrKey::MaskQualitySection));
-    let mut input = ctrl.prefs().model_input;
-    ui.horizontal(|ui| {
-        if ui
-            .radio_value(&mut input, 256, strings.get(StrKey::MaskQualityFast))
-            .changed()
-        {
-            let mut prefs = ctrl.prefs().clone();
-            prefs.model_input = 256;
-            actions.push(InspectorAction::ApplyDevicePrefs(prefs));
-        }
-        if ui
-            .radio_value(&mut input, 512, strings.get(StrKey::MaskQualityDetailed))
-            .changed()
-        {
-            let mut prefs = ctrl.prefs().clone();
-            prefs.model_input = 512;
-            actions.push(InspectorAction::ApplyDevicePrefs(prefs));
-        }
+            // Mask Quality section: Fast 256 vs Detailed 512 (vertical).
+            ui.add_space(theme::spacing::SM);
+            ui.strong(strings.get(StrKey::MaskQualitySection));
+            let mut input = ctrl.prefs().model_input;
+            if ui
+                .radio_value(&mut input, 256, strings.get(StrKey::MaskQualityFast))
+                .changed()
+            {
+                let mut prefs = ctrl.prefs().clone();
+                prefs.model_input = 256;
+                actions.push(InspectorAction::ApplyDevicePrefs(prefs));
+            }
+            if ui
+                .radio_value(&mut input, 512, strings.get(StrKey::MaskQualityDetailed))
+                .changed()
+            {
+                let mut prefs = ctrl.prefs().clone();
+                prefs.model_input = 512;
+                actions.push(InspectorAction::ApplyDevicePrefs(prefs));
+            }
+        });
     });
 
-    // Undoable global reset (frozen command; `Cmd/Ctrl+Z` reverts).
+    // Undoable global reset (frozen command; `Cmd/Ctrl+Z` reverts) — stays
+    // directly visible: it is not an AI control.
     ui.add_space(theme::spacing::SM);
     if ui
         .small_button(strings.get(StrKey::ActionResetAllDefaults))
@@ -757,5 +775,301 @@ mod tests {
         assert!(emits_at_boundary(false, true, false));
         // Idle frame: nothing changed, no drag → no emit.
         assert!(!emits_at_boundary(false, false, false));
+    }
+
+    // -------------------------------------------------------------------------
+    // UX-11 (Task 13): the start screen's future-AI controls
+    // -------------------------------------------------------------------------
+
+    use super::super::{testutil, ShellData, ShellPass, StudioShell};
+    use super::{theme, AppController, StrKey, UiViewModel};
+    use greencam_core::SinkState;
+    use std::sync::Arc;
+
+    /// Shell fixture data for the global-view tests (no devices — the AI
+    /// disclosure does not depend on enumeration). Mirrors the shell
+    /// fixture in `panels::tests`.
+    fn ux11_shell_data() -> ShellData {
+        ShellData {
+            cameras: Vec::new(),
+            capture_modes: Vec::new(),
+            sinks: Vec::new(),
+            platform: greencam_core::HostPlatform::Linux,
+            vcam_helper_available: false,
+            camera_state: None,
+            sink_state: SinkState::Ready,
+            virtual_camera_live: false,
+            preview: None,
+            camera_selected: false,
+            capture_dims: (1920, 1080),
+            negotiated_codec: None,
+            cadence: super::super::viewport::CadencePill::Idle,
+            now_ms: 0,
+            diag_data: super::super::diagnostics::DiagnosticsBarData::default(),
+        }
+    }
+
+    /// A fresh controller over a temp settings root — no layers selected, so
+    /// the inspector renders the global view.
+    fn ux11_controller() -> (testutil::TempDir, AppController, testutil::SharedMock) {
+        testutil::controller(SinkState::Ready)
+    }
+
+    /// Every AccessKit node whose bounds centre falls inside `rect` — the
+    /// ux09 headless seam (label-role text rides in `value()`, control text
+    /// in `label()`), extended with the disabled flag.
+    fn ux11_nodes_in(out: &egui::FullOutput, rect: egui::Rect) -> Vec<(String, egui::Rect, bool)> {
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit tree");
+        update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                let text = node.label().or(node.value())?.to_owned();
+                let b = node.bounds()?;
+                let r = egui::Rect::from_two_pos(
+                    egui::pos2(b.x0 as f32, b.y0 as f32),
+                    egui::pos2(b.x1 as f32, b.y1 as f32),
+                );
+                (r.center().x >= rect.min.x
+                    && r.center().x <= rect.max.x
+                    && r.center().y >= rect.min.y
+                    && r.center().y <= rect.max.y)
+                    .then_some((text, r, node.is_disabled()))
+            })
+            .collect()
+    }
+
+    /// The headless fixtures one ux11 test drives across frames: a fresh
+    /// context (AccessKit on) + the studio shell.
+    struct Ux11Rig {
+        ctx: egui::Context,
+        shell: StudioShell,
+    }
+
+    impl Ux11Rig {
+        fn new() -> Self {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            ctx.enable_accesskit();
+            Self {
+                ctx,
+                shell: StudioShell::new(),
+            }
+        }
+
+        /// One headless shell frame at the given window width + UI scale.
+        fn frame(
+            &mut self,
+            ctrl: &AppController,
+            vm: &Arc<UiViewModel>,
+            width: f32,
+            scale: f32,
+            events: Vec<egui::Event>,
+            pass: &mut ShellPass,
+        ) -> egui::FullOutput {
+            let data = ux11_shell_data();
+            let ctx = &self.ctx;
+            let shell = &mut self.shell;
+            testutil::headless_root(ctx, width, 900.0, scale, events, |ui| {
+                shell.run(ui, ctrl, vm, ctrl.strings(), &data, &[], pass)
+            })
+        }
+
+        /// Baseline frame → locate the disclosure header → click-to-expand →
+        /// return the post-expansion output + the Inspector pane rect.
+        fn expand_disclosure(
+            &mut self,
+            ctrl: &AppController,
+            vm: &Arc<UiViewModel>,
+            width: f32,
+            scale: f32,
+            pass: &mut ShellPass,
+        ) -> (egui::FullOutput, egui::Rect) {
+            let out = self.frame(ctrl, vm, width, scale, Vec::new(), pass);
+            let pane = pass
+                .inspector_pane_rect
+                .expect("wide tier records the Inspector pane");
+            let header_label = ctrl.strings().get(StrKey::AiMattingM6Notice).to_owned();
+            let header = ux11_nodes_in(&out, pane)
+                .into_iter()
+                .find(|(l, _, _)| *l == header_label)
+                .map(|(_, r, _)| r)
+                .unwrap_or_else(|| panic!("no disclosure node labelled {header_label:?} (UX-11)"));
+            pass.inspector_actions.clear();
+            let click = testutil::pointer_click(header.center());
+            let out = self.frame(ctrl, vm, width, scale, click, pass);
+            let pane = pass.inspector_pane_rect.expect("Inspector pane");
+            (out, pane)
+        }
+    }
+
+    /// Expand the M6 disclosure on a fresh context and return the nodes
+    /// inside the Inspector pane afterwards.
+    fn ux11_nodes_with_disclosure_open(
+        ctrl: &AppController,
+        vm: &Arc<UiViewModel>,
+    ) -> Vec<(String, egui::Rect, bool)> {
+        let mut rig = Ux11Rig::new();
+        let mut pass = ShellPass::default();
+        let (out, pane) = rig.expand_disclosure(ctrl, vm, 1475.0, 1.0, &mut pass);
+        ux11_nodes_in(&out, pane)
+    }
+
+    /// UX-11 acceptance: ONE collapsed disclosure labelled with the frozen
+    /// "AI matting arrives in M6" key carries the future-AI controls;
+    /// collapsed, no AI control renders (camera/Start/layer starters stay
+    /// the primary onboarding path); expanded, every control is disabled
+    /// until M6 — a click emits no action and changes no preference.
+    #[test]
+    fn ux11_inspector_ai_controls_live_behind_collapsed_m6_disclosure() {
+        let (_dir, mut ctrl, _shared) = ux11_controller();
+        assert!(ctrl.selected_layer().is_none());
+        let vm = ctrl.build_view_model(0);
+        let mut rig = Ux11Rig::new();
+        let mut pass = ShellPass::default();
+
+        // Collapsed by default: the header renders, no AI control does.
+        let out = rig.frame(&ctrl, &vm, 1475.0, 1.0, Vec::new(), &mut pass);
+        let pane = pass.inspector_pane_rect.expect("Inspector pane");
+        let nodes = ux11_nodes_in(&out, pane);
+        let header_label = ctrl.strings().get(StrKey::AiMattingM6Notice).to_owned();
+        assert!(
+            nodes.iter().any(|(l, _, _)| *l == header_label),
+            "the global view has no {header_label:?} disclosure (UX-11)"
+        );
+        for key in [
+            StrKey::AiModelSection,
+            StrKey::ModelModnet,
+            StrKey::ModelRvm,
+            StrKey::ChooseRvmFolder,
+            StrKey::MaskQualitySection,
+            StrKey::MaskQualityFast,
+            StrKey::MaskQualityDetailed,
+            StrKey::ModelM6Badge,
+        ] {
+            let label = ctrl.strings().get(key).to_owned();
+            assert!(
+                !nodes.iter().any(|(l, _, _)| *l == label),
+                "{label:?} renders while the disclosure is collapsed (UX-11)"
+            );
+        }
+        // The non-AI global action stays directly visible.
+        let reset_label = ctrl
+            .strings()
+            .get(StrKey::ActionResetAllDefaults)
+            .to_owned();
+        assert!(
+            nodes.iter().any(|(l, _, _)| *l == reset_label),
+            "Reset All to Defaults must stay visible outside the disclosure"
+        );
+
+        // Expand: the controls render, all disabled.
+        let (out, pane) = rig.expand_disclosure(&ctrl, &vm, 1475.0, 1.0, &mut pass);
+        let nodes = ux11_nodes_in(&out, pane);
+        for key in [
+            StrKey::ModelModnet,
+            StrKey::ModelRvm,
+            StrKey::MaskQualityFast,
+            StrKey::MaskQualityDetailed,
+        ] {
+            let label = ctrl.strings().get(key).to_owned();
+            let (_, _, disabled) = nodes
+                .iter()
+                .find(|(l, _, _)| *l == label)
+                .unwrap_or_else(|| panic!("{label:?} missing after expanding the disclosure"));
+            assert!(*disabled, "{label:?} must be disabled until M6 (UX-11)");
+        }
+        assert!(
+            pass.inspector_actions.is_empty(),
+            "expanding the disclosure emits no action (got {:?})",
+            pass.inspector_actions
+        );
+
+        // A click on a disabled radio emits no action and changes no pref.
+        let rvm_label = ctrl.strings().get(StrKey::ModelRvm).to_owned();
+        let rvm_rect = *nodes
+            .iter()
+            .find(|(l, _, _)| *l == rvm_label)
+            .map(|(_, r, _)| r)
+            .expect("RVM radio node");
+        let click = testutil::pointer_click(rvm_rect.center());
+        let _out = rig.frame(&ctrl, &vm, 1475.0, 1.0, click, &mut pass);
+        assert!(
+            pass.inspector_actions.is_empty(),
+            "clicking a disabled control must not emit an action (got {:?})",
+            pass.inspector_actions
+        );
+        assert_eq!(ctrl.prefs().model_id, "modnet");
+    }
+
+    /// UX-11 acceptance: the weights picker ("Choose Weights Folder…")
+    /// renders ONLY when RVM is selected — and stays disabled until M6.
+    #[test]
+    fn ux11_inspector_weights_picker_renders_only_for_rvm() {
+        // MODNet (the M5 default): no picker, even with the disclosure open.
+        let (_dir, mut ctrl, _shared) = ux11_controller();
+        let vm = ctrl.build_view_model(0);
+        let picker_label = ctrl.strings().get(StrKey::ChooseRvmFolder).to_owned();
+        let nodes = ux11_nodes_with_disclosure_open(&ctrl, &vm);
+        assert!(
+            !nodes.iter().any(|(l, _, _)| *l == picker_label),
+            "{picker_label:?} renders with MODNet selected (UX-11)"
+        );
+
+        // RVM: the picker renders, disabled until M6.
+        let (_dir, mut ctrl, _shared) = ux11_controller();
+        let mut prefs = ctrl.prefs().clone();
+        prefs.model_id = "rvm".to_owned();
+        let _ = ctrl.apply_device_prefs(prefs);
+        let vm = ctrl.build_view_model(0);
+        let nodes = ux11_nodes_with_disclosure_open(&ctrl, &vm);
+        let (_, _, disabled) = nodes
+            .iter()
+            .find(|(l, _, _)| *l == picker_label)
+            .unwrap_or_else(|| panic!("{picker_label:?} missing with RVM selected (UX-11)"));
+        assert!(
+            *disabled,
+            "the weights picker must be disabled until M6 (UX-11)"
+        );
+    }
+
+    /// UX-11 acceptance (Review Focus #1): at the minimum rails (240/260 px)
+    /// and at 200% scale, no AI-control node clips or crosses the Inspector
+    /// rail's padded edges — the old horizontal radio row overflowed the
+    /// 240 px rail by 134 px (probe-recorded RED: RVM radio x1 = 374.0).
+    #[test]
+    fn ux11_inspector_ai_controls_never_clip_at_min_rails() {
+        let pad = theme::spacing::SM;
+        let eps = 0.5;
+        for scale in [1.0, 2.0] {
+            let (_dir, mut ctrl, _shared) = ux11_controller();
+            let mut prefs = ctrl.prefs().clone();
+            prefs.rail_widths = [240, 260];
+            let _ = ctrl.apply_device_prefs(prefs);
+            let vm = ctrl.build_view_model(0);
+            let note = format!("rails 240/260, scale {scale}");
+            let mut rig = Ux11Rig::new();
+            let mut pass = ShellPass::default();
+            let (out, pane) = rig.expand_disclosure(&ctrl, &vm, 1475.0, scale, &mut pass);
+            assert_eq!(pane.width(), 260.0, "{note}: min Inspector rail width");
+            for (label, r, _) in ux11_nodes_in(&out, pane) {
+                assert!(
+                    r.min.x >= pane.min.x + pad - eps,
+                    "{note}: {label:?} touches the Inspector rail's left edge ({:.1} < {:.1})",
+                    r.min.x,
+                    pane.min.x + pad
+                );
+                assert!(
+                    r.max.x <= pane.max.x - pad + eps,
+                    "{note}: {label:?} crosses the Inspector rail's right edge ({:.1} > {:.1}) — the UX-11 clipping finding",
+                    r.max.x,
+                    pane.max.x - pad
+                );
+            }
+        }
     }
 }
