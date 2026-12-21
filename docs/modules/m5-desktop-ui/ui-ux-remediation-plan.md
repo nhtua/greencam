@@ -767,7 +767,7 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
   4. Amend `ui-ux.md:176-177` (empty-state/toast behavior — one of the review's four mandatory
      amendment sites) in the same commit.
 * **Acceptance criteria:**
-  - [ ] Tests: no empty band when no banner (banner child rect height == 0); toast appearance and
+  - [x] Tests: no empty band when no banner (banner child rect height == 0); toast appearance and
         dismissal leave the viewport rect unchanged (Review Focus #2); GPU banner auto-dismisses at
         10 s (timer test, no wall-clock sleep); Escape dismisses with focus restored.
 * **Verification:** `cargo test -p greencam-ui --all-features host_banner`
@@ -775,6 +775,61 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
   `crates/greencam-ui/src/app/controller.rs` (dismiss timer),
   `docs/modules/m5-desktop-ui/ui-ux.md`
 * **Estimated scope:** M (4 files incl. doc amendment)
+
+**Task 11 results (2026-12-20, merged `7ed30ea`, worktree base `8ab02d0`):**
+
+* **Files:** `controller.rs` +63, `host_banner.rs` +30, `panels/mod.rs` +390 region, `ui-ux.md`
+  net-zero (+419/−68) — exactly the plan's 4 files; no lead-gated files touched; no new StrKey.
+* **Toast overlay:** transient toasts (browser advisory, undo, one-shot notices incl. the settings
+  notice) moved OUT of the banner child into a dismissible bottom-right overlay: `egui::Area`, Id
+  `"greencam.toast_overlay"`, Anchor RIGHT_BOTTOM offset `(-(diag_height+16), -16)`,
+  `Order::Foreground`, rendered last in `StudioShell::run`. The Area is out of flow, so appearance/
+  dismissal cannot resize the viewport. `host_banner()` now renders only the inline part
+  (remediation rows + GPU banner); new `host_banner::toast_overlay()` renders the toast stack.
+* **GPU auto-dismiss:** the controller arms `gpu_recovered_deadline_ms = now_ms + 10_000` on the
+  Recovering→Recovered transition (`poll_status`) and hides the phase on expiry; cleared on a new
+  `GpuDeviceLost`. The deadline runs on the INJECTED monotonic `now_ms` — no wall-clock timer, no
+  sleep; the test drives fake clock values (0/1_000/10_999/11_000).
+* **Escape + focus:** Escape clears the advisory immediately and pushes the frozen
+  `PanelIntent::DismissBrowserAdvisory` (persists `browser_advisory_seen` like the painted Cross
+  button); undo/notice/settings deadlines lapse in `dismiss_popovers()`. Focus: the overlay captures
+  `ctx.memory().focused()` on first appearance (shell field `toast_focus_capture`, Task 4 modals
+  pattern) and `request_focus()` restores it on the same pass the overlay goes away.
+* **ui-ux.md:176-177 amended in place, NET-ZERO:** file stays 252 lines, single hunk at `:173-180`
+  (lead-verified), `:230` untouched (T13's site), metadata date stays 2026-12-20; no citation
+  re-anchor triggered.
+* **Honest finding — the "empty band" did NOT reproduce on HEAD:** egui 0.35 measures an empty
+  banner child at 0 height, so `ux10_banner_child_is_zero_height_when_no_banner` passed pre-fix and
+  is kept as a regression guard (Ready/nothing armed: `viewport_pane_rect.min.y == IO_BAR_HEIGHT`
+  48; DeviceBusy still pushes the middle band inline). The REAL defect was toasts-in-flow resizing
+  the viewport (`min.y` 48→94 on advisory) — fixed and regression-tested. No residual for the T15
+  runtime matrix from item (1).
+* **Tests (all new, TDD; RED confirmed before fixes):**
+  `gpu_recovered_banner_auto_dismisses_at_ten_seconds` (fake `now_ms`; RED was left=Recovered at
+  11_000); `ux10_banner_child_is_zero_height_when_no_banner`;
+  `ux10_transient_toasts_never_resize_the_viewport` (Review Focus #2: advisory/undo/notice frames
+  leave `pass.viewport_pane_rect == baseline`; advisory text present in the AccessKit tree; RED was
+  `min.y` 94 vs 48); `ux10_escape_dismisses_toast_overlay_and_restores_focus` (Escape clears
+  advisory, `focused() == trigger id` same frame, dispatch persists `browser_advisory_seen`).
+  host_banner suite 3/3 (T5 icons + T9 geometry intact); panels suite 80/0 (ux07/ux09 green).
+* **Recorded flags / honest gaps:** (1) toast deadlines are wall-clock `Instant` (existing pattern,
+  4 s/8 s) — deterministic in tests (armed ahead, asserted in-pass; lead verified the two
+  `Instant::now()` hits in the ux10 tests are test setup, not sleeps); the acceptance-critical GPU
+  path is the injected fake clock. (2) The Area's first frame is egui's sizing pass — position
+  stabilizes next frame (egui requests repaint); toast content renders on the appearance frame
+  (AccessKit assertion passes there). (3) No bench numbers: UI layout/state, not the hot path — the
+  overlay renders only when a toast is active.
+* **Re-derived anchors (post-commit):** mod.rs `toast_focus_capture` :644; banner child + hoisted
+  toast texts :825-924 (`banner_height` block :893-924); toast overlay block :974-999 (Area :986);
+  Escape branch :1589-1601; `dismiss_popovers` :1672-1685; tests :3652/:3693/:3765, helpers
+  :3821/:3826/:3832. host_banner.rs `host_banner()` :76 (inline only), `toast_overlay()` :105, test
+  :473. controller.rs `GPU_RECOVERED_BANNER_MS` :67, `gpu_recovered_deadline_ms` :227-231, init
+  :312, transitions :1479-1500 (arm :1490-1491), expiry :1505-1516, test :3257.
+* **Gates:** implementer ran the full serial suite on their tree: fmt; clippy `-D warnings` (one
+  needless_borrow in a test, fixed); workspace serial exit 0, 44 suites (staging_ring transient did
+  not recur); check-docs 34/0/0; rayloc clean (hook re-ran at commit). The merged tree `7ed30ea` is
+  byte-identical to that gate tree; lead re-verified fmt + panels 80/0 + host_banner 3/3 +
+  check-docs + rayloc at commit.
 
 ### Phase 4: P2 Simplification & Accessibility (Wave D)
 
