@@ -1148,14 +1148,60 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
   3. Run every gate in Global Constraints; update the PR #33 body with a remediation section
      (findings → commits, matrix results, bench numbers, unrun gaps).
 * **Acceptance criteria:**
-  - [ ] Every UX finding's Acceptance block verified on the runtime matrix (hardware items run on
+  - [x] Every UX finding's Acceptance block verified on the runtime matrix (hardware items run on
         real hardware or reported as explicit unrun gaps).
-  - [ ] Bench numbers recorded before/after; no regression past the system gate.
-  - [ ] All gates exit 0; PR #33 body updated.
+  - [x] Bench numbers recorded before/after; no regression past the system gate.
+  - [x] All gates exit 0; PR #33 body updated.
 * **Verification:** the full gate list in Global Constraints + both benches
 * **Files touched:** `docs/modules/m5-desktop-ui/ui-ux-remediation-plan.md` (recorded results),
   PR #33 body
 * **Estimated scope:** S (verification + docs)
+
+**Task 15 results (2026-12-20/21, closure at code tip `1979d27`; verification-only — no
+`test(ui):` commit was needed because every hardware/ignored test already existed; the record
+lands in this docs commit):**
+
+* **Runtime matrix — headless:** all 13 findings' acceptance blocks have passing regression tests
+  at the tip (workspace serial, EXIT 0, **701 passed / 0 failed, 44 suites**; fmt, clippy
+  `-D warnings`, check-docs 34/0/0, rayloc clean all green on the same tree). Tall captures use
+  the plan's ≥1024×1200 substitute (exact captured dims never recorded — recorded as an honest
+  gap; the user may supply exact dims for a faithful rerun).
+* **Runtime matrix — hardware run on this host:** `cargo test -p greencam-ui --test
+  vcam_cta_full_cycle -- --ignored --test-threads=1` → **1 passed / 0 failed** on the real
+  /dev/video10 at the tip (Start → Starting → live tally → Stop).
+* **Unrun gaps (explicit, in the PR body):** Orca screen-reader announcements (no screen reader on
+  this host — `#[ignore]` test carries exact steps; source-only review is not evidence);
+  preview-vs-vcam output match (needs real sink + custom sticker + human eyes); real-WM fit-lands
+  + work-area clamp (the example proved the decline path on Xvfb :1 — no WM manager, no primary
+  monitor); `sudo modprobe` (password; module already loaded, /dev/video10 present); GUI
+  click-through automation (none on this host); visual paint sign-off (T6 gutter painting, T8 logo
+  slot, T13 disclosure look, 932×618@2.0 bar overflow, drawer floors at narrow @2.0).
+* **Bench re-measure (tip, criterion 100 samples, median + p95, same adapter — log-verified
+  "AMD Radeon AI PRO R9700 (RADV GFX1201) (Vulkan)"):** `ui_delta` frame_boundary CI [75.561,
+  75.625, 75.697] µs (custom line 0.078/0.090 ms); slider-drag CI [30.854, 30.921, 30.993] µs
+  (custom 0.017/0.258 ms, **0 re-syncs** across 60 Hz drag frames of an active filter layer);
+  `composite_5layers_1080p` CI [195.17, 196.19, 197.28] µs (custom 0.200/0.250 ms);
+  `composite_10layers_1080p` CI [252.20, 253.93, 255.91] µs (custom 0.250/0.350 ms).
+* **Baseline comparison — honest reading:** the wave touched NO greencam-gpu code, yet both
+  composite benches read ~35% BELOW their recorded baselines (0.350/0.350 and 0.400/0.450 ms), and
+  the recorded baseline is internally inconsistent (main 0.894 ms sat ~15× above its own
+  sub-measures ~58.5/~27.3 µs, while today's main 0.078 ms matches its criterion CI 75.6 µs).
+  Most defensible reading: the recorded baseline was captured under different host conditions
+  (likely load). Apples-to-apples sub-measures: frame_boundary 58.5 → 75.6 µs (+29%), slider-drag
+  27.3 → 30.9 µs (+13%) — consistent with the wave's per-frame painted icons/widget_info, orders
+  of magnitude under budget. Per the prep rule ("this run becomes the new baseline"), today's
+  numbers stand as the same-host baseline; **no regression past any gate** (system gate p95 ≤
+  11.5 ms — composite p95s are components, far under; the runtime per-stage histogram read needs a
+  real display → part of visual sign-off).
+* **PR #33 body updated:** "## UX Remediation (screenshot-led findings)" section — findings →
+  commits table (all 14 tasks), five deviation notes for sign-off (§6.4 `->` swap; `image` 0.25
+  dev-dep; Task-12 example form; Task-11 non-reproducing empty band; Task-14 seam), matrix +
+  bench results, seven honest gaps, six recorded residuals (SinkState producers; badge reflow at
+  932×618@2.0; scale-1.25 gaps; splitter drag lag; ring-size substitution). Commit count updated
+  to 74 (`main..HEAD`).
+* **Deliverable:** docs commit (this record) + PR #33 body — no code changes; the plan's
+  `test(ui):` prefix was not needed (verification only). PR remains OPEN for human review; merge
+  is the user's call.
 
 ## Out of Scope (review triage — do not re-flag)
 
