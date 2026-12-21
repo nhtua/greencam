@@ -11,6 +11,12 @@
 //! [`AppController::remediation`], phase/trap state from controller
 //! accessors, and shell-supplied [`HostBannerCtx`] flags. Zero inline
 //! user-facing string literals, zero pipeline / `std::fs` calls.
+//!
+//! UX-10 (Task 11): the transient toasts (browser advisory, undo, notice)
+//! render through [`toast_overlay`], placed by the shell OUT of the banner
+//! flow (bottom-right overlay) so their appearance and dismissal never
+//! resize the viewport. [`host_banner`] renders only the inline part: the
+//! persistent remediation rows and the two-phase GPU banner.
 
 use greencam_core::{HostPlatform, SinkState};
 
@@ -62,9 +68,11 @@ pub struct HostBannerCtx<'a> {
     pub now_ms: u64,
 }
 
-/// Render the remediation sub-row + banners + toasts into `ui` (the shell
+/// Render the inline remediation sub-row + GPU banner into `ui` (the shell
 /// places it directly beneath the Top I/O Bar, part of the I/O region —
-/// never modal, never blocking the live preview).
+/// never modal, never blocking the live preview). The transient toasts are
+/// NOT rendered here — the shell draws them through [`toast_overlay`] in
+/// the bottom-right overlay (UX-10 / Task 11), out of the banner flow.
 pub fn host_banner(
     ui: &mut egui::Ui,
     controller: &AppController,
@@ -87,6 +95,19 @@ pub fn host_banner(
         remediation_row(ui, controller, strings, subject, state, ctx, out);
     }
     gpu_banner(ui, controller, strings, vm, out);
+}
+
+/// Render the transient toast stack (browser advisory, undo, notice) into
+/// `ui` — the shell places this in the dismissible bottom-right overlay,
+/// OUT of the banner flow: appearance and dismissal never resize the
+/// viewport (UX-10 / Task 11, Review Focus #2). Stack order top → bottom:
+/// advisory, undo, notice.
+pub fn toast_overlay(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    ctx: &HostBannerCtx<'_>,
+    out: &mut PanelOut,
+) {
     if ctx.browser_advisory {
         browser_advisory_toast(ui, strings, out);
     }
@@ -445,7 +466,9 @@ mod tests {
     }
 
     /// Toasts + the reserved helper hook render (and the helper hook emits
-    /// only through intents when clicked — logic checked directly).
+    /// only through intents when clicked — logic checked directly). UX-10
+    /// (Task 11): the transient toasts render through [`toast_overlay`] —
+    /// the same entry point the shell's bottom-right overlay uses.
     #[test]
     fn toasts_and_reserved_hook_render() {
         let strings = StringTable::new();
@@ -461,6 +484,7 @@ mod tests {
         testutil::headless(1024.0, 768.0, 1.5, Vec::new(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 host_banner(ui, &controller, &strings, &vm, &case, &mut out);
+                toast_overlay(ui, &strings, &case, &mut out);
             });
         });
         assert!(out.commands.is_empty());

@@ -61,6 +61,11 @@ pub const UNDO_LIMIT: usize = 50;
 /// Telemetry rebuild cadence: ≤ 4 Hz (spec §6.3) → every 250 ms.
 pub const TELEMETRY_INTERVAL_MS: u64 = 250;
 
+/// UX-10 (Task 11): the phase-2 recovered-GPU banner auto-dismisses this
+/// many ms after the recovery transition (ui-ux §4.2). The deadline runs
+/// on the injected monotonic `now_ms` — never a wall-clock timer.
+const GPU_RECOVERED_BANNER_MS: u64 = 10_000;
+
 /// Upper bound on the composited layer stack (ui-ux §4.3 `+ Add Layer`).
 pub const MAX_LAYERS: usize = 32;
 
@@ -220,6 +225,10 @@ pub struct AppController {
     last_warnings: Option<Vec<LayerAssetWarning>>,
     permission: PermissionState,
     gpu_phase: GpuBannerPhase,
+    /// UX-10 (Task 11): the monotonic deadline at which the phase-2
+    /// recovered banner auto-dismisses ([`GPU_RECOVERED_BANNER_MS`] after
+    /// the recovery transition); `None` when no banner is due to lapse.
+    gpu_recovered_deadline_ms: Option<u64>,
     /// Per-plugin TDR trap counts (spec §6.6: ≥ 2 → "may crash again" copy).
     gpu_traps: HashMap<String, u32>,
     /// Plugin ids paused by the phase-2 banner.
@@ -300,6 +309,7 @@ impl AppController {
             last_warnings: None,
             permission: PermissionState::Unknown,
             gpu_phase: GpuBannerPhase::Hidden,
+            gpu_recovered_deadline_ms: None,
             gpu_traps: HashMap::new(),
             gpu_paused: Vec::new(),
             layer_labels: HashMap::new(),
@@ -1469,11 +1479,16 @@ impl AppController {
                 (_, SinkState::GpuDeviceLost) => {
                     // Phase 1: device lost, recovery starting.
                     self.gpu_phase = GpuBannerPhase::Recovering;
+                    self.gpu_recovered_deadline_ms = None;
                 }
                 (Some(SinkState::GpuDeviceLost), _) => {
                     // Phase 2: recovered — third-party shaders stay paused
-                    // until re-enabled (spec §6.6).
+                    // until re-enabled (spec §6.6). UX-10 (Task 11): the
+                    // banner auto-dismisses [`GPU_RECOVERED_BANNER_MS`]
+                    // after this transition (ui-ux §4.2).
                     self.gpu_phase = GpuBannerPhase::Recovered;
+                    self.gpu_recovered_deadline_ms =
+                        Some(now_ms.saturating_add(GPU_RECOVERED_BANNER_MS));
                     self.gpu_paused = self
                         .layers
                         .iter()
@@ -1485,6 +1500,18 @@ impl AppController {
                 }
                 _ => {}
             }
+            self.bump_revision();
+        }
+        // UX-10 (Task 11): the phase-2 banner lapses on the injected
+        // monotonic clock (no wall-clock timer): once the deadline passes,
+        // the recovered banner hides itself.
+        if self.gpu_phase == GpuBannerPhase::Recovered
+            && self
+                .gpu_recovered_deadline_ms
+                .is_some_and(|deadline| now_ms >= deadline)
+        {
+            self.gpu_phase = GpuBannerPhase::Hidden;
+            self.gpu_recovered_deadline_ms = None;
             self.bump_revision();
         }
         snap
@@ -3220,6 +3247,40 @@ mod tests {
             .is_empty());
         assert_eq!(c.gpu_banner_phase(), GpuBannerPhase::Hidden);
         assert_eq!(c.gpu_trap_count("image-sticker"), 0);
+    }
+
+    /// UX-10 (Task 11, previous S3): the phase-2 recovered-GPU banner
+    /// auto-dismisses 10 s after the recovery transition (ui-ux §4.2). The
+    /// deadline runs on the injected monotonic `now_ms` — NO wall-clock
+    /// sleep: the clock is driven by argument values alone.
+    #[test]
+    fn gpu_recovered_banner_auto_dismisses_at_ten_seconds() {
+        let tmp = TempDir::new("gpu11");
+        let (shared, mock) = SharedMock::new();
+        let mut c = AppController::new(
+            Box::new(shared),
+            SettingsStore::with_root(tmp.path()),
+            HostPlatform::Linux,
+        );
+
+        // Phase 1: device lost at t=0 → recovering.
+        mock.lock().expect("mock not poisoned").status.sink_state = SinkState::GpuDeviceLost;
+        let _vm = c.build_view_model(0);
+        assert_eq!(c.gpu_banner_phase(), GpuBannerPhase::Recovering);
+
+        // Phase 2: recovery observed at t=1_000 → recovered; the 10 s
+        // deadline arms at 11_000.
+        mock.lock().expect("mock not poisoned").status.sink_state = SinkState::Ready;
+        let _vm = c.build_view_model(1_000);
+        assert_eq!(c.gpu_banner_phase(), GpuBannerPhase::Recovered);
+
+        // One millisecond short of the deadline the banner is still up...
+        let _vm = c.build_view_model(10_999);
+        assert_eq!(c.gpu_banner_phase(), GpuBannerPhase::Recovered);
+
+        // ...and at exactly 10 s it auto-dismisses.
+        let _vm = c.build_view_model(11_000);
+        assert_eq!(c.gpu_banner_phase(), GpuBannerPhase::Hidden);
     }
 
     // ---- Finding 12: Stop CTA + retry dispatch follow real output ----

@@ -637,6 +637,11 @@ pub struct StudioShell {
     settings_notice_until: Option<std::time::Instant>,
     /// One-time browser-cache advisory currently shown.
     pub browser_advisory: bool,
+    /// UX-10 (Task 11): what held focus when the transient toast overlay
+    /// first appeared — restored when the overlay lapses (Task 4 modal
+    /// pattern; every dismissal path — expiry, Escape, Cross — converges
+    /// on the overlay going away).
+    toast_focus_capture: Option<egui::Id>,
     /// Close requested (winit `CloseRequested` on a dirty draft): the quit
     /// modal renders while this is set; a clean draft never gets here (the
     /// handler exits immediately).
@@ -694,6 +699,7 @@ impl StudioShell {
             settings_notified: false,
             settings_notice_until: None,
             browser_advisory: false,
+            toast_focus_capture: None,
             close_requested: false,
             want_reprobe: false,
             capture_dims: (1920, 1080),
@@ -817,73 +823,82 @@ impl StudioShell {
         }
 
         // --- [1b] Remediation sub-row (auto-height, directly beneath) ---
+        // UX-10 (Task 11): the transient toast texts are computed here and
+        // feed BOTH the inline banner child and the bottom-right overlay —
+        // the toasts themselves render out of the banner flow (overlay
+        // block at the end of this pass), so their appearance and
+        // dismissal never resize the viewport (Review Focus #2).
+        let copied = copied_until.is_some_and(|until| std::time::Instant::now() < until);
+        let notice_text = match (self.add_failed_plugin.as_ref(), self.notice_until) {
+            (Some(plugin), Some(until)) if std::time::Instant::now() < until => {
+                Some(strings.layer_add_failed(plugin))
+            }
+            _ => None,
+        };
+        // Finding 26: a settings-load issue becomes the one-time notice —
+        // the controller retains the issue from `new()`; the shell arms
+        // the 8 s deadline on the first pass that sees it.
+        if !self.settings_notified && ctrl.settings_issue().is_some() {
+            self.settings_notified = true;
+            self.settings_notice_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
+        }
+        let notice_text = notice_text.or_else(|| {
+            if self
+                .settings_notice_until
+                .is_some_and(|until| std::time::Instant::now() < until)
+            {
+                Some(strings.get(StrKey::SettingsLoadFailed).to_owned())
+            } else {
+                None
+            }
+        });
+        // Finding 35: the browser-cache advisory fires on the first
+        // transition INTO `Ready` with a live virtual camera while the
+        // user has not dismissed it yet (ui-ux §4.2; Dismiss persists
+        // `browser_advisory_seen`, so it shows once per install).
+        if data.sink_state == SinkState::Ready
+            && self.prev_sink_state != Some(SinkState::Ready)
+            && data.virtual_camera_live
+            && !ctrl.prefs().browser_advisory_seen
+        {
+            *browser_advisory = true;
+        }
+        self.prev_sink_state = Some(data.sink_state.clone());
+        // Finding 35: the undo toast ("Loaded 'X' — Undo") is armed by
+        // a successful Load/Revert (dispatch arms it via the controller);
+        // the shell owns the 4 s expiry, the Undo button routes through
+        // [`PanelIntent::UndoLastEdit`].
+        let undo_text = if self
+            .undo_toast_until
+            .is_some_and(|until| std::time::Instant::now() < until)
+        {
+            self.undo_toast_name
+                .as_deref()
+                .map(|name| strings.undo_loaded_toast(name))
+        } else {
+            None
+        };
+        let banner_ctx = host_banner::HostBannerCtx {
+            camera_state: data.camera_state.as_ref(),
+            sink_state: Some(&data.sink_state),
+            platform: data.platform,
+            vcam_helper_available: data.vcam_helper_available,
+            browser_advisory: *browser_advisory,
+            undo_toast: undo_text.as_deref(),
+            notice: notice_text.as_deref(),
+            copied_feedback: copied,
+            now_ms: data.now_ms,
+        };
         let banner_height = {
             let mut banner_ui = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(
                 egui::pos2(screen.min.x, io_rect.max.y),
                 Vec2::new(screen.width(), (screen.height() - IO_BAR_HEIGHT).max(0.0)),
             )));
-            let copied = copied_until.is_some_and(|until| std::time::Instant::now() < until);
-            let notice_text = match (self.add_failed_plugin.as_ref(), self.notice_until) {
-                (Some(plugin), Some(until)) if std::time::Instant::now() < until => {
-                    Some(strings.layer_add_failed(plugin))
-                }
-                _ => None,
-            };
-            // Finding 26: a settings-load issue becomes the one-time notice —
-            // the controller retains the issue from `new()`; the shell arms
-            // the 8 s deadline on the first pass that sees it.
-            if !self.settings_notified && ctrl.settings_issue().is_some() {
-                self.settings_notified = true;
-                self.settings_notice_until =
-                    Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
-            }
-            let notice_text = notice_text.or_else(|| {
-                if self
-                    .settings_notice_until
-                    .is_some_and(|until| std::time::Instant::now() < until)
-                {
-                    Some(strings.get(StrKey::SettingsLoadFailed).to_owned())
-                } else {
-                    None
-                }
-            });
-            // Finding 35: the browser-cache advisory fires on the first
-            // transition INTO `Ready` with a live virtual camera while the
-            // user has not dismissed it yet (ui-ux §4.2; Dismiss persists
-            // `browser_advisory_seen`, so it shows once per install).
-            if data.sink_state == SinkState::Ready
-                && self.prev_sink_state != Some(SinkState::Ready)
-                && data.virtual_camera_live
-                && !ctrl.prefs().browser_advisory_seen
-            {
-                *browser_advisory = true;
-            }
-            self.prev_sink_state = Some(data.sink_state.clone());
-            // Finding 35: the undo toast ("Loaded 'X' — Undo") is armed by
-            // a successful Load/Revert (dispatch arms it via the controller);
-            // the shell owns the 4 s expiry, the Undo button routes through
-            // [`PanelIntent::UndoLastEdit`].
-            let undo_text = if self
-                .undo_toast_until
-                .is_some_and(|until| std::time::Instant::now() < until)
-            {
-                self.undo_toast_name
-                    .as_deref()
-                    .map(|name| strings.undo_loaded_toast(name))
-            } else {
-                None
-            };
-            let banner_ctx = host_banner::HostBannerCtx {
-                camera_state: data.camera_state.as_ref(),
-                sink_state: Some(&data.sink_state),
-                platform: data.platform,
-                vcam_helper_available: data.vcam_helper_available,
-                browser_advisory: *browser_advisory,
-                undo_toast: undo_text.as_deref(),
-                notice: notice_text.as_deref(),
-                copied_feedback: copied,
-                now_ms: data.now_ms,
-            };
+            // Inline part only: remediation rows + GPU banner. The
+            // transient toasts render in the overlay below, not here —
+            // with nothing persistent active this child measures zero,
+            // leaving no empty band (UX-10 acceptance).
             host_banner::host_banner(
                 &mut banner_ui,
                 ctrl,
@@ -954,6 +969,34 @@ impl StudioShell {
         // --- Quit modal (top-modal layer; renders nothing when clean) ---
         if *close_requested {
             modals::quit_modal(ui, ctrl, strings, &mut pass.out);
+        }
+
+        // --- [6] Transient toast overlay (UX-10 / Task 11): bottom-right,
+        // OUT of the banner flow — appearance and dismissal never resize
+        // the viewport (Review Focus #2). Foreground order paints above
+        // every pane; the anchor sits above the diagnostics strip. ---
+        let toasts_active = *browser_advisory || undo_text.is_some() || notice_text.is_some();
+        if toasts_active {
+            // Task 4 pattern: remember what held focus when the overlay
+            // appears; every dismissal path (expiry, Escape, Cross)
+            // converges on the overlay going away, which restores it.
+            if self.toast_focus_capture.is_none() {
+                self.toast_focus_capture = ctx.memory(|m| m.focused());
+            }
+            egui::Area::new(egui::Id::new("greencam.toast_overlay"))
+                .anchor(
+                    egui::Align2::RIGHT_BOTTOM,
+                    Vec2::new(
+                        -crate::frontend::egui::theme::spacing::LG,
+                        -(diag_height + crate::frontend::egui::theme::spacing::LG),
+                    ),
+                )
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    host_banner::toast_overlay(ui, strings, &banner_ctx, &mut pass.out);
+                });
+        } else if let Some(focus) = self.toast_focus_capture.take() {
+            ctx.memory_mut(|m| m.request_focus(focus));
         }
 
         *last_pass = Some(now);
@@ -1545,6 +1588,16 @@ impl StudioShell {
             }
             if key == egui::Key::Escape {
                 self.dismiss_popovers();
+                // UX-10 (Task 11): Escape also dismisses the transient
+                // toast overlay — the advisory goes through the frozen
+                // intent so `browser_advisory_seen` persists like the
+                // painted Cross button (the other toasts lapse in
+                // `dismiss_popovers`, and the overlay's focus capture is
+                // restored on this same pass).
+                if self.browser_advisory {
+                    self.browser_advisory = false;
+                    pass.out.intent(PanelIntent::DismissBrowserAdvisory);
+                }
                 continue;
             }
             let cmd = modifiers.command || modifiers.ctrl;
@@ -1622,6 +1675,14 @@ impl StudioShell {
         self.layer_stack.look_edit = None;
         self.layer_stack.pending_look_delete = None;
         self.compare_hold = false;
+        // UX-10 (Task 11): Escape also lapses the transient toast overlay
+        // (the browser advisory dismisses separately through the frozen
+        // intent so its seen flag persists).
+        self.undo_toast_name = None;
+        self.undo_toast_until = None;
+        self.add_failed_plugin = None;
+        self.notice_until = None;
+        self.settings_notice_until = None;
     }
 
     // ------------------------------------------------------------------
@@ -3578,5 +3639,210 @@ mod shell_tests {
             "the viewport is at least as tall as the stacked rail panes ({:.0} vs {panes:.0})",
             viewport.height()
         );
+    }
+
+    // ---- UX-10 (Task 11): zero-height banner child, toast overlay ----
+
+    /// UX-10 acceptance: the banner child occupies exactly zero height when
+    /// no persistent remediation or GPU banner is active — no empty band
+    /// between the I/O bar and the middle band (the middle band starts
+    /// directly at the 48 px I/O bar's bottom edge). Persistent remediation
+    /// stays INLINE: an active row pushes the middle band down.
+    #[test]
+    fn ux10_banner_child_is_zero_height_when_no_banner() {
+        let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+        let vm = ctrl.build_view_model(0);
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let mut shell = StudioShell::new();
+
+        // Ready, nothing armed: no empty band.
+        let mut data = shell_data();
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(&ctx, 1440.0, 900.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        let quiet = pass
+            .viewport_pane_rect
+            .expect("wide tier records the viewport pane");
+        assert_eq!(
+            quiet.min.y, IO_BAR_HEIGHT,
+            "no empty band: the middle band starts exactly at the I/O bar's bottom edge"
+        );
+
+        // Persistent remediation stays inline: the active row pushes the
+        // middle band down (the banner child is not zero here).
+        data.sink_state = SinkState::DeviceBusy;
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(&ctx, 1440.0, 900.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        let busy = pass
+            .viewport_pane_rect
+            .expect("wide tier records the viewport pane");
+        assert!(
+            busy.min.y > IO_BAR_HEIGHT,
+            "persistent remediation renders inline below the I/O bar ({:.0} vs {IO_BAR_HEIGHT})",
+            busy.min.y
+        );
+    }
+
+    /// UX-10 acceptance (Review Focus #2): transient notices/advisories
+    /// (browser advisory, undo toast, one-shot notice) render in the
+    /// dismissible bottom-right overlay — their appearance and dismissal
+    /// leave the viewport pane rect UNCHANGED (no layout shift), and the
+    /// toast actually rendered.
+    #[test]
+    fn ux10_transient_toasts_never_resize_the_viewport() {
+        let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+        let vm = ctrl.build_view_model(0);
+        let data = shell_data();
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let advisory_text = ctrl.strings().get(StrKey::BrowserCacheAdvisory);
+        let mut shell = StudioShell::new();
+
+        // Frame 1: quiet baseline.
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(&ctx, 1440.0, 900.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        let baseline = pass
+            .viewport_pane_rect
+            .expect("wide tier records the viewport pane");
+
+        // Frame 2: the browser advisory arms — it renders without moving
+        // the viewport.
+        shell.browser_advisory = true;
+        let mut pass = ShellPass::default();
+        let out = testutil::headless_root(&ctx, 1440.0, 900.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        assert_eq!(
+            pass.viewport_pane_rect,
+            Some(baseline),
+            "the browser advisory must not resize the viewport"
+        );
+        assert!(
+            node_has_text(&out, advisory_text),
+            "the advisory toast actually rendered"
+        );
+
+        // Frame 3: the undo toast (advisory dismissed).
+        shell.browser_advisory = false;
+        shell.undo_toast_name = Some("Studio".to_owned());
+        shell.undo_toast_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(&ctx, 1440.0, 900.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        assert_eq!(
+            pass.viewport_pane_rect,
+            Some(baseline),
+            "the undo toast must not resize the viewport"
+        );
+
+        // Frame 4: a one-shot notice (undo lapsed).
+        shell.undo_toast_name = None;
+        shell.undo_toast_until = None;
+        shell.add_failed_plugin = Some("no-such-plugin".to_owned());
+        shell.notice_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(&ctx, 1440.0, 900.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        assert_eq!(
+            pass.viewport_pane_rect,
+            Some(baseline),
+            "the notice toast must not resize the viewport"
+        );
+    }
+
+    /// UX-10 acceptance: Escape dismisses the transient toast overlay and
+    /// restores trigger focus (Task 4 quit-modal pattern: the overlay
+    /// captures whatever held focus when it appears and restores it when it
+    /// lapses). The dismissal persists `browser_advisory_seen` through the
+    /// frozen intent, like the painted Cross button.
+    #[test]
+    fn ux10_escape_dismisses_toast_overlay_and_restores_focus() {
+        let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+        let vm = ctrl.build_view_model(0);
+        let data = shell_data();
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let mut shell = StudioShell::new();
+        let trigger = toast_focus_trigger_id();
+
+        // Frame 1: quiet — the trigger widget holds focus.
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(&ctx, 1440.0, 900.0, 1.0, Vec::new(), |ui| {
+            focus_trigger(ui, trigger);
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        ctx.memory_mut(|m| m.request_focus(trigger));
+
+        // Frame 2: the advisory appears — the overlay captures the trigger.
+        shell.browser_advisory = true;
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(&ctx, 1440.0, 900.0, 1.0, Vec::new(), |ui| {
+            focus_trigger(ui, trigger);
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        assert!(shell.browser_advisory, "the advisory is showing");
+
+        // Frame 3: Escape — the advisory dismisses, focus returns to the
+        // trigger on the same frame (the shell dismisses before the overlay
+        // renders), and dispatch persists the seen flag.
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(
+            &ctx,
+            1440.0,
+            900.0,
+            1.0,
+            testutil::key_press(egui::Key::Escape),
+            |ui| {
+                focus_trigger(ui, trigger);
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+            },
+        );
+        assert!(!shell.browser_advisory, "Escape dismisses the advisory");
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(trigger),
+            "focus returns to the trigger when the overlay lapses"
+        );
+        shell.dispatch(&mut ctrl, &mut pass);
+        assert!(
+            ctrl.prefs().browser_advisory_seen,
+            "Escape dismissal persists the seen flag like the Cross button"
+        );
+    }
+
+    /// The stable-id fixture widget that holds focus around the toast
+    /// overlay (Task 4 `behind_widget` pattern).
+    fn focus_trigger(ui: &mut egui::Ui, id: egui::Id) {
+        let rect = egui::Rect::from_min_size(egui::pos2(4.0, 4.0), egui::vec2(28.0, 28.0));
+        ui.interact(rect, id, egui::Sense::click());
+    }
+
+    fn toast_focus_trigger_id() -> egui::Id {
+        egui::Id::new("greencam.toast_focus_trigger")
+    }
+
+    /// UX-10: whether any AccessKit node carries `text` (label or value) —
+    /// the headless proof that a toast actually rendered.
+    fn node_has_text(out: &egui::FullOutput, text: &str) -> bool {
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit tree");
+        update.nodes.iter().any(|(_, node)| {
+            node.label()
+                .or(node.value())
+                .is_some_and(|t| t.contains(text))
+        })
     }
 }
