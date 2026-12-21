@@ -719,6 +719,13 @@ pub struct StudioShell {
     /// toolbar; the windowed frontend drains it via [`Self::take_window_fit`]
     /// (the `take_reprobe` precedent).
     pending_window_fit: Option<WindowFitRequest>,
+    /// VL (viewport window-lock, Task 2): one-shot window re-lock request
+    /// armed when the locked geometry changes after the initial lock — the
+    /// stats-drawer toggle (vertical chrome) and a capture-dims change (new
+    /// output aspect). The windowed frontend drains it via
+    /// [`Self::take_window_lock`]; Task 3 wires it to the controller's
+    /// window-lock plan.
+    pending_window_lock: Option<WindowFitRequest>,
     /// UX-09 (Task 12): expiry of the "fit limited" explanation toast (4 s,
     /// same pattern as [`Self::notice_until`]); rendered through the Task 11
     /// overlay via the notice slot — zero new chrome.
@@ -774,6 +781,7 @@ impl StudioShell {
             last_layout: None,
             last_banner_height: 0.0,
             pending_window_fit: None,
+            pending_window_lock: None,
             fit_explained_until: None,
         }
     }
@@ -795,6 +803,44 @@ impl StudioShell {
     /// with the window's physical facts and requests the resize ONCE.
     pub fn take_window_fit(&mut self) -> Option<WindowFitRequest> {
         self.pending_window_fit.take()
+    }
+
+    /// Drain the one-shot window re-lock request (VL / Task 2): armed when
+    /// the stats drawer toggles or the capture dims change. The windowed
+    /// frontend combines it with the window's physical facts and requests
+    /// the resize ONCE (the [`Self::take_window_fit`] precedent).
+    pub fn take_window_lock(&mut self) -> Option<WindowFitRequest> {
+        self.pending_window_lock.take()
+    }
+
+    /// The CURRENT shell chrome geometry as a window-fit request: rails per
+    /// tier (never a tier switch) + I/O bar + measured banner + diagnostics
+    /// bar/drawer + viewport toolbar, with the negotiated capture aspect.
+    /// `None` before the first layout pass. VL (Task 2): extracted verbatim
+    /// from the `FitWindowToPreview` intent (the guard is `self.last_layout?`)
+    /// so the toolbar button and the re-lock triggers share one math.
+    #[must_use]
+    pub(crate) fn current_window_fit(&self, ctrl: &AppController) -> Option<WindowFitRequest> {
+        let layout = self.last_layout?;
+        let prefs = ctrl.prefs();
+        let (left_w, right_w) = Self::rail_widths(prefs);
+        let chrome_w_pts = match layout {
+            ShellLayout::Wide | ShellLayout::Standard => left_w + right_w,
+            ShellLayout::Compact => right_w,
+            ShellLayout::Narrow => NARROW_GUTTER_WIDTH,
+        };
+        let diag_h = if prefs.diagnostics_open {
+            diagnostics::DRAWER_HEIGHT
+        } else {
+            diagnostics::BAR_HEIGHT
+        };
+        let chrome_h_pts =
+            IO_BAR_HEIGHT + self.last_banner_height + diag_h + viewport::VIEWPORT_TOOLBAR_HEIGHT;
+        Some(WindowFitRequest {
+            chrome_w_pts,
+            chrome_h_pts,
+            output_aspect_px: self.capture_dims,
+        })
     }
 
     /// Arm the non-blocking "fit limited" explanation (UX-09 / Task 12, 4 s —
@@ -846,7 +892,14 @@ impl StudioShell {
         manifests: &[PluginManifest],
         pass: &mut ShellPass,
     ) {
-        self.capture_dims = data.capture_dims;
+        // VL (window-lock, Task 2): a negotiated capture-dims change alters
+        // the locked window's content aspect — arm ONE re-lock only when the
+        // dims actually change; an unchanged run arms nothing. No arm for
+        // rail drags: rail widths have no production drag widget.
+        if self.capture_dims != data.capture_dims {
+            self.capture_dims = data.capture_dims;
+            self.pending_window_lock = self.current_window_fit(ctrl);
+        }
         // Finding 17: sink/resolution changes reconfigure the REAL output
         // only while a virtual camera is actually live.
         self.output_live = data.virtual_camera_live;
@@ -2055,30 +2108,10 @@ impl StudioShell {
                 // with the CURRENT tier's visible chrome (never a tier
                 // switch); window.rs combines it with the window's physical
                 // facts and requests the resize ONCE. Never touches device
-                // prefs, the Look draft, or the output config.
-                if let Some(layout) = self.last_layout {
-                    let prefs = ctrl.prefs();
-                    let (left_w, right_w) = Self::rail_widths(prefs);
-                    let chrome_w_pts = match layout {
-                        ShellLayout::Wide | ShellLayout::Standard => left_w + right_w,
-                        ShellLayout::Compact => right_w,
-                        ShellLayout::Narrow => NARROW_GUTTER_WIDTH,
-                    };
-                    let diag_h = if prefs.diagnostics_open {
-                        diagnostics::DRAWER_HEIGHT
-                    } else {
-                        diagnostics::BAR_HEIGHT
-                    };
-                    let chrome_h_pts = IO_BAR_HEIGHT
-                        + self.last_banner_height
-                        + diag_h
-                        + viewport::VIEWPORT_TOOLBAR_HEIGHT;
-                    self.pending_window_fit = Some(WindowFitRequest {
-                        chrome_w_pts,
-                        chrome_h_pts,
-                        output_aspect_px: self.capture_dims,
-                    });
-                }
+                // prefs, the Look draft, or the output config. VL (Task 2):
+                // the chrome math lives in `current_window_fit` — the re-lock
+                // triggers share it.
+                self.pending_window_fit = self.current_window_fit(ctrl);
             }
         }
     }
@@ -2202,6 +2235,11 @@ impl StudioShell {
                 let mut prefs = ctrl.prefs().clone();
                 prefs.diagnostics_open = open;
                 let _ = ctrl.apply_device_prefs(prefs);
+                // VL (window-lock, Task 2): the drawer changes the vertical
+                // chrome — arm ONE re-lock AFTER `apply_device_prefs` so the
+                // geometry reads the NEW drawer state. No arm for the compact
+                // split: that splitter is vertical, never horizontal chrome.
+                self.pending_window_lock = self.current_window_fit(ctrl);
             }
         }
     }
@@ -2527,6 +2565,170 @@ mod shell_tests {
             "measured banner + drawer feed the chrome height"
         );
         assert_eq!(req.chrome_w_pts, left + right, "Wide tier keeps both rails");
+    }
+
+    /// VL (window-lock, Task 2): toggling the stats drawer changes the
+    /// vertical chrome — each toggle arms exactly ONE window re-lock that
+    /// reads the NEW drawer state (the arm runs AFTER `apply_device_prefs`):
+    /// open adds the stats pane height, close restores BAR_HEIGHT. The
+    /// request drains once — stale geometry never applies.
+    #[test]
+    fn vl_t2_stats_drawer_toggle_arms_window_relock() {
+        let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+        let mut prefs = ctrl.prefs().clone();
+        prefs.rail_widths = [300, 350];
+        let _ = ctrl.apply_device_prefs(prefs);
+        let mut shell = StudioShell::new();
+        shell.last_layout = Some(ShellLayout::Wide);
+        shell.last_banner_height = 0.0;
+        let base = IO_BAR_HEIGHT + viewport::VIEWPORT_TOOLBAR_HEIGHT;
+
+        let mut effects = Vec::new();
+        shell.dispatch_diag_action(
+            &mut ctrl,
+            diagnostics::DiagnosticsAction::SetDrawerOpen { open: true },
+            &mut effects,
+        );
+        assert!(
+            effects.is_empty(),
+            "drawer toggle emits no effects: {effects:?}"
+        );
+        assert!(
+            ctrl.prefs().diagnostics_open,
+            "the new drawer state is applied"
+        );
+        let req = shell
+            .take_window_lock()
+            .expect("opening the stats drawer arms a re-lock");
+        assert_eq!(
+            req.chrome_h_pts,
+            base + diagnostics::DRAWER_HEIGHT,
+            "open adds the stats pane height"
+        );
+        assert_eq!(
+            req.chrome_w_pts,
+            300.0 + 350.0,
+            "Wide tier keeps both rails"
+        );
+        assert_eq!(req.output_aspect_px, (1920, 1080), "aspect = capture dims");
+        assert!(
+            shell.take_window_lock().is_none(),
+            "the re-lock request drains exactly once"
+        );
+
+        shell.dispatch_diag_action(
+            &mut ctrl,
+            diagnostics::DiagnosticsAction::SetDrawerOpen { open: false },
+            &mut effects,
+        );
+        assert!(
+            !ctrl.prefs().diagnostics_open,
+            "the close is applied before the arm reads it"
+        );
+        let req = shell
+            .take_window_lock()
+            .expect("closing the stats drawer arms a re-lock");
+        assert_eq!(
+            req.chrome_h_pts,
+            base + diagnostics::BAR_HEIGHT,
+            "close restores the bar height — stale drawer geometry never applies"
+        );
+        assert!(shell.take_window_lock().is_none());
+    }
+
+    /// VL (window-lock, Task 2): a negotiated capture-dims change through a
+    /// shell run ((1280,720) → (1920,1080)) arms ONE pending re-lock carrying
+    /// the new aspect; an unchanged dims run arms nothing.
+    #[test]
+    fn vl_t2_capture_dims_change_arms_relock_through_run() {
+        let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+        let mut shell = StudioShell::new();
+        shell.capture_dims = (1280, 720);
+        shell.last_layout = Some(ShellLayout::Wide);
+        let vm = ctrl.build_view_model(0);
+        let mut data = shell_data();
+        data.capture_dims = (1920, 1080);
+        let mut pass = ShellPass::default();
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let _ = testutil::headless_root(&ctx, 1600.0, 900.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        let req = shell
+            .take_window_lock()
+            .expect("the capture-dims change arms a re-lock");
+        assert_eq!(
+            req.output_aspect_px,
+            (1920, 1080),
+            "the lock carries the new aspect"
+        );
+
+        // An unchanged dims run arms nothing.
+        let _ = testutil::headless_root(&ctx, 1600.0, 900.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        assert!(
+            shell.take_window_lock().is_none(),
+            "an unchanged dims run arms nothing"
+        );
+    }
+
+    /// VL (window-lock, Task 2): `current_window_fit` reproduces the
+    /// FitWindowToPreview button's chrome math per tier — Wide/Standard both
+    /// rails, Compact the right rail, Narrow the 28 px gutter — and yields
+    /// `None` before the first layout pass. The button intent still arms
+    /// `pending_window_fit` from the same geometry (no regression).
+    #[test]
+    fn vl_t2_current_window_fit_tier_parity_with_button() {
+        let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+        let mut prefs = ctrl.prefs().clone();
+        prefs.rail_widths = [300, 350];
+        let _ = ctrl.apply_device_prefs(prefs);
+        let (left, right) = (300.0, 350.0);
+
+        let mut shell = StudioShell::new();
+        assert!(
+            shell.current_window_fit(&ctrl).is_none(),
+            "no layout measured yet — no geometry"
+        );
+
+        for (tier, expected_w) in [
+            (ShellLayout::Wide, left + right),
+            (ShellLayout::Standard, left + right),
+            (ShellLayout::Compact, right),
+            (ShellLayout::Narrow, NARROW_GUTTER_WIDTH),
+        ] {
+            shell.last_layout = Some(tier);
+            shell.last_banner_height = 12.0;
+            let fit = shell
+                .current_window_fit(&ctrl)
+                .expect("measured layout yields geometry");
+            assert_eq!(fit.chrome_w_pts, expected_w, "{tier:?} tier chrome width");
+            assert_eq!(
+                fit.chrome_h_pts,
+                IO_BAR_HEIGHT + 12.0 + diagnostics::BAR_HEIGHT + viewport::VIEWPORT_TOOLBAR_HEIGHT,
+                "{tier:?} tier chrome height (closed drawer)"
+            );
+            // Button parity: the intent arms pending_window_fit from the same math.
+            let mut effects = Vec::new();
+            shell.dispatch_intent(&mut ctrl, PanelIntent::FitWindowToPreview, &mut effects);
+            let armed = shell
+                .pending_window_fit
+                .expect("the button still arms the one-shot request");
+            assert_eq!(
+                armed.chrome_w_pts, fit.chrome_w_pts,
+                "{tier:?} width parity"
+            );
+            assert_eq!(
+                armed.chrome_h_pts, fit.chrome_h_pts,
+                "{tier:?} height parity"
+            );
+            assert_eq!(
+                armed.output_aspect_px, fit.output_aspect_px,
+                "{tier:?} aspect parity"
+            );
+            shell.pending_window_fit = None;
+        }
     }
 
     /// F6 cycles the region focus forward and backward through all five.
