@@ -901,9 +901,9 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
      Center-fit (Task 10) remains the fallback. Geometry computation lives in `app/controller.rs`
      (headless-testable), the request in `frontend/egui/window.rs`.
 * **Acceptance criteria:**
-  - [ ] Unit tests: target-size math across UI scales, custom rail widths, and all layout tiers;
+  - [x] Unit tests: target-size math across UI scales, custom rail widths, and all layout tiers;
         work-area clamping; dirty state and output config untouched by the action.
-  - [ ] Single-shot request semantics: a clamped/denied result produces no retry loop and leaves a
+  - [x] Single-shot request semantics: a clamped/denied result produces no retry loop and leaves a
         usable centered stage (Review Focus #4). `#[ignore]` hardware check on the real WM or
         reported as an unrun gap.
 * **Verification:** `cargo test -p greencam-ui --no-default-features` (geometry) ·
@@ -911,6 +911,65 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
 * **Files touched:** `crates/greencam-ui/src/app/controller.rs`,
   `crates/greencam-ui/src/frontend/egui/{window.rs,panels/viewport.rs}`
 * **Estimated scope:** M (3 files)
+
+**Task 12 results (2026-12-20, merged `b8faacc`, worktree base `999c1f0`):**
+
+* **Files:** `controller.rs` +393, `panels/mod.rs` +194, `panels/viewport.rs` +216, `window.rs`
+  +105, `examples/real_window_fit.rs` +178, `keys.rs` +6, `i18n.rs` +5 (+1095/−2). **Three
+  lead-approved extensions, all recorded in the commit message:** (1) mod.rs wiring — panels emit
+  only frozen `UiCommand`/`PanelIntent` and no window-fit variant exists; `AppEffect` is
+  spec-frozen; (2) `StrKey::WindowFitLimited` — additive frozen key (T5's A11yLookMenu/A11yResize
+  precedent), `all_keys()` entry included (the T5 QA must-fix pattern); (3)
+  `examples/real_window_fit.rs` — see the cfg-gate resolution below. keys.rs/i18n.rs verified
+  purely additive (zero deletions, lead-checked).
+* **cfg-gate resolution (structural, lead decision):** the in-crate `#[ignore]` real-WM test is
+  IMPOSSIBLE — winit 0.30 panics creating an EventLoop off the main thread unless the M0-gated
+  `with_any_thread` hatch is used, libtest always spawns threads, and the M0 gate
+  `cfg_scan_only_greencam_io` forbids the hatch outside greencam-io (absolute; never weakened).
+  Resolution: a crate EXAMPLE (`crates/greencam-ui/examples/real_window_fit.rs`) — `main()` runs
+  on the OS main thread, zero `target_os` cfg lines (lead-verified in diff; M0 gate 5/5 green),
+  compiles only under `--features frontend-egui`, zero new dependencies, minimal self-contained
+  (inline aspect projection; the geometry stays unit-tested in-crate). Permanently runnable:
+  `cargo run -p greencam-ui --features frontend-egui --example real_window_fit`.
+* **Geometry (controller.rs):** `WindowFitInput`/`WindowFitTarget` + `AppController::plan_window_fit`
+  — pure `&self` Euclidean projection of the stage onto the aspect-constraint line, chrome as
+  translation, clamp to the work area, `clamped`/`imprecise` flags, degenerate window keeps size.
+  NEVER mutates prefs/Look/dirty/output config — acceptance tests assert `prefs + is_dirty`
+  unchanged across the action. Per-tier chrome: Wide/Standard include both rails; Compact right
+  rail only; Narrow the 28 px gutter; tier is never switched.
+* **Wiring (mod.rs, approved hunks):** `PanelIntent::FitWindowToPreview` appended LAST (no
+  reordering); `WindowFitRequest{chrome_w_pts, chrome_h_pts, output_aspect_px}`; `StudioShell`
+  gains `last_layout`/`last_banner_height`/`pending_window_fit`/`fit_explained_until`;
+  `take_window_fit()` (per the `take_reprobe` precedent) + `arm_window_fit_explained()` (4 s,
+  Task 11's toast slot). The dispatch arm computes tier chrome from the shell's measurements +
+  the EXISTING private `rail_widths` (no visibility change). Placement: wide tiers inline
+  (`fit_window_button`), narrow tier inside the existing labelled Output-fit overflow menu
+  (Task 10's seam) — lead-approved; a separate menu button would be redundant.
+* **Single-shot semantics:** one `set_inner_size` request, consumed on the next `Resized`; no
+  retry loop; clamped/denied result → non-blocking explanation toast (frozen key copy) +
+  center-fit (Task 10) remains the usable fallback. Silent WM denial (no `Resized` ever) is
+  undetectable by winit 0.30 by design — the example prints its 5 s deadline message and exits.
+* **Copy decision (lead condition):** the em-dash in "Window fit limited — the preview stays
+  centered." PASSED the runtime charmap gate `ux03_frozen_copy_has_no_fallback_glyphs` — kept
+  verbatim (the fallback colon variant was not needed); decision recorded here per the condition.
+* **Tests (9 new, `ux12` filter 9/0):** target-size math across UI scales/custom rail widths/all
+  tiers, work-area clamping, never-dirty/never-config-change invariants, single-shot semantics
+  (clamped → no retry; centered stage usable), toast explanation. egui 0.35 hover-frame-then-click
+  pattern applied (Task 10's finding).
+* **Real-WM evidence (honest gaps):** the example ran on Xvfb `:1` with the dev-only hatch —
+  Xvfb DECLINED the oversized target → one-shot outcome reported once, exit 0, no retry loop; the
+  decline path is proven. Xvfb `:1` reports NO primary monitor (clamp bound None) and has no WM
+  manager, so the fit-lands case and the clamp path with a real monitor bound are UNRUN — T15
+  runtime-matrix item: run the example on a real WM session and record the output in the PR
+  report. No GUI click automation exists on this host.
+* **Merge note (lead, honest):** the first merge commit `403220e` caught 6 of 7 files —
+  `examples/` was untracked and `git add -u` skipped it; the lead amended (`b8faacc`, before any
+  push) and verified the stat +1095/−2 matches the implementer's branch exactly; the example
+  compiled during the merged-tree test run (cargo builds examples under `--all-features`).
+* **Gates:** implementer ran the full serial suite: fmt; clippy `-D warnings` 0; workspace serial
+  (greencam-ui lib 262/0, M0 cfg gate 5/5); check-docs 34/0/0; rayloc clean (hook re-ran at
+  commit). Lead re-verified on the amended tree: fmt; `ux12` 9/0; check-docs; rayloc clean at
+  both commits.
 
 #### Task 13: Simplify the start screen's future-AI controls (UX-11)
 
