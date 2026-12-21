@@ -82,11 +82,17 @@ pub fn render(
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<InspectorAction>,
 ) {
-    ui.vertical(|ui| match ctrl.selected_layer() {
-        Some(instance_id) => {
-            layer_section(ui, vm, strings, ctrl, instance_id, out, actions);
+    ui.vertical(|ui| {
+        // UX-05: 4 px control gaps on the 4 px scale (egui's 3 px default
+        // packed the labels/controls against the preview); section breaks
+        // carry the extra space (hairlines + the SM markers below).
+        ui.spacing_mut().item_spacing.y = theme::spacing::XS;
+        match ctrl.selected_layer() {
+            Some(instance_id) => {
+                layer_section(ui, vm, strings, ctrl, instance_id, out, actions);
+            }
+            None => global_view(ui, strings, ctrl, out, actions),
         }
-        None => global_view(ui, strings, ctrl, out, actions),
     });
 }
 
@@ -239,6 +245,11 @@ fn layer_section(
 
     // --- Section 2: manifest params (zero plugin_id hardcoding — every
     // widget comes from Task 6's `WidgetSpec`s built from the manifest). ---
+    if !vm.inspector.is_empty() {
+        // UX-05: `border.subtle` hairline between the common controls and
+        // the manifest-param section.
+        ui.separator();
+    }
     for spec in &vm.inspector {
         render_spec(ui, strings, manifest, spec, out);
     }

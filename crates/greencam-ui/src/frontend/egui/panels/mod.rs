@@ -567,18 +567,29 @@ const SPLIT_RATIO_MAX: f32 = 0.8;
 const DRAWER_MIN_PANE_H: f32 = 120.0;
 
 // UX-07: calibrated Layers-content model — headless measurement at 300 px
-// rail width, scale 1.0 (n=0/1/2/4/8/16/32 measured 148/157/210/316/528/952/
-// 1800 px): chrome ≈ 104 px with ≥ 1 layer, ≈ 53 px per row, 148 px empty.
-// Drives the content-aware default split so a 1-layer rail never claims half
-// the column (UX-07 blank-area finding).
-const LAYERS_CHROME_H: f32 = 104.0;
-const LAYER_ROW_H: f32 = 53.0;
-const LAYERS_EMPTY_H: f32 = 148.0;
+// rail width, scale 1.0. Re-measured after UX-05 (Task 9): the 8 px outer
+// rail padding and the 8 px section / 4 px row gaps grew the rendered
+// content (n=0/1/8/32 measured 180/187/572/1892 px): chrome ≈ 132 px with
+// ≥ 1 layer, ≈ 55 px per row, 180 px empty. Drives the content-aware default
+// split so a 1-layer rail never claims half the column (UX-07 blank-area
+// finding).
+const LAYERS_CHROME_H: f32 = 132.0;
+const LAYER_ROW_H: f32 = 55.0;
+const LAYERS_EMPTY_H: f32 = 180.0;
 
 // UX-07: stable ScrollArea ids — the Layers/Inspector panes keep scroll
 // position across tiers and window resizes (same logical pane everywhere).
 const LAYERS_SCROLL_SALT: &str = "ux07.layers_scroll";
 const INSP_SCROLL_SALT: &str = "ux07.inspector_scroll";
+
+/// UX-05: the 8 px outer rail padding (ui-ux.md §1 spacing scale), applied
+/// INSIDE the scroll content of both rails — the rails are bare child UIs
+/// today, so headings touch and rows stick to the rail boundary (the UX-05
+/// clipped-heading finding). Every tier (wide/compact/narrow drawer) shares
+/// the `layers_content`/`inspector_content` closures, so one constant covers
+/// them all; the pane rects (and the ux07 ring geometry) are untouched.
+const RAIL_PADDING: egui::Margin =
+    egui::Margin::same(crate::frontend::egui::theme::spacing::SM as i8);
 
 /// Persistent shell state across frames (owned by the Task 11 frontend).
 #[derive(Debug)]
@@ -1218,17 +1229,23 @@ impl StudioShell {
         stack: &mut layer_stack::LayerStackState,
         pass: &mut ShellPass,
     ) {
-        layer_stack::render(
-            ui,
-            vm,
-            strings,
-            ctrl,
-            manifests,
-            folded,
-            stack,
-            &mut pass.layer_commands,
-            &mut pass.layer_actions,
-        );
+        // UX-05: the invisible frame carries the 8 px outer rail padding
+        // inside the scroll content (no fill, no stroke — not a card).
+        egui::Frame::new()
+            .inner_margin(RAIL_PADDING)
+            .show(ui, |ui| {
+                layer_stack::render(
+                    ui,
+                    vm,
+                    strings,
+                    ctrl,
+                    manifests,
+                    folded,
+                    stack,
+                    &mut pass.layer_commands,
+                    &mut pass.layer_actions,
+                );
+            });
     }
 
     fn render_inspector(
@@ -1357,15 +1374,21 @@ impl StudioShell {
         state: &mut inspector::InspectorState,
         pass: &mut ShellPass,
     ) {
-        inspector::render(
-            ui,
-            vm,
-            strings,
-            ctrl,
-            state,
-            &mut pass.inspector_commands,
-            &mut pass.inspector_actions,
-        );
+        // UX-05: the invisible frame carries the 8 px outer rail padding
+        // inside the scroll content (no fill, no stroke — not a card).
+        egui::Frame::new()
+            .inner_margin(RAIL_PADDING)
+            .show(ui, |ui| {
+                inspector::render(
+                    ui,
+                    vm,
+                    strings,
+                    ctrl,
+                    state,
+                    &mut pass.inspector_commands,
+                    &mut pass.inspector_actions,
+                );
+            });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2946,8 +2969,15 @@ mod shell_tests {
             "the pane must not overshoot the 1-layer content (pane {} vs estimate {est:.1})",
             layers.height()
         );
-        // Exact tiling: Layers | band | Inspector, no gaps or overlaps.
-        assert_eq!(band.height(), SPLIT_BAND_H);
+        // Exact tiling: Layers | band | Inspector, no gaps or overlaps. The
+        // band's DERIVED height carries f32 rounding (its min.y comes from the
+        // content-aware split, which UX-05 recalibrated), so it gets an
+        // epsilon; the tiling coordinates themselves stay exact.
+        assert!(
+            (band.height() - SPLIT_BAND_H).abs() < 0.01,
+            "the band is 28 px (got {:.6})",
+            band.height()
+        );
         assert_eq!(
             layers.max.y, band.min.y,
             "no gap between Layers and the band"
@@ -3350,6 +3380,203 @@ mod shell_tests {
         assert!(
             (on_disk - f64::from(persisted)).abs() < 1e-6,
             "settings.toml carries the dragged ratio ({on_disk} vs {persisted:.6})"
+        );
+    }
+
+    // ---- UX-05 (Task 9): rail spacing & alignment system ----
+
+    /// Every AccessKit node whose bounds centre falls inside `rect` — the
+    /// headless seam for "assert aligned rect edges": bounds live in the same
+    /// logical points the pane rects use.
+    fn nodes_centred_in(out: &egui::FullOutput, rect: Rect) -> Vec<(String, Rect)> {
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit tree");
+        update
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| {
+                // Plain `Role::Label` nodes carry their text in `value`
+                // (accesskit: label-role text goes via value, not label);
+                // controls carry it in `label`.
+                let text = node.label().or(node.value())?.to_owned();
+                let b = node.bounds()?;
+                let r = Rect::from_two_pos(
+                    egui::pos2(b.x0 as f32, b.y0 as f32),
+                    egui::pos2(b.x1 as f32, b.y1 as f32),
+                );
+                (r.center().x >= rect.min.x
+                    && r.center().x <= rect.max.x
+                    && r.center().y >= rect.min.y
+                    && r.center().y <= rect.max.y)
+                    .then_some((text, r))
+            })
+            .collect()
+    }
+
+    /// UX-05 acceptance: at the MINIMUM rail widths (240 / 260 px) and at
+    /// 200 % scale, no heading or control touches or clips at the rail edge —
+    /// every node sits inside the 8 px padded content rect — and the related
+    /// labels/controls share the padded left/right edges (rect edges asserted
+    /// headless via AccessKit bounds).
+    #[test]
+    fn ux09_rails_pad_content_and_share_edges() {
+        let manifests = [fixture_manifest("tint-color")];
+        let (_dir, mut ctrl) = controller_with_manifests();
+        let layer = ctrl.instantiate_layer("tint-color").expect("layer");
+        ctrl.apply(UiCommand::SelectLayer(Some(layer)));
+        let vm = ctrl.build_view_model(0);
+        let data = shell_data();
+        let pad = crate::frontend::egui::theme::spacing::SM;
+        let eps = 0.5;
+
+        for scale in [1.0, 2.0] {
+            let ctx = egui::Context::default();
+            crate::frontend::egui::theme::apply(&ctx);
+            ctx.enable_accesskit();
+            let mut prefs = ctrl.prefs().clone();
+            prefs.rail_widths = [240, 260];
+            let _ = ctrl.apply_device_prefs(prefs);
+
+            let mut shell = StudioShell::new();
+            let mut pass = ShellPass::default();
+            let out = testutil::headless_root(&ctx, 1475.0, 900.0, scale, Vec::new(), |ui| {
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &manifests, &mut pass);
+            });
+            let note = format!("wide tier, rails 240/260, scale {scale}");
+            let layers = pass
+                .layer_pane_rect
+                .expect("wide tier records the Layers pane");
+            let inspector = pass
+                .inspector_pane_rect
+                .expect("wide tier records the Inspector pane");
+            assert_eq!(layers.width(), 240.0, "{note}: min Layers rail width");
+            assert_eq!(inspector.width(), 260.0, "{note}: min Inspector rail width");
+
+            // Layers rail: section titles share the padded left edge (UX-05:
+            // headings touch/clip at the bare edge today). The anchor rows'
+            // painted triangles lead their labels, so only the titles are in
+            // the shared-edge group; the sweep below still covers the anchors.
+            let nodes = nodes_centred_in(&out, layers);
+            for label in [
+                ctrl.strings()
+                    .get(crate::app::keys::StrKey::LookLabel)
+                    .to_owned(),
+                ctrl.strings().layer_count(1, 1),
+            ] {
+                let (_, r) = nodes.iter().find(|(l, _)| *l == label).unwrap_or_else(|| {
+                    panic!("{note}: no node labelled {label:?} in the Layers rail")
+                });
+                assert!(
+                    (r.min.x - (layers.min.x + pad)).abs() < eps,
+                    "{note}: {label:?} left edge {:.1} must sit on the padded edge {:.1} (UX-05 clipped-heading finding)",
+                    r.min.x,
+                    layers.min.x + pad
+                );
+            }
+            // Right-aligned actions share the padded right edge.
+            for key in [
+                crate::app::keys::StrKey::A11yLookMenu,
+                crate::app::keys::StrKey::ActionAddLayer,
+            ] {
+                let label = ctrl.strings().get(key).to_owned();
+                let (_, r) = nodes.iter().find(|(l, _)| *l == label).unwrap_or_else(|| {
+                    panic!("{note}: no node labelled {label:?} in the Layers rail")
+                });
+                assert!(
+                    (r.max.x - (layers.max.x - pad)).abs() < eps,
+                    "{note}: {label:?} right edge {:.1} must sit on the padded edge {:.1}",
+                    r.max.x,
+                    layers.max.x - pad
+                );
+            }
+            // Nothing touches or crosses the rail boundary at this scale.
+            for (label, r) in &nodes {
+                assert!(
+                    r.min.x >= layers.min.x + pad - eps,
+                    "{note}: {label:?} touches the Layers rail's left edge ({:.1} < {:.1})",
+                    r.min.x,
+                    layers.min.x + pad
+                );
+                assert!(
+                    r.max.x <= layers.max.x - pad + eps,
+                    "{note}: {label:?} crosses the Layers rail's right edge ({:.1} > {:.1})",
+                    r.max.x,
+                    layers.max.x - pad
+                );
+            }
+
+            // Inspector rail: section title + field labels share the padded
+            // left edge; nothing crosses either padded edge.
+            let nodes = nodes_centred_in(&out, inspector);
+            for key in [
+                crate::app::keys::StrKey::SectionLayer,
+                crate::app::keys::StrKey::ControlMaskScope,
+            ] {
+                let label = ctrl.strings().get(key).to_owned();
+                let (_, r) = nodes.iter().find(|(l, _)| *l == label).unwrap_or_else(|| {
+                    panic!("{note}: no node labelled {label:?} in the Inspector rail")
+                });
+                assert!(
+                    (r.min.x - (inspector.min.x + pad)).abs() < eps,
+                    "{note}: {label:?} left edge {:.1} must sit on the padded edge {:.1}",
+                    r.min.x,
+                    inspector.min.x + pad
+                );
+            }
+            for (label, r) in &nodes {
+                assert!(
+                    r.min.x >= inspector.min.x + pad - eps,
+                    "{note}: {label:?} touches the Inspector rail's left edge ({:.1} < {:.1})",
+                    r.min.x,
+                    inspector.min.x + pad
+                );
+                assert!(
+                    r.max.x <= inspector.max.x - pad + eps,
+                    "{note}: {label:?} crosses the Inspector rail's right edge ({:.1} > {:.1})",
+                    r.max.x,
+                    inspector.max.x - pad
+                );
+            }
+        }
+    }
+
+    /// UX-05 acceptance (regression guard): at 1024×768 the viewport stays
+    /// dominant — wider than the rail column and taller than the stacked
+    /// Layers + Inspector panes — after the rail padding lands (no card
+    /// wrapping, no uniform large padding: `ui-ux.md` rejected pattern).
+    #[test]
+    fn ux09_viewport_stays_dominant_at_1024x768() {
+        let (_dir, mut ctrl) = controller_with_manifests();
+        let vm = ctrl.build_view_model(0);
+        let data = shell_data();
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let mut shell = StudioShell::new();
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        let viewport = pass.viewport_pane_rect.expect("viewport pane");
+        let right_w = ctrl.prefs().rail_widths[1].clamp(260, 400) as f32;
+        assert_eq!(
+            viewport.width(),
+            1024.0 - right_w,
+            "compact tier: the viewport takes the whole remainder beside the rail column"
+        );
+        assert!(
+            viewport.width() > right_w,
+            "the viewport stays dominant over the {right_w} px rail column at 1024×768 ({:.0} vs {right_w})",
+            viewport.width()
+        );
+        let panes = pass.layer_pane_rect.expect("Layers pane").height()
+            + pass.inspector_pane_rect.expect("Inspector pane").height();
+        assert!(
+            viewport.height() >= panes,
+            "the viewport is at least as tall as the stacked rail panes ({:.0} vs {panes:.0})",
+            viewport.height()
         );
     }
 }

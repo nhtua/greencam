@@ -142,17 +142,25 @@ pub fn render(
 ) {
     handle_keyboard(ui, vm, strings, state, out, actions);
     ui.vertical(|ui| {
+        // UX-05: 8 px section gaps on the 4 px scale (egui's 3 px default
+        // packed the header, the count row, and the list together).
+        ui.spacing_mut().item_spacing.y = theme::spacing::SM;
         look_header(ui, strings, ctrl, state, out);
+        // UX-05: `border.subtle` hairline between the Look header and the
+        // stack (the theme's noninteractive stroke IS `BORDER_SUBTLE`).
         ui.separator();
         stack_controls(ui, vm, strings, state, manifests, actions);
-        ui.add_space(theme::spacing::XS);
         let enabled = vm.layers.iter().filter(|row| row.enabled).count();
         if enabled == 0 {
             empty_state(ui, strings, actions);
         }
         if !vm.layers.is_empty() {
-            layer_list(ui, vm, strings, ctrl, folded, state, out, actions);
-            rail_footer(ui, strings, vm, folded);
+            // UX-05: 4 px row/control gaps inside the stack block.
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = theme::spacing::XS;
+                layer_list(ui, vm, strings, ctrl, folded, state, out, actions);
+                rail_footer(ui, strings, vm, folded);
+            });
         }
     });
 }
