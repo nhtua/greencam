@@ -984,12 +984,69 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
   vertically in narrow rails and show the weights picker only when RVM is selected. Amend
   `ui-ux.md:230` (global view) in the same commit — a deliberate simplification, not new controls.
 * **Acceptance criteria:**
-  - [ ] Tests: collapsed disclosure renders disabled controls; weights picker appears only for RVM;
+  - [x] Tests: collapsed disclosure renders disabled controls; weights picker appears only for RVM;
         radio labels do not clip at 240/260 px rails or 2.0 scale; `ui-ux.md` amended.
 * **Verification:** `cargo test -p greencam-ui --all-features inspector`
 * **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/inspector.rs`,
   `docs/modules/m5-desktop-ui/ui-ux.md`
 * **Estimated scope:** S–M (2 files incl. doc amendment)
+
+**Task 13 results (2026-12-20, merged `06c9f9a`, worktree base `8ab02d0`):**
+
+* **Files:** `inspector.rs` +422/−55 region, `ui-ux.md` net-zero (+369/−55) — exactly the plan's
+  2 files (lead-verified); no new StrKeys, no persistence surface.
+* **Divergent-base merge (first of the wave):** the branch was dispatched while origin was at
+  `8ab02d0` (parallelism with T11) and landed after T10/T11/T12 — a genuine 3-way merge. Lead
+  verified the merged tree: exactly 2 modified files; T10/T11/T12 content intact
+  (`viewport_stage_rect` ×3, toast overlay/focus ×8, `plan_window_fit` ×12 in the working tree);
+  ui-ux.md 252 lines with :230 = the new Global View bullet and :250 = the AccessKit bullet (T14's
+  site stable). Full serial suite re-run on the merged tree: **exit 0, 44 suites, 698 passed /
+  0 failed**.
+* **Frozen key verified FIRST (no copy question):** `StrKey::AiMattingM6Notice` = "AI matting
+  arrives in M6" exists verbatim (keys.rs:484, i18n.rs:299, verbatim test i18n.rs:1107).
+* **Implementation:** `ui.collapsing(AiMattingM6Notice)` wraps the AI Model + Mask Quality sections
+  (collapsed by default, egui memory — same idiom as the existing Advanced/Details disclosures);
+  inside, `ui.add_enabled_ui(false, …)` disables everything until M6 — behaviorally tested: clicks
+  emit no actions and prefs never change. Radios stacked vertically (no `ui.horizontal`); the weights
+  picker gated on `is_rvm`; the M6 badge now `Label::wrap_mode(Wrap)` (host_banner idiom — it also
+  overflowed narrow rails); "Reset All to Defaults" stays directly visible (not an AI control). All
+  copy via existing StrKeys — string_table_lint green.
+* **RED (TDD):** a temporary probe dumped the pre-fix AccessKit tree at a 240 px root — the RVM
+  radio node spanned x0 201.5 → x1 374.0 (**134 px overflow**, the review's clipping), badge x1
+  252.25, "Choose Weights Folder…" present with the default MODNet pref, nothing disabled, no
+  disclosure node. The 3 ux11 tests failed red on "no disclosure node labelled 'AI matting arrives
+  in M6'" and passed green after the fix. Probe removed before commit.
+* **Tests (3 new, headless AccessKit, ux09 idiom):**
+  `ux11_inspector_ai_controls_live_behind_collapsed_m6_disclosure` (collapsed: header only + Reset
+  visible, zero AI nodes; expanded: all 4 radios disabled; clicking a disabled radio emits no
+  action, pref unchanged); `ux11_inspector_weights_picker_renders_only_for_rvm` (absent with
+  MODNet, present + disabled with RVM); `ux11_inspector_ai_controls_never_clip_at_min_rails` (rails
+  240/260 × scales 1.0/2.0 — every node inside the padded rail edges). inspector suite 10/10.
+* **Panels count resolution (lead, no regression):** the implementer's "panels 80/80" was against
+  THEIR `8ab02d0` base (T9's 77 + 3). The merged tree carries T12's panel tests too: 87 + 3 = **90/0**;
+  ux10 8/0, ux12 9/0, host_banner 3/0 (T5 icons), ux09 green — nothing lost in the merge.
+* **ui-ux.md:230 amended same-commit, NET-ZERO:** single hunk at :227-233, file stays 252 lines,
+  all 17 downstream citations ≥ :148 valid, :176-177 (Task 11's site) untouched, metadata date
+  unchanged; **:250 verified stable on the merged tree** (T14's mandatory site). The review's
+  ":229" citation is stale-by-one (:229 is the MatteEdge bullet) — the plan's :230 is correct,
+  verified BY CONTENT.
+* **Non-regression:** Task 9's hairlines (:139/:251/:261) intact, ux09 tests green unmodified;
+  Task 5's painted icons untouched.
+* **Recorded honest gaps:** (1) headless-only — the disclosure's painted look (chevron, disabled
+  greying) is unverified visually (same gap class as Tasks 6/8 → T15 runtime matrix); (2) the
+  pre-existing "CPU clamp badge when active" phrase at :230 kept verbatim — no code renders that
+  badge; status quo preserved, adjudicating it is outside Task 13; (3) disclosure open/closed is
+  egui-memory only (default collapsed), not persisted — consistent with Advanced/Details; (4) no
+  bench numbers — layout-only, no hot path; (5) scale 2.0 runs layout in logical points per Task 9's
+  recorded note — the 2.0 leg asserts the same logical geometry as ux07/ux09.
+* **Re-derived anchors (post-commit):** `global_view()` starts :675 (was :669-737 pre-commit; the
+  plan's :658-725 was stale after Task 9's +19); AI Model radios :679-696 → collapsed wrap;
+  `ChooseRvmFolder` :697-702 → RVM-gated; M6 badge :704 → wrap mode; Mask Quality :706-727;
+  Reset :729-736 (pre-commit numbering).
+* **Gates:** implementer ran the full serial suite on their tree (680/0); lead ran fmt + the six
+  suite filters + check-docs 34/0/0 on the merged tree, then the FULL serial suite on the merged
+  tree (exit 0, 44 suites, 698/0 — evidence captured with the exit code, not a truncated tail);
+  rayloc clean at both commits (hook re-ran; 2 files, 369 lines).
 
 #### Task 14: Carryovers — A1 live-region announcements, I5 slider numeric editing
 
