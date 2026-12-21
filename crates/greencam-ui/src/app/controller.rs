@@ -2469,6 +2469,11 @@ pub struct WindowFitTarget {
     pub imprecise: bool,
 }
 
+/// Narrowest inner window width the viewport window-lock will target, in
+/// egui points: below it the stage cannot hold a usable preview. The
+/// controller converts it by os_scale × ui_scale like the chrome inputs.
+pub const MIN_WINDOW_WIDTH_PTS: f32 = 800.0;
+
 impl AppController {
     /// UX-09 (Task 12): plan the "Fit window to preview" target — the
     /// NEAREST inner size to the current window whose viewport stage matches
@@ -2522,6 +2527,70 @@ impl AppController {
             if height > work_h {
                 height = work_h.max(1.0);
                 imprecise = true;
+            }
+        }
+        WindowFitTarget {
+            width_px: width.round().max(1.0) as u32,
+            height_px: height.round().max(1.0) as u32,
+            imprecise,
+        }
+    }
+
+    /// VL (Task 1): plan the viewport window-lock target — PRESERVE the
+    /// current inner width and derive the height that lands the viewport
+    /// stage on the output aspect: `height = (width − chrome_w) / aspect +
+    /// chrome_h`. Unlike the fit projection (which moves both axes), the
+    /// lock only ever moves the HEIGHT, so every width clamp stays
+    /// aspect-exact. The floor ([`MIN_WINDOW_WIDTH_PTS`]) and the work area
+    /// shrink WIDTH, never height, and the floor outranks the work area —
+    /// when the work area is smaller than the floor needs, the floor wins
+    /// and the derived height may exceed it (`imprecise`).
+    ///
+    /// PURE: never mutates device prefs, the Look draft, the dirty state, or
+    /// the undo ring, and never touches camera/output resolution or aspect
+    /// mode. The UI scale comes from the controller's own prefs; the OS
+    /// scale and work area are supplied by the windowed shell.
+    pub fn plan_window_lock(&self, input: &WindowFitInput) -> WindowFitTarget {
+        let scale = input.os_scale * self.prefs().ui_scale;
+        let chrome_w = input.chrome_w_pts * scale;
+        let chrome_h = input.chrome_h_pts * scale;
+        let inner_w = input.inner_px.0 as f32;
+        let stage_w = inner_w - chrome_w;
+        if stage_w <= 0.0 {
+            // No usable stage width (window narrower than its chrome): keep
+            // the current size and report the exact lock impossible.
+            return WindowFitTarget {
+                width_px: input.inner_px.0.max(1),
+                height_px: input.inner_px.1.max(1),
+                imprecise: true,
+            };
+        }
+        let aspect =
+            (input.output_aspect_px.0.max(1) as f32) / (input.output_aspect_px.1.max(1) as f32);
+        let floor_w = MIN_WINDOW_WIDTH_PTS * scale;
+        // The width is preserved (floored); the height is derived from it,
+        // so the stage lands exactly on the aspect.
+        let mut width = inner_w.max(floor_w);
+        let mut height = (width - chrome_w) / aspect + chrome_h;
+        let mut imprecise = false;
+        if let Some((work_w, work_h)) = input.work_area_px {
+            let work_w = work_w as f32;
+            let work_h = work_h as f32;
+            // The work area shrinks WIDTH only — the widest window whose
+            // derived height still fits is (work_h − chrome_h)·aspect +
+            // chrome_w. The floor outranks the work area: when the allowed
+            // width falls below the floor, the floor wins and the derived
+            // height may exceed the work area.
+            let allowed = work_w.min((work_h - chrome_h) * aspect + chrome_w);
+            if width > allowed {
+                if allowed >= floor_w {
+                    width = allowed;
+                    height = (width - chrome_w) / aspect + chrome_h;
+                } else {
+                    width = floor_w;
+                    height = (floor_w - chrome_w) / aspect + chrome_h;
+                    imprecise = true;
+                }
             }
         }
         WindowFitTarget {
@@ -4396,5 +4465,169 @@ mod tests {
         // Projection: stage (1020, 896) → height 1116.5 → (1207.9, 1220.5).
         assert!((target.width_px as f32 - 1207.9).abs() < 1.5, "{target:?}");
         assert!((target.height_px as f32 - 1220.5).abs() < 1.5, "{target:?}");
+    }
+
+    // ---- VL (Task 1): viewport window-lock — width→height derivation ----
+    //
+    // The lock PRESERVES the current inner width and derives the height that
+    // lands the viewport stage on the output aspect. Same PURE contract as
+    // plan_window_fit: never mutates prefs/draft/dirty/undo. Chrome deltas in
+    // these tests are literal numbers — the app layer never imports the
+    // frontend's chrome constants.
+
+    /// 16:9 at scale 1.0: the width is PRESERVED (1400) and the height is
+    /// derived from it — stage_w = 1400 − 580 = 820, 820 / (16/9) + 104 =
+    /// 565.25 (the brief's "≈ 566"). The stage lands exactly on the aspect.
+    #[test]
+    fn plan_window_lock_preserves_width_and_derives_the_locked_height() {
+        let (c, _tmp) = controller("lock-basic");
+        let input = fit_input((1400, 900), 1.0, (1920, 1080), 580.0, FIT_CHROME_H, None);
+        let target = c.plan_window_lock(&input);
+        assert_eq!(target.width_px, 1400, "width preserved");
+        assert!(
+            (target.height_px as f32 - 565.25).abs() < 1.0,
+            "derived height: {target:?}"
+        );
+        assert!(!target.imprecise);
+        let a = 1920.0 / 1080.0;
+        let got = stage_aspect(&target, &input, 1.0);
+        assert!((got - a).abs() < 5e-3, "stage aspect {got:.4} != {a:.4}");
+    }
+
+    /// Opening the diagnostics strip adds 34 pt of chrome (104 → 138): at
+    /// scale 1.0 the target height rises by exactly 34.0 × scale. Width is
+    /// untouched by the chrome change.
+    #[test]
+    fn plan_window_lock_chrome_delta_raises_the_height_exactly() {
+        let (c, _tmp) = controller("lock-stats");
+        let closed = c.plan_window_lock(&fit_input(
+            (1400, 900),
+            1.0,
+            (1920, 1080),
+            580.0,
+            104.0,
+            None,
+        ));
+        let open = c.plan_window_lock(&fit_input(
+            (1400, 900),
+            1.0,
+            (1920, 1080),
+            580.0,
+            138.0,
+            None,
+        ));
+        assert_eq!(
+            open.height_px,
+            closed.height_px + 34,
+            "chrome_h 104 → 138 raises the target by 34.0 × scale"
+        );
+        assert_eq!(open.width_px, closed.width_px, "width untouched");
+    }
+
+    /// Below the 800 pt floor the width is clamped UP to round(800.0) and the
+    /// height is RE-DERIVED at the floor width — the lock stays exact.
+    #[test]
+    fn plan_window_lock_clamps_to_the_min_width_and_rederives_height() {
+        let (c, _tmp) = controller("lock-floor");
+        let target = c.plan_window_lock(&fit_input(
+            (700, 400),
+            1.0,
+            (1920, 1080),
+            580.0,
+            FIT_CHROME_H,
+            None,
+        ));
+        assert_eq!(target.width_px, 800);
+        // stage_w = 800 − 580 = 220 → 220/(16/9) + 104 = 227.75 → 228.
+        assert!((target.height_px as f32 - 227.75).abs() < 1.0, "{target:?}");
+        assert!(!target.imprecise);
+    }
+
+    /// A work area that cannot host the full width shrinks the WIDTH (never
+    /// the height); the height is re-derived at the clamped width, so the
+    /// lock survives exactly and stays precise.
+    #[test]
+    fn plan_window_lock_shrinks_width_to_fit_the_work_area_and_stays_exact() {
+        let (c, _tmp) = controller("lock-work");
+        let input = fit_input(
+            (2000, 1500),
+            1.0,
+            (1920, 1080),
+            580.0,
+            FIT_CHROME_H,
+            Some((1000, 600)),
+        );
+        let target = c.plan_window_lock(&input);
+        assert!(!target.imprecise, "the lock survives the shrink exactly");
+        assert_eq!(target.width_px, 1000);
+        // stage_w = 1000 − 580 = 420 → 420/(16/9) + 104 = 340.25 ≤ 600.
+        assert!((target.height_px as f32 - 340.25).abs() < 1.0, "{target:?}");
+        assert!(target.height_px <= 600);
+    }
+
+    /// Work area smaller than the floor needs: the FLOOR wins — width = 800,
+    /// the height stays derived (it may exceed the work area), imprecise.
+    #[test]
+    fn plan_window_lock_floor_wins_when_the_work_area_is_too_small() {
+        let (c, _tmp) = controller("lock-conflict");
+        let target = c.plan_window_lock(&fit_input(
+            (2000, 1500),
+            1.0,
+            (1920, 1080),
+            580.0,
+            FIT_CHROME_H,
+            Some((700, 300)),
+        ));
+        assert_eq!(target.width_px, 800, "floor wins over the work area");
+        // stage_w = 800 − 580 = 220 → 227.75, derived even if > work_h.
+        assert!((target.height_px as f32 - 227.75).abs() < 1.0, "{target:?}");
+        assert!(target.imprecise);
+    }
+
+    /// A window narrower than its chrome has no usable stage: keep the
+    /// current size and flag the exact lock impossible (the shell explains).
+    #[test]
+    fn plan_window_lock_keeps_size_when_the_window_is_narrower_than_chrome() {
+        let (c, _tmp) = controller("lock-degenerate");
+        let target = c.plan_window_lock(&fit_input(
+            (300, 200),
+            1.0,
+            (1920, 1080),
+            580.0,
+            FIT_CHROME_H,
+            None,
+        ));
+        assert_eq!(target.width_px, 300);
+        assert_eq!(target.height_px, 200);
+        assert!(target.imprecise);
+    }
+
+    /// A window already AT the lock target is a no-op (≤ 2 physical px of
+    /// rounding drift) — the single-shot request never walks.
+    #[test]
+    fn plan_window_lock_is_a_noop_when_already_at_the_target() {
+        let (c, _tmp) = controller("lock-noop");
+        let first = c.plan_window_lock(&fit_input(
+            (1400, 900),
+            1.0,
+            (1920, 1080),
+            580.0,
+            FIT_CHROME_H,
+            None,
+        ));
+        let second = c.plan_window_lock(&fit_input(
+            (first.width_px, first.height_px),
+            1.0,
+            (1920, 1080),
+            580.0,
+            FIT_CHROME_H,
+            None,
+        ));
+        assert!(!second.imprecise);
+        assert!(
+            second.width_px.abs_diff(first.width_px) <= 2
+                && second.height_px.abs_diff(first.height_px) <= 2,
+            "no-op drift: {first:?} → {second:?}"
+        );
     }
 }
