@@ -1,6 +1,7 @@
 //! Top I/O Bar (M5 plan Task 9;
 //! [`ui-ux.md`](../../../../../../docs/modules/m5-desktop-ui/ui-ux.md) §4.1):
-//! the slim 48 px bar — Camera selector, `[⚙ Camera & Output]` popover
+//! the slim 48 px bar — the reserved 32×32 logo slot, Camera selector,
+//! `[⚙ Camera & Output]` popover
 //! (capture mode/FPS, Resolution, Fit/Fill, Mirror toggles, UI Scale), Sink
 //! selector, the unified Start/Stop/Stop-retrying CTA, the status tally
 //! pill, and the retry countdown.
@@ -25,6 +26,10 @@ use crate::frontend::egui::theme;
 
 /// Fixed Top I/O Bar height (ui-ux §4.1: 48 px).
 pub const IO_BAR_HEIGHT: f32 = 48.0;
+
+/// UX-04: the logo slot reserved at the I/O bar's leading edge — 32×32 px,
+/// identity chrome rather than a control group (ui-ux §4.1).
+const LOGO_SLOT_SIZE: f32 = 32.0;
 
 /// One enumerated capture device for the Camera dropdown. The shell filters
 /// GreenCam's own `v4l2loopback` output node (self-capture loopback guard,
@@ -103,48 +108,103 @@ pub fn cta_command(cta: Cta) -> Option<UiCommand> {
 }
 
 /// Render the Top I/O Bar into `ui` (the shell places it as the first row
-/// of the I/O region). Appends commands/intents to `out`.
+/// of the I/O region). Appends commands/intents to `out`. Returns the rect
+/// of the reserved 32×32 logo slot at the leading edge (UX-04) — identity
+/// chrome reserved for the real GreenCam asset, never a control.
 pub fn io_bar(
     ui: &mut egui::Ui,
     controller: &AppController,
     strings: &StringTable,
     ctx: &IoBarCtx<'_>,
     out: &mut PanelOut,
-) {
+) -> egui::Rect {
     let frame = egui::Frame::default()
         .fill(theme::BG_CHROME)
         .inner_margin(egui::vec2(theme::spacing::MD, 0.0));
-    frame.show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = theme::spacing::SM;
-            camera_selector(ui, controller, ctx, out);
-            camera_output_popover(ui, controller, strings, ctx, out);
-            sink_selector(ui, controller, ctx, out);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                tally_pill(ui, controller, strings, ctx);
-                cta_button(ui, controller, strings, out);
-            });
-        });
-    });
+    let logo_rect = frame
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = theme::spacing::SM;
+                // UX-04: the reserved identity slot leads the bar — the
+                // camera selector is allocated strictly after it, so the
+                // selector can never fill it.
+                let logo = logo_slot(ui);
+                camera_selector(ui, controller, strings, ctx, out);
+                camera_output_popover(ui, controller, strings, ctx, out);
+                sink_selector(ui, controller, strings, ctx, out);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    tally_pill(ui, controller, strings, ctx);
+                    cta_button(ui, controller, strings, out);
+                });
+                logo.rect
+            })
+            .inner
+        })
+        .inner;
+    logo_rect
 }
 
 // ---------------------------------------------------------------------------
 // Groups
 // ---------------------------------------------------------------------------
 
+/// UX-04: reserve the 32×32 logo slot at the bar's leading edge and paint
+/// the neutral placeholder (surface fill + hairline stroke) that stands in
+/// until the real GreenCam asset lands. Hover sense only — NOT a button
+/// (the review allows one only with a real action; there is none). The
+/// camera selector is allocated after this slot, so it can never fill it.
+fn logo_slot(ui: &mut egui::Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(LOGO_SLOT_SIZE, LOGO_SLOT_SIZE),
+        egui::Sense::hover(),
+    );
+    let radius = ui.visuals().widgets.inactive.corner_radius;
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, radius, theme::BG_SURFACE);
+    painter.rect_stroke(
+        rect,
+        radius,
+        egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+    response
+}
+
+/// UX-04: the selector's visible label + hover tooltip, zero-alloc. A
+/// matched, non-empty name is shown in full (the 150 px combo truncates it)
+/// and carried by the tooltip; a blank or missing match falls back to the
+/// frozen placeholder — the combo is never blank.
+#[must_use]
+fn selector_label<'a>(
+    strings: &StringTable,
+    placeholder: StrKey,
+    matched_name: Option<&'a str>,
+) -> (&'a str, Option<&'a str>) {
+    match matched_name.filter(|name| !name.is_empty()) {
+        Some(name) => (name, Some(name)),
+        None => (strings.get(placeholder), None),
+    }
+}
+
+/// The Camera dropdown (ui-ux §4.1). UX-04: a missing match (nothing
+/// selected, or a stale id) renders the frozen `Select camera` placeholder
+/// — never a blank combo; the matched name truncates in the 150 px box with
+/// the full name on hover.
 fn camera_selector(
     ui: &mut egui::Ui,
     controller: &AppController,
+    strings: &StringTable,
     ctx: &IoBarCtx<'_>,
     out: &mut PanelOut,
 ) {
     let selected = controller.prefs().camera_id.as_deref();
-    let current = ctx
+    let matched = ctx
         .cameras
         .iter()
         .find(|c| Some(c.id.as_str()) == selected)
-        .map_or_else(String::new, |c| c.name.clone());
-    egui::ComboBox::from_id_salt("greencam.camera")
+        .map(|c| c.name.as_str());
+    let (current, tooltip) = selector_label(strings, StrKey::SelectCamera, matched);
+    let ir = egui::ComboBox::from_id_salt("greencam.camera")
         .selected_text(current)
         .wrap_mode(egui::TextWrapMode::Truncate)
         .width(150.0)
@@ -160,6 +220,9 @@ fn camera_selector(
                 }
             }
         });
+    if let Some(text) = tooltip {
+        ir.response.on_hover_text(text);
+    }
 }
 
 /// Finding 17 (ui-ux §4.1 "negotiated/requested format & rate"): the
@@ -299,19 +362,25 @@ fn camera_output_popover(
     });
 }
 
+/// The Output Sink dropdown (ui-ux §4.1). UX-04: same contract as the
+/// camera selector — a missing match renders the frozen `Select output`
+/// placeholder, never a blank combo; the matched name truncates with the
+/// full name on hover.
 fn sink_selector(
     ui: &mut egui::Ui,
     controller: &AppController,
+    strings: &StringTable,
     ctx: &IoBarCtx<'_>,
     out: &mut PanelOut,
 ) {
     let selected = controller.prefs().sink_id.as_deref();
-    let current = ctx
+    let matched = ctx
         .sinks
         .iter()
         .find(|s| Some(s.id.as_str()) == selected)
-        .map_or_else(String::new, |s| s.name.clone());
-    egui::ComboBox::from_id_salt("greencam.sink")
+        .map(|s| s.name.as_str());
+    let (current, tooltip) = selector_label(strings, StrKey::SelectOutput, matched);
+    let ir = egui::ComboBox::from_id_salt("greencam.sink")
         .selected_text(current)
         .wrap_mode(egui::TextWrapMode::Truncate)
         .width(150.0)
@@ -327,6 +396,9 @@ fn sink_selector(
                 }
             }
         });
+    if let Some(text) = tooltip {
+        ir.response.on_hover_text(text);
+    }
 }
 
 /// The unified primary CTA (ui-ux §4.1): one button, four labels, state
@@ -769,5 +841,269 @@ mod tests {
         ));
         // The countdown line is live while the backoff is armed.
         assert!(controller.retry_countdown(1_000).is_some());
+    }
+
+    // -------------------------------------------------------------------------
+    // UX-04: reserved logo slot + explicit blank-selector placeholders
+    // -------------------------------------------------------------------------
+
+    /// One headless frame of the full bar on a fresh accesskit-enabled
+    /// context; returns the frame output and the emitted panel outputs.
+    fn render_bar(
+        controller: &AppController,
+        strings: &StringTable,
+        c: &IoBarCtx<'_>,
+        width: f32,
+        height: f32,
+        scale: f32,
+    ) -> (egui::FullOutput, PanelOut) {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let mut out = PanelOut::default();
+        let frame = testutil::headless_in(&ctx, width, height, scale, Vec::new(), |ui| {
+            io_bar(ui, controller, strings, c, &mut out);
+        });
+        (frame, out)
+    }
+
+    /// The rendered rect of the ComboBox whose AccessKit value equals
+    /// `value` (these fixtures leave nothing selected → the frozen
+    /// placeholders; a matched fixture passes its name).
+    fn combo_rect(out: &egui::FullOutput, value: &str) -> egui::Rect {
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit tree");
+        update
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::ComboBox)
+            .find(|(_, node)| node.value() == Some(value))
+            .map(|(_, node)| node.bounds().expect("combo node has bounds"))
+            .map(|b| {
+                egui::Rect::from_two_pos(
+                    egui::pos2(b.x0 as f32, b.y0 as f32),
+                    egui::pos2(b.x1 as f32, b.y1 as f32),
+                )
+            })
+            .expect("combo node found")
+    }
+
+    /// The AccessKit `value()` of every ComboBox node in a rendered frame —
+    /// UX-04 assertions run against the rendered tree, so the placeholder
+    /// must actually reach the screen, not just the decision function.
+    fn combo_values(out: &egui::FullOutput) -> Vec<Option<&str>> {
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit tree");
+        update
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == egui::accesskit::Role::ComboBox)
+            .map(|(_, node)| node.value())
+            .collect()
+    }
+
+    /// UX-04 acceptance: the logo slot is a 32×32 non-button rect at the
+    /// bar's leading edge at every size × scale — and the camera selector
+    /// is allocated strictly after it, so it can never fill the slot.
+    #[test]
+    fn ux04_logo_slot_is_32px_non_button_at_leading_edge() {
+        let strings = StringTable::new();
+        let (cameras, modes, sinks) = options();
+        let state = SinkState::Ready;
+        let (_dir, controller, _shared) = testutil::controller(state.clone());
+        let c = ctx(&cameras, &modes, &sinks, &state);
+
+        // The slot in isolation: exact 32×32, hover-only — not a button
+        // (the review allows one only with a real action; there is none).
+        testutil::headless(1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            let resp = logo_slot(ui);
+            assert_eq!(resp.rect.size(), egui::vec2(32.0, 32.0));
+            assert!(
+                !resp.sense.interactive(),
+                "the logo slot must stay a non-interactive placeholder"
+            );
+        });
+
+        // Placement across every captured size × every acceptance scale.
+        for (width, height) in [(1024.0, 768.0), (1440.0, 900.0), (932.0, 618.0)] {
+            for scale in testutil::SCALES {
+                let egui_ctx = egui::Context::default();
+                theme::apply(&egui_ctx);
+                egui_ctx.enable_accesskit();
+                let content_left = std::cell::Cell::new(f32::NAN);
+                let logo = std::cell::Cell::new(egui::Rect::ZERO);
+                let frame =
+                    testutil::headless_in(&egui_ctx, width, height, scale, Vec::new(), |ui| {
+                        content_left.set(ui.min_rect().left());
+                        logo.set(io_bar(
+                            ui,
+                            &controller,
+                            &strings,
+                            &c,
+                            &mut PanelOut::default(),
+                        ));
+                    });
+                let at = format!("{width}×{height} @ {scale}");
+                assert_eq!(logo.get().size(), egui::vec2(32.0, 32.0), "{at}");
+                // Leading edge: the slot starts exactly one frame margin
+                // into the bar content — nothing renders before it.
+                assert!(
+                    (logo.get().left() - (content_left.get() + theme::spacing::MD)).abs() < 0.01,
+                    "{at}: slot not at the leading edge: {:?} vs content left {}",
+                    logo.get(),
+                    content_left.get()
+                );
+                // The camera selector starts exactly one item spacing after
+                // the slot: allocated after it, never filling it, and
+                // vertically aligned with the bar's content row.
+                let camera = combo_rect(&frame, "Select camera");
+                assert!(
+                    (camera.left() - (logo.get().right() + theme::spacing::SM)).abs() < 0.01,
+                    "{at}: camera selector does not start after the slot: {camera:?} vs {:?}",
+                    logo.get()
+                );
+                assert!(
+                    (logo.get().center().y - camera.center().y).abs() < 0.01,
+                    "{at}: slot not vertically aligned with the bar content"
+                );
+            }
+        }
+    }
+
+    /// UX-04 acceptance: a blank selection renders the frozen placeholders —
+    /// `Select camera` / `Select output` — never an empty combo; a stale id
+    /// that matches nothing renders the placeholder too; a matched selection
+    /// shows its friendly name. Asserted on the rendered AccessKit tree.
+    #[test]
+    fn ux04_blank_selection_renders_frozen_placeholders() {
+        let strings = StringTable::new();
+        let (cameras, modes, sinks) = options();
+        let state = SinkState::Ready;
+        let c = ctx(&cameras, &modes, &sinks, &state);
+
+        // Nothing selected (fresh controller): both combos show their
+        // frozen placeholder.
+        let (_dir, controller, _shared) = testutil::controller(state.clone());
+        assert!(controller.prefs().camera_id.is_none());
+        assert!(controller.prefs().sink_id.is_none());
+        let (out, _bar_out) = render_bar(&controller, &strings, &c, 1024.0, 768.0, 1.0);
+        let values = combo_values(&out);
+        assert!(
+            values.contains(&Some("Select camera")),
+            "camera combo must show the frozen placeholder: {values:?}"
+        );
+        assert!(
+            values.contains(&Some("Select output")),
+            "sink combo must show the frozen placeholder: {values:?}"
+        );
+        assert!(
+            !values.contains(&Some("")),
+            "no combo may render blank: {values:?}"
+        );
+
+        // A stale id that matches no enumerated option renders the
+        // placeholder too (the blank-combo regression UX-04 pins).
+        let (_dir2, mut controller2, _shared2) = testutil::controller(SinkState::Ready);
+        let mut prefs = controller2.prefs().clone();
+        prefs.camera_id = Some("no-such-camera".to_owned());
+        prefs.sink_id = Some("no-such-sink".to_owned());
+        controller2
+            .apply_device_prefs(prefs)
+            .expect("persist prefs");
+        let (out, _bar_out) = render_bar(&controller2, &strings, &c, 1024.0, 768.0, 1.0);
+        let values = combo_values(&out);
+        assert!(values.contains(&Some("Select camera")), "{values:?}");
+        assert!(values.contains(&Some("Select output")), "{values:?}");
+        assert!(!values.contains(&Some("")), "{values:?}");
+
+        // A matched selection shows the friendly name instead.
+        let (_dir3, mut controller3, _shared3) = testutil::controller(SinkState::Ready);
+        let mut prefs = controller3.prefs().clone();
+        prefs.camera_id = Some("cam-0".to_owned());
+        prefs.sink_id = Some("preview".to_owned());
+        controller3
+            .apply_device_prefs(prefs)
+            .expect("persist prefs");
+        let (out, _bar_out) = render_bar(&controller3, &strings, &c, 1024.0, 768.0, 1.0);
+        let values = combo_values(&out);
+        assert!(
+            values.contains(&Some("FaceTime HD Camera")),
+            "camera combo must show the selected name: {values:?}"
+        );
+        assert!(
+            values.contains(&Some("Preview (In-App)")),
+            "sink combo must show the selected name: {values:?}"
+        );
+    }
+
+    /// UX-04 acceptance: the selected name stays visible — the combo keeps
+    /// its 150 px floor, a name far wider than the bar is truncated inside
+    /// it (Truncate mode), and the full name rides the hover tooltip (the
+    /// pure decision pins the tooltip: egui tooltips are not observable
+    /// headlessly).
+    #[test]
+    fn ux04_selected_name_truncates_with_full_tooltip() {
+        // The presentation decision: a matched non-empty name is shown in
+        // full AND carried by the tooltip; a blank or missing match falls
+        // back to the frozen placeholder with no tooltip.
+        let strings = StringTable::new();
+        let long = "Ultra Wide Master 9000 Mk II — Front Studio Camera".to_owned();
+        assert_eq!(
+            selector_label(&strings, StrKey::SelectCamera, Some(&long)),
+            (long.as_str(), Some(long.as_str()))
+        );
+        assert_eq!(
+            selector_label(&strings, StrKey::SelectCamera, None),
+            ("Select camera", None)
+        );
+        assert_eq!(
+            selector_label(&strings, StrKey::SelectOutput, Some("")),
+            ("Select output", None)
+        );
+
+        let (cameras, modes, sinks) = options();
+        let state = SinkState::Ready;
+
+        // Rendered: the 150 px floor holds for a short name...
+        let (_dir, mut controller, _shared) = testutil::controller(state.clone());
+        let mut prefs = controller.prefs().clone();
+        prefs.camera_id = Some("cam-0".to_owned());
+        prefs.sink_id = Some("v4l2loopback".to_owned());
+        controller.apply_device_prefs(prefs).expect("persist prefs");
+        let c = ctx(&cameras, &modes, &sinks, &state);
+        let (out, _bar_out) = render_bar(&controller, &strings, &c, 1024.0, 768.0, 1.0);
+        let short = combo_rect(&out, "FaceTime HD Camera");
+        assert!(
+            (short.width() - 150.0).abs() < 0.5,
+            "combo must keep its 150 px floor: {short:?}"
+        );
+
+        // ...and a name far wider than the bar truncates inside the bar
+        // instead of expanding the combo (Truncate mode; Extend would grow
+        // it past the window).
+        let long_name = "L".repeat(400);
+        let cameras_long = vec![CameraOption {
+            id: "long".into(),
+            name: long_name.clone(),
+        }];
+        let (_dir2, mut controller2, _shared2) = testutil::controller(SinkState::Ready);
+        let mut prefs = controller2.prefs().clone();
+        prefs.camera_id = Some("long".to_owned());
+        controller2
+            .apply_device_prefs(prefs)
+            .expect("persist prefs");
+        let c2 = ctx(&cameras_long, &modes, &sinks, &state);
+        let (out, _bar_out) = render_bar(&controller2, &strings, &c2, 1024.0, 768.0, 1.0);
+        let wide = combo_rect(&out, &long_name);
+        assert!(
+            wide.width() > 150.0 && wide.width() < 1024.0,
+            "an overlong name must truncate inside the bar, not expand: {wide:?}"
+        );
     }
 }

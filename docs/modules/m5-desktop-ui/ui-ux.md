@@ -135,16 +135,16 @@ All frontend themes consume semantic tokens — never raw hex literals in panel 
 
 ### 4.1 Top I/O Bar (`[1]`, 48 px fixed)
 
-Contains strictly 4 compact groups (~580–620 px total, guaranteeing zero overflow at `1024 px`):
+Opens at the leading edge with a reserved 32×32 px logo slot — identity chrome, not a control group: a neutral placeholder until the real asset lands, not a button (no action to bind), and the Camera dropdown is allocated strictly after it so it can never fill the slot — then strictly 4 compact groups (~580–620 px; with the slot ≈620–660 px total, guaranteeing zero overflow at `1024 px`):
 
-1. **Camera Dropdown:** Lists enumerated capture devices by friendly name (with stable ID suffix only on name collision) plus `Mock Camera (Synthetic)`. **GreenCam's own `v4l2loopback` output node is filtered out** so users can never create an infinite self-capture feedback loop.
+1. **Camera Dropdown:** Lists enumerated capture devices by friendly name (with stable ID suffix only on name collision) plus `Mock Camera (Synthetic)`. **GreenCam's own `v4l2loopback` output node is filtered out** so users can never create an infinite self-capture feedback loop. A missing selection (nothing chosen, or a stale id with no match) renders the frozen **`Select camera`** placeholder — the combo is never blank; the selected name truncates inside the 150 px combo with the full name in a hover tooltip.
 2. **`[⚙ Camera & Output ▾]` Popover Button:** Houses secondary stream controls cleanly out of the main bar:
    * **Capture Mode & FPS (`05` §3):** Negotiated/requested format & rate (e.g., `1080p60 Raw YUYV` vs `1080p30 MJPG` — letting users understand and switch which capture-class gate applies).
    * **Output Resolution:** Segmented `360p \| 720p \| 1080p`.
    * **Aspect Fit:** Segmented `Fit \| Fill`.
    * **Mirroring:** `Mirror Preview (self-view only)` toggle + `Mirror Output (virtual camera)` toggle (single canonical home — no duplicate Mirror button in the bar).
    * **UI Scale:** `100% \| 125% \| 150% \| 200%`.
-3. **Output Sink Dropdown:** Always lists `Preview (In-App)` first (`SinkKind::Preview`), followed by platform virtual cameras (`v4l2loopback`, `PipeWire` when built, future CMIO / MF). Unready sinks remain selectable so the user sees why they are unavailable (`05` §5).
+3. **Output Sink Dropdown:** Always lists `Preview (In-App)` first (`SinkKind::Preview`), followed by platform virtual cameras (`v4l2loopback`, `PipeWire` when built, future CMIO / MF). Unready sinks remain selectable so the user sees why they are unavailable (`05` §5). A missing selection renders the frozen **`Select output`** placeholder — never blank; the selected name truncates inside the 150 px combo with the full name in a hover tooltip.
 4. **Unified Primary CTA (`action.vcam.start` = `"Start"`) + Status Tally:**
    * Always enabled — never a dead-end disabled button when `Preview` is active (clicking **Start** while `Preview` is selected automatically switches to the first virtual camera sink and starts it, surfacing the Remediation Sub-Row if system setup is required). No state renders a blank disabled button: the remediation-only states below render **no CTA button at all** — the Remediation Sub-Row / GPU banner carries the labelled action instead.
    * **Transient activation** (not a `SinkState`): between the **Start** click and the sink confirming live, the CTA shows `↻ Starting…` (`bg.surface` fill / `border.strong` stroke, non-interactive) and the tally stays `○ Preview only`. It resolves on the next status poll — to `■ Stop` + the live tally once `PipelinePort::active_sink()` reports the sink live, or to the failed state's row below. The healthy green `Start` presentation is never kept over a failed activation.
