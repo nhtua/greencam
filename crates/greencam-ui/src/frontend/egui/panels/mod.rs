@@ -646,6 +646,11 @@ pub struct StudioShell {
     compact_split_drag: Option<f32>,
     /// `✓ Copied` feedback deadline (2 s, ui-ux §4.2).
     pub copied_until: Option<std::time::Instant>,
+    /// A1 (Task 14): the last live-region announcement text — RETAINED across
+    /// frames so churn frames produce no change (the platform announces on
+    /// name CHANGE only). Shell-owned; fed from `layer_stack.last_announcement`
+    /// (take-and-clear, the T12 `take_reprobe` precedent).
+    status_text: Option<String>,
     /// Plugin id whose Add Layer failed to instantiate (final-review
     /// finding 2: the failure surfaces as a notice toast, never vanishes).
     add_failed_plugin: Option<String>,
@@ -726,6 +731,14 @@ impl Default for StudioShell {
     }
 }
 
+/// A1 (Task 14): the stable Id of the shell-owned live-region status node.
+/// The node is visual-widget-free (no bounds, no geometry) — a stable Id
+/// across frames and contexts is all the platform-output seam needs; a fresh
+/// Id per frame would churn the tree and re-fire announcements.
+pub(crate) fn status_node_id() -> egui::Id {
+    egui::Id::new("greencam-shell-status")
+}
+
 impl StudioShell {
     #[must_use]
     pub fn new() -> Self {
@@ -739,6 +752,7 @@ impl StudioShell {
             rails_open: false,
             compact_split_drag: None,
             copied_until: None,
+            status_text: None,
             add_failed_plugin: None,
             notice_until: None,
             undo_toast_name: None,
@@ -1085,6 +1099,31 @@ impl StudioShell {
         } else if let Some(focus) = self.toast_focus_capture.take() {
             ctx.memory_mut(|m| m.request_focus(focus));
         }
+
+        // --- A1 (Task 14): the live-region status node — shell-owned
+        // consumer of the layer panel's reorder announcement. Take-and-clear
+        // (the T12 `take_reprobe` precedent); the text is RETAINED so churn
+        // frames produce no change — the platform announces on name CHANGE
+        // only, so "transitions only" is free and the per-second retry
+        // countdown (which never writes the producer field) stays silent.
+        // BOTH label and value are set: egui's Label text rides in value,
+        // Linux/Windows announce on label change, macOS on value change. The
+        // bare Id is rebuilt every frame (the tree rebuilds from scratch), so
+        // the node persists across frames without churning. ---
+        if let Some(text) = layer_stack.last_announcement.take() {
+            self.status_text = Some(text);
+        }
+        ctx.accesskit_node_builder(status_node_id(), |node| {
+            node.set_role(egui::accesskit::Role::Status);
+            // Polite: the only in-scope producer is the informational layer
+            // reorder; Assertive arrives with the SinkState producers (§4.1
+            // matrix) — recorded residual.
+            node.set_live(egui::accesskit::Live::Polite);
+            if let Some(text) = &self.status_text {
+                node.set_label(text.as_str());
+                node.set_value(text.as_str());
+            }
+        });
 
         *last_pass = Some(now);
     }
@@ -4108,5 +4147,213 @@ mod shell_tests {
                 .or(node.value())
                 .is_some_and(|t| t.contains(text))
         })
+    }
+
+    // -------------------------------------------------------------------------
+    // A1 (Task 14): live-region announcements on the shell-owned status node
+    // -------------------------------------------------------------------------
+
+    /// The shell status node in a rendered frame — looked up by the stable
+    /// Id (the node is visual-widget-free: no bounds, no geometry; only the
+    /// platform-output seam carries it).
+    fn status_node(out: &egui::FullOutput) -> Option<&egui::accesskit::Node> {
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit tree");
+        update
+            .nodes
+            .iter()
+            .find_map(|(id, node)| (*id == status_node_id().accesskit_id()).then_some(node))
+    }
+
+    /// Alt+ArrowUp (the layer-rail keyboard reorder modifier pair).
+    fn alt_arrow_up() -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key: egui::Key::ArrowUp,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                alt: true,
+                ..egui::Modifiers::default()
+            },
+        }]
+    }
+
+    /// Alt+ArrowDown (reorder back down — the second transition).
+    fn alt_arrow_down() -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key: egui::Key::ArrowDown,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers {
+                alt: true,
+                ..egui::Modifiers::default()
+            },
+        }]
+    }
+
+    /// A1 acceptance: the announcement fires ONCE per transition on the
+    /// persistent status node, and state churn — including the per-second
+    /// retry countdown — fires ZERO. The node carries BOTH label and value
+    /// (egui's Label text rides in value; Linux/Windows announce on label
+    /// change, macOS on value change — setting only one leaves a platform
+    /// silent), and the text is retained between transitions so a churn
+    /// frame produces no change and therefore no event ("transitions only").
+    #[test]
+    fn ux14_status_node_announces_reorder_once_and_churn_is_silent() {
+        let (_dir, mut ctrl) = controller_with_manifests();
+        let first = ctrl.instantiate_layer("tint-color").expect("layer");
+        let second = ctrl.instantiate_layer("image-sticker").expect("layer");
+        let vm = ctrl.build_view_model(0);
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let mut shell = StudioShell::new();
+        let mut data = shell_data();
+
+        // Frame 1: baseline — the node exists from the first frame, silent
+        // (no label/value), polite (the only in-scope producer class: the
+        // informational layer reorder; Assertive arrives with the SinkState
+        // producers — recorded residual).
+        let mut pass = ShellPass::default();
+        let out = testutil::headless_root(&ctx, 1475.0, 900.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        let node = status_node(&out).expect("the status node exists from the first frame");
+        assert_eq!(node.live(), Some(egui::accesskit::Live::Polite));
+        assert_eq!(node.label(), None, "the node must start silent");
+        assert_eq!(node.value(), None, "the node must start silent");
+
+        // Frames 2–4: state churn — the NeedsSystemInstall retry countdown
+        // ticks (advancing `now_ms`) while the node stays untouched: zero
+        // announcements (the countdown never writes the producer field).
+        for now_ms in [1_000, 2_000, 3_000] {
+            data.sink_state = SinkState::NeedsSystemInstall {
+                remediation: std::borrow::Cow::Borrowed(""),
+            };
+            data.now_ms = now_ms;
+            let mut pass = ShellPass::default();
+            let out = testutil::headless_root(&ctx, 1475.0, 900.0, 1.0, Vec::new(), |ui| {
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+            });
+            let node = status_node(&out).expect("the status node persists");
+            assert_eq!(node.label(), None, "countdown churn must not announce");
+            assert_eq!(node.value(), None, "countdown churn must not announce");
+        }
+        data.sink_state = SinkState::Ready;
+        data.now_ms = 0;
+
+        // Frame 5: keyboard reorder of the bottom row (Alt+↑) — the
+        // transition announces ONCE: label AND value both carry the frozen
+        // producer text.
+        let bottom = &vm.layers[1];
+        let bottom_name = layer_stack::humanize(&bottom.plugin_id);
+        shell.layer_stack.roving_index = Some(1);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("layer_row", first))));
+        let mut pass = ShellPass::default();
+        let out = testutil::headless_root(&ctx, 1475.0, 900.0, 1.0, alt_arrow_up(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        let expected = ctrl
+            .strings()
+            .moved_to_position(&bottom_name, 1, vm.layers.len());
+        let node = status_node(&out).expect("the status node persists");
+        assert_eq!(
+            node.label(),
+            Some(expected.as_str()),
+            "the reorder transition must announce on the node's label"
+        );
+        assert_eq!(
+            node.value(),
+            Some(expected.as_str()),
+            "the node's value must carry the same text (macOS announces on value change)"
+        );
+        assert_eq!(node.live(), Some(egui::accesskit::Live::Polite));
+        // The producer field was taken-and-cleared (the take_reprobe
+        // precedent): it never accumulates a stale announcement.
+        assert_eq!(shell.layer_stack.last_announcement, None);
+
+        // Frame 6: churn after the announcement — the retained text means no
+        // change, so no re-announcement (transitions only).
+        let mut pass = ShellPass::default();
+        let out = testutil::headless_root(&ctx, 1475.0, 900.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        let node = status_node(&out).expect("the status node persists");
+        assert_eq!(
+            node.label(),
+            Some(expected.as_str()),
+            "a churn frame must not clear or re-fire the announcement"
+        );
+
+        // Frame 7: a second transition (Alt+↓ back) announces the new text
+        // once — the node flips to the new transition, never accumulates.
+        let top = &vm.layers[0];
+        let top_name = layer_stack::humanize(&top.plugin_id);
+        shell.layer_stack.roving_index = Some(0);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new(("layer_row", second))));
+        let mut pass = ShellPass::default();
+        let out = testutil::headless_root(&ctx, 1475.0, 900.0, 1.0, alt_arrow_down(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        let expected2 = ctrl
+            .strings()
+            .moved_to_position(&top_name, 2, vm.layers.len());
+        let node = status_node(&out).expect("the status node persists");
+        assert_eq!(
+            node.label(),
+            Some(expected2.as_str()),
+            "the second transition must flip the node to its own text"
+        );
+        assert_eq!(node.value(), Some(expected2.as_str()));
+    }
+
+    /// A1 acceptance: a REAL screen-reader check. Manual — no screen reader
+    /// exists on the headless host, and source-only tree review is NOT
+    /// evidence (plan Task 14). Exact steps:
+    ///
+    /// 1. Build and run the real app:
+    ///    `cargo run -p greencam-ui --features frontend-egui`
+    /// 2. Linux: ensure the AT-SPI stack is up and Orca is running —
+    ///    `gsettings set org.gnome.desktop.interface toolkit-accessibility true`
+    ///    (GNOME) or start your session's a11y bus, then launch `orca`.
+    /// 3. Focus a layer row in the Layers & Look rail and press `Alt+↑`.
+    ///    Orca MUST speak "Moved <Layer> to position <n> of <total>" EXACTLY
+    ///    ONCE (AT-SPI fires the announcement on the status node's label
+    ///    change; the node carries label+value so Linux/Windows/macOS all
+    ///    announce).
+    /// 4. Let the app idle with a `NeedsSystemInstall` retry countdown
+    ///    ticking: Orca MUST stay silent (the countdown never touches the
+    ///    node — no per-second spam).
+    /// 5. Where available, repeat on macOS (VoiceOver: value change) and
+    ///    Windows (Narrator: name change).
+    #[ignore = "manual screen-reader check — no screen reader on the headless host"]
+    #[test]
+    fn ux14_screen_reader_announcement_manual_check() {
+        // Pre-flight: the mechanism is alive in the tree (node + polite +
+        // silent). The listening itself cannot be automated here.
+        let (_dir, mut ctrl) = controller_with_manifests();
+        ctrl.instantiate_layer("tint-color");
+        let vm = ctrl.build_view_model(0);
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let mut shell = StudioShell::new();
+        let data = shell_data();
+        let mut pass = ShellPass::default();
+        let out = testutil::headless_root(&ctx, 1475.0, 900.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        let node = status_node(&out).expect("the status node exists");
+        assert_eq!(node.live(), Some(egui::accesskit::Live::Polite));
+        eprintln!(
+            "manual check: run the app under Orca (steps in the test doc \
+             comment) and listen for the reorder announcement — fired once, \
+             silent on countdown churn."
+        );
     }
 }

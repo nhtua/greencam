@@ -16,11 +16,14 @@
 use egui::{
     pos2, vec2,
     widgets::color_picker::{color_edit_button_srgba, Alpha},
-    Color32, DragValue, Rect, Sense, Slider, Stroke, StrokeKind, Ui,
+    Color32, DragValue, Key, Rect, Sense, Slider, Stroke, StrokeKind, Ui,
 };
 
 use greencam_core::{BlendMode, LayerKind, LayerScope, ParamValue, PassScale};
 use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
+
+use std::cell::Cell;
+use std::collections::HashMap;
 
 use crate::app::command::UiCommand;
 use crate::app::controller::AppController;
@@ -62,23 +65,31 @@ pub enum InspectorAction {
 /// [`AppController::matte_edge`], so Load / Undo / Redo are always reflected
 /// and no stale controls can survive a state change. This struct remains the
 /// shell-owned state anchor for the rail.
+///
+/// I5 (Task 14) adds one panel-local field: the inline clamp-hint deadlines
+/// (a 2 s feedback window, the `copied_until` precedent in `panels/mod.rs`),
+/// which are pure presentation state — no rendered value lives here.
 #[derive(Clone, Debug, Default)]
-pub struct InspectorState {}
+pub struct InspectorState {
+    /// Per-param inline clamp-hint deadlines: key `(instance_id, param
+    /// name)`, value `(deadline, clamped_to_max)`. Armed by typed
+    /// out-of-range commits and key-driven edits that hit a bound.
+    pub clamp_hint_until: HashMap<(u64, String), (std::time::Instant, bool)>,
+}
 
 /// Render the Inspector rail content into `ui` (`ui-ux` §4.5): the `Layer`
 /// section + manifest params for the selected layer, or the global
 /// Model/Mask-Quality view when nothing is selected.
 ///
-/// `_state`: the shell-owned [`InspectorState`] is kept in the signature for
-/// the rail's state anchor, but finding 40 moved every rendered value into
-/// the [`UiViewModel`] / [`AppController`], so nothing panel-local is read
-/// or written any more.
+/// `state`: the shell-owned [`InspectorState`] anchor — finding 40 moved
+/// every rendered value into the [`UiViewModel`] / [`AppController`]; the
+/// only panel-local write is the I5 clamp-hint deadline.
 pub fn render(
     ui: &mut Ui,
     vm: &UiViewModel,
     strings: &StringTable,
     ctrl: &AppController,
-    _state: &mut InspectorState,
+    state: &mut InspectorState,
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<InspectorAction>,
 ) {
@@ -89,7 +100,7 @@ pub fn render(
         ui.spacing_mut().item_spacing.y = theme::spacing::XS;
         match ctrl.selected_layer() {
             Some(instance_id) => {
-                layer_section(ui, vm, strings, ctrl, instance_id, out, actions);
+                layer_section(ui, vm, strings, ctrl, instance_id, state, out, actions);
             }
             None => global_view(ui, strings, ctrl, out, actions),
         }
@@ -98,12 +109,15 @@ pub fn render(
 
 /// Header + Section 1 (`Layer` common controls) + Section 2 (manifest
 /// params) + the `MatteEdge` section (PersonCutout kind only).
+// I5 (Task 14) adds the clamp-hint `state` anchor to the signature.
+#[allow(clippy::too_many_arguments)]
 fn layer_section(
     ui: &mut Ui,
     vm: &UiViewModel,
     strings: &StringTable,
     ctrl: &AppController,
     instance_id: u64,
+    state: &mut InspectorState,
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<InspectorAction>,
 ) {
@@ -251,7 +265,7 @@ fn layer_section(
         ui.separator();
     }
     for spec in &vm.inspector {
-        render_spec(ui, strings, manifest, spec, out);
+        render_spec(ui, strings, manifest, spec, state, out);
     }
 
     // --- MatteEdge section: PersonCutout kind only (zero plugin_id
@@ -315,12 +329,16 @@ fn emits_at_boundary(drag_stopped: bool, changed: bool, dragged: bool) -> bool {
 /// One manifest param widget. Micro-interactions per `ui-ux` §4.5:
 /// double-click resets to the manifest default, a modified dot marks
 /// deviations, `Shift` holds 0.1× fine adjustment, slider step is
-/// `(max − min) / 100`, and typed values clamp on commit.
+/// `(max − min) / 100`, and typed values clamp on commit. I5 (Task 14)
+/// adds the slider's keyboard editing (←/→ ±1 step, PageUp/PageDown
+/// ±10 steps, Home/End min/max) and the inline clamp hint; `state`
+/// carries the hint deadlines.
 fn render_spec(
     ui: &mut Ui,
     strings: &StringTable,
     manifest: Option<&PluginManifest>,
     spec: &WidgetSpec,
+    state: &mut InspectorState,
     out: &mut Vec<UiCommand>,
 ) {
     match spec {
@@ -334,14 +352,100 @@ fn render_spec(
             let default_value = manifest_default(manifest, param_name);
             let mut v = *value;
             let shift = ui.ctx().input(|i| i.modifiers.shift);
+            let base_step = (*max - *min) / 100.0;
             let mut slider =
                 Slider::new(&mut v, *min..=*max).text(super::layer_stack::humanize(param_name));
-            let step = (*max - *min) / 100.0;
-            if step > 0.0 {
-                let step = if shift { step / 10.0 } else { step };
+            if base_step > 0.0 {
+                let step = if shift { base_step / 10.0 } else { base_step };
                 slider = slider.step_by(f64::from(step));
             }
+            // I5: record which bound a TYPED value exceeded, for the inline
+            // hint. Clamping itself stays egui's — the default
+            // `SliderClamping::Always` gives the value box the slider's
+            // range, so typed edits clamp (live, the Slider's
+            // `update_while_editing` default); the parser only flags. It
+            // must be `Fn`, hence the `Cell`.
+            let typed_clamp = Cell::new(0u8); // 1 = max, 2 = min
+            let (lo, hi) = (f64::from(*min), f64::from(*max));
+            slider = slider.custom_parser(|text| {
+                let cleaned: String = text
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .map(|c| if c == '−' { '-' } else { c })
+                    .collect();
+                match cleaned.parse::<f64>() {
+                    Ok(parsed) => {
+                        if parsed > hi {
+                            typed_clamp.set(1);
+                        } else if parsed < lo {
+                            typed_clamp.set(2);
+                        }
+                        Some(parsed)
+                    }
+                    Err(_) => None,
+                }
+            });
             let resp = ui.add(slider);
+
+            // I5: keyboard editing of the value box (ui-ux §4.5 :223):
+            // ←/→ ±1 step, PageUp/PageDown ±10 steps, Home/End min/max.
+            // Gated on widget focus (track or value box — the Slider's
+            // id-union makes `resp.has_focus()` true for either). ←/→ skip
+            // when egui's native track arrows already moved the value this
+            // frame (`resp.changed()`), so the two never double-apply; the
+            // other keys have no native handler.
+            let mut key_clamp = match typed_clamp.get() {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            };
+            let mut nudged = false;
+            if resp.has_focus() && base_step > 0.0 {
+                let scale = if shift { 0.1 } else { 1.0 };
+                let mut new_v = f64::from(v);
+                let mut moved = false;
+                ui.ctx().input(|i| {
+                    let lr = i.num_presses(Key::ArrowRight) as i64
+                        - i.num_presses(Key::ArrowLeft) as i64;
+                    if lr != 0 && !resp.changed() {
+                        new_v += lr as f64 * f64::from(base_step) * scale;
+                        moved = true;
+                    }
+                    let pg =
+                        i.num_presses(Key::PageUp) as i64 - i.num_presses(Key::PageDown) as i64;
+                    if pg != 0 {
+                        new_v += pg as f64 * 10.0 * f64::from(base_step) * scale;
+                        moved = true;
+                    }
+                    if i.num_presses(Key::Home) > 0 {
+                        new_v = lo;
+                        moved = true;
+                    }
+                    if i.num_presses(Key::End) > 0 {
+                        new_v = hi;
+                        moved = true;
+                    }
+                });
+                if moved {
+                    let clamped = new_v.clamp(lo, hi);
+                    if clamped != new_v {
+                        key_clamp = Some(new_v > hi);
+                    }
+                    let next = clamped as f32;
+                    if (next - v).abs() > f32::EPSILON {
+                        v = next;
+                        nudged = true;
+                        // Keep the value box's edit buffer in sync: the
+                        // stale typed text would otherwise revert the nudge
+                        // on the next commit. `resp.id` IS the DragValue id
+                        // when the value box holds focus (Slider's
+                        // id-union), and DragValue drops the buffer the same
+                        // way on external changes.
+                        ui.data_mut(|d| d.remove::<String>(resp.id));
+                    }
+                }
+            }
+
             if resp.double_clicked() {
                 if let Some(default_value) = default_value {
                     out.push(UiCommand::SetLayerParam {
@@ -350,16 +454,49 @@ fn render_spec(
                         value: ParamValue::Slider(default_value),
                     });
                 }
-            } else if emits_at_boundary(resp.drag_stopped(), resp.changed(), resp.dragged()) {
+            } else if nudged
+                || emits_at_boundary(resp.drag_stopped(), resp.changed(), resp.dragged())
+            {
                 // Finding 21: emit only at interaction boundaries — the drag
                 // release commits the final value (egui recomputes it from
                 // the pointer on the release frame), and non-drag changes
                 // (keyboard, click) emit at once. One undo entry per drag.
+                // I5: `nudged` covers the post-hoc keyboard edits (which do
+                // not set `resp.changed()`); a clamped no-op nudge emits
+                // nothing (no undo noise).
                 out.push(UiCommand::SetLayerParam {
                     instance_id: *instance_id,
                     name: param_name.clone(),
                     value: ParamValue::Slider(v),
                 });
+            }
+
+            // I5: inline clamp hint — armed by a typed out-of-range value
+            // or a key-driven edit that hit a bound; 2 s deadline (the
+            // `copied_until` precedent), frozen `ClampHint*` text.
+            if let Some(to_max) = key_clamp {
+                state.clamp_hint_until.insert(
+                    (*instance_id, param_name.clone()),
+                    (
+                        std::time::Instant::now() + std::time::Duration::from_secs(2),
+                        to_max,
+                    ),
+                );
+            }
+            if !state.clamp_hint_until.is_empty() {
+                if let Some((until, to_max)) = state
+                    .clamp_hint_until
+                    .get(&(*instance_id, param_name.clone()))
+                {
+                    if *until > std::time::Instant::now() {
+                        let text = if *to_max {
+                            strings.get(StrKey::ClampHintMax)
+                        } else {
+                            strings.get(StrKey::ClampHintMin)
+                        };
+                        ui.colored_label(theme::STATE_WARN_TEXT, text);
+                    }
+                }
             }
             // Subtle modified dot beside non-default params.
             let modified = default_value.is_some_and(|d| (d - v).abs() > f32::EPSILON);
@@ -782,7 +919,7 @@ mod tests {
     // -------------------------------------------------------------------------
 
     use super::super::{testutil, ShellData, ShellPass, StudioShell};
-    use super::{theme, AppController, StrKey, UiViewModel};
+    use super::{theme, AppController, ParamValue, StrKey, UiCommand, UiViewModel};
     use greencam_core::SinkState;
     use std::sync::Arc;
 
@@ -1071,5 +1208,313 @@ mod tests {
                 );
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // I5 (Task 14): plugin slider numeric editing (ui-ux §4.5, :223)
+    // -----------------------------------------------------------------------
+
+    /// The value box (AccessKit `SpinButton`) beside the slider labelled
+    /// `label` — paired by vertical position. Ground truth from the tree
+    /// probe: the common Layer-opacity slider ALSO renders a value box, so
+    /// the manifest `strength` row cannot be found by role alone.
+    fn slider_value_box(out: &egui::FullOutput, slider_label: &str) -> egui::Rect {
+        let update = out
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit tree");
+        let mut slider_y: Option<(f64, f64)> = None;
+        let mut boxes: Vec<egui::Rect> = Vec::new();
+        for (_id, node) in update.nodes.iter() {
+            match node.role() {
+                egui::accesskit::Role::Slider
+                    if node.label().is_some_and(|l| l == slider_label) =>
+                {
+                    if let Some(b) = node.bounds() {
+                        slider_y = Some((b.y0, b.y1));
+                    }
+                }
+                egui::accesskit::Role::SpinButton => {
+                    if let Some(b) = node.bounds() {
+                        boxes.push(egui::Rect::from_min_max(
+                            egui::pos2(b.x0 as f32, b.y0 as f32),
+                            egui::pos2(b.x1 as f32, b.y1 as f32),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (y0, y1) = slider_y.expect("the labelled slider node exists");
+        boxes
+            .into_iter()
+            .find(|b| {
+                let cy = b.center().y as f64;
+                y0 <= cy && cy <= y1
+            })
+            .expect("the value box beside the slider")
+    }
+
+    fn key_press(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// The emitted `strength` slider value, if this frame emitted one.
+    fn emitted_slider(out: &[UiCommand], layer: u64) -> Option<f32> {
+        out.iter().find_map(|cmd| match cmd {
+            UiCommand::SetLayerParam {
+                instance_id,
+                name,
+                value: ParamValue::Slider(v),
+            } if *instance_id == layer && name == "strength" => Some(*v),
+            _ => None,
+        })
+    }
+
+    /// One tint-color shell frame harness: controller + registered manifest
+    /// + selected layer (so the inspector renders the `strength` param).
+    fn i5_harness() -> (
+        testutil::TempDir,
+        AppController,
+        u64,
+        egui::Context,
+        StudioShell,
+        ShellData,
+        Vec<greencam_plugin::manifest::PluginManifest>,
+        ShellPass,
+    ) {
+        let dir = testutil::TempDir::new("ux14-i5");
+        let manifest_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins")
+            .join("tint-color.gcplug");
+        let manifest = greencam_plugin::manifest::load_plugin_manifest(&manifest_path)
+            .expect("tint-color manifest");
+        let mut ctrl = AppController::new(
+            Box::new(crate::app::port::MockPipeline::default()),
+            crate::app::persistence::SettingsStore::with_root(dir.path().join("config")),
+            greencam_core::HostPlatform::Linux,
+        );
+        ctrl.register_manifest(manifest.clone());
+        let layer = ctrl.instantiate_layer("tint-color").expect("layer");
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        ctx.enable_accesskit();
+        (
+            dir,
+            ctrl,
+            layer,
+            ctx,
+            StudioShell::new(),
+            ux11_shell_data(),
+            vec![manifest],
+            ShellPass::default(),
+        )
+    }
+
+    /// I5 acceptance (typed path): a typed out-of-range value clamps on
+    /// commit (focus loss) and the inline hint (frozen `ClampHintMax`)
+    /// renders — ui-ux §4.5 :222.
+    #[test]
+    fn ux14_slider_typed_commit_clamps_with_hint() {
+        let (_dir, mut ctrl, layer, ctx, mut shell, data, manifests, mut pass) = i5_harness();
+        let mut vm = ctrl.build_view_model(0);
+        macro_rules! frame {
+            ($events:expr) => {
+                testutil::headless_root(&ctx, 1475.0, 900.0, 1.0, $events, |ui| {
+                    shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &manifests, &mut pass);
+                })
+            };
+        }
+
+        // Frame 1: locate the Strength value box in the tree.
+        let f1 = frame!(Vec::new());
+        let center = slider_value_box(&f1, "Strength").center();
+
+        // Frames 2–3: click the box → keyboard edit mode, select-all armed.
+        frame!(vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]);
+        frame!(vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        }]);
+
+        // Frame 4: type an out-of-range value (select-all → replaces
+        // "0.50"). egui's value box updates while editing (the Slider
+        // default), so the clamp + hint land on the typing frame.
+        let f4 = frame!(vec![egui::Event::Text("99".to_string())]);
+        let cmds = std::mem::take(&mut pass.inspector_commands);
+        let v = emitted_slider(&cmds, layer).expect("SetLayerParam(strength) on clamp");
+        assert!(
+            (v - 1.0).abs() < 1e-6,
+            "typed 99 clamps to max 1.0, got {v}"
+        );
+        let (hint_until, to_max) = shell
+            .inspector
+            .clamp_hint_until
+            .get(&(layer, "strength".to_string()))
+            .expect("clamp hint armed");
+        assert!(*to_max, "the hint points at the max bound");
+        assert!(
+            *hint_until > std::time::Instant::now(),
+            "deadline is in the future"
+        );
+        let pane = pass.inspector_pane_rect.expect("inspector pane");
+        let hint = ctrl.strings().get(StrKey::ClampHintMax);
+        assert!(
+            ux11_nodes_in(&f4, pane)
+                .iter()
+                .any(|(text, ..)| text == hint),
+            "hint renders inline ({hint:?})"
+        );
+        for cmd in cmds {
+            ctrl.apply(cmd);
+        }
+        vm = ctrl.build_view_model(0);
+
+        // Frame 5: Tab leaves the box; frame 6: the lost-focus commit
+        // re-parses the buffer — the value is already clamped, so the
+        // commit emits nothing new (no undo noise).
+        frame!(vec![key_press(egui::Key::Tab)]);
+        frame!(Vec::new());
+        let cmds = std::mem::take(&mut pass.inspector_commands);
+        assert!(
+            emitted_slider(&cmds, layer).is_none(),
+            "the commit of an already-clamped value emits nothing"
+        );
+    }
+
+    /// I5 acceptance (keyboard path): ←/→ ±1 step, PageUp/PageDown ±10
+    /// steps, Home/End min/max (ui-ux §4.5 :223); a key-driven edit that
+    /// crosses a bound clamps and arms the hint. Frames chain through the
+    /// controller (apply + view-model rebuild), as the real app does.
+    #[test]
+    fn ux14_slider_key_nudges_clamp_with_hint() {
+        let (_dir, mut ctrl, layer, ctx, mut shell, data, manifests, mut pass) = i5_harness();
+        let mut vm = ctrl.build_view_model(0);
+        macro_rules! frame {
+            ($events:expr) => {
+                testutil::headless_root(&ctx, 1475.0, 900.0, 1.0, $events, |ui| {
+                    shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &manifests, &mut pass);
+                })
+            };
+        }
+        // Frames 1–3: locate + click → the value box holds focus.
+        let f1 = frame!(Vec::new());
+        let center = slider_value_box(&f1, "Strength").center();
+        frame!(vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+        ]);
+        frame!(vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        }]);
+
+        // Frame 4: ArrowRight → +1 step (0.50 → 0.51).
+        frame!(vec![key_press(egui::Key::ArrowRight)]);
+        let cmds = std::mem::take(&mut pass.inspector_commands);
+        let v = emitted_slider(&cmds, layer).expect("ArrowRight emits");
+        assert!((v - 0.51).abs() < 1e-5, "ArrowRight = +1 step, got {v}");
+        for cmd in cmds {
+            ctrl.apply(cmd);
+        }
+        vm = ctrl.build_view_model(0);
+
+        // Frame 5: PageUp → +10 steps (0.51 → 0.61).
+        frame!(vec![key_press(egui::Key::PageUp)]);
+        let cmds = std::mem::take(&mut pass.inspector_commands);
+        let v = emitted_slider(&cmds, layer).expect("PageUp emits");
+        assert!((v - 0.61).abs() < 1e-5, "PageUp = +10 steps, got {v}");
+        for cmd in cmds {
+            ctrl.apply(cmd);
+        }
+        vm = ctrl.build_view_model(0);
+
+        // Frame 6: End → max (1.0).
+        frame!(vec![key_press(egui::Key::End)]);
+        let cmds = std::mem::take(&mut pass.inspector_commands);
+        let v = emitted_slider(&cmds, layer).expect("End emits");
+        assert!((v - 1.0).abs() < 1e-6, "End = max, got {v}");
+        for cmd in cmds {
+            ctrl.apply(cmd);
+        }
+        vm = ctrl.build_view_model(0);
+
+        // Frame 7: ArrowRight at max → clamps, arms the hint, no emit.
+        let f7 = frame!(vec![key_press(egui::Key::ArrowRight)]);
+        let cmds = std::mem::take(&mut pass.inspector_commands);
+        assert!(
+            emitted_slider(&cmds, layer).is_none(),
+            "a clamped nudge emits nothing (no undo noise)"
+        );
+        let (_, to_max) = shell
+            .inspector
+            .clamp_hint_until
+            .get(&(layer, "strength".to_string()))
+            .expect("clamp hint armed at max");
+        assert!(*to_max, "the hint points at the max bound");
+        let pane = pass.inspector_pane_rect.expect("inspector pane");
+        let hint = ctrl.strings().get(StrKey::ClampHintMax);
+        assert!(
+            ux11_nodes_in(&f7, pane)
+                .iter()
+                .any(|(text, ..)| text == hint),
+            "hint renders inline ({hint:?})"
+        );
+
+        // Frame 8: Home → min (0.0).
+        frame!(vec![key_press(egui::Key::Home)]);
+        let cmds = std::mem::take(&mut pass.inspector_commands);
+        let v = emitted_slider(&cmds, layer).expect("Home emits");
+        assert!((v - 0.0).abs() < 1e-6, "Home = min, got {v}");
+        for cmd in cmds {
+            ctrl.apply(cmd);
+        }
+        vm = ctrl.build_view_model(0);
+
+        // Frame 9: ArrowLeft at min → clamps, arms the min hint, no emit.
+        let f9 = frame!(vec![key_press(egui::Key::ArrowLeft)]);
+        let cmds = std::mem::take(&mut pass.inspector_commands);
+        assert!(
+            emitted_slider(&cmds, layer).is_none(),
+            "a clamped nudge emits nothing (no undo noise)"
+        );
+        let (_, to_max) = shell
+            .inspector
+            .clamp_hint_until
+            .get(&(layer, "strength".to_string()))
+            .expect("clamp hint armed at min");
+        assert!(!*to_max, "the hint points at the min bound");
+        let pane = pass.inspector_pane_rect.expect("inspector pane");
+        let hint = ctrl.strings().get(StrKey::ClampHintMin);
+        assert!(
+            ux11_nodes_in(&f9, pane)
+                .iter()
+                .any(|(text, ..)| text == hint),
+            "hint renders inline ({hint:?})"
+        );
     }
 }
