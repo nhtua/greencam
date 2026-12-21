@@ -556,12 +556,51 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
      collisions (previous C3) stay **deferred**.
   4. Amend `ui-ux.md` §4.1 (`:140`) in the same commit (logo slot + placeholder behavior).
 * **Acceptance criteria:**
-  - [ ] Tests: blank-selection renders the placeholder, selected name truncates with full tooltip;
+  - [x] Tests: blank-selection renders the placeholder, selected name truncates with full tooltip;
         logo slot occupies a fixed 32×32 rect at the bar's leading edge at every tier/scale.
 * **Verification:** `cargo test -p greencam-ui --all-features io_bar`
 * **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/io_bar.rs`,
   `docs/modules/m5-desktop-ui/ui-ux.md`
 * **Estimated scope:** S–M (2 files incl. doc amendment)
+
+**Task 8 results (2026-12-20, merged `af36f25`, worktree base `e662e4b`):**
+
+* **Logo slot:** `logo_slot()` renders a 32×32 neutral placeholder (BG_SURFACE fill + BORDER_SUBTLE
+  hairline, `Sense::hover` — not a button, no action to bind) at the I/O bar's leading edge;
+  `io_bar()` returns the slot rect so tests can assert it; the camera selector never fills it; the
+  right block (right-to-left ordering, tally pill, CTA) untouched. No StrKey (neutral placeholder; a
+  future AccessKit name with the real asset is out of scope).
+* **Placeholders:** the missing-match blanks (`map_or_else(String::new, …)` / `s.name.clone()`) in both
+  selectors render the frozen `StrKey::SelectCamera` / `StrKey::SelectOutput` via a zero-alloc
+  `selector_label<'a>` helper; `.on_hover_text(full selected name)` when non-empty (truncation already
+  existed: `Truncate` + width 150). The old code's per-frame String clone is removed — net allocation
+  reduction. Both selectors gained a local `&StringTable` parameter (the dispatch gotcha: they lacked
+  it) resolved io_bar-internal. No new StrKeys (frozen at keys.rs `:472`/`:475`), no inline literals;
+  `camera_output_popover` (Task 10 relabels it) and everything in T5's painted region untouched.
+* **ui-ux.md §4.1 amended same-commit, NET-ZERO:** in-place rewrites at `:138`/`:140`/`:147` — file
+  still 252 lines, CTA matrix `:148-162` untouched, metadata date untouched; all 17 downstream
+  `ui-ux.md:<line>` citations (≥ `:148`) stay valid (no re-anchor; 82909ac precedent not needed).
+  Lead verified pre-merge: 252 = 252, single hunk at `:135-150` (list items, not table rows).
+* **Tests (TDD red→green; RED = 5 compile errors on the new API):**
+  `ux04_logo_slot_is_32px_non_button_at_leading_edge` (3 sizes × scales, AccessKit-bounds geometry —
+  at 932×618 narrow tier, proving no geometry shift under Task 6's gutter),
+  `ux04_blank_selection_renders_frozen_placeholders`,
+  `ux04_selected_name_truncates_with_full_tooltip`. io_bar suite 9/9.
+* **Rebase note:** the implementer rebased onto the actual origin tip `e662e4b` before the final gate,
+  catching the lead's stale sync note (dispatch said base `166d786`) — the correct call, since the
+  932×618 tests render the tier Task 6 changed.
+* **Recorded flags / honest gaps:** (1) the logo slot is a NEUTRAL placeholder — the real brand asset
+  is future work; (2) C3 stable-ID collision suffixes stay DEFERRED (review `:124-125`, `:324`);
+  (3) `staging_ring` transient not chased (pre-existing parallel flake; serial is the gate, per the
+  Task 5 record); (4) headless geometry assertions only — no on-screen pixel check (headless env).
+* **Lead diff review (merged tree):** exactly 2 files; the `@@ -327,6` hunk straddles T5's painted-region
+  boundary — inspected and clean (appends tooltip handling at `sink_selector`'s tail; the CTA doc
+  comment below is untouched context); painted symbols (`cta_button`/`tally_pill`/`tally_icon`/
+  `tally_for`) appear only as call-site re-indentation; all `to_owned()` hits are test setup.
+* **Gates:** implementer ran the FULL serial suite on the byte-identical rebased tree (fmt, clippy
+  `-D warnings`, workspace serial exit 0, check-docs 34/0/0, rayloc clean). Lead re-verified the merged
+  tree `af36f25`: fmt 0, io_bar suite 9/0 incl. the three ux04 tests, check-docs 34/0/0, rayloc clean
+  (pre-commit hook).
 
 #### Task 9: Apply the spacing and alignment system to the rails (UX-05)
 
