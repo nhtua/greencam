@@ -2,7 +2,7 @@
 type: process
 summary: Index and agent handoff guide for the M5 (Desktop UI & Composable Layer Stack Editor) UI/UX design, technical spec, and parallel implementation plan
 status: approved
-date: 2026-12-20
+date: 2026-12-21
 ---
 
 # M5 — Desktop UI & Composable Layer Stack Editor (`greencam-ui`)
@@ -17,6 +17,7 @@ This directory holds the UI/UX specification, decoupled architecture specificati
 | [`spec.md`](spec.md) | `spec` | Implementation-ready M5 contract spec: 3-layer UI decoupling (`app/` vs `surface/` vs `frontend/egui/`), `EguiWgpu31Renderer` `wgpu 31` + non-sRGB color & CPU atlas-shadow TDR design, `PreviewSlot` / `AppRuntime` / `PipelinePort`, minimal `greencam-{core,io,gpu}` extensions, `OPEN-UI-2`/`5`/`10` & `01` #7 closures, and test gates |
 | [`plan.md`](plan.md) | `plan` | Dependency-ordered TDD implementation plan (15 atomic tasks across 4 parallel waves), checkpoints, risk mitigations, and M5 exit-gate checklist |
 | [`ui-ux-remediation-plan.md`](ui-ux-remediation-plan.md) | `plan` | Dependency-ordered remediation plan for the screenshot-led UX review (`ui-ux-review.md`): 15 tasks closing UX-01…UX-11 + carryovers A1/I5, frozen copy surface, per-task `ui-ux.md` amendments, runtime-matrix exit gate |
+| [`viewport-window-lock-design.md`](viewport-window-lock-design.md) | `spec` | Viewport window-lock design: window height continuously derived from width + rails + chrome + output aspect (Task 12 geometry generalized), 800 px floor, work-area ceiling, stats/rail re-lock triggers |
 
 ## Reading order for implementing agents
 
