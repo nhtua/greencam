@@ -1063,13 +1063,70 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
   2. **I5:** plugin sliders (`panels/inspector.rs:316-359`) gain the tabular numeric edit box with
      `←`/`→` ±1 step, `PageUp`/`PageDown` ±10 steps, `Home`/`End` min/max, per `ui-ux.md:223`.
 * **Acceptance criteria:**
-  - [ ] Tests: announcement emitted once per transition (assert count over simulated state churn);
+  - [x] Tests: announcement emitted once per transition (assert count over simulated state churn);
         slider keyboard edits clamp on commit with the inline hint; `ui-ux.md:250` amended.
 * **Verification:** `cargo test -p greencam-ui --all-features` · screen-reader check run or reported
   as an unrun gap
 * **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/{inspector.rs,mod.rs}`,
   `crates/greencam-ui/src/app/controller.rs`, `docs/modules/m5-desktop-ui/ui-ux.md`
 * **Estimated scope:** M (4 files incl. doc amendment)
+
+**Task 14 results (2026-12-20, merged `8dc4725`, worktree base `9af0a93`):**
+
+* **Files:** `inspector.rs` +475/−16 region, `panels/mod.rs` +247, `ui-ux.md` net-zero
+  (+708/−16) — NARROWER than the plan's list: `controller.rs` untouched (`InspectorState` lives
+  in inspector.rs; the single caller chain was wired in-file) and `window.rs` untouched (seam
+  deviation below made the pre-approved extension unnecessary).
+* **A1 seam deviation (lead-accepted, rationale in the commit message):** the status node is
+  emitted from `StudioShell::run` via `ctx.accesskit_node_builder` — NOT the window.rs TreeUpdate
+  post-process. Research had proposed the post-process seam; window.rs is headless-untestable
+  (winit main-thread panic + the M0 cfg gate) and post-process-only text would reset the node to
+  empty each frame → announcement noise. The design's mechanism facts all held: persistent node,
+  stable Id `egui::Id::new("greencam-shell-status")`, `Role::Status`, `Live::Polite`, emitted EVERY
+  frame; **label AND value both set** (the research's label-vs-value asymmetry honored — Linux/
+  Windows fire on label, macOS on value); `StudioShell.status_text` retains the last text between
+  frames so the node never resets; `last_announcement` is take-and-clear (per the `take_reprobe`
+  precedent; producers layer_stack.rs:299-300/:862-869 unmodified). "Transitions only" is
+  structural: countdown never touches the node. `layer_stack.rs` needed no edit (confirmed).
+* **Polite interpretation:** reorder is informational → Polite; Assertive arrives with the
+  follow-up SinkState-transition producers (recorded residual, below).
+* **I5:** egui's built-in Slider + value box KEPT (ponytail). Post-hoc keys gated on
+  `resp.has_focus()`: ←/→ ±1 step (SKIPPED when `resp.changed()` — the native track arrows already
+  moved it, avoiding doubling), PageUp/PageDown ±10, Home/End min/max, Shift 0.1× (an additive
+  affordance beyond the acceptance list — recorded). Clamped no-op nudges emit nothing (no undo
+  noise). Typed clamp rides egui's default `SliderClamping::Always`; a `custom_parser` (Cell<u8>
+  flag) records WHICH bound was exceeded → 2 s inline hint via the FROZEN `ClampHintMax`/
+  `ClampHintMin` keys (pre-existing — keys.rs/i18n.rs untouched, lead-verified) with
+  `theme::STATE_WARN_TEXT`. Buffer sync on nudge: `ui.data_mut(remove::<String>(resp.id))` —
+  `resp.id` IS the DragValue id while the box holds focus (Slider id-union), so a stale typed
+  buffer cannot revert the nudge on commit. `InspectorState` gains `clamp_hint_until`;
+  `render_spec`/`layer_section` gain the state param (single caller chain). One
+  `#[allow(clippy::too_many_arguments)]` — justified by comment (signature growth documented).
+* **Tests:** `ux14_status_node_announces_reorder_once_and_churn_is_silent` (mod.rs — announcement
+  count over simulated churn: reorder fires once, churn fires zero);
+  `ux14_slider_typed_commit_clamps_with_hint` (type "99" → clamps 1.0 + hint; committing an
+  already-clamped value emits nothing); `ux14_slider_key_nudges_clamps_with_hint` (0.50→0.51→
+  0.61→1.0 chained via `ctrl.apply` + view-model rebuild; hints at max AND min; no emits on
+  clamped nudges). `ux14_screen_reader_announcement_manual_check` — `#[ignore]` with the exact
+  Orca steps in the comment: **UNRUN GAP** — no screen reader on this host; the plan's rule
+  "source-only review is not evidence" stands, reported honestly.
+* **ui-ux.md:250 amended same-commit, NET-ZERO:** single hunk at :247-253, file stays 252 lines,
+  :250 re-verified BY CONTENT; the research draft's mechanism phrase ("platform-output step") was
+  corrected to the implemented seam (mod.rs `StudioShell::run` + `accesskit_node_builder`) — the
+  doc describes what shipped. Metadata date unchanged (already 2026-12-20).
+* **Non-regression:** ux09 ×2, ux10 ×8, ux11 ×3, ux12 ×9, T5 `every_icon_paints_geometry`,
+  host_banner 3/3, string_table_lint ×2 all green on the implementer's full serial run.
+* **Recorded residual (NOT Task 14 scope — follow-up):** the CTA matrix (ui-ux.md:151-162) promises
+  Polite/Assertive announcements on EVERY SinkState transition; none are implemented anywhere.
+  The status-node mechanism now exists, so extra producers are cheap, but each needs tests —
+  recorded for the PR body + a follow-up task, never quietly dropped.
+* **Gates:** implementer ran the full serial suite with explicit exit codes: fmt EXIT 0; clippy
+  `-D warnings` EXIT 0 (3 fixes: the justified allow, a collapsible match, a needless lifetime);
+  workspace serial EXIT 0 (radv OOM guard honored, staging_ring flake not hit); check-docs EXIT 0
+  (34/0/0); rayloc clean (hook re-ran). The merged tree `8dc4725` is BYTE-IDENTICAL to that gate
+  tree (lead-verified `git diff e7baaf3` empty); lead re-verified fmt + ux14 3+1i + ux11 3/0 +
+  ux12 9/0 + inspector 12/0 + panels 93/0 (= 90 + T14's 3: status-node in mod.rs, 2 slider tests
+  in inspector.rs) + check-docs + rayloc at commit.
 
 ### Phase 5: Closure (lead)
 
