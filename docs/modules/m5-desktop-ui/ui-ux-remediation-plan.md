@@ -670,12 +670,59 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
   and inspector sections. Do not wrap controls in cards or add uniform large padding that starves
   the preview at 1024×768 (`ui-ux.md:32` rejected pattern).
 * **Acceptance criteria:**
-  - [ ] Tests: no clipped headings at minimum rail widths 240/260 px or 200% scale (Review Focus
+  - [x] Tests: no clipped headings at minimum rail widths 240/260 px or 200% scale (Review Focus
         #1); related labels/fields share edges (assert aligned rect edges in headless layout);
         viewport remains dominant at 1024×768.
 * **Verification:** `cargo test -p greencam-ui --all-features panels`
 * **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/{mod.rs,layer_stack.rs,inspector.rs}`
 * **Estimated scope:** M (3 files)
+
+**Task 9 results (2026-12-20, merged `ce6f8ca`, worktree base `2f6ebad`):**
+
+* **Files:** `panels/{mod.rs,layer_stack.rs,inspector.rs}` — exactly the plan's list (+282/−36). No
+  theme.rs/keys.rs/i18n.rs edits needed; no new StrKeys; no copy changes; the empty-state card is
+  kept (design-mandated). No docs amended (per plan); no design-doc drift found beyond stale anchors.
+* **Spacing system:** `RAIL_PADDING` (8 px = `theme::spacing::SM`) applied via an invisible
+  `Frame::new().inner_margin` INSIDE the shared `layers_content`/`inspector_content` closures —
+  covers wide/compact/narrow-drawer tiers; **pane rects untouched, so all 10 ux07 ring/scroll tests
+  stayed green unmodified**. 8 px section gaps (layer_stack outer `item_spacing.y=SM`, nested stack
+  block XS, inspector XS); the old 4 px `add_space` hack removed. Hairlines: theme's noninteractive
+  stroke IS `BORDER_SUBTLE`, so existing `ui.separator()` calls qualify; one hairline added between
+  inspector common-controls and manifest-params (guarded `!vm.inspector.is_empty()`); header|stack
+  hairline kept. No cards; no preview-starving padding.
+* **Geometry changed → tests updated (reasons in the commit message):** `LAYERS_CHROME_H` 104→132,
+  `LAYER_ROW_H` 53→55, `LAYERS_EMPTY_H` 148→180 — re-measured headless (300 px rail @1.0;
+  n=0/1/8/32 render 180/187/572/1892 px). `layers_content_estimate` uses the constants SYMBOLICALLY
+  (`LAYERS_CHROME_H + LAYER_ROW_H·n`, `LAYERS_EMPTY_H` at n=0) — verified at merge — so the
+  content-aware default split re-calibrates automatically; the ux07 calibration guard verifies the
+  new model. `ux07_compact_default_split_is_content_aware`: band-height `assert_eq` → epsilon (the
+  band's derived height carries f32 rounding, 28.000015 vs 28.0, at the recalibrated split); the
+  exact tiling coordinates remain exact asserts.
+* **New tests (both TDD red-first; red confirmed for the right reason — "Look" left edge 0.0 vs
+  padded 8.0):** `ux09_rails_pad_content_and_share_edges` (rails 240/260 px × scales 1.0/2.0, wide
+  tier: every AccessKit node inside the 8 px padded rect — no clipped/touching headings; "Look" +
+  layer-count titles on the padded left edge; "Look menu" + "+ Add Layer" on the padded right edge;
+  inspector "Layer"/"Mask scope" on the padded left edge; headless via AccessKit bounds — labels in
+  `value()`, controls in `label()`) + `ux09_viewport_stays_dominant_at_1024x768` (compact tier:
+  viewport width = 1024 − rail width, wider than the rail column, ≥ stacked pane height —
+  regression guard).
+* **Re-derived anchors (plan citations stale, cite by symbol):** theme.rs 4 px scale =
+  `pub mod spacing` :185-198 (XS :187, SM :189 — plan said :184-198); mod.rs `render_middle`
+  :966-1182, `render_layers` :1185, `render_inspector` :1234 (pre-commit), `rail_widths` :1257
+  (plan said :973-1042); layer_stack.rs `render` :132-158 (plan said :146-159).
+* **Recorded flags / honest gaps:** (1) row-internal widgets sit +16 px from the rail edge (existing
+  row Frame has 8 px inner margin) — the row FRAME edge aligns to the padded content edge; existing
+  row anatomy, not changed. (2) Anchor rows (Foreground/Background): the painted triangle leads the
+  label, so the label is indented (icon + 8 px); the group's left edge is on the padded edge — the
+  label itself is not asserted there. (3) Inspector 8 px section gaps land at explicit section
+  markers (hairlines + existing SM add_space); within-section controls are 4 px. (4) 200% scale runs
+  layout in logical points (egui lays out in points; scale affects physical pixels only) — same
+  pattern as the ux07 ring matrix.
+* **Gates:** implementer ran the full serial suite on their tree (base `2f6ebad`): fmt, clippy
+  `-D warnings`, workspace serial exit 0 (no staging_ring transient this run), check-docs 34/0/0,
+  rayloc clean. Panels suite 77/0 (all 10 ux07 + ux03/ux04/ux09 + T5/T6/T8 suites). The merged tree
+  `ce6f8ca` is byte-identical to that gate tree; lead re-verified fmt + panels 77/0 + check-docs +
+  rayloc at commit.
 
 #### Task 10: Center-fit the stage; expose output-side Fit/Fill (UX-09, P1 half)
 
