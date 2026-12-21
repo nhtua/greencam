@@ -528,15 +528,70 @@ Task 1 (reproduce P0 on HEAD + freeze StrKey/StringTable surface)
      (`:846-848` widths, `:1137-1178` focus); the F6 ring must land where the panel actually is.
   4. Collapsible rails return space to the preview without making panels unreachable.
 * **Acceptance criteria:**
-  - [ ] Tests at 1 and 32 layers, a long Inspector, custom rail widths, and the captured wide/
+  - [x] Tests at 1 and 32 layers, a long Inspector, custom rail widths, and the captured wide/
         compact/narrow sizes: no unreachable rows, no clipped controls, F6 focus rect matches the
         rendered panel rect at every tier and scale (incl. 2.0 — Review Focus #1).
-  - [ ] Split ratio round-trips through `settings.toml` and never marks the Look dirty.
+  - [x] Split ratio round-trips through `settings.toml` and never marks the Look dirty.
 * **Verification:** `cargo test -p greencam-ui --no-default-features` (persistence) ·
   `cargo test -p greencam-ui --all-features panels` (layout/focus)
 * **Files touched:** `crates/greencam-ui/src/frontend/egui/panels/mod.rs`,
   `crates/greencam-ui/src/app/{persistence.rs,controller.rs}` (split-ratio preference)
 * **Estimated scope:** M (3 files)
+
+**Task 7 results (2026-12-20, merged `b73967b`, worktree base `e662e4b`):**
+
+* **Files-touched deviation:** `persistence.rs` (+30) + `panels/mod.rs` (+964/−85) — 2 files, not the
+  plan's 3: `controller.rs` needed no change (dispatch reuses the existing `apply_device_prefs`,
+  off-cadence, never dirty). No viewport/layer_stack/diagnostics/io_bar/theme/keys edits; no new
+  StrKeys; `ui-ux.md` untouched — `:114` already documents the resizable compact splitter, no drift
+  found (implementer verified).
+* **Persistence:** `DeviceViewPrefs.compact_split_ratio: Option<f32>` — manual Wire field with
+  `#[serde(default)]`; pre-Task-7 settings files load as `None` → content-aware default.
+* **Compact split:** a 28 px band **tiles** the column (Layers | band | Inspector — exact tiling, no
+  overlay). Ratio = live drag → persisted → content-aware default
+  `layers_content_estimate(n) = 104 + 53·n` px (0 → 148), clamped `[0.2, 0.8]`; constants calibrated
+  headless and pinned by a test (±4 px).
+* **Splitter band:** hairline + grip; the frozen `A11yResize` tooltip + AccessKit name (viewport.rs
+  gizmo pattern — zero new keys); `Sense::drag` with `drag_delta` accumulation; drag-stopped →
+  `pass.compact_split_persist` → dispatch `apply_device_prefs` (never dirty), clears the live
+  override.
+* **Scrolling:** every tier wraps Layers/Inspector in `ScrollArea::vertical()` with stable
+  `id_salts` and `auto_shrink([false, false])`; the narrow drawer is two independent stacked panes
+  ≥120 px (same salts). 1 layer and 32 layers both usable; long Inspector reachable.
+* **Focus geometry:** `rail_rect` DELETED (hardcoded 280/300; narrow=`mid`); `paint_region_focus`
+  paints the rects `render_middle` recorded this pass (new ShellPass seams:
+  `layer/inspector/viewport_pane_rect`, `compact_split_band_rect`, `focus_ring_rect`,
+  `layers/inspector_scroll_offset`, `compact_split_persist`). Narrow-collapsed ring = viewport rect
+  EXCLUDING the 28 px gutter (Task 6 carryover fixed); narrow-open ring = drawer Layers pane.
+  `rail_widths(prefs)` is the one width source (clamp 240-360 / 260-400).
+* **Tests (TDD; red recorded — new seams compile-failed first, then 6 behavioral failures):**
+  probe debugging caught a real geometry bug — `compact_split` placed the Inspector at `band.max`
+  (x origin = column right edge → off-screen at 1024 wide); fixed to `pos2(col.min.x, band.max.y)`.
+  persistence: `settings_round_trip_and_defaults` extended (`Some(0.62)`) +
+  `legacy_prefs_without_split_ratio_load_as_none`. shell (10):
+  `ux07_layers_content_estimate_matches_rendered_height`,
+  `ux07_compact_layers_pane_scrolls_with_32_layers`,
+  `ux07_compact_inspector_pane_scrolls_independently`,
+  `ux07_compact_default_split_is_content_aware`,
+  `ux07_persisted_split_ratio_tiles_and_rings`,
+  `ux07_focus_ring_tracks_persisted_rail_widths`,
+  `ux07_focus_ring_matches_pane_at_every_tier_and_scale` (6 sizes × scales `[1.0, 1.5, 2.0]`, drawer
+  open + closed — the acceptance-required 2.0 included; 1.25 not in the ring matrix),
+  `ux07_wide_layers_pane_scrolls`, `ux07_narrow_drawer_panes_scroll_independently`,
+  `ux07_splitter_drag_persists_ratio` (drag → dispatch → `settings.toml` on disk, not dirty).
+* **Test infrastructure:** `testutil::headless_root` added (Task 6 root-ui pattern) — `headless_in`'s
+  CentralPanel carries an 8 px margin that shifts 1024 → 1008 (Narrow), breaking exact tier
+  assertions.
+* **Recorded flags / honest gaps:** (1) no frame-time numbers — UI layout only, no hot-path
+  (capture/inference/composite) change, benches not applicable; (2) a temporary calibration probe was
+  added then removed — the constants are pinned by the estimate test; (3) the ring-matrix scale trio
+  excludes 1.25 (acceptance's explicit 2.0 is covered).
+* **Gates:** implementer ran the full serial suite on their tree (672 passed / 0 failed). Lead
+  re-verified the MERGED tree `b73967b` (which also carries Task 8's io_bar changes — t7's shell
+  tests render it): `cargo fmt --all -- --check` 0; `cargo clippy --locked --all-targets
+  --all-features -- -D warnings` 0; `cargo test --workspace -- --test-threads=1` 0 failures
+  (greencam-ui lib 242 passed, hardware suites `#[ignore]` as designed); `python3
+  scripts/check-docs.py` 34 docs, 0 fail, 0 warn; `rayloc scan --staged` clean (pre-commit hook).
 
 ### Phase 3: Visual System (Wave C)
 
