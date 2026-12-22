@@ -80,7 +80,9 @@ use crate::app::PipelinePort;
 use crate::frontend::egui::panels::diagnostics::DiagnosticsBarData;
 use crate::frontend::egui::panels::io_bar::{CameraOption, CaptureModeOption, SinkOption};
 use crate::frontend::egui::panels::viewport::{CadencePill, ViewportPreview};
-use crate::frontend::egui::panels::{ShellData, ShellPass, StudioShell, WindowFitRequest};
+use crate::frontend::egui::panels::{
+    diagnostics, io_bar, viewport, ShellData, ShellLayout, ShellPass, StudioShell, WindowFitRequest,
+};
 use crate::frontend::egui::renderer::{preview_texture_id, EguiWgpu31Renderer, ScreenDescriptor};
 use crate::frontend::egui::theme;
 use crate::surface::{
@@ -480,6 +482,25 @@ impl EguiFrontend {
         self.shell.take_window_fit()
     }
 
+    /// Drain the shell's one-shot window re-lock request (VL / Task 2).
+    pub fn take_window_lock(&mut self) -> Option<WindowFitRequest> {
+        self.shell.take_window_lock()
+    }
+
+    /// Read the current shell geometry with the controller's fresh preferences.
+    /// The winit loop combines this with LIVE window and monitor facts. Before
+    /// the first shell pass T2 has no `last_layout`; use the initial tier chrome
+    /// so the first-map `Resized` can still lock the initial default window.
+    pub fn window_lock_geometry(&self) -> Option<WindowFitRequest> {
+        if let Some(req) = self.shell.current_window_fit(&self.controller) {
+            return Some(req);
+        }
+        let prefs = self.controller.prefs();
+        let logical_width = self.window.inner_size().width as f32
+            / (self.window.scale_factor() as f32 * prefs.ui_scale);
+        Some(initial_window_lock_geometry(prefs, logical_width))
+    }
+
     /// Arm the non-blocking "fit limited" explanation toast (UX-09 / Task 12:
     /// the work-area clamp or the WM outcome made an exact fit impossible).
     pub fn arm_window_fit_explained(&mut self) {
@@ -832,6 +853,10 @@ struct Studio {
     /// request asked for; the next `Resized` consumes it (mismatch beyond
     /// rounding = the WM clamped further → explain once, never retry).
     pending_fit_target: Option<(u32, u32)>,
+    /// VL (Task 3): physical target of the last deferred window-lock request.
+    /// Kept separate from the one-shot button-fit target so either echo can be
+    /// consumed without clearing the other request's bookkeeping.
+    pending_lock_target: Option<(u32, u32)>,
     first_frame: bool,
     last_render_ms: f32,
     /// Finding F14: per-frame production diagnostics (reused buffers — the
@@ -1078,6 +1103,7 @@ impl Studio {
             preview_slot: PreviewSlot::TargetA,
             capture_dims: initial_capture_dims(&prefs),
             pending_fit_target: None,
+            pending_lock_target: None,
             first_frame: false,
             last_render_ms: 0.0,
             diag: FrameDiag::default(),
@@ -1165,16 +1191,36 @@ impl Studio {
                 // requested the repaint that re-tessellates at the new size.
                 self.presenter
                     .reconfigure_for_size((size.width, size.height));
-                // UX-09 (Task 12): consume the one-shot window-fit request —
-                // ANY `Resized` clears the pending target (single-shot, never
-                // retried). A size beyond rounding drift means the WM clamped
-                // the request further: explain once via the toast overlay;
-                // the centered stage (Task 10) remains the fallback.
-                if let Some(target) = self.pending_fit_target.take() {
-                    let off = (i64::from(size.width) - i64::from(target.0)).abs()
-                        + (i64::from(size.height) - i64::from(target.1)).abs();
+                // VL (Task 3): consume the next one-shot echo, lock first.
+                // The pending slot is the single-shot contract: an echoed
+                // event never falls through to another derivation. An
+                // off-tolerance echo explains once and issues no request.
+                let current = (size.width, size.height);
+                let mut consumed_echo = false;
+                if let Some(target) = self.pending_lock_target.take() {
+                    consumed_echo = true;
+                    let action = window_lock_action(current, Some(current), Some(target));
+                    if action == LockAction::ConsumeEcho && window_lock_offset(current, target) > 2
+                    {
+                        self.frontend.arm_window_fit_explained();
+                    }
+                } else if let Some(target) = self.pending_fit_target.take() {
+                    consumed_echo = true;
+                    // UX-09 (Task 12): the button-fit target has independent
+                    // bookkeeping. This event clears only the fit slot.
+                    let off = (i64::from(current.0) - i64::from(target.0)).abs()
+                        + (i64::from(current.1) - i64::from(target.1)).abs();
                     if off > 2 {
                         self.frontend.arm_window_fit_explained();
+                    }
+                }
+                if !consumed_echo {
+                    // A user-driven Resized (including the first-map lock of
+                    // the initial default) reads CURRENT geometry and fresh
+                    // preferences; it never reuses an armed payload or a
+                    // previous pass's last_layout directly.
+                    if let Some(req) = self.frontend.window_lock_geometry() {
+                        self.apply_window_lock(&req, event_loop);
                     }
                 }
             }
@@ -1251,6 +1297,58 @@ impl Studio {
                     // (consumed there — single-shot).
                     self.pending_fit_target = Some((target.width_px, target.height_px));
                 }
+            }
+        }
+    }
+
+    /// VL (Task 3): derive and request ONE width-preserving window lock from
+    /// live window facts. The target is remembered only for a deferred request;
+    /// its echo is consumed by `Resized` without deriving another request.
+    fn apply_window_lock(&mut self, req: &WindowFitRequest, event_loop: &ActiveEventLoop) {
+        let inner = self.window.inner_size();
+        let current = (inner.width, inner.height);
+        let os_scale = self.window.scale_factor() as f32;
+        // winit 0.30 exposes the full primary-monitor size, not a work area;
+        // Wayland may report no monitor, which means no clamp bound.
+        let work_area = event_loop
+            .primary_monitor()
+            .map(|monitor| monitor.size())
+            .map(|size| (size.width, size.height));
+        let target = self.frontend.with_controller(|ctrl| {
+            ctrl.plan_window_lock(&WindowFitInput {
+                inner_px: current,
+                os_scale,
+                output_aspect_px: req.output_aspect_px,
+                chrome_w_pts: req.chrome_w_pts,
+                chrome_h_pts: req.chrome_h_pts,
+                work_area_px: work_area,
+            })
+        });
+        let target_px = (target.width_px, target.height_px);
+        let (width, height) = match window_lock_action(current, None, Some(target_px)) {
+            LockAction::Request(width, height) => (width, height),
+            LockAction::Keep => {
+                if target.imprecise {
+                    self.frontend.arm_window_fit_explained();
+                }
+                return;
+            }
+            LockAction::ConsumeEcho => return,
+        };
+
+        let applied = self
+            .window
+            .request_inner_size(winit::dpi::PhysicalSize::new(width, height))
+            .map(|size| (size.width, size.height));
+        if lock_request_has_deferred_echo(applied) {
+            // Only `None` means the display system will deliver the echo.
+            self.pending_lock_target = Some(target_px);
+        } else if let Some(applied) = applied {
+            // `Some` is an immediate result, not proof of a later `Resized`;
+            // in particular, native Wayland may return the current size when
+            // the compositor refuses the request. Never leave a stale echo slot.
+            if target.imprecise || window_lock_offset(applied, target_px) > 2 {
+                self.frontend.arm_window_fit_explained();
             }
         }
     }
@@ -1528,6 +1626,12 @@ impl Studio {
         // ONCE. The outcome lands on the next `Resized`; never retried.
         if let Some(req) = self.frontend.take_window_fit() {
             self.apply_window_fit(&req, event_loop);
+        }
+
+        // VL (Task 2/3): drain the shell's re-lock request and apply the same
+        // single-request/echo bookkeeping as the button-fit path.
+        if let Some(req) = self.frontend.take_window_lock() {
+            self.apply_window_lock(&req, event_loop);
         }
 
         // 7. Present (tick 2 of the AM-29 submit model). Finding 41: only a
@@ -1875,6 +1979,73 @@ fn present_counts(outcome: SurfaceFrameOutcome) -> bool {
 /// panel's drop count.
 fn preview_drop_count(governor: &PreviewCadenceGovernor, presenter_drops: u64) -> u64 {
     governor.frames_dropped().saturating_add(presenter_drops)
+}
+
+/// First-pass chrome for the initial window lock. T2's `last_layout` is not
+/// available yet; after the first pass, `current_window_fit` remains the sole
+/// geometry source. The narrow gutter mirrors T2's private 28 px constant.
+fn initial_window_lock_geometry(prefs: &DeviceViewPrefs, logical_width: f32) -> WindowFitRequest {
+    const NARROW_GUTTER_PTS: f32 = 28.0;
+
+    let layout = ShellLayout::from_width(logical_width);
+    let left_w = prefs.rail_widths[0].clamp(240, 360) as f32;
+    let right_w = prefs.rail_widths[1].clamp(260, 400) as f32;
+    let chrome_w_pts = match layout {
+        ShellLayout::Wide | ShellLayout::Standard => left_w + right_w,
+        ShellLayout::Compact => right_w,
+        ShellLayout::Narrow => NARROW_GUTTER_PTS,
+    };
+    let diag_h = if prefs.diagnostics_open {
+        diagnostics::DRAWER_HEIGHT
+    } else {
+        diagnostics::BAR_HEIGHT
+    };
+    WindowFitRequest {
+        chrome_w_pts,
+        chrome_h_pts: io_bar::IO_BAR_HEIGHT + diag_h + viewport::VIEWPORT_TOOLBAR_HEIGHT,
+        output_aspect_px: initial_capture_dims(prefs),
+    }
+}
+
+/// The result of one window-lock resize decision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LockAction {
+    Keep,
+    ConsumeEcho,
+    Request(u32, u32),
+}
+
+/// Largest per-axis difference, in physical pixels. The lock uses a ±2 px
+/// rounding tolerance on each axis; an echo is consumed even when it is outside
+/// that tolerance so the caller can explain the refused resize without retrying.
+fn window_lock_offset(a: (u32, u32), b: (u32, u32)) -> u32 {
+    a.0.abs_diff(b.0).max(a.1.abs_diff(b.1))
+}
+
+/// Decide whether a `Resized` is our lock echo or whether a new lock request is
+/// needed. `echo` is present only for an event consumed against a pending target;
+/// its payload is used by the caller to diagnose an off-tolerance echo.
+fn window_lock_action(
+    current: (u32, u32),
+    echo: Option<(u32, u32)>,
+    target: Option<(u32, u32)>,
+) -> LockAction {
+    if echo.is_some() {
+        return LockAction::ConsumeEcho;
+    }
+    let Some((width, height)) = target else {
+        return LockAction::Keep;
+    };
+    if window_lock_offset(current, (width, height)) <= 2 {
+        LockAction::Keep
+    } else {
+        LockAction::Request(width, height)
+    }
+}
+
+/// Only `None` defers an echo; an immediate `Some` must not leave a stale slot.
+fn lock_request_has_deferred_echo(applied: Option<(u32, u32)>) -> bool {
+    applied.is_none()
 }
 
 #[cfg(test)]
@@ -2454,5 +2625,71 @@ mod tests {
         // A changed enumeration → repaint requested → immediate deadline due
         // → the wake decision schedules a tick with no capture flowing.
         assert!(wake_schedules_tick(false, false, true, true));
+    }
+
+    #[test]
+    fn window_lock_consumes_matching_and_off_tolerance_echoes() {
+        assert_eq!(
+            window_lock_action((1600, 1000), Some((1600, 1000)), Some((1600, 1000))),
+            LockAction::ConsumeEcho
+        );
+        assert_eq!(
+            window_lock_action((1600, 1000), Some((1200, 900)), Some((1600, 1000))),
+            LockAction::ConsumeEcho
+        );
+    }
+
+    #[test]
+    fn window_lock_requests_only_a_materially_different_target() {
+        assert_eq!(
+            window_lock_action((1600, 1000), None, Some((1603, 1000))),
+            LockAction::Request(1603, 1000)
+        );
+        assert_eq!(
+            window_lock_action((1600, 1000), None, Some((1602, 1002))),
+            LockAction::Keep
+        );
+        assert_eq!(
+            window_lock_action((1200, 900), Some((1200, 900)), Some((1600, 1000))),
+            LockAction::ConsumeEcho
+        );
+    }
+
+    #[test]
+    fn window_lock_only_defers_none_results() {
+        assert!(!lock_request_has_deferred_echo(Some((1600, 1000))));
+        assert!(lock_request_has_deferred_echo(None));
+    }
+
+    #[test]
+    fn initial_window_lock_geometry_uses_fresh_preferences_before_first_layout() {
+        let prefs = DeviceViewPrefs {
+            diagnostics_open: true,
+            rail_widths: [300, 350],
+            ..DeviceViewPrefs::default()
+        };
+        let req = initial_window_lock_geometry(&prefs, 1600.0);
+        assert_eq!(req.chrome_w_pts, 650.0);
+        assert_eq!(req.chrome_h_pts, 264.0);
+        assert_eq!(req.output_aspect_px, (1920, 1080));
+    }
+
+    #[test]
+    fn initial_window_lock_geometry_uses_the_narrow_gutter_before_first_layout() {
+        let prefs = DeviceViewPrefs::default();
+        let req = initial_window_lock_geometry(&prefs, 800.0);
+        assert_eq!(req.chrome_w_pts, 28.0);
+        assert_eq!(req.chrome_h_pts, 104.0);
+        assert_eq!(req.output_aspect_px, (1920, 1080));
+    }
+
+    #[test]
+    fn initial_window_lock_geometry_uses_the_requested_output_aspect() {
+        let prefs = DeviceViewPrefs {
+            output_resolution: 720,
+            ..DeviceViewPrefs::default()
+        };
+        let req = initial_window_lock_geometry(&prefs, 1600.0);
+        assert_eq!(req.output_aspect_px, (1280, 720));
     }
 }
