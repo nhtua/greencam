@@ -1,6 +1,6 @@
 ---
 type: spec
-summary: Demand-driven multi-capability VisionModel, 4-tier downloadable matting registry, Model Manager, ort/EP specs, CPU-EP fallback
+summary: Demand-driven multi-capability VisionModel, 4-tier matting registry (3 direct-download + RVM guided import), ort/EP specs, CPU-EP fallback
 status: approved
 date: 2026-12-22
 ---
@@ -11,7 +11,7 @@ date: 2026-12-22
 [`00-component-map.md`](00-component-map.md) (FROZEN rows, inherited not re-opened),
 [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md) (§1, §3 Stage 2, §5, §8.1, §8.2.4, §8.2.5, §8.2.10, §9.1, §10 AM-1…AM-36), [`../../AGENTS.md`](../../AGENTS.md).
 
-**2026-12-22 revision notes (AM-36 / C27):** Corrects the RVM output/ratio spec, updates `ort 2.0.0-rc.15` builder and Execution Provider (EP) guidance (XNNPACK threading, OpenVINO plugin EP, DirectML maintenance mode, CoreML `MLProgram` + static shapes, TensorRT cache), fixes the test-plan alpha-range unit mismatch, and replaces bundled `MODNet` with a 4-tier downloadable Model Manager registry (exact URLs + `sha256` digests left for M6 implementation). Items touching frozen `greencam-core` types or `04-render-plane.md` remain tracked as open M6 items in §11.
+**2026-12-22 revision notes (AM-36 / C27):** Corrects the RVM output/ratio spec, updates `ort 2.0.0-rc.15` builder and Execution Provider (EP) guidance (XNNPACK threading, OpenVINO plugin EP, DirectML maintenance mode, CoreML `MLProgram` + static shapes, TensorRT cache), fixes the test-plan alpha-range unit mismatch, and replaces bundled `MODNet` with a 4-tier matting registry: 3 permissive direct-download models via the Model Manager (exact URLs + `sha256` digests left for M6 implementation) plus **RVM (GPL-3.0) as guided manual `.onnx` import only**. Items touching frozen `greencam-core` types or `04-render-plane.md` remain tracked as open M6 items in §11.
 
 ---
 
@@ -73,32 +73,37 @@ pub trait ModelAdapter: VisionModel { fn load(cfg: &ModelConfig) -> Result<Self>
 
 ## 3. Model registry & Model Manager
 
-### 3.1 Supported capability registry (4-tier downloadable matting + v2.1 hands)
+### 3.1 Supported capability registry (4-tier matting + v2.1 hands)
 
-Users pick the matting tier that matches their hardware and download weights through the Model Manager (§3.2). **No model weights are bundled in the repo, git, or base installer** (AGENTS.md).
+Users pick the matting tier that matches their hardware. The **3 permissive tiers** (MIT / Apache-2.0) download directly through the Model Manager (§3.2); **RVM (GPL-3.0)** uses **guided manual `.onnx` import only** (no in-app download). **No model weights are bundled in the repo, git, or base installer** (AGENTS.md).
 
 | ID / Tier | Model | License | Hardware target | Model input | Output | State |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `matting.birefnet_lite.v1` *(Tier 1 — best quality, slow)* | **BiRefNet-lite** (`onnx-community/BiRefNet_lite-ONNX`; optional full `BiRefNet-ONNX`) | **MIT** (base BiRefNet) | **dGPU required** (~44.4M params; lite ~114 MB FP16 / ~224 MB FP32; full ~490 MB FP16 / ~973 MB FP32) | `512×512`–`1024×1024` RGB `NCHW` (FP16/FP32) | 1-ch alpha `u8` → `R8Unorm` | stateless (needs EMA) |
-| `matting.rvm.v1` *(Tier 2 — good quality, fast)* | **RVM** (`PeterL1n/RobustVideoMatting` v1.0.0: `rvm_mobilenetv3_{fp32,fp16}.onnx`, optional `rvm_resnet50_{fp32,fp16}.onnx`) | **GPL-3.0 weights** (explicit user opt-in download + license notice) | **dGPU recommended** (`resnet50` needs dGPU; `mobilenetv3` ~3.74M params, ~13–15 MB FP32 / ~7 MB FP16 also runs on iGPU/CoreML/CPU) | `src`: RGB `[0,1]` `NCHW` + `r1i..r4i` + `downsample_ratio` FP32 scalar `[1]` (see §4) | `fgr` (`[B,3,H,W]` RGB `[0,1]`) + `pha` (`[B,1,H,W]` alpha `[0,1]`) → `Rgba8Unorm` `u8` + `r1o..r4o` | recurrent tensors (`r1..r4`) |
+| `matting.rvm.v1` *(Tier 2 — good quality, fast)* | **RVM** (`PeterL1n/RobustVideoMatting` v1.0.0: `rvm_mobilenetv3_{fp32,fp16}.onnx`, optional `rvm_resnet50_{fp32,fp16}.onnx`) | **GPL-3.0 weights** (guided manual `.onnx` import only; no in-app download) | **dGPU recommended** (`resnet50` needs dGPU; `mobilenetv3` ~3.74M params, ~13–15 MB FP32 / ~7 MB FP16 also runs on iGPU/CoreML/CPU) | `src`: RGB `[0,1]` `NCHW` + `r1i..r4i` + `downsample_ratio` FP32 scalar `[1]` (see §4) | `fgr` (`[B,3,H,W]` RGB `[0,1]`) + `pha` (`[B,1,H,W]` alpha `[0,1]`) → `Rgba8Unorm` `u8` + `r1o..r4o` | recurrent tensors (`r1..r4`) |
 | `matting.pp_mattingv2.v1` *(Tier 3 — balanced)* | **PP-MattingV2-STDC1** (`PaddlePaddle/PaddleSeg` `ppmattingv2-stdc1-human_512`) | **Apache-2.0** | **Balanced** (iGPU / entry dGPU / fast CPU; ~9M params) | `512×512` RGB `NCHW`, `[-1, 1]` | 1-ch alpha `u8` → `R8Unorm` | stateless (needs EMA) |
 | `matting.pp_humansegv2_lite.v1` *(Tier 4 — low-tier fast)* | **PP-HumanSegV2-Lite** (`PaddlePaddle/PaddleSeg` `human_pp_humansegv2_lite`) | **Apache-2.0** | **Low-tier / CPU-EP** (MobileNetV3; ~2–5 MB weights) | `192×192` or `256×256` RGB `NCHW` (fixed export shape) | 1-ch alpha/mask `u8` → `R8Unorm` | stateless (needs EMA) |
 | `hands.mediapipe.v1` *(v2.1 / M7)* | Palm Detector + Hand Landmarks (ROI-tracked) | **Apache-2.0** | Optional download; runs **only** when an enabled interactive plugin declares `requires: ["hands"]` | `192²`/`256²` full frame (detect) → cropped hand ROI (track), `NHWC` | 21 3D keypoints/hand + `GestureFlags` + `pts_ns` | ROI tracker state |
 
-* **Previous `MODNet` default:** `matting.modnet.v1` (AM-3) is superseded by the 4-tier downloadable registry above (**AM-36 / C27**).
+* **Previous `MODNet` default:** `matting.modnet.v1` (AM-3) is superseded by the 4-tier registry above (**AM-36 / C27**).
 * **Custom user-loaded `.onnx`:** Absolute path in config key `model.user_path`, resolved at runtime, validated (exists, readable `.onnx`, `sha256` logged in diagnostics). GPL-3.0 weights (RVM) never enter the repo tree, package, or git.
 * **Adding a model:** Add one `ModelAdapter` impl + one static catalog entry (`id`, `capability`, `TensorSpec`, normalization/layout spec, download metadata, EP preferences). **No `greencam-core` change**, no plugin-side hook.
 
-### 3.2 Model Manager (hardcoded pinned GitHub / HuggingFace URLs)
+### 3.2 Model Manager (3 direct-download tiers + guided manual RVM import)
 
-A compact Model Manager lets users pick one of the 4 matting tiers (displaying tier hint, disk size, license badge, and active-EP suitability warning) and download it directly from hardcoded upstream URLs.
+A compact Model Manager lets users pick one of the 4 matting tiers (showing tier hint, disk size, license badge, and active-EP suitability warning). Only the **3 MIT/Apache-2.0 tiers** are present in the in-app HTTPS downloader catalog; **RVM (GPL-3.0)** is strictly guided manual import.
 
-* **Transport & thread placement:** Reuses the M5b (`AM-35`) background HTTPS worker stack (`ureq` + `rustls`, no OpenSSL, no `tokio`, no `git` CLI). Downloads run strictly off the render thread; inference and rendering stay 100% network-blind.
-* **Hardcoded catalog fields:** Compile-time static table storing `id`, `display_name`, `tier`, `license`, `url`, `pinned_rev`, `expected_sha256`, `expected_size_bytes`, `input_spec`, and `norm_spec`:
-  * **RVM:** GitHub Release tag `v1.0.0` under `https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0/<asset>` (`rvm_mobilenetv3_fp32.onnx`, `rvm_mobilenetv3_fp16.onnx`, `rvm_resnet50_fp32.onnx`, `rvm_resnet50_fp16.onnx`). Requires explicit **GPL-3.0 license confirmation** before download starts.
+* **Transport & thread placement (permissive tiers only):** Reuses the M5b (`AM-35`) background HTTPS worker stack (`ureq` + `rustls`, no OpenSSL, no `tokio`, no `git` CLI). Downloads run strictly off the render thread; inference and rendering stay 100% network-blind.
+* **Hardcoded downloader catalog (MIT / Apache-2.0 only):** Compile-time static table storing `id`, `display_name`, `tier`, `license`, `url`, `pinned_rev`, `expected_sha256`, `expected_size_bytes`, `input_spec`, and `norm_spec`:
   * **BiRefNet-lite (optional full BiRefNet):** HuggingFace `onnx-community/BiRefNet_lite-ONNX` (`onnx/model.onnx` / `onnx/model_fp16.onnx`) — pinned at M6 to an immutable commit SHA (`resolve/<commit>/onnx/...`) rather than floating `resolve/main/`.
   * **PP-MattingV2-STDC1 & PP-HumanSegV2-Lite:** Official `PaddlePaddle/PaddleSeg` distributes Paddle checkpoints (`.pdparams`, e.g., `paddleseg.bj.bcebos.com/matting/models/ppmattingv2-stdc1-human_512.pdparams`), **not** pre-exported `.onnx` files. Before M6 locks the catalog, either publish reproducible `paddle2onnx` exports (script + checksum) under a pinned GreenCam GitHub release tag, or pin immutable HuggingFace commit SHAs + verified `sha256` digests from audited mirrors (candidates checked: `pstic/spatialthings-onnx` for `ppmattingv2-stdc1-human_512.onnx`; `unography/PP-HumanSegV2-Lite` / `opencv/human_segmentation_pphumanseg` for human-seg variants).
   * **URL & digest pinning (left for M6):** Exact GitHub/HuggingFace download URLs (immutable release tags or commit SHAs — never floating `main`) and verified `expected_sha256` digests are populated during M6 implementation. Do **not** ship placeholder hashes in release builds (§11 #17).
+* **Guided manual import — RVM (GPL-3.0, zero in-app download):** When the user selects **RVM**, the Model Manager renders a guided card with **no** in-app download action:
+  * Short project summary and upstream attribution (`Robust Video Matting`, `PeterL1n/RobustVideoMatting`).
+  * Accurate license copy (do **not** write *"for individual usage"*): `"Licensed under GPL-3.0 (free to use; redistributing the weights or derivative works requires GPL-3.0 compliance and source disclosure). GreenCam does not bundle or download these weights."`
+  * Which file to download: `rvm_mobilenetv3_fp32.onnx` or `rvm_mobilenetv3_fp16.onnx` (recommended default), or `rvm_resnet50_fp32.onnx` / `rvm_resnet50_fp16.onnx` for stronger dGPUs.
+  * **`[Go to download]`** — opens the upstream `PeterL1n/RobustVideoMatting` Releases page in the user's system browser.
+  * **`[Import .onnx file]`** — opens the native file picker filtered to `.onnx` (**not** `.pth`: PyTorch checkpoints are incompatible with `ort`, require heavy per-vendor `libtorch` builds, and use unsafe Python pickle). Validates the file exists and is readable, logs `sha256` in diagnostics, and stores the path in `model.user_path`.
 * **HTTPS host allowlist (port 443 only; plain HTTP and unknown redirects rejected):**
   * **GitHub:** `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com` (same as M5b, AM-35).
   * **HuggingFace (Hub + Xet/LFS 302 redirects):** `huggingface.co`, `cas-server.xethub.hf.co`, `cas-server.xethub-eu.hf.co`, `transfer.xethub.hf.co`, `transfer.xethub-eu.hf.co`, `cas-bridge.xethub.hf.co`, `us.aws.cdn.hf.co`, `us.gcp.cdn.hf.co`, `cdn-lfs.hf.co`, `cdn-lfs-us-1.hf.co`, `cdn-lfs-eu-1.hf.co` (regional `*.hf.co` edges may require catalog updates or suffix matching).
@@ -272,7 +277,9 @@ let session = Session::builder()?
 * Unit (Model Manager, mock HTTPS server): allowlist accepts pinned GitHub + HuggingFace Hub/Xet/LFS
   redirect hosts and rejects plain HTTP or unknown redirects; rejects mismatched `sha256`,
   oversized payloads, symlinks, and path traversal; writes to `.staging/` and atomically renames;
-  RVM download requires explicit GPL-3.0 confirmation flag; uninstall drains active session before
+  downloader catalog contains **zero** GPL-3.0/RVM entries; RVM guided card renders accurate
+  GPL-3.0 copy, `[Go to download]`, and `[Import .onnx file]` (rejects `.pth` / non-`.onnx`);
+  uninstall drains active session before
   file removal.
 * Hardware, `#[ignore]`, setup command in the test comment (AGENTS.md, §9.6): on-camera matting (M6) —
   `camera attached; user in the video group`; CUDA/TensorRT — `NVIDIA driver + ONNX Runtime with CUDA EP;
@@ -293,7 +300,7 @@ let session = Session::builder()?
 | 4 | CPU fallback had no §5 row (inherited C3) | design doc §5 — the **CPU-fallback budget** rows | **resolved by AM-4 + AM-28**: §5 carries the CPU-EP fallback budget (the **2/35/2/3/2** split with `wgpu` GPU compositing active ≤ 3 ms, stated as an allocation), control share ≤ 2 ms is AM-4, and the CPU-path gate is `M-C1` in `06-roadmap.md` (AM-11); §7 of this doc states no threshold |
 | 5 | MSRV split 1.92 (`ort`, `eframe`) vs 1.88 (rest) | design doc §9.6 | **resolved by §9.6 + AM-7; SUPERSEDED by AM-29 + AM-32**: unified workspace MSRV **1.92** (`ort 2.0.0-rc.15`, `egui 0.35` via `winit`+`egui-wgpu` replacing `eframe`, `wasmi` replacing `wasmtime`) |
 | 6 | `ort` IO-binding API shape for pre-allocated outputs unconfirmed against 2.0.0-rc.15 | spike at M6 | **open, owned by M6** — docs confirm `create_binding`, `bind_input`, `bind_output`, `bind_output_to_device`, `run_binding`; compile/bench verification with RVM `r1..r4` pending M6 |
-| 7 | No landmark model chosen; capability registry keys unassigned | design doc §3 Stage 2 | **resolved by AM-3; UPDATED by AM-31 + AM-34 + #17**: `hands.mediapipe.v1` (`CapabilityId::Hands`) ships in **v2.1 (`M7`)**, demand-driven (0 ms when disabled); matting registry expanded to 4 downloadable tiers (see #17) |
+| 7 | No landmark model chosen; capability registry keys unassigned | design doc §3 Stage 2 | **resolved by AM-3; UPDATED by AM-31 + AM-34 + #17**: `hands.mediapipe.v1` (`CapabilityId::Hands`) ships in **v2.1 (`M7`)**, demand-driven (0 ms when disabled); matting registry updated to 4 tiers (3 direct-download + RVM guided `.onnx` import, see #17) |
 | 8 | Named host state for model-load failure (`ModelLoadFailed`?) absent from the §9.5 seven | design doc §9.5 + `01-io-portability.md` | **resolved by AM-3**: `PipelineError::ModelLoadFailed` owned by `greencam-ai`; no new host state |
 | 9 | `MatteEdge` parameter set and radius bounds unspec'd | `04-render-plane.md` (joint) | **resolved by AM-3**: one frozen shape, owned by the render plane |
 | 10 | Scene-change trigger that calls `reset_state()` has no owner | Inference Thread | **resolved by AM-31**: owned by the Inference Thread (fires automatically on input-size change, camera reconnect, or manual reset) |
@@ -303,7 +310,7 @@ let session = Session::builder()?
 | 14 | An EP dying mid-run had no fitting `PipelineError` variant — `ModelLoadFailed` is load-scoped, `ProviderUnavailable` registration-scoped — inviting a raw error at the seam AM-3 bans | map C15 | **resolved by AM-18**: `PipelineError::ModelRunFailed(EpName)` + keep-last-good-mask policy + session rebuild on the inference thread |
 | 15 | `WebGPU` EP missing from frozen 7-variant `EpName` (`AM-28`); needed for Linux AMD/Intel without custom MIGraphX/OpenVINO and post-DirectML Windows | lead (AM-28 amendment) | **open — proposed amendment**, not yet in `greencam-core` |
 | 16 | `VisionModel::infer` returns `ModelOutput::Mask { data: Vec<u8>, ... }` by value (no buffer-return channel), `FrameLayout`/`ModelOutput::Mask` lack letterbox pad UV offsets, and `TensorSpec` lacks layout (`NCHW`/`NHWC`) + normalization | lead (`greencam-core` amendment) | **open — proposed amendment** ahead of M6 implementation |
-| 17 | 4-tier downloadable Model Manager registry (`BiRefNet-lite`, `RVM`, `PP-MattingV2-STDC1`, `PP-HumanSegV2-Lite`) supersedes bundled `MODNet` (`AM-3`); requires locking immutable URLs + `sha256` (incl. `paddle2onnx` exports for Paddle models), HuggingFace CDN allowlist, and separate model size ceiling (`1,200 MiB` proposed vs M5b 32/64 MiB) | M6 | **policy resolved by AM-36 / C27**; exact URLs, `sha256` digests, and `paddle2onnx` artifacts left for M6 implementation |
+| 17 | 4-tier matting registry (3 permissive direct-download: `BiRefNet-lite`, `PP-MattingV2-STDC1`, `PP-HumanSegV2-Lite`; plus `RVM` GPL-3.0 guided manual `.onnx` import only) supersedes bundled `MODNet` (`AM-3`); requires locking immutable URLs + `sha256` (incl. `paddle2onnx` exports for Paddle models), HuggingFace CDN allowlist, and separate model size ceiling (`1,200 MiB` proposed vs M5b 32/64 MiB) | M6 | **policy resolved by AM-36 / C27**; exact URLs, `sha256` digests, and `paddle2onnx` artifacts left for M6 implementation |
 | 18 | RVM full-resolution `downsample_ratio` mode (`1080p` RGB8 = `6,220,800 B`) exceeds `AM-3`/`AM-13` readback contact caps (`196,608 B` / `786,432 B`); `256²` + `ratio = 1.0` bypasses RVM's Stage 2 refiner | lead + M6 | **open, owned by M6** — decide cap at `512²` vs opt-in dGPU readback budget amendment |
 | 19 | Stateless models (`BiRefNet-lite`, `PP-MattingV2-STDC1`, `PP-HumanSegV2-Lite`) flicker without motion-adaptive temporal EMA; `256²` box blur loses hair edges and leaves color halos | `04-render-plane.md` + M6 | **open — proposed addition**; evaluate EMA + Fast Guided Filter / JBU + color decontamination after M6 baseline |
 | 20 | Exact `pykeio/ort-artifacts` `2.0.0-rc.15` prebuilt EP bundle matrix per OS, exact builder method names, and standalone `onnxruntime-ep-openvino` plugin packaging unverified | M6 spike | **open, owned by M6** |

@@ -25,7 +25,7 @@ stack and records its review state.
 | :--- | :--- | :--- | :--- |
 | [`00-component-map.md`](00-component-map.md) | 1 | Component map, frozen shared contracts, dependency direction, slice assignments, open challenges C1–C27 | Written — for review |
 | [`01-io-portability.md`](01-io-portability.md) | 2 | Capture + sink backends per OS, host states + remediation strings, `RawCaptureFormat`, per-sink format/stride table, spikes | Written — for review |
-| [`02-inference-plane.md`](02-inference-plane.md) | 2 | Demand-driven multi-capability `VisionModel`, 4-tier downloadable matting registry + Model Manager (`BiRefNet-lite`/`RVM`/`PP-MattingV2-STDC1`/`PP-HumanSegV2-Lite`), `hands`, low-tier EP chain, CPU-EP fallback | Written — for review |
+| [`02-inference-plane.md`](02-inference-plane.md) | 2 | Demand-driven multi-capability `VisionModel`, 4-tier matting registry (3 direct-download + RVM guided `.onnx` import), `hands`, low-tier EP chain, CPU-EP fallback | Written — for review |
 | [`03-control-plane.md`](03-control-plane.md) | 2 | Two-tier `.gcplug` host (declarative Tier 1 + opt-in `wasmi` Tier 2), `PluginManifest`, `FrameContext`/`UpdateResult`, Energy Orb pattern, shader lint, Plugin Manager (`M5b`) | Written — for review |
 | [`04-render-plane.md`](04-render-plane.md) | 2 | Single-submitter device ownership, free-order composable `Vec<Layer>`, low-tier GPU optimizations, staging/readback rings, 256² `MatteEdge`, TDR quarantine | Written — for review |
 | [`05-ui-and-virtual-camera.md`](05-ui-and-virtual-camera.md) | 2 | `winit` + `egui-wgpu` integration, live Layer Stack editor (`LayerInstance` + Save/Revert) + Plugin Manager (`M5b`) + per-layer cost badges, diagnostics, host-state UX | Written — for review |
@@ -110,10 +110,12 @@ validation, and safe hot-uninstall). Recorded as challenges C19 … C26 in `00` 
 design doc §10 and `00`–`06`.
 
 **Twelfth wave — M6 matting research & Model Manager sync (2026-12-22).** Replaced the bundled
-`MODNet` default with a 4-tier downloadable Model Manager registry (`BiRefNet-lite` MIT dGPU, `RVM`
-GPL-3.0 opt-in with license confirmation, `PP-MattingV2-STDC1` Apache-2.0 balanced,
-`PP-HumanSegV2-Lite` Apache-2.0 low-tier / CPU-EP; exact URLs + `sha256` digests left for M6
-implementation), corrected RVM's outputs (`fgr` + `pha` + `r1o..r4o`) and `downsample_ratio` rule,
+`MODNet` default with a 4-tier Model Manager registry: 3 permissive direct-download tiers
+(`BiRefNet-lite` MIT dGPU, `PP-MattingV2-STDC1` Apache-2.0 balanced, `PP-HumanSegV2-Lite`
+Apache-2.0 low-tier / CPU-EP; exact URLs + `sha256` digests left for M6 implementation) plus `RVM`
+(GPL-3.0) as **guided manual `.onnx` import only** (`[Go to download]` + `[Import .onnx file]`, no
+in-app download, no `.pth`), corrected RVM's outputs (`fgr` + `pha` + `r1o..r4o`) and
+`downsample_ratio` rule,
 and recorded 2026 `ort 2.0.0-rc.15` EP updates (XNNPACK threading, OpenVINO plugin EP, DirectML
 maintenance mode, CoreML `MLProgram` + static shapes, TensorRT engine cache). Recorded as **AM-36**
 in design doc §10 and **C27** in `00` §6.
