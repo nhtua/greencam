@@ -2,7 +2,7 @@
 type: process
 summary: Index of the v2 design stack — reading order, decisions left to the human, review record, reported gaps
 status: approved
-date: 2026-12-17
+date: 2026-12-22
 ---
 
 # GreenCam v2 — design documents
@@ -23,16 +23,16 @@ stack and records its review state.
 
 | File | Wave | Covers | Status |
 | :--- | :--- | :--- | :--- |
-| [`00-component-map.md`](00-component-map.md) | 1 | Component map, frozen shared contracts, dependency direction, slice assignments, open challenges C1–C26 | Written — for review |
+| [`00-component-map.md`](00-component-map.md) | 1 | Component map, frozen shared contracts, dependency direction, slice assignments, open challenges C1–C27 | Written — for review |
 | [`01-io-portability.md`](01-io-portability.md) | 2 | Capture + sink backends per OS, host states + remediation strings, `RawCaptureFormat`, per-sink format/stride table, spikes | Written — for review |
-| [`02-inference-plane.md`](02-inference-plane.md) | 2 | Demand-driven multi-capability `VisionModel`, model registry (`matting`/`hands`), low-tier EP chain (`OpenVINO`/`XNNPACK`), ROI scheduling, CPU-EP fallback | Written — for review |
+| [`02-inference-plane.md`](02-inference-plane.md) | 2 | Demand-driven multi-capability `VisionModel`, 4-tier downloadable matting registry + Model Manager (`BiRefNet-lite`/`RVM`/`PP-MattingV2-STDC1`/`PP-HumanSegV2-Lite`), `hands`, low-tier EP chain, CPU-EP fallback | Written — for review |
 | [`03-control-plane.md`](03-control-plane.md) | 2 | Two-tier `.gcplug` host (declarative Tier 1 + opt-in `wasmi` Tier 2), `PluginManifest`, `FrameContext`/`UpdateResult`, Energy Orb pattern, shader lint, Plugin Manager (`M5b`) | Written — for review |
 | [`04-render-plane.md`](04-render-plane.md) | 2 | Single-submitter device ownership, free-order composable `Vec<Layer>`, low-tier GPU optimizations, staging/readback rings, 256² `MatteEdge`, TDR quarantine | Written — for review |
 | [`05-ui-and-virtual-camera.md`](05-ui-and-virtual-camera.md) | 2 | `winit` + `egui-wgpu` integration, live Layer Stack editor (`LayerInstance` + Save/Revert) + Plugin Manager (`M5b`) + per-layer cost badges, diagnostics, host-state UX | Written — for review |
 | [`06-roadmap.md`](06-roadmap.md) | 4 | Framework-first milestones M0–M11 (incl. M5b) + M-C1, exit tests, measured gates, methods, and spikes | Written — for review |
 
 `06-roadmap.md` is the **single** milestone/gate table; the component map points at it. The rulings
-these docs implement are recorded in the design doc's §10 (**AM-1 … AM-35**): contract ownership, the
+these docs implement are recorded in the design doc's §10 (**AM-1 … AM-36**): contract ownership, the
 two top product priorities, composable free-order `Vec<LayerInstance>`, demand-driven multi-capability
 AI, two-tier `.gcplug` (`wasmi` opt-in + `active == 0` pass-skipping), Single GPU Submitter,
 framework-first milestone order, live experimentation + Plugin Manager (`M5b`), gate rules, and
@@ -41,7 +41,7 @@ v2.0/v2.1 scope decisions.
 ## Review path
 
 Suggested reading order: this file → `00-component-map.md` §2 (the frozen contract rows) and §6
-(conflicts C1–C26) → the design doc **§10** (AM-1 … AM-35, the rulings everything reconciles to) →
+(conflicts C1–C27) → the design doc **§10** (AM-1 … AM-36, the rulings everything reconciles to) →
 each slice doc `01`…`05` → `06-roadmap.md` last, because its milestones and gate numbers are the only
 place numbers live (AM-11).
 
@@ -108,6 +108,15 @@ experimentation with multi-instance `LayerInstance` + explicit Save/Save-as-Pres
 `ureq`+`rustls`+`zip`, `installed.toml` + `PluginSource`, `trusted = false`, atomic `.staging/`
 validation, and safe hot-uninstall). Recorded as challenges C19 … C26 in `00` §6 and synced across
 design doc §10 and `00`–`06`.
+
+**Twelfth wave — M6 matting research & Model Manager sync (2026-12-22).** Replaced the bundled
+`MODNet` default with a 4-tier downloadable Model Manager registry (`BiRefNet-lite` MIT dGPU, `RVM`
+GPL-3.0 opt-in with license confirmation, `PP-MattingV2-STDC1` Apache-2.0 balanced,
+`PP-HumanSegV2-Lite` Apache-2.0 low-tier / CPU-EP; exact URLs + `sha256` digests left for M6
+implementation), corrected RVM's outputs (`fgr` + `pha` + `r1o..r4o`) and `downsample_ratio` rule,
+and recorded 2026 `ort 2.0.0-rc.15` EP updates (XNNPACK threading, OpenVINO plugin EP, DirectML
+maintenance mode, CoreML `MLProgram` + static shapes, TensorRT engine cache). Recorded as **AM-36**
+in design doc §10 and **C27** in `00` §6.
 
 ## Doc conventions
 

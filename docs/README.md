@@ -2,7 +2,7 @@
 type: process
 summary: How documents live in this repo — the metadata block, the status vocabulary, the layout, and the doc gate
 status: approved
-date: 2026-12-19
+date: 2026-12-22
 ---
 
 # GreenCam docs — process
@@ -57,7 +57,7 @@ do not build label-timestamp matching for it.
 
 | Path | What lives there |
 | :--- | :--- |
-| [`greencam_architecture_design_document.md`](greencam_architecture_design_document.md) | `architecture` — the source of truth: two top priorities, pipeline stages, crate boundaries, host contracts, §8 research record, §9 OS boundaries, §10 contract rulings AM-1 … AM-35 |
+| [`greencam_architecture_design_document.md`](greencam_architecture_design_document.md) | `architecture` — the source of truth: two top priorities, pipeline stages, crate boundaries, host contracts, §8 research record, §9 OS boundaries, §10 contract rulings AM-1 … AM-36 |
 | [`design/README.md`](design/README.md) | `process` — index of the v2 design stack: reading order, decisions left to the human, review record, reported gaps |
 | [`design/`](design/) | `spec` / `ui-ux` / `plan` — the v2 design stack: component map, five slice specs, roadmap. Specs only: no crate, Cargo entry, test, or line of Rust |
 | [`modules/m0-greencam-core/README.md`](modules/m0-greencam-core/README.md) | `process` / `spec` / `plan` — M0 (`greencam-core`) module specification and agent implementation plan |
