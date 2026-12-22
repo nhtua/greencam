@@ -71,7 +71,7 @@ use crate::app::controller::{AppController, WindowFitInput};
 use crate::app::diagnostics::{FrameTotals, GateEvaluation, LayerCostSample, TimingSourceKind};
 use crate::app::i18n::StringTable;
 use crate::app::keys::StrKey;
-use crate::app::persistence::{DeviceViewPrefs, SettingsStore};
+use crate::app::persistence::{DeviceViewPrefs, SettingsError, SettingsStore};
 use crate::app::pipeline::PipelineSession;
 use crate::app::port::{ActiveSink, RenderError};
 use crate::app::view_model::UiViewModel;
@@ -947,6 +947,23 @@ fn saved_initial_size(prefs: &DeviceViewPrefs) -> Option<(u32, u32)> {
     }
 }
 
+/// Finish a normal exit, saving the physical size unless the window is
+/// minimized or zero-sized. The exit is requested even when saving fails.
+fn finish_exit_with_size_save(
+    is_minimized: Option<bool>,
+    size: [u32; 2],
+    save: impl FnOnce([u32; 2]) -> Result<(), SettingsError>,
+    exit: impl FnOnce(),
+) -> Result<(), SettingsError> {
+    let result = if is_minimized == Some(true) || size[0] == 0 || size[1] == 0 {
+        Ok(())
+    } else {
+        save(size)
+    };
+    exit();
+    result
+}
+
 impl Studio {
     /// The full spec §6.6 startup sequence; `Err` aborts with a user-facing
     /// message (the handler surfaces it through [`EguiAppRunner::run`]).
@@ -1754,13 +1771,18 @@ impl Studio {
     /// Save the final physical inner size, report a failure, then exit either way.
     fn exit_with_remembered_size(&mut self, event_loop: &ActiveEventLoop) {
         let size = self.window.inner_size();
-        let result = self
-            .frontend
-            .with_controller(|ctrl| ctrl.remember_window_size([size.width, size.height]));
+        let result = finish_exit_with_size_save(
+            self.window.is_minimized(),
+            [size.width, size.height],
+            |size| {
+                self.frontend
+                    .with_controller(|ctrl| ctrl.remember_window_size(size))
+            },
+            || event_loop.exit(),
+        );
         if let Err(err) = result {
             eprintln!("greencam: failed to remember window size: {err}");
         }
-        event_loop.exit();
     }
 
     /// Execute effects outside the frame tick (mirrors
@@ -2107,6 +2129,65 @@ mod tests {
             };
             assert_eq!(saved_initial_size(&prefs), None);
         }
+    }
+
+    #[test]
+    fn exit_save_uses_physical_size_and_always_exits() {
+        let mut saved = None;
+        let mut exited = false;
+        let result = finish_exit_with_size_save(
+            None,
+            [1440, 900],
+            |size| {
+                saved = Some(size);
+                Ok(())
+            },
+            || exited = true,
+        );
+        assert!(result.is_ok());
+        assert_eq!(saved, Some([1440, 900]));
+        assert!(exited);
+    }
+
+    #[test]
+    fn exit_save_skips_minimized_and_zero_sized_windows() {
+        for (minimized, size) in [
+            (Some(true), [1440, 900]),
+            (None, [0, 900]),
+            (Some(false), [1440, 0]),
+        ] {
+            let mut saves = 0;
+            let mut exits = 0;
+            let result = finish_exit_with_size_save(
+                minimized,
+                size,
+                |_| {
+                    saves += 1;
+                    Ok(())
+                },
+                || exits += 1,
+            );
+            assert!(result.is_ok());
+            assert_eq!(saves, 0, "the save must be skipped");
+            assert_eq!(exits, 1, "the requested exit must still happen");
+        }
+    }
+
+    #[test]
+    fn exit_save_returns_failure_after_requesting_exit() {
+        let mut exited = false;
+        let result = finish_exit_with_size_save(
+            Some(false),
+            [1440, 900],
+            |_| {
+                Err(crate::app::persistence::SettingsError::Io(
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only settings"),
+                ))
+            },
+            || exited = true,
+        );
+        assert!(result.is_err());
+        assert!(exited, "a save failure must not block quit");
     }
 
     /// Finding 11: counts presents through the window's real wake decision

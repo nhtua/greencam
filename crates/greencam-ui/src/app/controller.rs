@@ -2947,6 +2947,34 @@ mod tests {
         assert_eq!(loaded.window_size, Some([1440, 900]));
     }
 
+    #[test]
+    fn remember_window_size_save_failure_preserves_prefs() {
+        let (mut c, tmp) = controller("failed-window-size-save");
+        c.remember_window_size([1280, 720]).expect("remember size");
+        let before = c.prefs().clone();
+        fs::remove_file(tmp.path().join("settings.toml")).expect("remove settings");
+        fs::create_dir(tmp.path().join("settings.toml")).expect("sabotage settings path");
+
+        let result = c.remember_window_size([1440, 900]);
+
+        assert!(result.is_err());
+        assert_eq!(c.prefs(), &before, "a failed save must not update prefs");
+    }
+
+    #[test]
+    fn quit_confirmation_controls_quit_effect() {
+        let (mut c, _tmp) = controller("quit-confirmation");
+        assert!(
+            c.apply(UiCommand::Quit(QuitChoice::Cancel)).is_empty(),
+            "cancellation must not exit"
+        );
+        assert!(matches!(
+            c.apply(UiCommand::Quit(QuitChoice::DiscardAndQuit))
+                .as_slice(),
+            [AppEffect::QuitNow]
+        ));
+    }
+
     // ---- Finding 4: publish flag vs unsaved-Look flag stay split ----
 
     #[test]
