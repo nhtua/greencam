@@ -2,7 +2,7 @@
 type: spec
 summary: Single-submitter device ownership, composable Vec<Layer> stack, low-tier GPU optimizations, readback rings, device-lost recovery
 status: approved
-date: 2026-12-17
+date: 2026-12-22
 ---
 
 # 04 — Render plane (`greencam-gpu`)
@@ -12,7 +12,7 @@ date: 2026-12-17
 ("CP", two-tier `.gcplug` uniform/skip ABI).
 
 Citations: `§n` → [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md); `AGENTS.md: …` → [`../../AGENTS.md`](../../AGENTS.md).
-**FROZEN** rows (map §2, AM-1 … AM-35) are followed exactly, not re-opened; **OPEN** rows are proposals; unanchored claims are marked `OPEN`.
+**FROZEN** rows (map §2, AM-1 … AM-36) are followed exactly, not re-opened; **OPEN** rows are proposals; unanchored claims are marked `OPEN`.
 
 ## 1. Purpose, boundary types, budget share (AM-28, AM-29, AM-30)
 
@@ -112,7 +112,7 @@ Shaders are parsed and validated with `naga` and compiled by `create_shader_modu
 | :--- | :--- | :--- |
 | Ingest staging ring | **3-slot `MAP_WRITE \| COPY_SRC`** ring owned by Render. Render maps a free slot, hands writable slice to Capture (raw YUV or `tjDecompressToYUV2` planar YUV), then unmaps and copies/unpacks inside its single `Queue::submit` (eliminates `StagingBelt` double-copy and cross-thread `Queue` contention) | AM-29 |
 | Model-input ring (demand-driven) | Only dispatched when ≥1 AI capability is active **and** a slot is free (otherwise Render **skips** downscale, AM-29/AM-31). Compute downscales to a GPU-only `STORAGE \| COPY_SRC` scratch buffer → `copy_buffer_to_buffer` into a free slot of the **2-slot `MAP_READ \| COPY_DST`** ring (RGB8: 196,608 B at 256², 786,432 B at 512²). Render drives `Device::poll`, scopes `BufferView`, copies to Inference buffer, drops view, and `unmap()`s | AM-13, AM-29 |
-| Mask upload | Render uploads `u8` mask from Inference via **`Queue::write_texture`** into a `COPY_DST \| TEXTURE_BINDING` mask texture (`R8Unorm` 65,536 B for MODNet 256²; `Rgba8Unorm` 262,144 B for RVM 256²). No invalid `R8Unorm` compute storage write | AM-29 |
+| Mask upload | Render uploads `u8` mask from Inference via **`Queue::write_texture`** into a `COPY_DST \| TEXTURE_BINDING` mask texture (`R8Unorm` 65,536 B at 256² / 262,144 B at 512² / 1,048,576 B at 1024² for 1-ch alpha models: BiRefNet-lite, PP-MattingV2-STDC1, PP-HumanSegV2-Lite; `Rgba8Unorm` 262,144 B at 256² / 1,048,576 B at 512² for RVM `fgr`+`pha`). No invalid `R8Unorm` compute storage write | AM-29, AM-36 |
 | Pack compute + Sink mailbox ring | `pack_nv12` / `pack_yuyv` compute (carrying AM-17/AM-33 `16–235` / `16–240` + BT.709/601 uniforms) writes to a single GPU-only `STORAGE \| COPY_SRC` scratch buffer (respecting driver-negotiated `bytesperline` / OS pitch, and 256-byte row alignment on any texture copy), then `copy_buffer_to_buffer` into a free slot of a **4-slot `MAP_READ \| COPY_DST` mailbox ring** separating *published-in-mailbox* from *acquired-by-sink*. Render drives `map_async` + `Device::poll(Maintain::Poll)`, may reclaim any unacquired mailbox slot, and never deadlocks on a stalled consumer | AM-26, AM-29, AM-33 |
 
 ## 8. `MatteEdge` — mask-resolution feather blur (AM-3, AM-28)
@@ -161,7 +161,7 @@ out   = mix(current_bg, camera_linear, alpha)
 | Pack + 4-slot readback mailbox | `#[ignore]`, hardware (`v4l2loopback`) | YUYV frames visible in OBS + Chrome, stalled consumer never deadlocks render, packing median ≤ 1.0 ms |
 | criterion: `unpack_1080p`, `composite_5layers_1080p`, `composite_10layers_1080p`, `matte_edge_256`, `pack_yuyv_1080p`, `readback_ring_1080p`, `render_loop_alloc` | `cargo bench` | median + p95 vs recorded baseline (AGENTS.md) |
 
-## 12. Open challenges — reconciled with design doc §10 (AM-1 … AM-35)
+## 12. Open challenges — reconciled with design doc §10 (AM-1 … AM-36)
 
 | ID | Challenge | Owner |
 | :--- | :--- | :--- |
@@ -177,3 +177,4 @@ out   = mix(current_bg, camera_linear, alpha)
 | CH-10 | Pipeline-cache churn under preset/layer changes | **open**, measured at M2 (AM-5, AM-34) |
 | CH-11 | `STORAGE \| MAP_READ` invalid usage, `R8Unorm` storage texture, 3-slot sink deadlock | **resolved by AM-29**: GPU scratch → `MAP_READ \| COPY_DST` staging, `Queue::write_texture` mask upload, 4-slot sink mailbox |
 | CH-12 | Low-tier iGPU ping-pong bandwidth saturation | **resolved by AM-28**: 256² mask feather blur, overlay batching, `scale = 0.25 \| 0.5`, zero-pass passthrough, built-in op fusion |
+| CH-13 | Stateless-model flicker (EMA) and hair/halo refinement (Fast Guided Filter / JBU + color decontamination) | **open — proposed addition (`02` §11 `#19`)**; evaluate after M6 baseline |

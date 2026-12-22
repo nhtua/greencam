@@ -135,7 +135,10 @@ unverified, and a green CI tab is not a code gate.
 ## Boundaries
 
 * No GPL/AGPL dependency enters the Apache-2.0 core: check the license of every new crate in the
-  PR. RVM (GPL-3.0) weights stay out-of-tree and user-loaded; MODNet (Apache-2.0) ships by default.
+  PR. No model weights are bundled in the repo or base installer; the Model Manager offers direct
+  downloads only for MIT/Apache-2.0 models (BiRefNet-lite, PP-MattingV2-STDC1,
+  PP-HumanSegV2-Lite), while RVM (GPL-3.0) uses guided manual import only (no in-app download;
+  AM-36).
 * New dependency requires a PR note: license, MSRV, build-time cost, and why the workspace cannot
   do it.
 * `unsafe` is confined to `greencam-io` platform modules, `greencam-gpu` HAL interop (`as_hal` /

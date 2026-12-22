@@ -1,8 +1,8 @@
 ---
 type: spec
-summary: Crates, frozen contract rows, dependency direction, slice assignments, conflicts C1–C26
+summary: Crates, frozen contract rows, dependency direction, slice assignments, conflicts C1–C27
 status: approved
-date: 2026-12-17
+date: 2026-12-22
 ---
 
 # 00 — Component map
@@ -196,7 +196,7 @@ detail OPEN contracts; it may not re-open FROZEN ones.
 | Doc file | Component | Crates/types it owns | Must not contradict |
 | :--- | :--- | :--- | :--- |
 | `01-io-portability.md` | Input + output adapters (capture, sinks, host states) | `greencam-io` backends; `CaptureReq`, `PermissionState`, `HostError` variant list; `MockCapture` | §9.1 rules 1–5, §9.2, §9.3, §9.4 (no new boundary), §9.5, §9.6, §8.2.1–8.2.3, §8.2.8, §8.2.9 |
-| `02-inference-plane.md` | Inference plane | `greencam-ai`; `TensorSpec`, `ModelOutput`, EP chain, capability registry, MODNet/RVM adapters | §3 Stage 2, §5 inference line, §8.1, §8.2.4, §8.2.5, §8.2.10, §7 licensing |
+| `02-inference-plane.md` | Inference plane | `greencam-ai`; `TensorSpec`, `ModelOutput`, EP chain, 4-tier matting registry (3 direct-download + RVM guided `.onnx` import), `hands` ROI | §3 Stage 2, §5 inference line, §8.1, §8.2.4, §8.2.5, §8.2.10, §7 licensing |
 | `03-control-plane.md` | Plugins, filters, effects | `greencam-plugin`; two-tier `.gcplug` host (Tier-1 declarative + Tier-2 opt-in `wasmi`), `PluginManifest`, `FrameContext`/`UpdateResult` ABI, lint gate, Plugin Manager (`M5b`) | §3 Stage 3, §7 (TDR, trust flag), §8.2.6, plugin ABI rules in AGENTS.md |
 | `04-render-plane.md` | Render plane | `greencam-gpu`; single-submitter `LayerCompositor`, composable free-order `Vec<Layer>`, 256² `MatteEdge`, ping-pong pair, PNG/GIF array manager, TDR quarantine & device-lost recovery | §3 Stage 4, §5 compositing line, §8.1 (array textures, egui zero-copy), §8.2.1, §8.2.3 (DMA-BUF stays a spike) |
 | `05-ui-and-virtual-camera.md` | UI + output fan-out + host-state UX | `greencam-ui`; I/O bar, `LayerInstance` stack + Save/Revert + per-layer cost badges, inspector, Plugin Manager (`M5b`); sink lifecycle and the fallback ladder; the preview rule (AM-6): preview **targets** 60 fps and sheds to 30 fps only while the system gate is exceeded — the pipeline never sheds | §2 threading table, §4, §9.1 rule 2, §9.3 fallback ladder, §9.5 rules, §8.2.2, §8.2.8 |
@@ -223,7 +223,7 @@ Gate reporting rules are unchanged: median **and** p95 per stage (AGENTS.md), "n
 
 These were the conflicts found while mapping, plus challenges C10 … C18 (PR #22 review) and
 **C19 … C26** (2026-12-14 Principal Architecture review & product-direction alignment). The accepted
-rulings in design doc **§10 (AM-1 … AM-35)** are the authority: each row is marked **RESOLVED by AM-n**
+rulings in design doc **§10 (AM-1 … AM-36)** are the authority: each row is marked **RESOLVED by AM-n**
 with the ruling name, or **open, owned by Mx**. Nothing here is re-litigated (AGENTS.md).
 
 ### C1 — `GpuFrame` sits in a crate that may not name `wgpu`
@@ -402,3 +402,17 @@ supporting multiple instances of the same plugin; live drag-drop experimentation
 worker (`ureq` + `rustls` + `zip`, extensible `PluginSource` + `installed.toml` lockfile,
 `trusted = false` for unsigned community installs, atomic `.staging/` validation, safe hot-uninstall)
 while keeping the plugin execution sandbox 100% network-blind.
+
+### C27 — Bundled MODNet default, RVM output/ratio errors, and `ort 2.0.0-rc.15` EP updates
+
+**RESOLVED by AM-36**: replaces the bundled `MODNet` default with a 4-tier Model Manager registry:
+3 permissive direct-download models (`BiRefNet-lite` MIT dGPU, `PP-MattingV2-STDC1` Apache-2.0
+balanced, `PP-HumanSegV2-Lite` Apache-2.0 low-tier / CPU-EP) plus `RVM` (GPL-3.0) as **guided
+manual import only** (`[Go to download]` + `[Import .onnx file]`, no in-app download, no `.pth`);
+no model weights ship in the repo or base installer; exact download URLs and `sha256` digests for
+the 3 direct-download models are left for M6 implementation. Corrects RVM's outputs (`fgr` + `pha` +
+`r1o..r4o`, never `fgv/mgv/bgv`) and
+`downsample_ratio` rule, and records 2026 `ort 2.0.0-rc.15` EP updates (XNNPACK threading, OpenVINO
+plugin EP, DirectML maintenance mode, CoreML `MLProgram` + static shapes, TensorRT engine cache).
+`EpName::WebGpu`, `ModelOutput::Mask` buffer-return/letterbox/`TensorSpec`, RVM full-res readback
+vs `AM-3`/`AM-13`, and EMA / Fast Guided Filter stay tracked as M6 open items (`02` §11 `#15–#20`).

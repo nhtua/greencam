@@ -2,12 +2,12 @@
 type: ui-ux
 summary: Control surfaces, per-layer cost UX, diagnostics, host-state UX, per-OS onboarding for the virtual camera
 status: approved
-date: 2026-12-17
+date: 2026-12-22
 ---
 
 # 05 — UI and virtual camera (`greencam-ui`)
 
-Slice E. Owner: [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md) §1, §4 (UI), §8.1 (egui/wgpu), §9.3 (outputs), §9.5 (host states), §10 (AM-1…AM-35). Contracts consumed: [`01-io-portability.md`](01-io-portability.md) §5–§6, [`03-control-plane.md`](03-control-plane.md) §2–§6, [`00-component-map.md`](00-component-map.md). Gates: [`../../AGENTS.md`](../../AGENTS.md).
+Slice E. Owner: [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md) §1, §4 (UI), §8.1 (egui/wgpu), §9.3 (outputs), §9.5 (host states), §10 (AM-1…AM-36). Contracts consumed: [`01-io-portability.md`](01-io-portability.md) §5–§6, [`03-control-plane.md`](03-control-plane.md) §2–§6, [`00-component-map.md`](00-component-map.md). Gates: [`../../AGENTS.md`](../../AGENTS.md).
 
 ## 1. Scope, owner crate, boundaries
 
@@ -39,7 +39,7 @@ Every control updates the **live working draft** and immediately publishes an im
 | **Composable Layer Stack (add, remove, reorder, enable/disable, scope, cost badge)** | `PipelineConfig.layers: Vec<LayerInstance>` keyed by unique **`instance_id: u64`** referencing `plugin_id` (AM-30, AM-35 — allows multiple independent instances of the same plugin at different pipeline positions). **Every layer** — `PersonCutout` (matting), background blur/replace, built-in filters, PNG/GIF overlays, and optional interactive Tier-2 plugins (e.g. Energy Orb) — supports drag-and-drop reorder, Add/Remove, Enable/Disable toggle, opacity/blend, `scope` (`All` / `BackgroundOnly` / `ForegroundOnly`), and a live **per-layer / per-capability cost badge (ms)** (AM-33). Disabling or removing a layer immediately drops its GPU pass and decrements its AI `requires[]` refcount (**0 ms cost**) | live working snapshot `layers[]` published immediately; dirty (`*`) badge lights up until **Save**, **Save as Preset**, or **Revert** (AM-35) |
 | **Preset bar (Save / Save as / Revert)** | named user presets stored in config dir (§7) | **Save** writes active preset atomically; **Save as** creates a named preset; **Revert** restores last saved `Vec<LayerInstance>` immediately |
 | **Plugin Manager (`M5b`, AM-35)** | `greencam-plugin` background installer + `installed.toml` (`03` §12) | paste pinned GitHub/GitLab release URL → background download + `sha256` + pre-install permission preview (`requires[]`, `wasm`, *"Unverified community plugin"*) → Confirm Install (atomic `.staging/` validation) or **Uninstall** (safe hot-uninstall removing active `LayerInstance`s first) |
-| Model picker (MODNet default, RVM user-loaded) | inference plane (slice B); GPL weights stay out-of-tree (AGENTS.md); sleeps at 0 ms when no enabled layer requires `matting` (AM-31) | snapshot field `model_id`; RVM path picked via OS file picker, never bundled |
+| **Model Manager & picker (`M6`, AM-36)** | inference plane (`02` §3.1–§3.2); no bundled weights; sleeps at 0 ms when no enabled layer requires `matting` (AM-31) | 3 permissive direct-download tiers (`BiRefNet-lite` MIT dGPU, `PP-MattingV2-STDC1` Apache-2.0 balanced, `PP-HumanSegV2-Lite` Apache-2.0 low-tier; exact URLs + `sha256` locked at M6) with tier hint, size, license badge, active-EP warning, progress/cancel, uninstall. Selecting **RVM (GPL-3.0)** shows a guided manual-import card only (no in-app download): project summary, attribution, accurate GPL-3.0 notice, recommended `.onnx` filename, **`[Go to download]`** (browser), and **`[Import .onnx file]`** (native picker → `model.user_path`, not `.pth`) |
 | Preset picker — frame size + aspect fit | `P360 P720 P1080` (AM-22) + aspect-ratio policy (`Fit` / `Fill`, AM-33) + preview/output mirror toggles | snapshot `preset.size` + `aspect_mode`; capture restarts on io thread, UI keeps painting |
 | Preset picker — model input | `M256 M512`; clamped to `M256` on CPU-EP fallback by configuration (AM-6) | snapshot `preset.model_input`; clamp badge shown in diagnostics |
 | Sink picker | `SinkKind::Preview` / v4l2loopback / CMIO extension / MF virtual camera / NDI bridge (`SinkKind::Bridge`, §9.4) | snapshot `sink`; Start/Stop is an io-thread action; **Preview is always selectable and the degrade target** |
@@ -58,7 +58,7 @@ Every control updates the **live working draft** and immediately publishes an im
 | **Per-layer & per-capability cost badges (AM-33)** | live ms cost shown beside each enabled layer (GPU pass via `TIMESTAMP_QUERY` when supported + active AI capability ms, e.g., `hands: 3.1 ms`, `orb.wgsl: 0.4 ms` or `idle: 0.0 ms`) | enables low-tier hardware users to immediately spot and disable heavy optional plugins |
 | System gate line | `total active p95` gate per capture class (AM-25; numbers in `06-roadmap.md`, AM-11) — green/amber/red + number | computed from summed stage window |
 | Capture mode + decode mode | chosen capture path, color range/matrix (AM-33), and decode path (**MJPEG planar YUV decode visible**, AM-2/AM-29) | published by io in status snapshot |
-| Provider chain & active AI capabilities | registered EP preference chain (`TensorRT → CUDA → CoreML → DirectML → OpenVINO → XNNPACK → CPU`, AM-28), winning EP, and active capabilities (`matting`, `hands`, or `none (0 ms)`) | `"GPU provider: none"` keeps `wgpu` GPU compositing active while decoupling ONNX inference to ~20 Hz (AM-28); gate line notes CPU-EP inference mode |
+| Provider chain & active AI capabilities | registered EP preference chain (`TensorRT → CUDA → CoreML → DirectML → OpenVINO → XNNPACK → CPU`, AM-28; `WebGPU` EP proposed in `02` §11 `#15`), winning EP, and active capabilities (`matting`, `hands`, or `none (0 ms)`) | `"GPU provider: none"` keeps `wgpu` GPU compositing active while decoupling ONNX inference to ~20 Hz (AM-28); gate line notes CPU-EP inference mode |
 | Plugin fuel-trap & pass-skip counters | per plugin: `wasmi` fuel exhausts, uniform over-runs, `active == 0` skip rate (03 §6–§7) | `u64` counters read at preview tick |
 | `PipelineCacheMiss` | plan-cache misses/s + occupancy against `max_pipelines` | counters in diagnostics ring |
 | `AssetBudgetExceeded` | load-time asset-budget rejections with plugin id (AM-6) | counter + `Rejected(asset_budget)` |
@@ -110,8 +110,8 @@ is a different vocabulary (AM-9). The UI's I/O bar is the only place these are s
 
 | Item | Spec |
 | :--- | :--- |
-| Persisted | active preset name + named presets (each storing ordered **`layers: Vec<LayerInstance>`** with `instance_id`, `plugin_id`, `enabled`, `scope`, `opacity`, `blend`, and per-instance `param_values`); `model_id`; user weight directory (RVM, out-of-tree); `preset.size`, `preset.model_input`, `aspect_mode`, mirror toggles; `sink` choice; capture device stable ID + format; `MatteEdge` values; diagnostics panel visibility |
-| Location | Settings & presets: OS config dir (`$XDG_CONFIG_HOME/greencam/`, `~/Library/Preferences/`, `%APPDATA%\greencam\`). Installed plugins & `installed.toml` lockfile (`03` §12): OS user data dir (`$XDG_DATA_HOME/greencam/plugins/`, `~/Library/Application Support/greencam/plugins/`, `%LOCALAPPDATA%\greencam\plugins\`). TensorRT/EP caches and user weights live in OS cache/data dirs — **outside the repo** (AM-3) |
+| Persisted | active preset name + named presets (each storing ordered **`layers: Vec<LayerInstance>`** with `instance_id`, `plugin_id`, `enabled`, `scope`, `opacity`, `blend`, and per-instance `param_values`); `model_id`; optional custom `model.user_path`; `preset.size`, `preset.model_input`, `aspect_mode`, mirror toggles; `sink` choice; capture device stable ID + format; `MatteEdge` values; diagnostics panel visibility |
+| Location | Settings & presets: OS config dir (`$XDG_CONFIG_HOME/greencam/`, `~/Library/Preferences/`, `%APPDATA%\greencam\`). Installed plugins & `installed.toml` lockfile (`03` §12): OS user data dir (`$XDG_DATA_HOME/greencam/plugins/`, `~/Library/Application Support/greencam/plugins/`, `%LOCALAPPDATA%\greencam\plugins\`). Downloaded models & `models/installed.toml` (`02` §3.2) live beside `plugins/` in OS user data dir (`models/`). TensorRT/EP caches and custom weights live in OS cache/data dirs — **outside the repo** (AM-3, AM-36) |
 | Not persisted | unsaved working-draft edits (until explicitly saved), per-stage timings, histograms, provider-chain results, `SinkState` values, plugin kill counters, cache counters, retry-timer state — all transient (session-only) |
 | Write rule (AM-35) | **Explicit Save / Save-as-Preset / Revert** — live edits update the working snapshot for instant preview without overwriting disk; explicit Save writes via temp file + atomic rename off the frame cadence; quitting with unsaved (`*`) changes prompts **Save / Discard / Cancel**. A corrupt settings file falls back to defaults and says so in the UI |
 | Plugin params | persisted per `LayerInstance` (`plugin_id` + param name); a plugin whose manifest schema no longer matches saved params loads at manifest defaults and marks the row "defaults reset"; an uninstalled plugin's saved layer renders as a disabled missing-plugin placeholder until reinstalled or removed |
@@ -153,7 +153,7 @@ is a different vocabulary (AM-9). The UI's I/O bar is the only place these are s
 | Accessibility | focus order covers all §3 controls; state labels non-colour-only; scale factor 1/1.5/2 layout snapshots |
 | Hardware/GPU (`#[ignore]`, real hardware only) | `#[ignore] v4l2loopback sink` (`sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`); `#[ignore] PipeWire sink`; `#[ignore] macOS CMIO extension`; `#[ignore] Windows MF virtual camera`; `#[ignore] GPU device-lost recovery` — rebuilds `Device`/`Surface`/`egui_wgpu::Renderer`, quarantines third-party shaders, window stays live (AM-29) |
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-35)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-36)
 
 | ID | Challenge | Status |
 | :--- | :--- | :--- |

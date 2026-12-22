@@ -2,7 +2,7 @@
 type: ui-ux
 summary: Visual design system, studio layout, interaction patterns, host-state UX, and WCAG 2.1 AA accessibility specification for M5 (greencam-ui)
 status: approved
-date: 2026-12-19
+date: 2026-12-22
 ---
 
 # UI/UX Design Spec: M5 — GreenCam Desktop Studio (`greencam-ui`)
@@ -126,7 +126,7 @@ All frontend themes consume semantic tokens — never raw hex literals in panel 
 
 | Category | Fields | Persistence & Dirty Behavior |
 | :--- | :--- | :--- |
-| **Device & View Preferences** *(never dirty!)* | Selected camera stable ID, capture mode/FPS (`MJPG` vs raw `YUYV`/`NV12`), Output Resolution (`P360/P720/P1080`), Aspect (`Fit/Fill`), `mirror_preview`, selected Output Sink, AI Model (`MODNet`/`RVM` dir) & Mask Quality (`M256/M512`), Diagnostics open/collapsed, rail widths, UI Scale (`100–200%`), browser-cache advisory dismissed flag | Applied immediately and saved off-cadence to `settings.toml`. Flipping `mirror_preview` or resizing a rail **never** lights up `*` dirty or triggers the quit confirmation modal, and **Revert** never restarts camera capture! |
+| **Device & View Preferences** *(never dirty!)* | Selected camera stable ID, capture mode/FPS (`MJPG` vs raw `YUYV`/`NV12`), Output Resolution (`P360/P720/P1080`), Aspect (`Fit/Fill`), `mirror_preview`, selected Output Sink, AI Model (4-tier Model Manager / custom `user_path`) & Mask Quality (`M256/M512`), Diagnostics open/collapsed, rail widths, UI Scale (`100–200%`), browser-cache advisory dismissed flag | Applied immediately and saved off-cadence to `settings.toml`. Flipping `mirror_preview` or resizing a rail **never** lights up `*` dirty or triggers the quit confirmation modal, and **Revert** never restarts camera capture! |
 | **Look Draft** *(explicit Save / Save As / Revert + Undo ring)* | `layers: Vec<LayerInstance>`, `matte_edge: MatteEdge`, `mirror_output: bool` | Edits update the live preview immediately and push to a **~50-step Undo/Redo ring** of immutable `Arc<PipelineConfig>` snapshots (1 slider drag = 1 coalesced undo step). Dirty `*` appears in the Look header, **window title**, and AccessKit title (`"Studio, unsaved changes"`). Saved only on explicit **Save** / **Save As** to `presets/<slug>.toml`. **`"Default"` Look is read-only** (`Save` redirects to `Save As`). |
 
 ---
@@ -226,7 +226,7 @@ Context-sensitive to the selected `LayerInstance` (or Global AI/Model settings w
   * `file` (**Generic Plugin Asset Picker**): Shows the selected filename (or `"Using built-in asset"` placeholder when empty), a **`Choose File…`** button triggering the native OS file dialog filtered by the manifest's `extensions[]` (e.g., `PNG / JPEG / GIF`), and a **`Clear`** button (`×`) to revert to the bundled default. If a saved external file is missing or exceeds the 32 MiB asset budget on load, displays an inline amber warning (`"File unavailable — using default"`) without blocking playback.
   * `vec2` / **Unified Placement Controls (synchronized with On-Preview Gizmo):** When a manifest declares paired `position` + `size` `vec2` params, the Inspector pairs them with **compact keyboard-editable `X / Y / W / H` numeric fields**, an **Aspect Lock** toggle (default on), and a synchronized 16:9 mini-preview box (labeled *"Output coordinates — top-left anchor; drag directly on live preview or edit here"*). Standalone `vec2` params render a compact 2D crosshair pad + typed `X / Y`.
 * **`MatteEdge` Section:** Rendered **only** when `PersonCutout` is selected (M6+; labeled *"Shared cutout edge across all layers"*): `Feather radius` (`0..=32 px` + band label) and `Threshold` (`0.00..=1.00`), caption *"Adjusts cutout edge softness in real time."*
-* **Global View (no layer selected):** AI Model (`MODNet (Apache-2.0, default)` \| `RVM (User-loaded GPL-3.0)` + native folder picker, informational badge `"AI inference activates in M6 — 0.0 ms active"`), Mask Quality (`Fast 256 \| Detailed 512`, `CPU clamp` badge when active), and **Reset All to Defaults** (undoable via `Cmd/Ctrl+Z`).
+* **Global View (no layer selected):** AI Model (`BiRefNet-lite` MIT / `PP-MattingV2-STDC1` Apache-2.0 / `PP-HumanSegV2-Lite` Apache-2.0 via M6 Model Manager direct download; `RVM` GPL-3.0 guided manual import card with project summary, attribution, accurate GPL-3.0 notice, recommended `.onnx` filename, `[Go to download]`, and `[Import .onnx file]`; plus custom `.onnx` picker; informational badge `"AI inference activates in M6 — 0.0 ms active"`), Mask Quality (`Fast 256 \| Detailed 512`, `CPU clamp` badge when active), and **Reset All to Defaults** (undoable via `Cmd/Ctrl+Z`).
 
 ### 4.6 Diagnostics Bar & Collapsible Drawer (`[5]`, `05` §4, `OPEN-UI-10`)
 
