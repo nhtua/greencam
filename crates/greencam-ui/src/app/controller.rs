@@ -1355,6 +1355,22 @@ impl AppController {
         result
     }
 
+    /// Remember the final physical inner window size without dirty-tracking
+    /// the Look or advancing the view model. Zero-sized windows are ignored.
+    pub fn remember_window_size(
+        &mut self,
+        size: [u32; 2],
+    ) -> Result<(), crate::app::persistence::SettingsError> {
+        if size[0] == 0 || size[1] == 0 {
+            return Ok(());
+        }
+        let mut prefs = self.prefs.clone();
+        prefs.window_size = Some(size);
+        self.store.save_settings(&prefs)?;
+        self.prefs = prefs;
+        Ok(())
+    }
+
     // ------------------------------------------------------------------
     // Publication (OPEN-UI-2: ≤ 1 config snapshot per frame boundary)
     // ------------------------------------------------------------------
@@ -2886,6 +2902,49 @@ mod tests {
             value: ParamValue::Slider(0.9),
         });
         assert!(c.is_dirty());
+    }
+
+    #[test]
+    fn remember_window_size_preserves_prefs() {
+        let (mut c, _tmp) = controller("remember-window-size");
+        let prefs = DeviceViewPrefs {
+            output_resolution: 720,
+            rail_widths: [320, 240],
+            ..DeviceViewPrefs::default()
+        };
+        c.apply_device_prefs(prefs).expect("apply prefs");
+        let revision = c.vm_revision();
+        let undo_depth = c.undo_depth();
+
+        c.remember_window_size([1440, 900]).expect("remember size");
+
+        assert_eq!(c.prefs().window_size, Some([1440, 900]));
+        assert_eq!(c.prefs().output_resolution, 720);
+        assert_eq!(c.prefs().rail_widths, [320, 240]);
+        assert!(!c.is_dirty());
+        assert_eq!(c.vm_revision(), revision);
+        assert_eq!(c.undo_depth(), undo_depth);
+        let (loaded, issue) = c.store().load_settings();
+        assert_eq!(issue, None);
+        assert_eq!(loaded.window_size, Some([1440, 900]));
+        assert_eq!(loaded.output_resolution, 720);
+        assert_eq!(loaded.rail_widths, [320, 240]);
+    }
+
+    #[test]
+    fn remember_window_size_ignores_zero() {
+        let (mut c, _tmp) = controller("zero-window-size");
+        c.remember_window_size([1440, 900]).expect("remember size");
+        let before = c.prefs().clone();
+
+        c.remember_window_size([0, 900]).expect("ignore zero width");
+        c.remember_window_size([1440, 0])
+            .expect("ignore zero height");
+
+        assert_eq!(c.prefs(), &before);
+        let (loaded, issue) = c.store().load_settings();
+        assert_eq!(issue, None);
+        assert_eq!(loaded.window_size, Some([1440, 900]));
     }
 
     // ---- Finding 4: publish flag vs unsaved-Look flag stay split ----

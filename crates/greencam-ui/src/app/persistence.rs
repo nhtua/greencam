@@ -149,6 +149,8 @@ pub struct DeviceViewPrefs {
     /// `None` = content-aware default (estimated from the layer count);
     /// `Some(r)` = the last user-dragged ratio (clamped at render time).
     pub compact_split_ratio: Option<f32>,
+    /// Final physical inner window size `[width, height]`; `None` uses the default.
+    pub window_size: Option<[u32; 2]>,
 }
 
 impl Default for DeviceViewPrefs {
@@ -169,6 +171,7 @@ impl Default for DeviceViewPrefs {
             rail_widths: [280, 300],
             browser_advisory_seen: false,
             compact_split_ratio: None,
+            window_size: None,
         }
     }
 }
@@ -209,6 +212,8 @@ impl<'de> Deserialize<'de> for DeviceViewPrefs {
             // they load as the content-aware default (`None`).
             #[serde(default)]
             compact_split_ratio: Option<f32>,
+            #[serde(default)]
+            window_size: Option<[u32; 2]>,
         }
         let wire = Wire::deserialize(deserializer)?;
         Ok(Self {
@@ -227,6 +232,7 @@ impl<'de> Deserialize<'de> for DeviceViewPrefs {
             rail_widths: wire.rail_widths,
             browser_advisory_seen: wire.browser_advisory_seen,
             compact_split_ratio: wire.compact_split_ratio,
+            window_size: wire.window_size,
         })
     }
 }
@@ -796,6 +802,36 @@ mod tests {
         assert_eq!(issue, None);
         // Atomic write leaves no tmp residue.
         assert!(!store.settings_path().with_extension("toml.tmp").exists());
+    }
+
+    #[test]
+    fn window_size_round_trip() {
+        let tmp = TempDir::new("window-size");
+        let store = SettingsStore::with_root(tmp.path());
+        let prefs = DeviceViewPrefs {
+            window_size: Some([1440, 900]),
+            ..DeviceViewPrefs::default()
+        };
+        store.save_settings(&prefs).expect("save settings");
+        let (loaded, issue) = store.load_settings();
+        assert_eq!(issue, None);
+        assert_eq!(loaded.window_size, Some([1440, 900]));
+        assert_eq!(loaded, prefs);
+    }
+
+    #[test]
+    fn legacy_window_size_loads_none() {
+        let tmp = TempDir::new("legacy-window-size");
+        let store = SettingsStore::with_root(tmp.path());
+        fs::write(
+            store.settings_path(),
+            "schema_version = 1\n[prefs]\ncapture_fps = 60\n",
+        )
+        .expect("write legacy file");
+        let (prefs, issue) = store.load_settings();
+        assert_eq!(issue, None);
+        assert_eq!(prefs.window_size, None);
+        assert_eq!(prefs.capture_fps, 60);
     }
 
     /// UX-07: a pre-Task-7 settings file (valid schema, no split-ratio key)
