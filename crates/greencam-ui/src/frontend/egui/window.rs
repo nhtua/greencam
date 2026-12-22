@@ -853,10 +853,11 @@ struct Studio {
     /// request asked for; the next `Resized` consumes it (mismatch beyond
     /// rounding = the WM clamped further → explain once, never retry).
     pending_fit_target: Option<(u32, u32)>,
-    /// VL (Task 3): physical target of the last deferred window-lock request.
-    /// Kept separate from the one-shot button-fit target so either echo can be
-    /// consumed without clearing the other request's bookkeeping.
-    pending_lock_target: Option<(u32, u32)>,
+    /// VL (Task 3): physical target and imprecision of the last deferred
+    /// window-lock request. Kept separate from the one-shot button-fit target
+    /// so either echo can be consumed without clearing the other request's
+    /// bookkeeping.
+    pending_lock_target: Option<(u32, u32, bool)>,
     first_frame: bool,
     last_render_ms: f32,
     /// Finding F14: per-frame production diagnostics (reused buffers — the
@@ -1197,10 +1198,12 @@ impl Studio {
                 // off-tolerance echo explains once and issues no request.
                 let current = (size.width, size.height);
                 let mut consumed_echo = false;
-                if let Some(target) = self.pending_lock_target.take() {
+                if let Some((width, height, imprecise)) = self.pending_lock_target.take() {
                     consumed_echo = true;
+                    let target = (width, height);
                     let action = window_lock_action(current, Some(current), Some(target));
-                    if action == LockAction::ConsumeEcho && window_lock_offset(current, target) > 2
+                    if action == LockAction::ConsumeEcho
+                        && window_lock_echo_needs_explanation(current, target, imprecise)
                     {
                         self.frontend.arm_window_fit_explained();
                     }
@@ -1342,12 +1345,12 @@ impl Studio {
             .map(|size| (size.width, size.height));
         if lock_request_has_deferred_echo(applied) {
             // Only `None` means the display system will deliver the echo.
-            self.pending_lock_target = Some(target_px);
+            self.pending_lock_target = Some((target.width_px, target.height_px, target.imprecise));
         } else if let Some(applied) = applied {
             // `Some` is an immediate result, not proof of a later `Resized`;
             // in particular, native Wayland may return the current size when
             // the compositor refuses the request. Never leave a stale echo slot.
-            if target.imprecise || window_lock_offset(applied, target_px) > 2 {
+            if window_lock_echo_needs_explanation(applied, target_px, target.imprecise) {
                 self.frontend.arm_window_fit_explained();
             }
         }
@@ -2022,6 +2025,15 @@ fn window_lock_offset(a: (u32, u32), b: (u32, u32)) -> u32 {
     a.0.abs_diff(b.0).max(a.1.abs_diff(b.1))
 }
 
+/// An exactly applied but imprecise lock still needs the explain-once notice.
+fn window_lock_echo_needs_explanation(
+    current: (u32, u32),
+    target: (u32, u32),
+    imprecise: bool,
+) -> bool {
+    imprecise || window_lock_offset(current, target) > 2
+}
+
 /// Decide whether a `Resized` is our lock echo or whether a new lock request is
 /// needed. `echo` is present only for an event consumed against a pending target;
 /// its payload is used by the caller to diagnose an off-tolerance echo.
@@ -2653,6 +2665,25 @@ mod tests {
             window_lock_action((1200, 900), Some((1200, 900)), Some((1600, 1000))),
             LockAction::ConsumeEcho
         );
+    }
+
+    #[test]
+    fn window_lock_imprecise_echo_needs_explanation() {
+        assert!(window_lock_echo_needs_explanation(
+            (800, 600),
+            (800, 600),
+            true
+        ));
+        assert!(!window_lock_echo_needs_explanation(
+            (800, 600),
+            (800, 600),
+            false
+        ));
+        assert!(window_lock_echo_needs_explanation(
+            (803, 600),
+            (800, 600),
+            false
+        ));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 type: plan
 summary: Dependency-ordered implementation plan for the viewport window-lock — window height continuously derived from width + rails + chrome + output aspect
 status: drafting
-date: 2026-12-21
+date: 2026-12-22
 ---
 
 # Viewport Window-Lock Implementation Plan
@@ -185,3 +185,25 @@ Optional parallel spike (read-only, no worktree): **does winit 0.30 `request_inn
 * Preview-aspect ≠ output-aspect letterboxing — existing case, unchanged.
 * UI-scale changes mid-session re-locking — out of scope; bands may persist until the next resize (recorded residual).
 * Maximizing — not a supported state; lock + work-area clamp subsume it.
+
+## VL Task 4 results — 2026-12-22
+
+- [x] **Step 1: Scroll-invariance regression** — `vl_t4_layer_count_does_not_change_shell_geometry`
+  renders the headless root at 1024×768 with 0 and 32 layers and asserts identical Layers, viewport,
+  and screen rects. The existing persisted `compact_split_ratio = 0.62` is pinned in both runs so
+  UX-07's content-aware default splitter remains untouched; the initial unfixed run was RED, then
+  the pinned regression passed.
+- [x] **Step 2: Design correction** — `viewport-window-lock-design.md` now states that rail widths
+  are prefs-only with no drag widget and the compact splitter is vertical; the false release re-lock
+  premise was removed from Goals, Decisions, Calls, and the remaining-work list. Date bumped to
+  2026-12-22 in the same commit.
+- [x] **Step 3: Real-WM example** — added `crates/greencam-ui/examples/real_window_lock.rs`, with
+  inline lock math, one request on the first `Resized`, next-event verdict/exit code, and the exact
+  run command in its doc comment. It was compile-checked but NOT run: this host has no WM, so native
+  Wayland/X11 verification remains a manual gap.
+- [x] **Step 4: Gates + bench** — fmt, clippy, serial workspace tests, docs check, and staged rayloc
+  scan all exited 0. `ui_delta/frame_boundary` (warm target) measured CI
+  `[73.043, 73.153, 73.279] µs`, custom median/p95 `0.077/0.085 ms`, versus the recorded
+  `[75.561, 75.625, 75.697] µs` baseline: no regression.
+- [x] **Step 5: Record + PR** — this results block is appended locally and PR #33 gains the
+  Viewport window-lock section. No push was performed.

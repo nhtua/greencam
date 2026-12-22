@@ -2,7 +2,7 @@
 type: spec
 summary: Lock the window height to the viewport aspect — window width and height resize together so the stage never letterboxes; 800 px floor, work-area ceiling
 status: drafting
-date: 2026-12-21
+date: 2026-12-22
 ---
 
 # Viewport window-lock design
@@ -23,9 +23,11 @@ The window and the viewport resize together.
 
 * The stage (middle band between the rails) matches the output aspect whenever
   the window is at rest → no letterbox bands above/below the well.
-* Window height re-locks on **any geometry change**: user width resize, the
-  stats-pane toggle (adding/removing the stats pane height, then re-locking),
-  rail-width changes (on release), tier switches.
+* Window height re-locks on **any chrome-changing geometry change**: user width
+  resize, the stats-pane toggle (adding/removing the stats pane height, then
+  re-locking), capture-aspect changes, and tier-switch resizes. Rail widths are
+  prefs-only with no drag widget, and the compact splitter is vertical, so
+  neither produces a release re-lock trigger.
 * Floor: the window never scales below **800 px** wide. Ceiling: the monitor
   work area when one is known (existing clamp); maximizing is not a supported
   state.
@@ -55,18 +57,20 @@ The window and the viewport resize together.
   test.
 * Lands as stacked commits on `feat/m5-desktop-ui` (PR #33 grows).
 * Minimum width: 800 px.
-* Mechanism: approach A (below); rail drags re-lock **on release**, not live.
+* Mechanism: approach A (below); rail widths have **no drag widget** (prefs-only,
+  persisted), and the compact splitter is vertical, so no rail/splitter release
+  re-lock exists or is needed.
 
 ## Approaches considered
 
 * **A — resize-driven lock (chosen).** Generalize Task 12's geometry: a
   width-driven derivation (target height = stage width / aspect + vertical
   chrome) in the controller, applied by the winit loop on user-driven `Resized`
-  events and by shell-originated re-lock requests through the existing
-  `pending_window_fit` channel
+  events and by shell-originated re-lock requests through the separate
+  `pending_window_lock` channel
   ([`WindowFitRequest`](../../../crates/greencam-ui/src/frontend/egui/panels/mod.rs)),
-  each applied as ONE request with the existing echo guard
-  ([`apply_window_fit`](../../../crates/greencam-ui/src/frontend/egui/window.rs))
+  each applied as ONE request with the lock echo guard
+  ([`apply_window_lock`](../../../crates/greencam-ui/src/frontend/egui/window.rs))
   so no resize loop can form. Reuses the work-area clamp and the imprecise
   explain-once path.
 * **B — WM-level constraints only (dropped).** No window-manager protocol
@@ -84,8 +88,9 @@ The window and the viewport resize together.
   resize handler (one corrective request), not by depending on WM min-size
   support.
 * During an interactive window **width** drag the height follows live — that is
-  the request ("window size and viewport change together"). Rail splitter drags
-  re-lock on release only.
+  the request ("window size and viewport change together"). Rail widths have no
+  drag widget, and the compact splitter never changes horizontal chrome, so
+  neither has a release re-lock trigger.
 * No maximize interception: the lock + work-area clamp subsume it. If a WM
   forces a maximized shape, the next `Resized` re-derives and the imprecise path
   explains once.
@@ -106,8 +111,8 @@ The window and the viewport resize together.
 
 ## What is left to the builder
 
-* The exact event plumbing for the stats-pane toggle and rail-release re-locks
-  (frontend dispatch → `pending_window_fit` with the current aspect/chrome), and
+* The exact event plumbing for the stats-pane toggle and capture-aspect re-locks
+  (frontend dispatch → `pending_window_lock` with the current aspect/chrome), and
   how the `Resized` handler distinguishes user-driven resizes from its own
   echoed requests mid-drag.
 * Headless geometry tests for the derivation (width → height, stats delta, floor

@@ -3421,6 +3421,55 @@ mod shell_tests {
         );
     }
 
+    /// VL-T4: layer count must not drive the shell geometry at the compact
+    /// boundary. The window screen, viewport, and Layers pane stay identical;
+    /// overflowing Layers content scrolls inside its existing `ScrollArea`.
+    /// The persisted 0.62 split is pinned because UX-07's content-aware default
+    /// intentionally changes with layer count; splitter behavior is out of scope.
+    #[test]
+    fn vl_t4_layer_count_does_not_change_shell_geometry() {
+        fn geometry(n: usize) -> (Rect, Rect, Rect) {
+            let manifests = [
+                fixture_manifest("tint-color"),
+                fixture_manifest("image-sticker"),
+            ];
+            let (_dir, mut ctrl) = controller_with_manifests();
+            let mut prefs = ctrl.prefs().clone();
+            prefs.compact_split_ratio = Some(0.62);
+            let _ = ctrl.apply_device_prefs(prefs);
+            for i in 0..n {
+                let id = if i % 2 == 0 {
+                    "tint-color"
+                } else {
+                    "image-sticker"
+                };
+                ctrl.instantiate_layer(id).expect("instantiate");
+            }
+            let vm = ctrl.build_view_model(0);
+            let data = shell_data();
+            let ctx = egui::Context::default();
+            crate::frontend::egui::theme::apply(&ctx);
+            let mut shell = StudioShell::new();
+            let mut pass = ShellPass::default();
+            let mut screen = Rect::ZERO;
+            let _ = testutil::headless_root(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+                screen = ui.max_rect();
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &manifests, &mut pass);
+            });
+            (
+                pass.layer_pane_rect.expect("Layers pane"),
+                pass.viewport_pane_rect.expect("viewport pane"),
+                screen,
+            )
+        }
+
+        let empty = geometry(0);
+        let full = geometry(32);
+        assert_eq!(empty.0, full.0, "Layers pane rect is content-invariant");
+        assert_eq!(empty.1, full.1, "viewport pane rect is content-invariant");
+        assert_eq!(empty.2, full.2, "window screen rect is content-invariant");
+    }
+
     /// UX-07: the Inspector pane scrolls INDEPENDENTLY — wheeling it leaves
     /// the Layers pane's offset untouched (and vice versa). 32 image-sticker
     /// layers with one selected keep the Inspector pane content-overflowing
