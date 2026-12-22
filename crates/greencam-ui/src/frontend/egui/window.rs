@@ -939,6 +939,14 @@ impl ApplicationHandler<AppEvent> for EguiAppRunner {
     }
 }
 
+/// A saved physical inner size is usable only when both dimensions are nonzero.
+fn saved_initial_size(prefs: &DeviceViewPrefs) -> Option<(u32, u32)> {
+    match prefs.window_size {
+        Some([width, height]) if width > 0 && height > 0 => Some((width, height)),
+        _ => None,
+    }
+}
+
 impl Studio {
     /// The full spec §6.6 startup sequence; `Err` aborts with a user-facing
     /// message (the handler surfaces it through [`EguiAppRunner::run`]).
@@ -957,8 +965,13 @@ impl Studio {
         // 1. Hidden window.
         let attrs = WindowAttributes::default()
             .with_title(TITLE_CLEAN)
-            .with_visible(false)
-            .with_inner_size(winit::dpi::LogicalSize::new(1600.0, 1000.0));
+            .with_visible(false);
+        let attrs = match saved_initial_size(&prefs) {
+            Some((width, height)) => {
+                attrs.with_inner_size(winit::dpi::PhysicalSize::new(width, height))
+            }
+            None => attrs.with_inner_size(winit::dpi::LogicalSize::new(1600.0, 1000.0)),
+        };
         let window: Arc<Window> = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -1169,7 +1182,7 @@ impl Studio {
                     // Unsaved-Look quit confirmation modal (the only M5 modal).
                     self.frontend.request_close();
                 } else {
-                    event_loop.exit();
+                    self.exit_with_remembered_size(event_loop);
                 }
             }
             WindowEvent::Focused(focused) => {
@@ -1738,6 +1751,18 @@ impl Studio {
         }
     }
 
+    /// Save the final physical inner size, report a failure, then exit either way.
+    fn exit_with_remembered_size(&mut self, event_loop: &ActiveEventLoop) {
+        let size = self.window.inner_size();
+        let result = self
+            .frontend
+            .with_controller(|ctrl| ctrl.remember_window_size([size.width, size.height]));
+        if let Err(err) = result {
+            eprintln!("greencam: failed to remember window size: {err}");
+        }
+        event_loop.exit();
+    }
+
     /// Execute effects outside the frame tick (mirrors
     /// `AppRuntime::dispatch_effects`).
     fn dispatch_effects(&mut self, effects: Vec<AppEffect>, event_loop: &ActiveEventLoop) {
@@ -1752,7 +1777,7 @@ impl Studio {
                 AppEffect::SendOutputCmd(cmd) => {
                     self.port.with(|p| p.send_output_cmd(cmd));
                 }
-                AppEffect::QuitNow => event_loop.exit(),
+                AppEffect::QuitNow => self.exit_with_remembered_size(event_loop),
                 AppEffect::CopyToClipboard(text) => self.ctx.copy_text(text),
                 AppEffect::OpenRvmDirPicker => self.spawn_rvm_picker(),
                 AppEffect::OpenPluginFilePicker {
@@ -2063,6 +2088,26 @@ fn lock_request_has_deferred_echo(applied: Option<(u32, u32)>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_initial_size_returns_valid_physical_dimensions() {
+        let prefs = DeviceViewPrefs {
+            window_size: Some([1440, 900]),
+            ..DeviceViewPrefs::default()
+        };
+        assert_eq!(saved_initial_size(&prefs), Some((1440, 900)));
+    }
+
+    #[test]
+    fn saved_initial_size_defaults_for_missing_or_zero_dimensions() {
+        for window_size in [None, Some([0, 900]), Some([1440, 0]), Some([0, 0])] {
+            let prefs = DeviceViewPrefs {
+                window_size,
+                ..DeviceViewPrefs::default()
+            };
+            assert_eq!(saved_initial_size(&prefs), None);
+        }
+    }
 
     /// Finding 11: counts presents through the window's real wake decision
     /// ([`wake_schedules_tick`]) and the real cadence governor
