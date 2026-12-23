@@ -3,7 +3,24 @@
 //! `AppController::apply` (Task 6) translates commands into
 //! [`crate::app::effect::AppEffect`]s.
 
-use greencam_core::ParamValue;
+use std::path::PathBuf;
+
+use greencam_core::{ModelInputPreset, ParamValue};
+
+/// Right studio rail active tab (`ui-ux.md` §2–§3).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum RightRailTab {
+    #[default]
+    Inspector,
+    AiModels,
+}
+
+/// Target for the native `.onnx` model file picker (`spec.md` §6.6).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum ModelPickerTarget {
+    Rvm,
+    CustomOnnx,
+}
 
 /// One user action or intent flowing frontend → app core.
 #[derive(Clone, Debug)]
@@ -50,6 +67,28 @@ pub enum UiCommand {
     StopRetrying,
     /// Quit-flow answer from the unsaved-Look confirmation (spec §6.3).
     Quit(QuitChoice),
+    // ---- M6 Model Manager & Right Rail commands (additive) ----
+    /// Switch the Right Rail between `Inspector` and `AI Models`.
+    SetRightRailTab(RightRailTab),
+    /// Activate a downloaded or imported AI model (Device/View pref — never dirty).
+    SelectModel(String),
+    /// Start downloading a permissive catalog model on a background thread.
+    DownloadModel(String),
+    /// Cancel an in-flight model download.
+    CancelModelDownload(String),
+    /// Delete an installed model (drains active session first).
+    DeleteModel(String),
+    /// Open the native `.onnx` file picker for RVM or custom models.
+    RequestModelFilePick(ModelPickerTarget),
+    /// Store or clear a validated RVM or custom `.onnx` path (never dirty).
+    SetCustomModelPath {
+        target: ModelPickerTarget,
+        path: Option<PathBuf>,
+    },
+    /// Change the requested model-input preset (clamped to `M256` on CPU-EP).
+    SetModelInputPreset(ModelInputPreset),
+    /// Open an external HTTPS documentation/release URL in the system browser.
+    OpenExternalUrl(String),
 }
 
 /// Look lifecycle action carried by [`UiCommand::Look`].

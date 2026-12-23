@@ -313,6 +313,72 @@ impl StringTable {
             // ux03 frozen-copy gate; the colon variant is the fallback.
             StrKey::WindowFitLimited => "Window fit limited — the preview stays centered.",
             StrKey::LookFileNameLabel => "File name:",
+            // ---- M6 Task 10 (additive; see keys.rs) ----
+            StrKey::RightRailInspector => "Inspector",
+            StrKey::RightRailAiModels => "AI Models",
+            StrKey::AiEngineSection => "AI Engine",
+            StrKey::MattingModelsHeader => "Matting Models",
+            StrKey::AiModelsZeroBundledNote => "Stored in user data (0 bundled)",
+            StrKey::AiStatusIdle => "Idle · 0.0 ms — add a matting layer",
+            StrKey::AiStatusCpuFallback => "CPU fallback",
+            StrKey::M256ClampBadge => "M256 clamp (CPU-EP)",
+            StrKey::AiMissingModelTitle => "AI Model Required",
+            StrKey::AiMissingModelBody => {
+                "Matting needs a downloaded AI model (none are bundled)."
+            }
+            StrKey::ActionOpenAiModels => "Open AI Models",
+            StrKey::ActionSetup => "Setup",
+            StrKey::AiSharedFooterIdle => "AI idle (0.0 ms)",
+            StrKey::ModelTierBestQuality => "Best Quality",
+            StrKey::ModelTierFast => "Fast",
+            StrKey::ModelTierBalanced => "Balanced",
+            StrKey::ModelTierLowTier => "Low-Tier",
+            StrKey::ModelActionDownload => "Download",
+            StrKey::ModelActionCancel => "Cancel",
+            StrKey::ModelActionUse => "Use model",
+            StrKey::ModelActionDelete => "Delete",
+            StrKey::ModelActionConfirm => "Confirm",
+            StrKey::ModelActionRetry => "Retry",
+            StrKey::ModelStateActive => "Active",
+            StrKey::ModelStateVerifying => "Verifying SHA-256…",
+            StrKey::ModelSuitabilityDgpuWarning => {
+                "dGPU required — expect slow updates on CPU; PP-HumanSegV2-Lite recommended."
+            }
+            StrKey::ModelSuitabilityBalancedWarning => {
+                "Balanced model — PP-HumanSegV2-Lite recommended on CPU."
+            }
+            StrKey::RvmCardTitle => "RVM (Robust Video Matting)",
+            StrKey::RvmAttribution => "PeterL1n/RobustVideoMatting · Manual .onnx import",
+            StrKey::RvmLicenseNotice => greencam_ai::catalog::RVM_LICENSE_NOTICE,
+            StrKey::RvmRecommendedFiles => {
+                "Recommended: rvm_mobilenetv3_fp16.onnx / fp32.onnx"
+            }
+            StrKey::RvmGoToDownload => "Go to download ↗",
+            StrKey::RvmImportOnnx => "Import .onnx file…",
+            StrKey::RvmChangeFile => "Change…",
+            StrKey::RvmPthRejected => {
+                "PyTorch .pth checkpoints are not supported — import an .onnx export instead."
+            }
+            StrKey::RvmRecurrentBadge => "Recurrent (EMA off)",
+            StrKey::CustomOnnxDisclosure => "Custom .onnx model (advanced)",
+            StrKey::CustomOnnxBrowse => "Browse .onnx…",
+            StrKey::CustomOnnxNone => "Path: <none>",
+            StrKey::CutoutEdgeSection => "Cutout Edge",
+            StrKey::CutoutEdgeNoReloadCaption => {
+                "Adjusts cutout edge live without reloading AI."
+            }
+            StrKey::StagePostprocess => "Postprocess",
+            StrKey::DiagActiveEp => "Active EP",
+            StrKey::DiagCapabilities => "Capabilities",
+            StrKey::DiagActiveModel => "Active Model",
+            StrKey::DiagDigest => "Digest",
+            StrKey::DiagMaskPipeline => "Mask Pipeline",
+            StrKey::DiagMaskClamp => "Mask Clamp",
+            StrKey::DiagLastWarmup => "Last Warmup",
+            StrKey::DiagWarmupExcluded => "excluded",
+            StrKey::DiagNoGpuProvider => "GPU provider: none (CPU fallback)",
+            StrKey::DiagDecoupled30Hz => "30 Hz decoupled",
+            StrKey::ActionResetAllLayers => "Reset All Layers to Defaults",
         }
     }
 
@@ -800,6 +866,60 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         A11yResize,
         WindowFitLimited,
         LookFileNameLabel,
+        // ---- M6 Task 10 additive ----
+        RightRailInspector,
+        RightRailAiModels,
+        AiEngineSection,
+        MattingModelsHeader,
+        AiModelsZeroBundledNote,
+        AiStatusIdle,
+        AiStatusCpuFallback,
+        M256ClampBadge,
+        AiMissingModelTitle,
+        AiMissingModelBody,
+        ActionOpenAiModels,
+        ActionSetup,
+        AiSharedFooterIdle,
+        ModelTierBestQuality,
+        ModelTierFast,
+        ModelTierBalanced,
+        ModelTierLowTier,
+        ModelActionDownload,
+        ModelActionCancel,
+        ModelActionUse,
+        ModelActionDelete,
+        ModelActionConfirm,
+        ModelActionRetry,
+        ModelStateActive,
+        ModelStateVerifying,
+        ModelSuitabilityDgpuWarning,
+        ModelSuitabilityBalancedWarning,
+        RvmCardTitle,
+        RvmAttribution,
+        RvmLicenseNotice,
+        RvmRecommendedFiles,
+        RvmGoToDownload,
+        RvmImportOnnx,
+        RvmChangeFile,
+        RvmPthRejected,
+        RvmRecurrentBadge,
+        CustomOnnxDisclosure,
+        CustomOnnxBrowse,
+        CustomOnnxNone,
+        CutoutEdgeSection,
+        CutoutEdgeNoReloadCaption,
+        StagePostprocess,
+        DiagActiveEp,
+        DiagCapabilities,
+        DiagActiveModel,
+        DiagDigest,
+        DiagMaskPipeline,
+        DiagMaskClamp,
+        DiagLastWarmup,
+        DiagWarmupExcluded,
+        DiagNoGpuProvider,
+        DiagDecoupled30Hz,
+        ActionResetAllLayers,
     ]
 }
 

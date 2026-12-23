@@ -136,6 +136,10 @@ pub struct DeviceViewPrefs {
     pub model_input: u32,
     /// User-selected RVM weights directory (`OpenRvmDirPicker` result).
     pub rvm_weights_dir: Option<String>,
+    /// M6: user-imported RVM `.onnx` file path (guided manual import, `AM-36`).
+    pub rvm_onnx_path: Option<PathBuf>,
+    /// M6: user-imported custom `.onnx` file path (advanced).
+    pub custom_onnx_path: Option<PathBuf>,
     /// UI scale, 1.0..=2.0 (WCAG SC 1.4.4, ui-ux §1).
     pub ui_scale: f32,
     /// Diagnostics drawer open/collapsed.
@@ -166,6 +170,8 @@ impl Default for DeviceViewPrefs {
             model_id: "modnet".to_owned(),
             model_input: 256,
             rvm_weights_dir: None,
+            rvm_onnx_path: None,
+            custom_onnx_path: None,
             ui_scale: 1.0,
             diagnostics_open: false,
             rail_widths: [280, 300],
@@ -200,6 +206,10 @@ impl<'de> Deserialize<'de> for DeviceViewPrefs {
             model_input: u32,
             #[serde(default)]
             rvm_weights_dir: Option<String>,
+            #[serde(default)]
+            rvm_onnx_path: Option<PathBuf>,
+            #[serde(default)]
+            custom_onnx_path: Option<PathBuf>,
             #[serde(default = "d_ui_scale")]
             ui_scale: f32,
             #[serde(default)]
@@ -227,6 +237,8 @@ impl<'de> Deserialize<'de> for DeviceViewPrefs {
             model_id: wire.model_id,
             model_input: wire.model_input,
             rvm_weights_dir: wire.rvm_weights_dir,
+            rvm_onnx_path: wire.rvm_onnx_path,
+            custom_onnx_path: wire.custom_onnx_path,
             ui_scale: wire.ui_scale,
             diagnostics_open: wire.diagnostics_open,
             rail_widths: wire.rail_widths,
@@ -849,6 +861,25 @@ mod tests {
         assert_eq!(issue, None, "a valid old file must not reset");
         assert_eq!(prefs.compact_split_ratio, None);
         assert_eq!(prefs.capture_fps, 60, "the old keys still load");
+        assert_eq!(prefs.rvm_onnx_path, None);
+        assert_eq!(prefs.custom_onnx_path, None);
+    }
+
+    #[test]
+    fn m6_onnx_paths_round_trip() {
+        let tmp = TempDir::new("m6-onnx-paths");
+        let store = SettingsStore::with_root(tmp.path());
+        let prefs = DeviceViewPrefs {
+            model_id: "matting.pp_mattingv2.v1".to_owned(),
+            model_input: 512,
+            rvm_onnx_path: Some(PathBuf::from("/models/rvm_mobilenetv3_fp16.onnx")),
+            custom_onnx_path: Some(PathBuf::from("/models/custom.onnx")),
+            ..DeviceViewPrefs::default()
+        };
+        store.save_settings(&prefs).expect("save");
+        let (loaded, issue) = store.load_settings();
+        assert_eq!(issue, None);
+        assert_eq!(loaded, prefs);
     }
 
     #[test]

@@ -35,6 +35,8 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use greencam_ai::catalog::RVM_GUIDED_DESCRIPTOR;
+use greencam_ai::manager::{import_custom_onnx, import_rvm_onnx};
 use greencam_core::{
     AspectMode, BlendMode, CapabilityId, DeniedBy, HostPlatform, LayerInstance, LayerKind,
     LayerScope, MatteEdge, ModelInputPreset, OutputPreset, ParamValue, PassScale, PermissionState,
@@ -44,16 +46,22 @@ use greencam_io::RawCaptureFormat;
 use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
 use greencam_plugin::state::capability_from_name;
 
-use crate::app::command::{LookAction, QuitChoice, UiCommand};
+use crate::app::command::{LookAction, ModelPickerTarget, QuitChoice, RightRailTab, UiCommand};
+use crate::app::diagnostics::{AiStageSample, CaptureClass, DiagnosticsAggregator};
 use crate::app::effect::AppEffect;
 use crate::app::i18n::StringTable;
 use crate::app::keys::StrKey;
 use crate::app::persistence::{
     DeviceViewPrefs, LayerSnapshot, LoadIssue, LookFile, MatteEdgePrefs, SettingsStore,
 };
-use crate::app::port::{ActiveSink, LayerAssetWarning, OutputCmd, PipelinePort, StatusSnapshot};
+use crate::app::port::{
+    ActiveSink, AiTelemetryView, LayerAssetWarning, ModelManagerAction, OutputCmd, PipelinePort,
+    StatusSnapshot,
+};
 use crate::app::retry::SinkRetryTimer;
-use crate::app::view_model::{LayerRowView, UiViewModel, ViewportGizmo, ViewportView, WidgetSpec};
+use crate::app::view_model::{
+    DiagnosticsView, LayerRowView, UiViewModel, ViewportGizmo, ViewportView, WidgetSpec,
+};
 
 /// Undo/Redo ring capacity (~50 steps, spec §6.3).
 pub const UNDO_LIMIT: usize = 50;
@@ -266,6 +274,11 @@ pub struct AppController {
     /// retained (never dropped) so the shell can surface the one-time notice.
     /// `None` on a clean or absent settings file.
     settings_issue: Option<LoadIssue>,
+    // ---- M6 Model Manager & Right Rail state (Device/View scope — never dirty) ----
+    right_rail_tab: RightRailTab,
+    ai_telemetry: AiTelemetryView,
+    diagnostics_agg: DiagnosticsAggregator,
+    model_error: Option<String>,
 }
 impl AppController {
     /// A controller over `pipeline` + `store` for `platform`. Loads
@@ -320,6 +333,10 @@ impl AppController {
             pending_load_issue: None,
             look_toast: None,
             settings_issue: issue,
+            right_rail_tab: RightRailTab::Inspector,
+            ai_telemetry: AiTelemetryView::default(),
+            diagnostics_agg: DiagnosticsAggregator::new(),
+            model_error: None,
         };
         controller.publish();
         controller
@@ -728,6 +745,141 @@ impl AppController {
     pub fn strings(&self) -> &StringTable {
         &self.tables
     }
+
+    // ---- M6 Model Manager & Right Rail accessors ----
+
+    /// Active Right Rail tab (`Inspector` | `AI Models`).
+    #[must_use]
+    pub const fn right_rail_tab(&self) -> RightRailTab {
+        self.right_rail_tab
+    }
+
+    /// Latest polled AI telemetry snapshot.
+    #[must_use]
+    pub fn ai_telemetry(&self) -> &AiTelemetryView {
+        &self.ai_telemetry
+    }
+
+    /// Most recent model import/validation error (e.g., `.pth` rejection).
+    #[must_use]
+    pub fn model_error(&self) -> Option<&str> {
+        self.model_error.as_deref()
+    }
+
+    /// `true` when CPU-EP forces `ModelInputPreset::M256` (`M-C1`).
+    #[must_use]
+    pub const fn cpu_ep_clamped(&self) -> bool {
+        self.ai_telemetry.cpu_ep_clamped
+    }
+
+    /// `true` when any enabled layer requires `CapabilityId::Matting`
+    /// (`PersonCutout`, `scope != All`, or `requires = [Matting]`).
+    #[must_use]
+    pub fn effective_requires_matting(&self) -> bool {
+        self.layers.iter().any(|layer| {
+            layer.enabled
+                && (layer.kind == LayerKind::PersonCutout
+                    || layer.scope != LayerScope::All
+                    || layer.requires.contains(&CapabilityId::Matting))
+        })
+    }
+
+    /// `true` when at least one model is downloaded or manually imported.
+    #[must_use]
+    pub fn has_ready_model(&self) -> bool {
+        !self.ai_telemetry.installed_models.is_empty()
+            || self.prefs.rvm_onnx_path.is_some()
+            || self.prefs.custom_onnx_path.is_some()
+    }
+
+    /// `true` when the `AI Models` tab should show its amber attention dot.
+    #[must_use]
+    pub fn ai_models_attention(&self) -> bool {
+        self.effective_requires_matting() && !self.has_ready_model()
+    }
+
+    /// Recommended catalog model ID for the current hardware when matting lacks a model.
+    #[must_use]
+    pub fn missing_model_recommendation(&self) -> Option<&'static str> {
+        if !self.ai_models_attention() {
+            return None;
+        }
+        if self.ai_telemetry.cpu_ep_clamped || !self.ai_telemetry.gpu_provider_available {
+            Some("matting.pp_humansegv2_lite.v1")
+        } else if matches!(
+            self.ai_telemetry.active_ep,
+            Some(greencam_core::EpName::TensorRt | greencam_core::EpName::Cuda)
+        ) {
+            Some("matting.birefnet_lite.v1")
+        } else {
+            Some("matting.pp_mattingv2.v1")
+        }
+    }
+
+    /// `true` when the Inspector should show the shared `Cutout Edge` (`MatteEdge`) section.
+    #[must_use]
+    pub fn layer_shows_matte_edge(&self, instance_id: u64) -> bool {
+        self.layers.iter().any(|l| {
+            l.instance_id == instance_id
+                && (l.kind == LayerKind::PersonCutout
+                    || l.scope != LayerScope::All
+                    || l.requires.contains(&CapabilityId::Matting))
+        })
+    }
+
+    /// Instantiate the built-in `Person Cutout` matting layer (unblocked in M6).
+    pub fn instantiate_builtin_person_cutout(&mut self) -> Option<u64> {
+        if self.layers.len() >= MAX_LAYERS {
+            return None;
+        }
+        let next = self.next_instance_id.checked_add(1)?;
+        let id = self.next_instance_id;
+        self.next_instance_id = next;
+        let layer = LayerInstance {
+            instance_id: id,
+            plugin_id: "person-cutout".to_owned(),
+            kind: LayerKind::PersonCutout,
+            enabled: true,
+            scope: LayerScope::All,
+            opacity: 1.0,
+            blend: BlendMode::SrcOver,
+            scale: PassScale::Full,
+            requires: vec![CapabilityId::Matting],
+            params: Vec::new(),
+        };
+        self.push_undo();
+        self.layers.push(layer);
+        self.selected = Some(id);
+        self.mark_dirty();
+        Some(id)
+    }
+
+    /// Instantiate the built-in `Background Blur` matting layer (unblocked in M6).
+    pub fn instantiate_builtin_background_blur(&mut self) -> Option<u64> {
+        if self.layers.len() >= MAX_LAYERS {
+            return None;
+        }
+        let next = self.next_instance_id.checked_add(1)?;
+        let id = self.next_instance_id;
+        self.next_instance_id = next;
+        let layer = LayerInstance {
+            instance_id: id,
+            plugin_id: "background-blur".to_owned(),
+            kind: LayerKind::Filter,
+            enabled: true,
+            scope: LayerScope::BackgroundOnly,
+            opacity: 1.0,
+            blend: BlendMode::Replace,
+            scale: PassScale::Half,
+            requires: vec![CapabilityId::Matting],
+            params: vec![("radius".to_owned(), ParamValue::Slider(12.0))],
+        };
+        self.push_undo();
+        self.layers.push(layer);
+        self.selected = Some(id);
+        self.mark_dirty();
+        Some(id)
+    }
     // ------------------------------------------------------------------
     // Command application (the single input channel, spec §6.3)
     // ------------------------------------------------------------------
@@ -779,7 +931,146 @@ impl AppController {
                 Vec::new()
             }
             UiCommand::Quit(choice) => self.on_quit(choice),
+            UiCommand::SetRightRailTab(tab) => {
+                if self.right_rail_tab != tab {
+                    self.right_rail_tab = tab;
+                    self.bump_revision();
+                }
+                Vec::new()
+            }
+            UiCommand::SelectModel(model_id) => self.on_select_model(model_id),
+            UiCommand::DownloadModel(model_id) => {
+                self.model_error = None;
+                self.pipeline
+                    .model_manager_action(ModelManagerAction::Download(model_id.clone()));
+                self.bump_revision();
+                vec![AppEffect::StartModelDownload(model_id)]
+            }
+            UiCommand::CancelModelDownload(model_id) => {
+                self.pipeline
+                    .model_manager_action(ModelManagerAction::Cancel(model_id.clone()));
+                self.bump_revision();
+                vec![AppEffect::CancelModelDownload(model_id)]
+            }
+            UiCommand::DeleteModel(model_id) => {
+                self.pipeline
+                    .model_manager_action(ModelManagerAction::Delete(model_id.clone()));
+                self.bump_revision();
+                vec![AppEffect::DeleteModel(model_id)]
+            }
+            UiCommand::RequestModelFilePick(target) => {
+                vec![AppEffect::OpenModelFilePicker { target }]
+            }
+            UiCommand::SetCustomModelPath { target, path } => {
+                self.on_set_custom_model_path(target, path)
+            }
+            UiCommand::SetModelInputPreset(preset) => {
+                let requested = match preset {
+                    ModelInputPreset::M512 if !self.ai_telemetry.cpu_ep_clamped => 512,
+                    _ => 256,
+                };
+                if self.prefs.model_input != requested {
+                    self.prefs.model_input = requested;
+                    let _ = self.store.save_settings(&self.prefs);
+                    self.prefs_pending = true;
+                    self.bump_revision();
+                }
+                Vec::new()
+            }
+            UiCommand::OpenExternalUrl(url) => vec![AppEffect::OpenExternalUrl(url)],
         }
+    }
+
+    fn on_select_model(&mut self, model_id: String) -> Vec<AppEffect> {
+        let user_path = if model_id == RVM_GUIDED_DESCRIPTOR.id {
+            self.prefs.rvm_onnx_path.clone()
+        } else if model_id == "custom" {
+            self.prefs.custom_onnx_path.clone()
+        } else {
+            None
+        };
+        self.model_error = None;
+        self.prefs.model_id = model_id.clone();
+        let _ = self.store.save_settings(&self.prefs);
+        self.prefs_pending = true;
+        self.pipeline
+            .model_manager_action(ModelManagerAction::Select {
+                model_id: model_id.clone(),
+                user_path: user_path.clone(),
+            });
+        self.bump_revision();
+        vec![AppEffect::SelectAiModel {
+            model_id,
+            user_path,
+        }]
+    }
+
+    fn on_set_custom_model_path(
+        &mut self,
+        target: ModelPickerTarget,
+        path: Option<PathBuf>,
+    ) -> Vec<AppEffect> {
+        let had_ready = self.has_ready_model();
+        let validated_path = match path {
+            Some(p) => {
+                let res = match target {
+                    ModelPickerTarget::Rvm => import_rvm_onnx(&p),
+                    ModelPickerTarget::CustomOnnx => import_custom_onnx(&p),
+                };
+                match res {
+                    Ok(imported) => {
+                        self.model_error = None;
+                        Some(imported.canonical_path)
+                    }
+                    Err(err) => {
+                        self.model_error = Some(match err {
+                            greencam_core::PipelineError::ModelLoadFailed(msg) => msg.into_owned(),
+                            other => other.to_string(),
+                        });
+                        self.bump_revision();
+                        return Vec::new();
+                    }
+                }
+            }
+            None => {
+                self.model_error = None;
+                None
+            }
+        };
+
+        let target_model_id = match target {
+            ModelPickerTarget::Rvm => {
+                self.prefs.rvm_onnx_path = validated_path.clone();
+                RVM_GUIDED_DESCRIPTOR.id
+            }
+            ModelPickerTarget::CustomOnnx => {
+                self.prefs.custom_onnx_path = validated_path.clone();
+                "custom"
+            }
+        };
+        let _ = self.store.save_settings(&self.prefs);
+        self.prefs_pending = true;
+
+        // First-model auto-activation (ui-ux.md §7): when a matting layer is waiting
+        // and no model was previously ready, activate the newly imported model immediately.
+        if let Some(canonical) = validated_path {
+            if !had_ready && self.effective_requires_matting() {
+                self.prefs.model_id = target_model_id.to_owned();
+                let _ = self.store.save_settings(&self.prefs);
+                self.pipeline
+                    .model_manager_action(ModelManagerAction::Select {
+                        model_id: target_model_id.to_owned(),
+                        user_path: Some(canonical.clone()),
+                    });
+                self.bump_revision();
+                return vec![AppEffect::SelectAiModel {
+                    model_id: target_model_id.to_owned(),
+                    user_path: Some(canonical),
+                }];
+            }
+        }
+        self.bump_revision();
+        Vec::new()
     }
 
     fn on_select(&mut self, id: Option<u64>) -> Vec<AppEffect> {
@@ -804,6 +1095,14 @@ impl AppController {
         let known = self
             .manifest(plugin_id.as_str())
             .is_some_and(|m| m.params.iter().any(|p| p.name() == name));
+        // Generic `preset_color` + `color` pairing (ui-ux.md §7, zero plugin_id hardcoding):
+        // editing `color` switches `preset_color` to its `"Custom"` option in the same undo step.
+        let custom_preset_switch = if name == "color" && matches!(value, ParamValue::Color(_)) {
+            self.manifest(plugin_id.as_str())
+                .and_then(paired_preset_color_custom_index)
+        } else {
+            None
+        };
         let param_pos = self.layers[idx].params.iter().position(|(n, _)| n == name);
         match param_pos {
             Some(pos) => {
@@ -820,6 +1119,20 @@ impl AppController {
             // Unknown param on an unknown manifest: nothing to validate
             // against — ignore rather than corrupt the config.
             None => return Vec::new(),
+        }
+        if let Some(custom_idx) = custom_preset_switch {
+            let preset_val = ParamValue::Choice(custom_idx);
+            if let Some(slot) = self.layers[idx]
+                .params
+                .iter_mut()
+                .find(|(n, _)| n == "preset_color")
+            {
+                slot.1 = preset_val;
+            } else {
+                self.layers[idx]
+                    .params
+                    .push(("preset_color".to_owned(), preset_val));
+            }
         }
         self.mark_dirty();
         Vec::new()
@@ -1401,7 +1714,9 @@ impl AppController {
             720 => OutputPreset::P720,
             _ => OutputPreset::P1080,
         };
-        let model_input = if self.prefs.model_input >= 512 {
+        let model_input = if self.ai_telemetry.cpu_ep_clamped {
+            ModelInputPreset::M256
+        } else if self.prefs.model_input >= 512 {
             ModelInputPreset::M512
         } else {
             ModelInputPreset::M256
@@ -1477,6 +1792,41 @@ impl AppController {
         let codec = self.pipeline.negotiated_wire_format();
         if codec != self.negotiated_codec {
             self.negotiated_codec = codec;
+            self.bump_revision();
+        }
+        // M6: poll AI telemetry & check first-model auto-activation.
+        let had_ready = self.has_ready_model();
+        let ai_snap = self.pipeline.poll_ai_telemetry();
+        if ai_snap != self.ai_telemetry {
+            let preprocess_changed = ai_snap.preprocess_ns != self.ai_telemetry.preprocess_ns;
+            let inference_changed = ai_snap.inference_ns != self.ai_telemetry.inference_ns;
+            let postprocess_changed = ai_snap.postprocess_ns != self.ai_telemetry.postprocess_ns;
+            if preprocess_changed
+                || inference_changed
+                || postprocess_changed
+                || ai_snap.cpu_ep_clamped != self.ai_telemetry.cpu_ep_clamped
+            {
+                self.diagnostics_agg.record_ai_stages(AiStageSample {
+                    preprocess_ns: ai_snap.preprocess_ns,
+                    inference_ns: ai_snap.inference_ns,
+                    postprocess_ns: ai_snap.postprocess_ns,
+                    cpu_ep_fallback: ai_snap.cpu_ep_clamped,
+                });
+            }
+            let first_installed = ai_snap.installed_models.first().cloned();
+            self.ai_telemetry = ai_snap;
+            if !had_ready && self.effective_requires_matting() {
+                if let Some(first_id) = first_installed {
+                    self.prefs.model_id = first_id.clone();
+                    let _ = self.store.save_settings(&self.prefs);
+                    self.prefs_pending = true;
+                    self.pipeline
+                        .model_manager_action(ModelManagerAction::Select {
+                            model_id: first_id,
+                            user_path: None,
+                        });
+                }
+            }
             self.bump_revision();
         }
         // Finding 12: dispatch due retries through the one cancelable path —
@@ -1576,14 +1926,35 @@ impl AppController {
             .collect();
         let gizmos = self.build_gizmos();
         let inspector = self.build_inspector(&snap);
+        let capture_class = if self.prefs.capture_mjpg {
+            CaptureClass::Mjpg30Hz
+        } else {
+            CaptureClass::RawYuv
+        };
+        let folded = self
+            .diagnostics_agg
+            .fold(std::time::Instant::now(), capture_class);
+        let diagnostics = DiagnosticsView {
+            ai_preprocess: folded.stage(greencam_core::StageId::Preprocess),
+            ai_inference: folded.stage(greencam_core::StageId::Inference),
+            ai_postprocess: folded.postprocess(),
+            ai_decoupled_30hz: self.ai_telemetry.decoupled_30hz,
+            ai_cpu_ep_fallback: folded.ai_cpu_ep_fallback(),
+            gpu_gate_applicable: folded.gpu_gate_applicable(),
+        };
         let vm = Arc::new(UiViewModel {
             vm_revision: self.vm_revision,
             layers,
             viewport: ViewportView { gizmos },
             inspector,
-            diagnostics: Default::default(),
+            diagnostics,
             host_banner: Default::default(),
             load_issue: self.pending_load_issue.clone(),
+            right_rail_tab: self.right_rail_tab,
+            ai_models_attention: self.ai_models_attention(),
+            missing_model_recommendation: self.missing_model_recommendation().map(str::to_owned),
+            cpu_ep_clamped: self.ai_telemetry.cpu_ep_clamped,
+            ai_telemetry: self.ai_telemetry.clone(),
         });
         self.built = Some(vm.clone());
         vm
@@ -1772,12 +2143,11 @@ impl AppController {
     // Mask scope / M6 gating (ui-ux §4.3: M6-disabled controls stay disabled)
     // ------------------------------------------------------------------
 
-    /// `true` when `scope` is live at M5: only [`LayerScope::All`]. BG/FG
-    /// need Person Cutout (M6) — the frontend renders them disabled from
-    /// this predicate with the [`StrKey::ScopeM6Tooltip`] copy.
+    /// `true` when `scope` is live: all three scopes (`All`, `BG`, `FG`) are
+    /// enabled in M6.
     #[must_use]
-    pub fn mask_scope_supported(&self, scope: LayerScope) -> bool {
-        matches!(scope, LayerScope::All)
+    pub fn mask_scope_supported(&self, _scope: LayerScope) -> bool {
+        true
     }
 
     /// Set a layer's mask scope. `false` (no state change) when the scope
@@ -1804,12 +2174,11 @@ impl AppController {
         true
     }
 
-    /// `true` when the M6-only starters (`PersonCutout` / `Background Blur`)
-    /// may be offered. Always `false` in M5 — the empty-state card shows
-    /// them with the [`StrKey::RequiresAiMattingM6`] caption, disabled.
+    /// `true` when the built-in matting starters (`PersonCutout` /
+    /// `Background Blur`) may be offered. Enabled in M6.
     #[must_use]
     pub fn m6_starters_enabled(&self) -> bool {
-        false
+        true
     }
 
     // ------------------------------------------------------------------
@@ -2378,6 +2747,26 @@ fn paired_vec2_params(manifest: &PluginManifest) -> Option<(&ParamDescriptor, &P
             .find(|p| matches!(p, ParamDescriptor::Vec2 { name: n, .. } if n == name))
     };
     Some((find("position")?, find("size")?))
+}
+
+/// Generic manifest-driven pairing (`ui-ux.md` §7, zero `plugin_id` hardcoding):
+/// when a manifest declares both `preset_color` (`Choice` containing `"Custom"`)
+/// and a `Color` param named `"color"`, returns the option index of `"Custom"`.
+fn paired_preset_color_custom_index(manifest: &PluginManifest) -> Option<i32> {
+    let has_color = manifest
+        .params
+        .iter()
+        .any(|p| matches!(p, ParamDescriptor::Color { name, .. } if name == "color"));
+    if !has_color {
+        return None;
+    }
+    manifest.params.iter().find_map(|p| match p {
+        ParamDescriptor::Choice { name, options, .. } if name == "preset_color" => options
+            .iter()
+            .position(|opt| opt == "Custom")
+            .and_then(|idx| i32::try_from(idx).ok()),
+        _ => None,
+    })
 }
 
 /// Clamp a rect edit to the manifest's declared vec2 bounds (per axis);
@@ -3268,7 +3657,7 @@ mod tests {
         assert!((c.matte_edge().threshold - 0.75).abs() < f32::EPSILON);
     }
 
-    // ---- M6-disabled mask controls stay disabled (ui-ux §4.3) ----
+    // ---- M6 mask controls are unblocked (ui-ux §1, §3.2) ----
 
     #[test]
     fn m6_mask_controls_stay_disabled() {
@@ -3276,20 +3665,129 @@ mod tests {
         let id = c.instantiate_layer("image-sticker").expect("layer");
 
         assert!(c.mask_scope_supported(LayerScope::All));
-        assert!(!c.mask_scope_supported(LayerScope::BackgroundOnly));
-        assert!(!c.mask_scope_supported(LayerScope::ForegroundOnly));
-        assert!(!c.m6_starters_enabled(), "M6 starters stay hidden");
+        assert!(c.mask_scope_supported(LayerScope::BackgroundOnly));
+        assert!(c.mask_scope_supported(LayerScope::ForegroundOnly));
+        assert!(c.m6_starters_enabled(), "M6 starters are enabled");
 
-        // BG/FG are rejected without touching state; scope stays All.
-        let depth = c.undo_depth();
-        assert!(!c.set_mask_scope(id, LayerScope::BackgroundOnly));
-        assert!(!c.set_mask_scope(id, LayerScope::ForegroundOnly));
-        assert_eq!(c.layers[0].scope, LayerScope::All);
-        assert_eq!(c.undo_depth(), depth, "rejected edits push nothing");
-
-        // All is accepted (no-op here); unknown layers are rejected.
+        assert!(c.set_mask_scope(id, LayerScope::BackgroundOnly));
+        assert_eq!(c.layers[0].scope, LayerScope::BackgroundOnly);
+        assert!(c.set_mask_scope(id, LayerScope::ForegroundOnly));
+        assert_eq!(c.layers[0].scope, LayerScope::ForegroundOnly);
         assert!(c.set_mask_scope(id, LayerScope::All));
         assert!(!c.set_mask_scope(u64::MAX, LayerScope::All));
+    }
+
+    #[test]
+    fn m6_generic_preset_color_pairing_switches_to_custom() {
+        let (mut c, _tmp) = controller("preset-color");
+        c.register_manifest(PluginManifest {
+            id: "test-backdrop".to_owned(),
+            version: "1.0.0".to_owned(),
+            api_version: greencam_core::HOST_API_VERSION,
+            kind: Some(LayerKind::Filter),
+            requires: vec!["matting".to_owned()],
+            shaders: Vec::new(),
+            params: vec![
+                ParamDescriptor::Choice {
+                    name: "preset_color".to_owned(),
+                    index: 0,
+                    default: 0,
+                    options: vec![
+                        "Chroma Green".to_owned(),
+                        "Chroma Blue".to_owned(),
+                        "Studio White".to_owned(),
+                        "Custom".to_owned(),
+                    ],
+                },
+                ParamDescriptor::Color {
+                    name: "color".to_owned(),
+                    index: 1,
+                    default: [0.0, 0.694, 0.251, 1.0],
+                },
+            ],
+            assets: Vec::new(),
+            wasm: None,
+            limits: None,
+            trusted: true,
+        });
+        let id = c.instantiate_layer("test-backdrop").expect("layer");
+        assert!(c.layer_shows_matte_edge(id));
+        c.apply(UiCommand::SetLayerParam {
+            instance_id: id,
+            name: "color".to_owned(),
+            value: ParamValue::Color([1.0, 0.2, 0.3, 1.0]),
+        });
+        let preset = c.layers[0]
+            .params
+            .iter()
+            .find(|(n, _)| n == "preset_color")
+            .map(|(_, v)| v.clone());
+        assert_eq!(preset, Some(ParamValue::Choice(3)));
+    }
+
+    #[test]
+    fn m6_model_manager_auto_activates_and_rejects_pth_without_dirtying_look() {
+        let (mock, handle) = SharedMock::new();
+        let tmp = TempDir::new("m6-model-mgr");
+        let store = SettingsStore::with_root(tmp.path());
+        let mut c = AppController::new(Box::new(mock), store, HostPlatform::Linux);
+
+        let _cutout_id = c
+            .instantiate_builtin_person_cutout()
+            .expect("person cutout");
+        assert!(c.effective_requires_matting());
+        assert!(c.ai_models_attention());
+        assert_eq!(
+            c.missing_model_recommendation(),
+            Some("matting.pp_humansegv2_lite.v1")
+        );
+
+        // Save look state check baseline (clear dirty via flush/explicit marker check on prefs).
+        let _ = c.apply(UiCommand::Look(LookAction::SaveAs {
+            name: "MatteLook".to_owned(),
+        }));
+        assert!(!c.is_dirty());
+
+        // Right rail tab switches cleanly without dirtying Look draft.
+        c.apply(UiCommand::SetRightRailTab(RightRailTab::AiModels));
+        assert_eq!(c.right_rail_tab(), RightRailTab::AiModels);
+        assert!(!c.is_dirty());
+
+        // .pth rejection surfaces error and never dirties Look draft.
+        let bad_pth = tmp.path().join("rvm.pth");
+        std::fs::write(&bad_pth, b"pickle").expect("write pth");
+        let effects = c.apply(UiCommand::SetCustomModelPath {
+            target: ModelPickerTarget::Rvm,
+            path: Some(bad_pth),
+        });
+        assert!(effects.is_empty());
+        assert!(c
+            .model_error()
+            .is_some_and(|e| e.contains("PyTorch .pth checkpoints are not supported")));
+        assert!(!c.is_dirty());
+
+        // Valid .onnx import auto-activates because matting layer is waiting & no model was ready.
+        let good_onnx = tmp.path().join("rvm_mobilenetv3_fp16.onnx");
+        std::fs::write(&good_onnx, b"onnx-bytes").expect("write onnx");
+        let effects = c.apply(UiCommand::SetCustomModelPath {
+            target: ModelPickerTarget::Rvm,
+            path: Some(good_onnx),
+        });
+        assert!(!c.is_dirty());
+        assert_eq!(c.prefs().model_id, RVM_GUIDED_DESCRIPTOR.id);
+        assert!(effects.iter().any(|e| matches!(
+            e,
+            AppEffect::SelectAiModel { model_id, .. } if model_id == RVM_GUIDED_DESCRIPTOR.id
+        )));
+        assert!(!c.ai_models_attention());
+
+        // CPU-EP clamp forces M256 even when M512 is requested.
+        handle.lock().expect("mock").ai_telemetry.cpu_ep_clamped = true;
+        let vm = c.build_view_model(500);
+        assert!(vm.cpu_ep_clamped);
+        assert!(!vm.diagnostics.gpu_gate_applicable);
+        c.apply(UiCommand::SetModelInputPreset(ModelInputPreset::M512));
+        assert_eq!(c.prefs().model_input, 256);
     }
 
     // ---- MockPipeline integration through PipelinePort (spec §6.3/§6.5) ----
@@ -3336,6 +3834,12 @@ mod tests {
             // `active_sink` takes `&self` on the port but the mock guards a
             // `Mutex<MockPipeline>`; lock briefly to read the canned sink.
             self.lock().active_sink.clone()
+        }
+        fn poll_ai_telemetry(&self) -> AiTelemetryView {
+            self.lock().ai_telemetry.clone()
+        }
+        fn model_manager_action(&mut self, action: ModelManagerAction) {
+            self.lock().model_manager_action(action);
         }
     }
 
