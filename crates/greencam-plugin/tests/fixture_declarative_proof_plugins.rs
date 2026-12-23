@@ -120,6 +120,26 @@ const GIF_PX: (u32, u32) = (160, 33);
 const GIF_SLICE0_EXPECTED: [u8; 4] = [0, 255, 255, 255];
 const GIF_SLICE1_EXPECTED: [u8; 4] = [255, 0, 255, 255];
 
+/// M5-UX-T3 / UX-02 custom-file sticker probes: a generated 32×18 straight-alpha
+/// RGBA PNG stretched fullscreen = exactly 20 px/texel on both axes. Regions:
+/// texel cols 0..7 alpha 0, cols 8..15 `(128,64,192)` at alpha 128, cols 16..31
+/// opaque Tailwind green-500. Every probe sits at a uniform-region center, so
+/// linear filtering samples one exact texel.
+/// alpha-0 at screen (10,10) → texel (0,0) over bar0 white: exact passthrough.
+const CUSTOM_TRANSPARENT_PX: (u32, u32) = (10, 10);
+const CUSTOM_TRANSPARENT_EXPECTED: [u8; 4] = [255, 255, 255, 255];
+/// alpha-128 at screen (250,190) → texel col 12 over bar3 green. Chain:
+/// premultiply (93,45,141) sRGB bytes → hardware sRGB sample → LINEAR SrcOver
+/// onto green → re-encode on the `Rgba8UnormSrgb` target = (93,192,141). An
+/// sRGB-space blend (the fringe defect class) would land G≈172 instead — the
+/// 20-unit gap is what tol 6 pins.
+const CUSTOM_SEMI_PX: (u32, u32) = (250, 190);
+const CUSTOM_SEMI_EXPECTED: [u8; 4] = [93, 192, 141, 255];
+/// alpha-255 at screen (470,170) → texel (23,8): premultiply skips fully-opaque
+/// texels, so the asset color lands exactly.
+const CUSTOM_OPAQUE_PX: (u32, u32) = (470, 170);
+const CUSTOM_OPAQUE_EXPECTED: [u8; 4] = [34, 197, 94, 255];
+
 fn plugin_asset_path(relative: &str) -> PathBuf {
     Path::new(PLUGINS_DIR).join(relative)
 }
@@ -134,6 +154,40 @@ fn frame_jpeg_path() -> PathBuf {
 
 fn pulse_gif_path() -> PathBuf {
     plugin_asset_path("image-sticker.gcplug/assets/pulse.gif")
+}
+
+/// Writes the generated 32×18 straight-alpha custom sticker PNG (region layout
+/// in [`CUSTOM_TRANSPARENT_PX`]) to a unique temp file and returns its path, so
+/// the file-backed `AssetSource::PngFile` decode path runs end to end. Encoding
+/// goes through the same `image` crate call greencam-gpu's tests use, so the
+/// PNG round-trip is byte-exact (no binary blob in git — generated in-test).
+fn write_custom_sticker_png() -> PathBuf {
+    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+    const CW: u32 = 32;
+    const CH: u32 = 18;
+    let mut rgba = vec![0u8; (CW * CH * 4) as usize];
+    for y in 0..CH as usize {
+        for x in 0..CW as usize {
+            let (r, g, b, a) = match x {
+                0..=7 => (255, 0, 0, 0),       // alpha 0; premultiply zeroes the rgb
+                8..=15 => (128, 64, 192, 128), // half-alpha fringe region
+                _ => (34, 197, 94, 255),       // opaque Tailwind green-500
+            };
+            let o = (y * CW as usize + x) * 4;
+            rgba[o] = r;
+            rgba[o + 1] = g;
+            rgba[o + 2] = b;
+            rgba[o + 3] = a;
+        }
+    }
+    let mut bytes = Vec::new();
+    PngEncoder::new(&mut bytes)
+        .write_image(&rgba, CW, CH, ExtendedColorType::Rgba8)
+        .expect("encode custom sticker PNG");
+    let path =
+        std::env::temp_dir().join(format!("greencam-ux-t3-custom-{}.png", std::process::id()));
+    std::fs::write(&path, bytes).expect("write custom sticker PNG");
+    path
 }
 
 fn headless() -> GpuContext {
@@ -281,6 +335,7 @@ fn build_engine() -> (RenderEngine, MockCapture) {
             height: H,
             fps: 60,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         })
         .expect("MockCapture::open");
     let ingest = IngestPipeline::new(&ctx, layout.width, layout.height, layout.byte_len())
@@ -1119,6 +1174,114 @@ fn c_uniform_overrun_is_counted_and_layer_skipped() {
         2,
         "a skipped plugin layer must leave camera pixels untouched",
     );
+}
+
+/// (c) M5-UX-T3 / UX-02 on the CUSTOM-FILE path: the Image Sticker
+/// `custom_file` param (`ParamValue::File`) resolves to
+/// `OverlayAssetRef::CustomFileParam`, the file decodes through
+/// `AssetSource::PngFile`, and the overlay composite keeps premultiplied-linear
+/// SrcOver correctness across all three alpha regions — alpha-0 passes the
+/// camera through exactly (no black box / dark fringe), alpha-128 blends as
+/// LINEAR OVER (an sRGB-space blend would fringe the green bar), alpha-255 stays
+/// exact. Mirrors what `pipeline.rs` `request_custom` drives at the session
+/// level; this file pins the render-side half of the chain with real pixels.
+#[test]
+fn c_custom_file_sticker_alpha_regions_render_correctly() {
+    let (mut engine, mut capture) = build_engine();
+    let device = engine.ctx().device().clone();
+    let queue = engine.ctx().queue().clone();
+    let reg = registry();
+    let mut host = PluginHost::new(8);
+
+    let custom_path = write_custom_sticker_png();
+    let custom_handle = engine
+        .textures_mut()
+        .request_asset(2, AssetSource::PngFile(custom_path.clone()));
+    let custom_ready = wait_asset_ready(&mut engine, &custom_handle);
+    let custom_slot = engine
+        .register_overlay_asset(&custom_ready)
+        .expect("custom-file overlay registered");
+
+    let mut writer = engine.ingest_mut().writer();
+    feed_with(&mut engine, &mut writer, &mut capture);
+    let fctx = frame_context(1);
+
+    // File param resolution half of the chain: the picked file wins over the
+    // bundled `asset` choice exactly as the UI pipeline expects.
+    let mut layer = fullscreen_sticker(1, 0);
+    layer.params.push((
+        "custom_file".to_owned(),
+        ParamValue::File(Some(custom_path.clone())),
+    ));
+    let eval = prepared_overlay_eval(&mut host, &reg, &layer, &fctx);
+    assert_eq!(
+        eval.asset_source,
+        greencam_plugin::uniform::OverlayAssetRef::CustomFileParam(5),
+        "the file param must resolve to CustomFileParam(5), not the bundled asset"
+    );
+
+    let cfg = config(vec![layer]);
+    let frame = engine
+        .render_frame(
+            &cfg,
+            &[LayerFrameInput {
+                instance_id: 1,
+                active: true,
+                uniform_bytes: &[],
+                overlay: Some(OverlayInstanceInput {
+                    asset: custom_slot,
+                    array_slice: 0,
+                    rect: eval.rect,
+                    uv_rect: eval.uv_rect,
+                    opacity: eval.opacity,
+                }),
+            }],
+        )
+        .expect("custom-file sticker frame");
+
+    // alpha-0: bar0 white passes through EXACTLY — a black box or any fringe
+    // at alpha 0 fails this (the UX-02 defect class).
+    assert_solid(
+        pixel(
+            &device,
+            &queue,
+            frame.texture,
+            CUSTOM_TRANSPARENT_PX.0,
+            CUSTOM_TRANSPARENT_PX.1,
+        ),
+        CUSTOM_TRANSPARENT_EXPECTED,
+        4,
+        "custom-file alpha-0 region must pass the camera through untouched",
+    );
+    // alpha-128 over bar3 green: linear OVER without fringing (see the probe
+    // constants for the derivation and the sRGB-blend discriminator).
+    assert_solid(
+        pixel(
+            &device,
+            &queue,
+            frame.texture,
+            CUSTOM_SEMI_PX.0,
+            CUSTOM_SEMI_PX.1,
+        ),
+        CUSTOM_SEMI_EXPECTED,
+        6,
+        "custom-file alpha-128 region must blend as linear OVER without fringing",
+    );
+    // alpha-255: fully-opaque texels skip premultiply — exact asset color.
+    assert_solid(
+        pixel(
+            &device,
+            &queue,
+            frame.texture,
+            CUSTOM_OPAQUE_PX.0,
+            CUSTOM_OPAQUE_PX.1,
+        ),
+        CUSTOM_OPAQUE_EXPECTED,
+        4,
+        "custom-file alpha-255 region must stay opaque and exact",
+    );
+
+    let _ = std::fs::remove_file(&custom_path);
 }
 
 // ---------------------------------------------------------------------------

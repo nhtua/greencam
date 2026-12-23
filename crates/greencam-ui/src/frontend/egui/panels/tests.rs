@@ -1,0 +1,1442 @@
+//! Headless `egui` tests for the Task 10 panels (`ui-ux` §4.3/§4.5/§4.6):
+//! every panel renders through `egui::Context::run_ui` with frozen data
+//! built from real controller state — no inline user-facing string literals
+//! are produced by panel code (all copy flows through [`StringTable`]).
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use egui::{pos2, vec2, Context, Event, Id, Key, Modifiers, RawInput, Rect};
+
+use greencam_core::{HostPlatform, LayerKind, StageId};
+use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
+
+use crate::app::command::UiCommand;
+use crate::app::controller::AppController;
+use crate::app::diagnostics::{CaptureClass, DiagnosticsAggregator, FrameSample, GateStatus};
+use crate::app::i18n::{self, StringTable};
+use crate::app::keys::StrKey;
+use crate::app::persistence::SettingsStore;
+use crate::app::port::MockPipeline;
+use crate::app::view_model::{UiViewModel, WidgetSpec};
+
+use super::diagnostics::{
+    DiagTab, DiagnosticsAction, DiagnosticsBarData, DiagnosticsPanelState, BAR_HEIGHT,
+    DRAWER_HEIGHT, WIDE_BREAKPOINT,
+};
+use super::inspector::{InspectorAction, InspectorState};
+use super::layer_stack::{humanize, LayerStackAction, LayerStackState};
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+/// Minimal tempdir (same pattern as the controller tests).
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "greencam-panels-{}-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).expect("create tempdir");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fixture_manifest(id: &str) -> PluginManifest {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins")
+        .join(format!("{id}.gcplug"));
+    greencam_plugin::manifest::load_plugin_manifest(&path).expect("fixture manifest")
+}
+
+/// Controller with the two fixture plugins registered (tint-color +
+/// image-sticker), over a temp settings root.
+fn controller(tag: &str) -> (AppController, TempDir) {
+    let tmp = TempDir::new(tag);
+    let mut ctrl = AppController::new(
+        Box::new(MockPipeline::default()),
+        SettingsStore::with_root(&tmp.0),
+        HostPlatform::Linux,
+    );
+    ctrl.register_manifest(fixture_manifest("tint-color"));
+    ctrl.register_manifest(fixture_manifest("image-sticker"));
+    (ctrl, tmp)
+}
+
+/// Synthetic PersonCutout manifest: exercises the MatteEdge section and the
+/// `LayerKind`-gated affordances without any `plugin_id` hardcoding.
+fn person_cutout_manifest() -> PluginManifest {
+    PluginManifest {
+        id: "test-person-cutout".to_owned(),
+        version: "1.0.0".to_owned(),
+        api_version: greencam_core::HOST_API_VERSION,
+        kind: Some(LayerKind::PersonCutout),
+        requires: vec!["matting".to_owned()],
+        shaders: Vec::new(),
+        params: Vec::new(),
+        assets: Vec::new(),
+        wasm: None,
+        limits: None,
+        trusted: false,
+    }
+}
+
+/// Synthetic manifest declaring one param of each kind (slider, toggle,
+/// choice, color, vec2, file) — the "all five param kinds" acceptance case
+/// plus the file picker.
+fn every_param_kind_manifest() -> PluginManifest {
+    PluginManifest {
+        id: "test-all-kinds".to_owned(),
+        version: "1.0.0".to_owned(),
+        api_version: greencam_core::HOST_API_VERSION,
+        kind: Some(LayerKind::Overlay),
+        requires: Vec::new(),
+        shaders: Vec::new(),
+        params: vec![
+            ParamDescriptor::Slider {
+                name: "gain".to_owned(),
+                index: 0,
+                default: 0.5,
+                min: 0.0,
+                max: 1.0,
+            },
+            ParamDescriptor::Toggle {
+                name: "enabled_fx".to_owned(),
+                index: 1,
+                default: true,
+            },
+            ParamDescriptor::Choice {
+                name: "mode".to_owned(),
+                index: 2,
+                default: 0,
+                options: (0..6).map(|i| format!("mode-{i}")).collect(),
+            },
+            ParamDescriptor::Color {
+                name: "tint".to_owned(),
+                index: 3,
+                default: [1.0, 0.5, 0.25, 1.0],
+            },
+            ParamDescriptor::Vec2 {
+                name: "offset".to_owned(),
+                index: 4,
+                default: [0.1, 0.1],
+                min: [0.0, 0.0],
+                max: [1.0, 1.0],
+            },
+            ParamDescriptor::File {
+                name: "overlay".to_owned(),
+                index: 5,
+                extensions: vec!["png".to_owned()],
+            },
+        ],
+        assets: Vec::new(),
+        wasm: None,
+        limits: None,
+        trusted: false,
+    }
+}
+
+/// Folded diagnostics from `frames` identical frames: pipeline `total_ns`,
+/// per-layer `gpu_ns` costs, UI delta, and gate under `class`.
+fn folded(total_ns: u32, layer_costs: &[(u64, u32)]) -> crate::app::diagnostics::FoldedDiagnostics {
+    let mut agg = DiagnosticsAggregator::new();
+    let mut stage_ns = [0_u32; StageId::COUNT];
+    stage_ns[StageId::Composite.index()] = total_ns / 2;
+    let costs: Vec<crate::app::diagnostics::LayerCostSample> = layer_costs
+        .iter()
+        .map(|&(id, ns)| crate::app::diagnostics::LayerCostSample {
+            instance_id: id,
+            gpu_ns: ns,
+            passes: 1,
+        })
+        .collect();
+    let sample = FrameSample {
+        stage_ns: &stage_ns,
+        total_active_ns: total_ns,
+        ui_cpu_delta_ns: Some(400_000),
+        unattributed_gpu_ns: 100_000,
+        layers: &costs,
+        timing_source: crate::app::diagnostics::TimingSourceKind::GpuTimestampQuery,
+    };
+    for _ in 0..5 {
+        agg.record_frame(sample);
+    }
+    agg.fold(std::time::Instant::now(), CaptureClass::RawYuv)
+        .clone()
+}
+
+// ---------------------------------------------------------------------------
+// Headless run helpers
+// ---------------------------------------------------------------------------
+
+/// Headless frame at `width` × 900 px with optional raw input.
+fn run_frame(ctx: &Context, width: f32, input: RawInput, draw: impl FnMut(&mut egui::Ui)) {
+    let mut input = input;
+    input.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 900.0)));
+    let _ = ctx.run_ui(input, draw);
+}
+
+fn key_event(key: Key, modifiers: Modifiers) -> RawInput {
+    RawInput {
+        events: vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }],
+        ..RawInput::default()
+    }
+}
+
+fn alt(modifiers: Modifiers) -> Modifiers {
+    Modifiers {
+        alt: true,
+        ..modifiers
+    }
+}
+
+fn shift(modifiers: Modifiers) -> Modifiers {
+    Modifiers {
+        shift: true,
+        ..modifiers
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layer stack (§4.3)
+// ---------------------------------------------------------------------------
+
+fn accesskit_labels(output: &egui::FullOutput) -> Vec<String> {
+    output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .map(|update| {
+            update
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label().or(node.value()).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn layer_stack_empty_state_renders_starters() {
+    let (mut ctrl, _tmp) = controller("empty");
+    let vm = ctrl.build_view_model(0);
+    assert!(vm.layers.is_empty());
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let folded = folded(0, &[]);
+    let manifests = vec![
+        fixture_manifest("tint-color"),
+        fixture_manifest("image-sticker"),
+    ];
+
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0))),
+        ..Default::default()
+    };
+    let empty_frame = ctx.run_ui(input.clone(), |ui| {
+        super::layer_stack::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &manifests,
+            &folded,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    assert!(out.is_empty());
+    assert!(actions.is_empty());
+    let empty_labels = accesskit_labels(&empty_frame);
+    assert!(
+        !empty_labels.iter().any(|l| l == "+ Add Layer"),
+        "Add Layer button must be removed: {empty_labels:?}"
+    );
+    assert!(empty_labels
+        .iter()
+        .any(|l| l == &strings.empty_state_card(0.0)));
+    assert!(empty_labels.iter().any(|l| l == "Tint Color"));
+    assert!(empty_labels.iter().any(|l| l == "Image Sticker"));
+    assert!(empty_labels
+        .iter()
+        .any(|l| l == strings.get(StrKey::BuiltinPersonCutout)));
+    assert!(empty_labels
+        .iter()
+        .any(|l| l == strings.get(StrKey::BuiltinBackgroundBlur)));
+
+    // After adding an enabled layer, the Plugin Picker stays open while the
+    // unchanged-camera caption hides.
+    let _ = ctrl.instantiate_layer("tint-color").expect("tint");
+    let vm_nonempty = ctrl.build_view_model(1);
+    let nonempty_frame = ctx.run_ui(input.clone(), |ui| {
+        super::layer_stack::render(
+            ui,
+            &vm_nonempty,
+            &strings,
+            &ctrl,
+            &manifests,
+            &folded,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    let nonempty_labels = accesskit_labels(&nonempty_frame);
+    assert!(
+        !nonempty_labels
+            .iter()
+            .any(|l| l == &strings.empty_state_card(0.0)),
+        "empty caption hides once a layer is enabled"
+    );
+    assert!(
+        nonempty_labels.iter().any(|l| l == "Image Sticker"),
+        "Plugin Picker remains visible after adding a layer: {nonempty_labels:?}"
+    );
+
+    // At MAX_LAYERS, the picker surfaces the cap notice and keeps buttons disabled.
+    for _ in 1..crate::app::controller::MAX_LAYERS {
+        let _ = ctrl.instantiate_layer("tint-color").expect("fill cap");
+    }
+    let vm_cap = ctrl.build_view_model(2);
+    let cap_frame = ctx.run_ui(input, |ui| {
+        super::layer_stack::render(
+            ui,
+            &vm_cap,
+            &strings,
+            &ctrl,
+            &manifests,
+            &folded,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    let cap_labels = accesskit_labels(&cap_frame);
+    assert!(cap_labels
+        .iter()
+        .any(|l| l == strings.get(StrKey::MaxLayersReached)));
+    let tint_disabled = cap_frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .is_some_and(|update| {
+            update.nodes.iter().any(|(_, node)| {
+                node.role() == egui::accesskit::Role::Button
+                    && node.label() == Some("Tint Color")
+                    && node.is_disabled()
+            })
+        });
+    assert!(
+        tint_disabled,
+        "plugin add button must disable at MAX_LAYERS"
+    );
+}
+
+#[test]
+fn layer_stack_multi_instance_rows_and_trapped_pills() {
+    let (mut ctrl, _tmp) = controller("multi");
+    let tint = ctrl.instantiate_layer("tint-color").expect("tint #1");
+    let tint2 = ctrl.instantiate_layer("tint-color").expect("tint #2");
+    let sticker = ctrl.instantiate_layer("image-sticker").expect("sticker");
+    assert_ne!(tint, tint2);
+
+    // Two GPU traps on the same plugin → Trapped pill count ≥ 2.
+    ctrl.record_shader_trap("tint-color");
+    ctrl.record_shader_trap("tint-color");
+    assert!(ctrl.gpu_trap_count("tint-color") >= 2);
+
+    let vm = ctrl.build_view_model(1);
+    assert_eq!(vm.layers.len(), 3);
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let folded = folded(
+        6_000_000,
+        &[(tint, 2_000_000), (tint2, 1_500_000), (sticker, 500_000)],
+    );
+    let manifests = vec![
+        fixture_manifest("tint-color"),
+        fixture_manifest("image-sticker"),
+    ];
+
+    run_frame(&ctx, 320.0, RawInput::default(), |ui| {
+        super::layer_stack::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &manifests,
+            &folded,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    // Rows render without emitting (no interaction in this frame).
+    assert!(out.is_empty());
+    assert!(actions.is_empty());
+
+    // Cost badges resolve for every row (share bar + `Σ layers` footer data).
+    assert!(folded.layer(tint).is_some());
+    assert!(folded
+        .heaviest_layer(&[tint, tint2, sticker])
+        .is_some_and(|b| b.instance_id == tint));
+}
+
+/// Finding 24: the inline rename editor commits on `Enter` — selecting the
+/// row FIRST (so the shell's `RenameLayer` fallback targets the right row)
+/// then emitting the rename — and cancels on `Escape`. An empty/blank buffer
+/// never commits.
+#[test]
+fn layer_stack_rename_editor_commits_and_cancels() {
+    let (mut ctrl, _tmp) = controller("rename-editor");
+    let id = ctrl.instantiate_layer("tint-color").expect("layer");
+    let vm = ctrl.build_view_model(3);
+    let folded = folded(0, &[]);
+    let manifests = vec![fixture_manifest("tint-color")];
+    let ctx = Context::default();
+    let strings = StringTable::new();
+
+    // `Enter` with a seeded buffer commits SelectLayer + RenameLayer and
+    // closes the editor.
+    let mut state = LayerStackState {
+        renaming: Some((id, "Warm Tint".to_owned())),
+        ..Default::default()
+    };
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::Enter, Modifiers::default()),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &folded,
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert!(
+        matches!(out.as_slice(), [UiCommand::SelectLayer(Some(s))] if *s == id),
+        "the row is selected first so the rename lands on it: {out:?}"
+    );
+    assert_eq!(
+        actions,
+        vec![LayerStackAction::RenameLayer {
+            name: "Warm Tint".to_owned()
+        }]
+    );
+    assert!(state.renaming.is_none(), "Enter closes the editor");
+
+    // `Escape` cancels: nothing emitted, editor closed.
+    let mut state = LayerStackState {
+        renaming: Some((id, "Discard".to_owned())),
+        ..Default::default()
+    };
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::Escape, Modifiers::default()),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &folded,
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert!(out.is_empty() && actions.is_empty());
+    assert!(state.renaming.is_none(), "Escape closes the editor");
+
+    // A blank buffer never commits (Enter is a no-op, editor stays open).
+    let mut state = LayerStackState {
+        renaming: Some((id, "   ".to_owned())),
+        ..Default::default()
+    };
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::Enter, Modifiers::default()),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &folded,
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert!(
+        out.is_empty() && actions.is_empty(),
+        "a blank name commits nothing"
+    );
+    assert!(
+        state.renaming.is_some(),
+        "the editor stays open on a blank buffer"
+    );
+}
+
+#[test]
+fn layer_stack_keyboard_space_toggles_and_grabs() {
+    let (mut ctrl, _tmp) = controller("keys");
+    let id = ctrl.instantiate_layer("image-sticker").expect("layer");
+    let vm = ctrl.build_view_model(2);
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let mut state = LayerStackState {
+        roving_index: Some(0),
+        ..Default::default()
+    };
+    let row_id = Id::new(("layer_row", id));
+
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+
+    // Frame 1: Space toggles enabled.
+    ctx.memory_mut(|m| m.request_focus(row_id));
+    let mut out: Vec<UiCommand> = Vec::new();
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::Space, Modifiers::default()),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &[],
+                &folded(0, &[]),
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert_eq!(
+        actions,
+        vec![LayerStackAction::SetLayerEnabled {
+            instance_id: id,
+            enabled: false,
+        }]
+    );
+
+    // Frame 2: Shift+Space grabs the row.
+    actions.clear();
+    ctx.memory_mut(|m| m.request_focus(row_id));
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::Space, shift(Modifiers::default())),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &[],
+                &folded(0, &[]),
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert_eq!(state.grabbed, Some(0));
+
+    // Frame 3: plain Space drops (cancels the grab, no toggle).
+    actions.clear();
+    ctx.memory_mut(|m| m.request_focus(row_id));
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::Space, Modifiers::default()),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &[],
+                &folded(0, &[]),
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert_eq!(state.grabbed, None);
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn layer_stack_keyboard_alt_arrows_move_and_announce() {
+    let (mut ctrl, _tmp) = controller("altmove");
+    let first = ctrl.instantiate_layer("tint-color").expect("first");
+    let second = ctrl.instantiate_layer("image-sticker").expect("second");
+    let mut vm = ctrl.build_view_model(3);
+    assert_eq!(vm.layers.len(), 2);
+    // Finding 22: the rail is foreground-first — vm.layers[0] = second
+    // (frontmost, top), vm.layers[1] = first (background, bottom).
+    assert_eq!(vm.layers[0].instance_id, second);
+    assert_eq!(vm.layers[1].instance_id, first);
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    // Focus the bottom row (rail 1 = `first`); Alt+ArrowUp quick-moves it to
+    // the top (rail 0 = foreground).
+    let mut state = LayerStackState {
+        roving_index: Some(1),
+        ..Default::default()
+    };
+    let bottom_id = Id::new(("layer_row", first));
+
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let mut out: Vec<UiCommand> = Vec::new();
+
+    ctx.memory_mut(|m| m.request_focus(bottom_id));
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::ArrowUp, alt(Modifiers::default())),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &[],
+                &folded(0, &[]),
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert_eq!(
+        actions,
+        vec![LayerStackAction::MoveLayer {
+            instance_id: first,
+            target: 0,
+        }]
+    );
+    assert_eq!(state.roving_index, Some(0));
+    assert!(state.last_announcement.is_some());
+
+    // Alt+ArrowUp on the top row (rail 0 = `second`) is a no-op (target
+    // clamps to itself). The move above was only emitted, not applied, so the
+    // rebuilt VM keeps the same order.
+    actions.clear();
+    vm = ctrl.build_view_model(4);
+    let top_id = Id::new(("layer_row", second));
+    state.roving_index = Some(0);
+    ctx.memory_mut(|m| m.request_focus(top_id));
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::ArrowUp, alt(Modifiers::default())),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &[],
+                &folded(0, &[]),
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn layer_stack_humanize_has_no_copy_literals() {
+    assert_eq!(humanize("tint-color"), "Tint Color");
+    assert_eq!(humanize("image-sticker"), "Image Sticker");
+}
+
+// ---------------------------------------------------------------------------
+// Inspector (§4.5)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn inspector_global_view_when_nothing_selected() {
+    let (mut ctrl, _tmp) = controller("global");
+    let vm = ctrl.build_view_model(5);
+    assert!(ctrl.selected_layer().is_none());
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let mut state = InspectorState::default();
+    // Finding 40: the matte defaults now live on the controller (the read
+    // path the inspector renders from), not in panel-local state.
+    assert_eq!(ctrl.matte_edge().feather_px, 2);
+    assert!((ctrl.matte_edge().threshold - 0.5).abs() < f32::EPSILON);
+
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<InspectorAction> = Vec::new();
+    run_frame(&ctx, 320.0, RawInput::default(), |ui| {
+        super::inspector::render(ui, &vm, &strings, &ctrl, &mut state, &mut out, &mut actions);
+    });
+    assert!(out.is_empty());
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn inspector_all_param_kinds_render_from_manifest() {
+    let (mut ctrl, _tmp) = controller("kinds");
+    ctrl.register_manifest(every_param_kind_manifest());
+    let id = ctrl.instantiate_layer("test-all-kinds").expect("layer");
+    let vm = ctrl.build_view_model(6);
+
+    // Task 6 projects every manifest param kind into a widget spec.
+    let kinds: Vec<&'static str> = vm
+        .inspector
+        .iter()
+        .map(|spec| match spec {
+            WidgetSpec::Slider { .. } => "slider",
+            WidgetSpec::Toggle { .. } => "toggle",
+            WidgetSpec::Choice { .. } => "choice",
+            WidgetSpec::Color { .. } => "color",
+            WidgetSpec::Vec2Rect { .. } => "rect",
+            WidgetSpec::FilePicker { .. } => "file",
+        })
+        .collect();
+    for expected in ["slider", "toggle", "choice", "color", "file"] {
+        assert!(
+            kinds.contains(&expected),
+            "missing widget kind {expected} in {kinds:?}"
+        );
+    }
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let mut state = InspectorState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<InspectorAction> = Vec::new();
+    run_frame(&ctx, 320.0, RawInput::default(), |ui| {
+        super::inspector::render(ui, &vm, &strings, &ctrl, &mut state, &mut out, &mut actions);
+    });
+    assert!(out.is_empty());
+    assert!(actions.is_empty());
+    let _ = id;
+}
+
+#[test]
+fn inspector_unified_sticker_placement_pad() {
+    let (mut ctrl, _tmp) = controller("pad");
+    let first = ctrl.instantiate_layer("image-sticker").expect("sticker #1");
+    let second = ctrl.instantiate_layer("image-sticker").expect("sticker #2");
+    assert_ne!(first, second);
+    let vm = ctrl.build_view_model(7);
+
+    // The unified pad = paired position/size vec2 params projected into one
+    // `WidgetSpec::Vec2Rect` (Task 6) — zero plugin_id hardcoding here.
+    let rect_specs: Vec<&WidgetSpec> = vm
+        .inspector
+        .iter()
+        .filter(|spec| matches!(spec, WidgetSpec::Vec2Rect { .. }))
+        .collect();
+    assert!(!rect_specs.is_empty());
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let mut state = InspectorState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<InspectorAction> = Vec::new();
+    run_frame(&ctx, 320.0, RawInput::default(), |ui| {
+        super::inspector::render(ui, &vm, &strings, &ctrl, &mut state, &mut out, &mut actions);
+    });
+    assert!(out.is_empty());
+    assert!(actions.is_empty());
+}
+
+#[test]
+fn inspector_matte_edge_section_is_person_cutout_only() {
+    let (mut ctrl, _tmp) = controller("matte");
+    ctrl.register_manifest(person_cutout_manifest());
+    ctrl.instantiate_layer("test-person-cutout")
+        .expect("cutout");
+    ctrl.instantiate_layer("tint-color").expect("tint");
+    // Selection follows instantiation → the cutout is selected.
+    assert!(ctrl.selected_layer().is_some());
+    let vm = ctrl.build_view_model(8);
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let mut cutout_state = InspectorState::default();
+    let mut tint_state = InspectorState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<InspectorAction> = Vec::new();
+
+    // PersonCutout kind → MatteEdge sliders render.
+    run_frame(&ctx, 320.0, RawInput::default(), |ui| {
+        super::inspector::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &mut cutout_state,
+            &mut out,
+            &mut actions,
+        );
+    });
+
+    // Select the tint layer instead → same render path, no MatteEdge section.
+    let tint_id = vm
+        .layers
+        .iter()
+        .find(|r| r.plugin_id == "tint-color")
+        .map(|r| r.instance_id);
+    ctrl.apply(UiCommand::SelectLayer(tint_id));
+    let vm = ctrl.build_view_model(9);
+    run_frame(&ctx, 320.0, RawInput::default(), |ui| {
+        super::inspector::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &mut tint_state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    assert!(out.is_empty());
+    assert!(actions.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics (§4.6)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn diagnostics_bar_dimensions_are_frozen() {
+    assert_eq!(BAR_HEIGHT, 28.0);
+    assert_eq!(DRAWER_HEIGHT, 188.0);
+    assert_eq!(WIDE_BREAKPOINT, 1440.0);
+}
+
+#[test]
+fn diagnostics_over_budget_pill_and_heaviest_detail() {
+    let (mut ctrl, _tmp) = controller("gate");
+    let heavy = ctrl.instantiate_layer("tint-color").expect("heavy");
+    let light = ctrl.instantiate_layer("image-sticker").expect("light");
+    let vm = ctrl.build_view_model(10);
+
+    // 12.4 ms p95 > 11.5 ms Raw-YUV budget → Over.
+    let folded = folded(12_400_000, &[(heavy, 4_100_000), (light, 900_000)]);
+    assert_eq!(folded.gate().status, GateStatus::OverBudget);
+    let heaviest = folded.heaviest_layer(&[heavy, light]);
+    assert!(heaviest.is_some_and(|b| b.instance_id == heavy));
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let data = DiagnosticsBarData {
+        capture_summary: Some("1080p60 YUYV".to_owned()),
+        vram_used_mib: Some(1.2),
+        vram_total_mib: Some(256.0),
+        ..Default::default()
+    };
+
+    let mut state = DiagnosticsPanelState {
+        gate_pill_expanded: true,
+        ..Default::default()
+    };
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<DiagnosticsAction> = Vec::new();
+
+    run_frame(&ctx, 1280.0, RawInput::default(), |ui| {
+        super::diagnostics::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &[],
+            &folded,
+            &data,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    assert!(actions.is_empty());
+    let _ = out;
+}
+
+#[test]
+fn diagnostics_drawer_tabbed_below_and_columns_at_or_above_breakpoint() {
+    let (mut ctrl, _tmp) = controller("drawer");
+    ctrl.instantiate_layer("tint-color").expect("layer");
+    ctrl.record_shader_trap("tint-color");
+    ctrl.record_shader_trap("tint-color");
+    assert!(ctrl.gpu_trap_count("tint-color") >= 2);
+
+    // Drawer open via persisted prefs (shell dispatches `SetDrawerOpen`).
+    let mut prefs = ctrl.prefs().clone();
+    prefs.diagnostics_open = true;
+    ctrl.apply_device_prefs(prefs).expect("persist prefs");
+
+    let vm = ctrl.build_view_model(11);
+    let folded = folded(7_100_000, &[]);
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let data = DiagnosticsBarData {
+        capture_summary: Some("1080p30 MJPG".to_owned()),
+        pipeline_cache_used: Some(3),
+        pipeline_cache_total: Some(8),
+        preview_drops: Some(2),
+        fps_sheds: Some(1),
+        asset_budget_exceeded: true,
+        ..Default::default()
+    };
+    let manifests = vec![fixture_manifest("tint-color")];
+
+    // Tabbed layout at < 1440 px: every tab renders.
+    let mut state = DiagnosticsPanelState::default();
+    for tab in [DiagTab::Timing, DiagTab::Engine, DiagTab::Plugins] {
+        state.tab = tab;
+        let mut out: Vec<UiCommand> = Vec::new();
+        let mut actions: Vec<DiagnosticsAction> = Vec::new();
+        run_frame(&ctx, 1280.0, RawInput::default(), |ui| {
+            super::diagnostics::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &folded,
+                &data,
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        });
+    }
+
+    // 3-column layout at ≥ 1440 px.
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<DiagnosticsAction> = Vec::new();
+    run_frame(&ctx, 1600.0, RawInput::default(), |ui| {
+        super::diagnostics::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &manifests,
+            &folded,
+            &data,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// UX-03: glyph coverage, icon-only accessibility, ≥28×28 hit targets
+// ---------------------------------------------------------------------------
+
+/// Review Focus #1 / UX-03 acceptance scales: no fallback boxes at
+/// 100/125/150/200% UI scale.
+const UX03_SCALES: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
+
+/// UX-03 acceptance: user-facing copy never renders a glyph-fallback box.
+///
+/// egui 0.35's default Proportional chain is Ubuntu-Light → NotoEmoji →
+/// emoji-icon-font (Hack is Monospace-only), and the runtime charmap
+/// (harfrust/skrifa) covers only a subset of pictographic codepoints. This
+/// gate is the permanent regression test for that fact: it scans EVERY
+/// frozen [`StrKey`] value, and every non-ASCII codepoint of every string a
+/// panel renders via `strings.get(..)` — plus every non-glyph frozen string,
+/// rendered or not — must resolve via `has_glyph` at every acceptance scale.
+/// A future copy change that reintroduces an uncovered glyph fails here
+/// instead of silently shipping a `.notdef` box.
+///
+/// Icon-surface glyph keys (GlyphPlay ▶, GlyphDot ●, GlyphWarn ▲, GlyphDenied
+/// ⊘, GlyphAlert ⚠, GlyphCheck ✓, …) that no panel renders as text are the
+/// one exemption: UX-03 paints those icons as vectors ([`theme::paint_icon`]),
+/// so their frozen values reach no pixels and cannot box. The source scan
+/// below re-enforces any glyph key the moment a panel starts rendering it as
+/// text — that transition is exactly what the gate must catch.
+#[test]
+fn ux03_frozen_copy_has_no_fallback_glyphs() {
+    /// Every glyph-key variant (the icon surface; values are single symbols).
+    const GLYPH_KEYS: &[StrKey] = &[
+        StrKey::GlyphSettings,
+        StrKey::GlyphPlay,
+        StrKey::GlyphStopSquare,
+        StrKey::GlyphCross,
+        StrKey::GlyphCircle,
+        StrKey::GlyphDot,
+        StrKey::GlyphWarn,
+        StrKey::GlyphDenied,
+        StrKey::GlyphSpinner,
+        StrKey::GlyphAlert,
+        StrKey::GlyphCheck,
+    ];
+    // Concatenate the panel sources: a key is "rendered as text" when some
+    // panel calls `strings.get(StrKey::<key>)` with it. Painted-icon call
+    // sites (e.g. `tally_icon`'s match arms) reference keys without `get`,
+    // so retired glyph keys drop out automatically. This test file is
+    // excluded so its own key lists never count as render sites.
+    let panels_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/frontend/egui/panels");
+    let mut sources = String::new();
+    for entry in fs::read_dir(&panels_dir).expect("panels dir") {
+        let path = entry.expect("dir entry").path();
+        let is_test_file = path
+            .file_name()
+            .is_some_and(|n| n == "tests.rs" || n == "testutil.rs");
+        if !is_test_file && path.extension().is_some_and(|e| e == "rs") {
+            sources.push_str(&fs::read_to_string(&path).expect("read panel source"));
+        }
+    }
+    let strings = StringTable::new();
+    for scale in UX03_SCALES {
+        let ctx = Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 768.0))),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(ctx.viewport_id())
+            .or_default()
+            .native_pixels_per_point = Some(scale);
+        let _ = ctx.run_ui(input, |_ui| {});
+        let bad = ctx.fonts_mut(|fonts| {
+            let font = crate::frontend::egui::theme::body_font();
+            i18n::all_keys()
+                .iter()
+                .filter(|key| {
+                    // Skip glyph keys no panel renders via `get` (painted now).
+                    !(GLYPH_KEYS.contains(key)
+                        && !sources.contains(&format!("get(StrKey::{key:?})")))
+                })
+                .filter_map(|key| {
+                    let missing: Vec<char> = strings
+                        .get(*key)
+                        .chars()
+                        .filter(|c| !c.is_ascii())
+                        .filter(|c| !fonts.has_glyph(&font, *c))
+                        .collect();
+                    (!missing.is_empty()).then_some((*key, missing))
+                })
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            bad.is_empty(),
+            "UI scale {scale}: frozen copy renders glyph-fallback boxes: {bad:?}"
+        );
+    }
+}
+
+/// AccessKit nodes whose label equals `label`, from a rendered frame.
+fn labeled_nodes<'a>(out: &'a egui::FullOutput, label: &str) -> Vec<&'a egui::accesskit::Node> {
+    let update = out
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .expect("accesskit tree");
+    update
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.label() == Some(label))
+        .map(|(_, node)| node)
+        .collect()
+}
+
+/// UX-03 acceptance: every icon-only action in the Layers & Look rail has an
+/// AccessKit name (frozen keys) and a ≥28×28 response rect — the drag handle
+/// and both menu buttons included (the plan's hit-target audit).
+#[test]
+fn ux03_layer_rail_icon_controls_are_named_and_28px() {
+    let (mut ctrl, _tmp) = controller("ux03-layer-a11y");
+    ctrl.instantiate_layer("tint-color").expect("layer");
+    let vm = ctrl.build_view_model(10);
+    let strings = StringTable::new();
+    let manifests = vec![fixture_manifest("tint-color")];
+    let folded = folded(0, &[]);
+
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0))),
+        ..Default::default()
+    };
+    let frame = ctx.run_ui(input, |ui| {
+        super::layer_stack::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &manifests,
+            &folded,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+
+    for (label, count) in [("Drag", 1usize), ("Layer menu", 1), ("Look menu", 1)] {
+        let nodes = labeled_nodes(&frame, label);
+        assert!(
+            nodes.len() >= count,
+            "{label}: expected ≥{count} named node(s), got {}",
+            nodes.len()
+        );
+        for node in nodes {
+            let b = node.bounds().expect("named icon control has bounds");
+            assert!(
+                b.x1 - b.x0 >= 27.5 && b.y1 - b.y0 >= 27.5,
+                "{label}: response rect {:?} is below the 28×28 minimum",
+                b
+            );
+        }
+    }
+}
+
+/// UX-03 acceptance: the diagnostics drawer chevron is an icon-only control
+/// with a frozen AccessKit name and a ≥28×28 response rect inside the 28 px
+/// strip.
+#[test]
+fn ux03_diagnostics_chevron_is_named_and_28px() {
+    let (mut ctrl, _tmp) = controller("ux03-diag-a11y");
+    let vm = ctrl.build_view_model(10);
+    let strings = StringTable::new();
+    let folded = folded(0, &[]);
+    let data = DiagnosticsBarData::default();
+
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let mut state = DiagnosticsPanelState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<super::diagnostics::DiagnosticsAction> = Vec::new();
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0))),
+        ..Default::default()
+    };
+    let frame = ctx.run_ui(input, |ui| {
+        super::diagnostics::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &[],
+            &folded,
+            &data,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+
+    let nodes = labeled_nodes(&frame, "Expand");
+    assert_eq!(nodes.len(), 1, "closed drawer shows one Expand control");
+    let b = nodes[0].bounds().expect("named icon control has bounds");
+    assert!(
+        b.x1 - b.x0 >= 27.5 && b.y1 - b.y0 >= 27.5,
+        "Expand rect {:?} is below the 28×28 minimum",
+        b
+    );
+}
+
+/// UX-03 hit-target audit: the gizmo corner handles keep their 8 px visible
+/// square but their hit/tooltip zone is ≥28×28 points on BOTH axes at every
+/// well geometry, and each handle exposes the frozen `A11yResize` name.
+#[test]
+fn ux03_gizmo_handles_have_28px_hit_targets_and_names() {
+    // Pure radius math across well geometries and UI scales.
+    for (w, h) in [
+        (240.0_f32, 200.0),
+        (1024.0, 576.0),
+        (1920.0, 1080.0),
+        (3840.0, 2160.0),
+    ] {
+        let well = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+        let r = super::viewport::normalized_handle_radius(well);
+        assert!(
+            2.0 * r * w.min(h) >= 28.0 - 1e-3 && 2.0 * r * w.max(h) >= 28.0 - 1e-3,
+            "well {w}×{h}: hit box {}×{} < 28×28",
+            2.0 * r * w,
+            2.0 * r * h
+        );
+    }
+
+    // Rendered tree: one selected gizmo → four named Resize handles.
+    use crate::app::view_model::{ViewportGizmo, ViewportView};
+    let strings = StringTable::new();
+    let gizmo = ViewportGizmo {
+        instance_id: 9,
+        label: String::new(),
+        selected: true,
+        rect: [0.3, 0.3, 0.3, 0.3],
+        min_pos: [-0.5, -0.5],
+        max_pos: [1.0, 1.0],
+        min_size: [0.05, 0.05],
+        max_size: [1.0, 1.0],
+        aspect_locked: true,
+        pos_param_name: "position".into(),
+        size_param_name: "size".into(),
+    };
+    let vm = UiViewModel {
+        viewport: ViewportView {
+            gizmos: vec![gizmo],
+        },
+        ..Default::default()
+    };
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let source = super::viewport::ViewportSource::Connecting;
+    let view_ctx = super::viewport::ViewportCtx {
+        source: &source,
+        mirror_preview: false,
+        mirror_output: false,
+        compare_hold: false,
+        cadence: super::viewport::CadencePill::Idle,
+    };
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 768.0))),
+        ..Default::default()
+    };
+    let frame = ctx.run_ui(input, |ui| {
+        let _ = super::viewport::viewport(
+            ui,
+            &strings,
+            &vm,
+            &view_ctx,
+            &mut super::PanelOut::default(),
+        );
+    });
+    let nodes = labeled_nodes(&frame, "Resize");
+    assert_eq!(nodes.len(), 4, "four corner handles, each named Resize");
+}
+
+/// Clicking the layer row's `⋯` menu button opens the row popup menu even when
+/// the row background click handler is active, and no `Unverified` badge is
+/// shown when `manifest.trusted` is `false`.
+#[test]
+fn layer_row_menu_button_opens_on_left_click_and_hides_unverified() {
+    let (mut ctrl, _tmp) = controller("row-menu");
+    let _id = ctrl.instantiate_layer("tint-color").expect("tint");
+    let vm = ctrl.build_view_model(1);
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out = Vec::new();
+    let folded = folded(1_000_000, &[]);
+    let manifests = vec![fixture_manifest("tint-color")];
+
+    let render_once = |input: RawInput, state: &mut LayerStackState, out: &mut Vec<UiCommand>| {
+        let mut local_actions = Vec::new();
+        ctx.run_ui(input, |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &folded,
+                state,
+                out,
+                &mut local_actions,
+            );
+        })
+    };
+
+    let base_input = || RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 600.0))),
+        ..Default::default()
+    };
+
+    // Frame 1: lay out row (populates `last_row_rects`) and locate the ⋯ button.
+    let frame1 = render_once(base_input(), &mut state, &mut out);
+    assert!(
+        labeled_nodes(&frame1, strings.get(StrKey::BadgeUnverified)).is_empty(),
+        "Unverified badge must be omitted without a verification mechanism"
+    );
+    let menu_nodes = labeled_nodes(&frame1, strings.get(StrKey::A11yLayerMenu));
+    assert_eq!(menu_nodes.len(), 1, "one row menu button");
+    let menu_bounds = menu_nodes[0].bounds().expect("menu button bounds");
+    let menu_center = pos2(
+        ((menu_bounds.x0 + menu_bounds.x1) * 0.5) as f32,
+        ((menu_bounds.y0 + menu_bounds.y1) * 0.5) as f32,
+    );
+
+    // Frame 2 + 3: left-click down then up on the ⋯ button.
+    let mut down = base_input();
+    down.events.push(egui::Event::PointerMoved(menu_center));
+    down.events.push(egui::Event::PointerButton {
+        pos: menu_center,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = render_once(down, &mut state, &mut out);
+
+    let mut up = base_input();
+    up.events.push(egui::Event::PointerMoved(menu_center));
+    up.events.push(egui::Event::PointerButton {
+        pos: menu_center,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let frame_open = render_once(up, &mut state, &mut out);
+    assert!(
+        !labeled_nodes(&frame_open, strings.get(StrKey::MenuDuplicate)).is_empty(),
+        "left-clicking the ⋯ button must open the row menu"
+    );
+}
+
+#[test]
+fn look_name_editor_shows_label_and_save_cancel_buttons() {
+    let (mut ctrl, _tmp) = controller("look-editor");
+    let vm = ctrl.build_view_model(1);
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState {
+        look_edit: Some(super::layer_stack::LookEdit::SaveAs {
+            buf: "My Look".to_owned(),
+        }),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let folded = folded(0, &[]);
+    let manifests = vec![];
+
+    let render_once = |input: RawInput, state: &mut LayerStackState, out: &mut Vec<UiCommand>| {
+        let mut actions = Vec::new();
+        ctx.run_ui(input, |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &folded,
+                state,
+                out,
+                &mut actions,
+            );
+        })
+    };
+    let base_input = || RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(280.0, 600.0))),
+        ..Default::default()
+    };
+
+    let frame = render_once(base_input(), &mut state, &mut out);
+    let label_text = strings.get(StrKey::LookFileNameLabel);
+    let has_label = frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .expect("accesskit tree")
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some(label_text) || node.value() == Some(label_text));
+    assert!(has_label, "File name: label must render");
+    let save_nodes = labeled_nodes(&frame, strings.get(StrKey::ActionSave));
+    assert_eq!(save_nodes.len(), 1, "Save button must render");
+    assert!(
+        !labeled_nodes(&frame, strings.get(StrKey::QuitCancel)).is_empty(),
+        "Cancel button must render"
+    );
+
+    let b = save_nodes[0].bounds().expect("save button bounds");
+    let pos = pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+    let mut down = base_input();
+    down.events.push(egui::Event::PointerMoved(pos));
+    down.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = render_once(down, &mut state, &mut out);
+    let mut up = base_input();
+    up.events.push(egui::Event::PointerMoved(pos));
+    up.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = render_once(up, &mut state, &mut out);
+    assert!(
+        out.iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::Look(crate::app::command::LookAction::SaveAs { name }) if name == "My Look"
+        )),
+        "clicking Save must emit SaveAs, got {out:?}"
+    );
+    assert!(state.look_edit.is_none());
+}

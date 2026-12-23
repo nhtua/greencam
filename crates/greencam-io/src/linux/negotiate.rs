@@ -15,12 +15,20 @@ pub struct CaptureModeCandidate {
     pub fps: u32,
 }
 
-fn preferred_format_order(preferred: &[FrameFormat]) -> Vec<RawCaptureFormat> {
+fn preferred_format_order(preferred: &[FrameFormat], prefer_mjpg: bool) -> Vec<RawCaptureFormat> {
     let mut order: Vec<RawCaptureFormat> = preferred
         .iter()
         .copied()
         .filter_map(RawCaptureFormat::from_frame_format)
         .collect();
+    // Finding 17 (AM-33): an explicit MJPG preference lifts MJPG ahead of the
+    // raw formats — many cameras only expose MJPG at high resolution/fps. The
+    // default (`prefer_mjpg == false`) keeps MJPG as the last-resort fallback.
+    if prefer_mjpg {
+        order.retain(|&fmt| fmt != RawCaptureFormat::Mjpg);
+        order.insert(0, RawCaptureFormat::Mjpg);
+        return order;
+    }
     if order.is_empty() {
         order.extend([
             RawCaptureFormat::Nv12,
@@ -92,7 +100,7 @@ pub fn rank_candidates(
     req: &CaptureReq,
     candidates: &[CaptureModeCandidate],
 ) -> Vec<CaptureModeCandidate> {
-    let format_order = preferred_format_order(&req.preferred_formats);
+    let format_order = preferred_format_order(&req.preferred_formats, req.prefer_mjpg);
     let mut ranked = candidates.to_vec();
     ranked.sort_by_key(|candidate| candidate_rank_key(req, &format_order, candidate));
     ranked
@@ -222,6 +230,7 @@ mod tests {
             height,
             fps,
             preferred_formats,
+            prefer_mjpg: false,
         }
     }
 
@@ -344,6 +353,27 @@ mod tests {
                 cand(RawCaptureFormat::Mjpg, 1280, 720, 30),
                 cand(RawCaptureFormat::Nv12, 1280, 720, 30),
             ]
+        );
+    }
+
+    /// Finding 17 (MAJOR, AM-33): the capture-mode control's codec preference
+    /// must reach negotiation. `prefer_mjpg` lifts MJPG ahead of the raw YUV
+    /// formats at equal geometry/fps; `false` keeps MJPG as the last-resort
+    /// fallback (existing tests cover that path).
+    #[test]
+    fn rank_prefer_mjpg_lifts_mjpg_above_raw_yuv_at_equal_geometry() {
+        let mut req = base_req(1920, 1080, 30, vec![FrameFormat::Yuyv, FrameFormat::Nv12]);
+        req.prefer_mjpg = true;
+        let input = [
+            cand(RawCaptureFormat::Yuyv, 1920, 1080, 30),
+            cand(RawCaptureFormat::Nv12, 1920, 1080, 30),
+            cand(RawCaptureFormat::Mjpg, 1920, 1080, 30),
+        ];
+        let ranked = rank_candidates(&req, &input);
+        assert_eq!(
+            ranked[0],
+            cand(RawCaptureFormat::Mjpg, 1920, 1080, 30),
+            "prefer_mjpg must rank MJPG first at equal geometry/fps"
         );
     }
 

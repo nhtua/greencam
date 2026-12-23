@@ -302,6 +302,7 @@ mod linux_glass_to_glass {
                 height: H,
                 fps: 60,
                 preferred_formats: vec![FrameFormat::Yuyv],
+                prefer_mjpg: false,
             })
             .expect("loopback capture side should open at 1080p60 YUYV");
 

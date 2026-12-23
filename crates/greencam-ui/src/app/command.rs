@@ -1,0 +1,81 @@
+//! [`UiCommand`] — the single input channel into the app core (M5 spec
+//! §6.3). Frontends translate user intent into these commands;
+//! `AppController::apply` (Task 6) translates commands into
+//! [`crate::app::effect::AppEffect`]s.
+
+use greencam_core::ParamValue;
+
+/// One user action or intent flowing frontend → app core.
+#[derive(Clone, Debug)]
+pub enum UiCommand {
+    /// Select (or deselect with `None`) the edited layer; emitted by the
+    /// foreground-first gizmo hit-test (spec §6.3).
+    SelectLayer(Option<u64>),
+    /// Set one layer param. File params carry `ParamValue::File(Some(path))`
+    /// after the frontend resolved an `AppEffect::OpenPluginFilePicker`
+    /// (spec §6.3).
+    SetLayerParam {
+        instance_id: u64,
+        name: String,
+        value: ParamValue,
+    },
+    /// Ask the controller to open the native file picker for a layer `file`
+    /// param; answered with `AppEffect::OpenPluginFilePicker`.
+    RequestLayerFilePick {
+        instance_id: u64,
+        param_name: String,
+    },
+    /// Move/resize a gizmo rect for a layer with paired `position` + `size`
+    /// `vec2` params. Drags coalesce to ≤ 1 snapshot per frame boundary and
+    /// 1 Undo step on `dragging == false` (spec §6.3, OPEN-UI-2).
+    UpdateLayerRect {
+        instance_id: u64,
+        pos_param: String,
+        pos: [f32; 2],
+        size_param: String,
+        size: [f32; 2],
+        dragging: bool,
+    },
+    /// Toggle the aspect lock for a gizmo (a per-drag `Shift` unlocks
+    /// transiently; this command is the persistent lock state).
+    SetGizmoAspectLock { instance_id: u64, locked: bool },
+    /// Look lifecycle action (load/save/save-as/revert/rename/delete).
+    Look(LookAction),
+    /// Reset one layer's params to their manifest defaults (undoable,
+    /// emits an undo toast — spec §6.3).
+    ResetLayerDefaults { instance_id: u64 },
+    /// Reset every layer's params to their manifest defaults (undoable).
+    ResetAllDefaults,
+    /// Cancel any in-flight sink retry backoff (spec §6.4 `StopRetrying`).
+    StopRetrying,
+    /// Quit-flow answer from the unsaved-Look confirmation (spec §6.3).
+    Quit(QuitChoice),
+}
+
+/// Look lifecycle action carried by [`UiCommand::Look`].
+#[derive(Clone, Debug)]
+pub enum LookAction {
+    /// Load a saved Look by slug (pushes Undo + undo toast, spec §6.3).
+    Load { name: String },
+    /// Save over an existing named Look; `"Default"` is read-only and
+    /// redirects to [`LookAction::SaveAs`] (spec §6.3).
+    Save { name: String },
+    /// Save under a new name.
+    SaveAs { name: String },
+    /// Revert to the last saved state (pushes Undo + undo toast).
+    Revert,
+    /// Rename a saved Look.
+    Rename { from: String, to: String },
+    /// Delete a saved Look.
+    Delete { name: String },
+}
+
+/// Answer to the unsaved-Look quit confirmation (spec §6.3 / ui-ux §5:
+/// `"You have N unsaved changes in '<Look>'"` → Save & Quit | Discard & Quit
+/// | Cancel).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuitChoice {
+    SaveAndQuit,
+    DiscardAndQuit,
+    Cancel,
+}

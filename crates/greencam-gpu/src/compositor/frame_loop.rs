@@ -29,8 +29,8 @@ use greencam_core::{
 use crate::cache::PipelineCacheKey;
 use crate::compositor::{
     background_blur_radius, blur_cache_key, overlay_shader_id, CompositorFrame, LayerCompositor,
-    LayerFrameInput, OverlayInstanceInput, PluginShaderKind, OVERLAY_INSTANCE_STRIDE,
-    OVERLAY_VERTICES_PER_QUAD, SHADER_BLIT, SHADER_CUTOUT, SHADER_FILTER,
+    LayerFrameInput, OverlayInstanceInput, PluginShaderKind, PreviewSlot, TsSlotPhase,
+    OVERLAY_INSTANCE_STRIDE, OVERLAY_VERTICES_PER_QUAD, SHADER_BLIT, SHADER_CUTOUT, SHADER_FILTER,
 };
 use crate::targets::compute_aspect_uv_scale_offset;
 
@@ -39,16 +39,24 @@ const MAX_QUADS: usize = 32;
 
 /// Frame-local hot-path state: stack only, zero allocation.
 #[derive(Default)]
-struct FrameState {
+pub(super) struct FrameState {
     /// Compositor render passes encoded this frame (matte passes excluded).
     passes: u32,
     /// Full-frame ping-pong swaps (overlay batches never swap).
     swaps: u32,
     /// Next timestamp query index; two queries per pass (spec §5.7 step 5).
-    query_idx: u32,
+    /// `pub(super)`: the Task 3b span helpers in `mod.rs` read it when they
+    /// record a pass's query pair.
+    pub(super) query_idx: u32,
     /// Next overlay instance-buffer slot; one per overlay pass so batched
     /// passes never clobber each other before submit.
     overlay_cursor: u32,
+    /// This frame's timestamp readback slot (Task 3b): `None` when the
+    /// 2-slot ring is busy — the frame still writes queries but skips the
+    /// readback copy. Written by [`LayerCompositor::begin_timestamp_frame`].
+    pub(super) ts_slot: Option<usize>,
+    /// Spans recorded into the slot's pre-allocated table this frame.
+    pub(super) spans_written: u32,
 }
 
 /// One pending contiguous overlay run awaiting a batched pass.
@@ -136,13 +144,18 @@ impl<'m> LayerCompositor<'m> {
         let cpu_span = self.timestamps.is_none().then(Instant::now);
         self.counters.frames_rendered += 1;
         let mut state = FrameState::default();
+        // Task 3b: pick this frame's timestamp readback slot (stack-only;
+        // `None` when the 2-slot ring is busy — queries still write, the
+        // readback copy skips).
+        self.begin_timestamp_frame(&mut state);
         let (pw, ph) = config.output_preset.dimensions();
 
         // Step 1 — zero-pass passthrough (AM-28).
+        let mirror_source = config.mirror_preview || config.mirror_output;
         if config.is_passthrough() {
             self.counters.passthrough_frames += 1;
             let size = camera_base.size();
-            if size.width == pw && size.height == ph && !config.mirror_output {
+            if size.width == pw && size.height == ph && !mirror_source {
                 let view: &'a wgpu::TextureView = self
                     .camera_view
                     .as_ref()
@@ -150,6 +163,7 @@ impl<'m> LayerCompositor<'m> {
                 let frame = CompositorFrame {
                     texture: camera_base,
                     view,
+                    preview_slot: PreviewSlot::CameraBase,
                     passthrough: true,
                     render_passes_executed: 0,
                     ping_pong_swaps: 0,
@@ -166,6 +180,7 @@ impl<'m> LayerCompositor<'m> {
             let frame = CompositorFrame {
                 texture: &target.texture,
                 view: &target.view,
+                preview_slot: PreviewSlot::TargetA,
                 passthrough: true,
                 render_passes_executed: state.passes,
                 ping_pong_swaps: 0,
@@ -192,8 +207,11 @@ impl<'m> LayerCompositor<'m> {
         let current = self.execute_layers(encoder, config, inputs, 0, &mut state);
 
         // Step 5 — timestamps resolve into the pre-allocated staging buffer;
-        // the non-blocking readback poll belongs to the submitting render loop
-        // (Task 9), which cannot complete before the caller's `submit`.
+        // Task 3b additionally copies this frame's resolved range into its
+        // `MAP_READ` readback slot (when the 2-slot ring has a free slot) and
+        // marks the slot `CopyPending` — the pump in
+        // [`LayerCompositor::poll_timestamp_readback`] maps/attributes/unmaps
+        // it non-blockingly from the next frame's start (spec §6.2 item 3).
         self.resolve_timestamps(encoder, &state);
 
         // Step 6 — the final active texture.
@@ -201,6 +219,11 @@ impl<'m> LayerCompositor<'m> {
         let frame = CompositorFrame {
             texture: &target.texture,
             view: &target.view,
+            preview_slot: if current == 0 {
+                PreviewSlot::TargetA
+            } else {
+                PreviewSlot::TargetB
+            },
             passthrough: false,
             render_passes_executed: state.passes,
             ping_pong_swaps: state.swaps,
@@ -343,13 +366,14 @@ impl<'m> LayerCompositor<'m> {
     ) {
         let (pw, ph) = config.output_preset.dimensions();
         let size = camera_base.size();
+        let mirror_source = config.mirror_preview || config.mirror_output;
         let uv = compute_aspect_uv_scale_offset(
             size.width,
             size.height,
             pw,
             ph,
             config.aspect_mode,
-            config.mirror_output,
+            mirror_source,
         );
         let mut aspect = [0u8; 16];
         put_f32(&mut aspect, 0, uv[0]);
@@ -407,7 +431,8 @@ impl<'m> LayerCompositor<'m> {
         drop(pass);
         state.passes += 1;
         if has_timestamps {
-            state.query_idx += 2;
+            // Base blit: no instance — accrues to `unattributed_ns` (spec §6.2 item 3).
+            self.end_timestamped_pass(state, None);
         }
     }
 
@@ -482,7 +507,7 @@ impl<'m> LayerCompositor<'m> {
         drop(pass);
         state.passes += 1;
         if has_timestamps {
-            state.query_idx += 2;
+            self.end_timestamped_pass(state, Some(layer.instance_id));
         }
         *current = dst;
         state.swaps += 1;
@@ -550,6 +575,7 @@ impl<'m> LayerCompositor<'m> {
             base,
             &down,
             "greencam-compositor-blur-down",
+            layer.instance_id,
             state,
         );
         // 2 — horizontal blur: quarter A -> quarter B.
@@ -563,6 +589,7 @@ impl<'m> LayerCompositor<'m> {
             base + stride,
             &h,
             "greencam-compositor-blur-h",
+            layer.instance_id,
             state,
         );
         // 3 — vertical blur: quarter B -> quarter A.
@@ -576,6 +603,7 @@ impl<'m> LayerCompositor<'m> {
             base + 2 * stride,
             &v,
             "greencam-compositor-blur-v",
+            layer.instance_id,
             state,
         );
         // 4 — upsample: quarter A -> active target (overwrite, no swap).
@@ -589,6 +617,7 @@ impl<'m> LayerCompositor<'m> {
             base + 3 * stride,
             &up,
             "greencam-compositor-blur-up",
+            layer.instance_id,
             state,
         );
     }
@@ -597,7 +626,8 @@ impl<'m> LayerCompositor<'m> {
     /// already packed by the caller (written into `blur_uniform_ring` at
     /// `ring_slot` bytes), the bind group and attachment view are pre-built.
     /// Read-only on `self` — every GPU resource here was created off the hot
-    /// path in `sync_pipelines`.
+    /// path in `sync_pipelines`, and the Task 3b span write lands in the
+    /// frame's pre-sized readback table (`&self`-only via `RefCell`).
     #[allow(clippy::too_many_arguments)]
     fn encode_blur_pass(
         &self,
@@ -609,6 +639,7 @@ impl<'m> LayerCompositor<'m> {
         ring_slot: u64,
         uniform: &[u8; 64],
         label: &str,
+        instance_id: u64,
         state: &mut FrameState,
     ) {
         self.queue
@@ -637,7 +668,7 @@ impl<'m> LayerCompositor<'m> {
         drop(pass);
         state.passes += 1;
         if has_timestamps {
-            state.query_idx += 2;
+            self.end_timestamped_pass(state, Some(instance_id));
         }
     }
 
@@ -797,7 +828,7 @@ impl<'m> LayerCompositor<'m> {
             drop(pass);
             state.passes += 1;
             if has_timestamps {
-                state.query_idx += 2;
+                self.end_timestamped_pass(state, Some(layer.instance_id));
             }
             // Upsample: `fs_blur` resample into the opposite target. `fs_blur`
             // samples with the same `1.0 - uv.y` v-flip as `fs_main`, so both
@@ -814,6 +845,7 @@ impl<'m> LayerCompositor<'m> {
                 slot,
                 &up,
                 "greencam-compositor-filter-up",
+                layer.instance_id,
                 state,
             );
             *current = dst;
@@ -848,7 +880,7 @@ impl<'m> LayerCompositor<'m> {
         drop(pass);
         state.passes += 1;
         if has_timestamps {
-            state.query_idx += 2;
+            self.end_timestamped_pass(state, Some(layer.instance_id));
         }
         *current = dst;
         state.swaps += 1;
@@ -974,7 +1006,7 @@ impl<'m> LayerCompositor<'m> {
             drop(pass);
             state.passes += 1;
             if has_timestamps {
-                state.query_idx += 2;
+                self.end_timestamped_pass(state, Some(layer.instance_id));
             }
             // Upsample: `fs_blur` resample into the opposite target (radius 0).
             let up = blur_uniform(0, 0.0, 0.0, 0.0);
@@ -988,6 +1020,7 @@ impl<'m> LayerCompositor<'m> {
                 slot,
                 &up,
                 "greencam-compositor-filter-plugin-up",
+                layer.instance_id,
                 state,
             );
             *current = dst;
@@ -1022,7 +1055,7 @@ impl<'m> LayerCompositor<'m> {
         drop(pass);
         state.passes += 1;
         if has_timestamps {
-            state.query_idx += 2;
+            self.end_timestamped_pass(state, Some(layer.instance_id));
         }
         *current = dst;
         state.swaps += 1;
@@ -1092,7 +1125,7 @@ impl<'m> LayerCompositor<'m> {
         drop(pass);
         state.passes += 1;
         if has_timestamps {
-            state.query_idx += 2;
+            self.end_timestamped_pass(state, Some(layer.instance_id));
         }
         *current = dst;
         state.swaps += 1;
@@ -1185,7 +1218,10 @@ impl<'m> LayerCompositor<'m> {
         drop(pass);
         state.passes += 1;
         if has_timestamps {
-            state.query_idx += 2;
+            // Batched overlay pass: one span per batched `instance_id`, all
+            // sharing the pass's query pair — attribution splits the measured
+            // duration evenly across the batch (spec §6.2 item 3).
+            self.record_batch_pass_spans(state, &config.layers[run.first..run.first + run.count]);
         }
     }
 
@@ -1206,14 +1242,32 @@ impl<'m> LayerCompositor<'m> {
     }
 
     /// Resolve encoded timestamp queries into the pre-allocated
-    /// `QUERY_RESOLVE | COPY_SRC` staging buffer. The copy into a `MAP_READ`
-    /// ring and the strict `PollType::Poll` readback belong to Task 9's
-    /// single-submitter render loop.
-    fn resolve_timestamps(&self, encoder: &mut wgpu::CommandEncoder, state: &FrameState) {
-        let ts = match self.timestamps.as_ref() {
-            Some(ts) if state.query_idx > 0 => ts,
-            _ => return,
+    /// `QUERY_RESOLVE | COPY_SRC` staging buffer, then (Task 3b) copy the
+    /// frame's resolved range into its `MAP_READ` readback slot and mark the
+    /// slot `CopyPending` — the single `Queue::submit` below carries the copy,
+    /// and the next frame's pump maps/attributes/unmaps it non-blockingly
+    /// (spec §6.2 item 3). When the 2-slot ring is busy (`ts_slot` `None`),
+    /// the resolve still runs but no copy is encoded: attribution drops for
+    /// this frame, the frame never blocks.
+    fn resolve_timestamps(&mut self, encoder: &mut wgpu::CommandEncoder, state: &FrameState) {
+        let Some(ts) = self.timestamps.as_mut() else {
+            return;
         };
+        if state.query_idx == 0 {
+            return;
+        }
         encoder.resolve_query_set(&ts.query_set, 0..state.query_idx, &ts.staging, 0);
+        if let Some(slot) = state.ts_slot {
+            encoder.copy_buffer_to_buffer(
+                &ts.staging,
+                0,
+                &ts.readback[slot],
+                0,
+                u64::from(state.query_idx) * 8,
+            );
+            let data = &mut ts.slots[slot];
+            data.spans_written = state.spans_written;
+            ts.phases[slot] = TsSlotPhase::CopyPending;
+        }
     }
 }

@@ -489,6 +489,175 @@ fn pack_uniforms_validate_stride_watermark_and_format() {
     assert_eq!(u.y_stride, 16);
     assert_eq!(u.uv_stride, 16);
     assert_eq!(u.uv_offset, 64);
+    assert_eq!(u.flags & PackUniforms::FLAG_MIRROR_X, 0);
+    let mirrored = u.with_mirror_x(true);
+    assert_ne!(mirrored.flags & PackUniforms::FLAG_MIRROR_X, 0);
+    assert_eq!(
+        mirrored.with_mirror_x(false).flags & PackUniforms::FLAG_MIRROR_X,
+        0
+    );
+}
+
+#[test]
+fn pack_mirror_x_flips_yuyv_and_nv12_horizontally() {
+    let ctx = GpuContext::new_headless().expect("headless wgpu context");
+    let pack = PackPipelines::new(ctx.device());
+    let unpack = UnpackPipelines::new(ctx.device());
+    let color = limited_bt709();
+    let width = 8u32;
+    let height = 4u32;
+
+    // Left half red, right half blue.
+    let mut source = vec![[0u8; 4]; (width * height) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            source[(y * width + x) as usize] = if x < width / 2 {
+                [220, 20, 20, 255]
+            } else {
+                [20, 20, 220, 255]
+            };
+        }
+    }
+
+    for format in [FrameFormat::Yuyv, FrameFormat::Nv12] {
+        let stride_bytes = match format {
+            FrameFormat::Yuyv => width * 2,
+            FrameFormat::Nv12 => width,
+            _ => unreachable!(),
+        };
+        let layout = FrameLayout {
+            width,
+            height,
+            stride_bytes,
+            format,
+        };
+        let device = ctx.device();
+        let queue = ctx.queue();
+        let src_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-pack-mirror-src"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let row_bytes = width as usize * 4;
+        let padded_row = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+        let mut upload = vec![0u8; padded_row * height as usize];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                upload[y * padded_row + x * 4..][..4]
+                    .copy_from_slice(&source[y * width as usize + x]);
+            }
+        }
+        queue.write_texture(
+            src_tex.as_image_copy(),
+            &upload,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row as u32),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let scratch_len = layout
+            .byte_len()
+            .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT as usize);
+        let scratch = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-pack-mirror-scratch"),
+            size: scratch_len as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let pass = PackPass::new(device, &pack, &src_tex, &scratch);
+        let uniforms = PackUniforms::for_format(layout, color, None)
+            .expect("aligned layout")
+            .with_mirror_x(true);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-pack-mirror-enc"),
+        });
+        pass.encode(queue, &mut encoder, &pack, layout, &uniforms);
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-pack-mirror-readback"),
+            size: scratch_len as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(&scratch, 0, &readback, 0, scratch_len as u64);
+        queue.submit([encoder.finish()]);
+        let packed = map_readback(device, &readback);
+        readback.destroy();
+
+        let ingest_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-unpack-mirror-ingest"),
+            size: scratch_len as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&ingest_buf, 0, &packed);
+        let camera_base = create_camera_base_texture(device, width, height);
+        let unpack_pass = UnpackPass::new(device, &unpack, &ingest_buf, &camera_base);
+        let input = match format {
+            FrameFormat::Yuyv => UnpackInputFormat::Yuyv,
+            FrameFormat::Nv12 => UnpackInputFormat::Nv12,
+            _ => unreachable!(),
+        };
+        let unpack_uniforms = UnpackUniforms::for_format(layout, input, color);
+        let rgba_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-unpack-mirror-readback"),
+            size: (padded_row * height as usize) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-unpack-mirror-enc"),
+        });
+        unpack_pass.encode(queue, &mut encoder, &unpack, input, &unpack_uniforms);
+        encoder.copy_texture_to_buffer(
+            camera_base.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &rgba_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row as u32),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let mapped = map_readback(device, &rgba_buf);
+        rgba_buf.destroy();
+
+        // After horizontal mirror, left pixel (x=0) is blue and right pixel (x=7) is red.
+        let left = &mapped[0..3];
+        let right = &mapped[(width as usize - 1) * 4..][..3];
+        assert!(
+            left[2] > left[0] + 100,
+            "{format:?}: left should be blue, got {left:?}"
+        );
+        assert!(
+            right[0] > right[2] + 100,
+            "{format:?}: right should be red, got {right:?}"
+        );
+    }
 }
 
 /// Builds a watermark row-0 the way `pack_yuyv` writes it: 4 px per bit,
@@ -920,6 +1089,7 @@ fn build_output_engine() -> (RenderEngine, MockCapture) {
             height: OUT_H,
             fps: 60,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         })
         .expect("MockCapture::open");
     let ingest = greencam_gpu::ingest::IngestPipeline::new(

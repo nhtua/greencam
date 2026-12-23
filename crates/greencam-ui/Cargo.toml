@@ -1,0 +1,77 @@
+[package]
+name = "greencam-ui"
+description = "GreenCam v2 desktop studio: UI-framework-blind app core, wgpu 31 surface, and replaceable egui frontend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# NOTE: `workspace = true` forbids package-level lint overrides, so this
+# package mirrors the two `[workspace.lints]` tables by hand and adds a
+# crate-local cargo lint. Keep in sync with the root manifest if workspace
+# lints ever change.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+
+
+# M5 spec §2/§3: `app/` and `surface/` import ZERO egui/egui_winit/winit/rfd
+# types. The `frontend-egui` feature gates the replaceable egui frontend; the
+# `greencam` binary requires it, so `cargo test -p greencam-ui
+# --no-default-features` compiles and proves framework independence
+# (enforced by tests/ui_boundary_scan.rs).
+[features]
+default = ["frontend-egui"]
+frontend-egui = ["dep:egui", "dep:egui-winit", "dep:winit", "dep:rfd"]
+
+[dependencies]
+greencam-core = { path = "../greencam-core" }
+greencam-gpu = { path = "../greencam-gpu" }
+greencam-plugin = { path = "../greencam-plugin" }
+# Forwarding `desktop` feature: OS capture/output backends stay strictly inside
+# greencam-io (zero OS-specific Cargo stanzas here, M5 spec §6.1B).
+greencam-io = { path = "../greencam-io", features = ["desktop"] }
+# Shared engine Surface/Device/Queue for surface/ + EguiWgpu31Renderer;
+# reuses the wgpu 31.0.1 already locked by greencam-gpu (0 new transitive crates).
+wgpu = "31"
+# Atomic TOML persistence for settings.toml and presets/*.toml
+# (0 new transitive crates — already locked via greencam-plugin).
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+# Standard OS config/data directories (05 §7).
+directories = "6"
+# Replaceable egui frontend (M5 spec §2 ruling: egui 0.35 + egui-winit 0.35 +
+# winit 0.30 + in-house EguiWgpu31Renderer on wgpu 31.0.1 — no egui-wgpu, so
+# zero wgpu duplication and no MSRV bump past 1.92). NOTE: egui 0.35 compiles
+# its AccessKit tree unconditionally (accesskit is a non-optional dependency —
+# there is no `accesskit` feature to enable); the a11y event bridge feature
+# lives on egui-winit below (AM-32).
+egui = { version = "0.35", default-features = false, features = ["default_fonts"], optional = true }
+egui-winit = { version = "0.35", default-features = false, features = ["accesskit", "clipboard", "links", "wayland", "x11"], optional = true }
+winit = { version = "0.30", optional = true }
+# Native file/folder dialogs without the gtk3 system dependency (05 §3).
+# rfd 0.15's build.rs hard-requires an async-runtime feature alongside
+# `xdg-portal`; `tokio` forwards to `ashpd/tokio` (zbus is already in the
+# graph via ashpd) and tokio 1.54 is already locked → zero new crates.
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"], optional = true }
+
+[dev-dependencies]
+criterion = "0.7"
+
+# Desktop binary (M5 plan Task 1): requires the egui frontend; skipped cleanly
+# under `--no-default-features`.
+[[bin]]
+name = "greencam"
+path = "src/main.rs"
+required-features = ["frontend-egui"]
+
+# UI CPU delta benchmark (05 §9, 06 §3) — filled by M5 Task 13.
+[[bench]]
+name = "ui_delta"
+path = "benches/ui_delta.rs"
+harness = false

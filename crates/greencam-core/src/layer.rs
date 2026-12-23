@@ -160,6 +160,10 @@ pub enum ParamValue {
     Choice(i32),
     Color([f32; 4]),
     Vec2([f32; 2]),
+    /// User-chosen overlay asset file (M5 `file` param kind): `Some(path)` when a
+    /// custom file is picked, `None` to fall back to the manifest's bundled asset.
+    /// Zero WGSL uniform cost — shaders never see OS paths (`03` §4 extension).
+    File(Option<std::path::PathBuf>),
 }
 
 /// Layer category in the composable render stack.

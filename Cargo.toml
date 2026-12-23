@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/greencam-core", "crates/greencam-io", "crates/greencam-gpu", "crates/greencam-plugin"]
+members = [
+    "crates/greencam-core",
+    "crates/greencam-io",
+    "crates/greencam-gpu",
+    "crates/greencam-plugin",
+    "crates/greencam-ui",
+]
 
 [workspace.package]
 version = "2.0.0"

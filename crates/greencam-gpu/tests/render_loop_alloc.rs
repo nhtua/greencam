@@ -1,7 +1,7 @@
 //! Task 10 allocation/source-scan gate (plan §4 Task 10, `06-roadmap.md` §4):
 //!
 //! (a) a 300-frame steady-state `RenderEngine` loop over 5-layer and 10-layer
-//!     stacks proving zero `countme` allocation growth, a stable ingest scratch
+//!     stacks proving zero `countme` growth, a stable ingest scratch
 //!     buffer, and zero pipeline-cache misses (no per-frame pipeline churn);
 //! (b) a source scan of `crates/greencam-gpu/src/compositor/frame_loop.rs` that
 //!     fails if any per-frame GPU constructor (`create_buffer`, `create_texture`,
@@ -11,10 +11,21 @@
 //!     strings, and lifetimes are ignored — with a self-test proving the scanner
 //!     catches a synthetic `create_buffer` line.
 //!
+//! Finding 46: `countme` only tracks types carrying its marker (the test-local
+//! `LoopRecord`), so it cannot see engine-side allocations. The timestamp
+//! steady-state test therefore ALSO asserts engine-owned observables — the
+//! `FrameGpuTimings.layers` capacity (build-time reservation; attribution
+//! `clear()`+push never reallocates) and the scratch/GPU buffer stability —
+//! with a synthetic self-test proving the capacity observable detects growth,
+//! `eprintln` reporting which branch ran, and an explicitly `#[ignore]`d
+//! timestamp-capable hardware gate for the full attribution path. A counting
+//! allocator is impossible workspace-wide: `unsafe_code = "forbid"` covers
+//! every target, tests included.
+//!
 //! All loop tests run on `GpuContext::new_headless()`; no display, no capture
 //! hardware, no model weights.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use greencam_core::{
@@ -25,7 +36,9 @@ use greencam_core::{
     Capture, CaptureReq, FrameFormat, MockCapture,
 };
 use greencam_gpu::{
-    compositor::{LayerFrameInput, OverlayInstanceInput},
+    compositor::{
+        FrameGpuTimings, LayerFrameInput, LayerTimingSample, OverlayInstanceInput, TimingSource,
+    },
     ingest::{CaptureIngestWriter, GpuContext, IngestPipeline},
     limits::GpuLimits,
     matte::MASK_SIZE,
@@ -64,6 +77,21 @@ impl LoopRecord {
     }
 }
 
+/// `countme` counters are process-wide per type. Both steady-state tests enable
+/// counting and read the same `LoopRecord` counters, so they must never run
+/// concurrently — a parallel run would observe the other test's records inside
+/// this test's baseline/steady window. Holding this lock for the whole test
+/// body keeps every assertion exact at any `--test-threads` count.
+static COUNTME_LOCK: Mutex<()> = Mutex::new(());
+
+fn acquire_countme_lock() -> std::sync::MutexGuard<'static, ()> {
+    // A panicked test poisons the lock; the counter state it guards is still
+    // valid for the next test, so poison is cleared rather than propagated.
+    COUNTME_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn headless() -> GpuContext {
     GpuContext::new_headless().expect("headless wgpu context")
 }
@@ -79,6 +107,7 @@ fn build_engine() -> (RenderEngine, MockCapture) {
             height: H,
             fps: 60,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         })
         .expect("MockCapture::open");
     let ingest = IngestPipeline::new(&ctx, layout.width, layout.height, layout.byte_len())
@@ -281,6 +310,7 @@ fn stack_10(overlay_slot: u32) -> (PipelineConfig, Vec<LayerFrameInput<'static>>
 /// stable scratch/staging buffers, and zero pipeline-cache misses.
 #[test]
 fn steady_state_300_frame_loop_is_zero_alloc_on_5_and_10_layer_stacks() {
+    let _guard = acquire_countme_lock();
     countme::enable(true);
 
     let (mut engine, mut capture) = build_engine();
@@ -410,6 +440,282 @@ fn steady_state_300_frame_loop_is_zero_alloc_on_5_and_10_layer_stacks() {
         camera_dims,
         "camera_base resized mid-loop"
     );
+}
+
+/// Task 3b countme gate: the steady-state loop over the batched-overlay stack
+/// runs with the timestamp readback ring in whatever mode the adapter
+/// supports — zero `countme` growth in both, and on `TIMESTAMP_QUERY`-capable
+/// adapters the completed 2-slot readback attributes the batched overlay
+/// instance ids (each `passes == 1`, the batch split evenly), the single-pass
+/// filter/cutout layers, and the unattributed base blit. Without
+/// `TIMESTAMP_QUERY` the engine reports `CpuWallClockFallback` (OPEN-UI-10)
+/// and never produces GPU samples.
+#[test]
+fn steady_state_timestamp_readback_ring_is_zero_alloc() {
+    let _guard = acquire_countme_lock();
+    countme::enable(true);
+
+    let (mut engine, mut capture) = build_engine();
+    engine.upload_matte_mask(&half_mask(255));
+
+    let png = solid_png(GREEN);
+    let handle = engine
+        .textures_mut()
+        .request_asset(0, AssetSource::EncodedPngBytes(Arc::from(png.as_slice())));
+    let ready = wait_asset_ready(&mut engine, &handle);
+    let slot = engine
+        .register_overlay_asset(&ready)
+        .expect("overlay asset registered");
+
+    let (cfg, inputs) = stack_5(slot);
+    let mut writer = engine.ingest_mut().writer();
+    // Engine-owned observables (finding 46): the loop's CPU scratch and the
+    // GPU ingest buffer must keep their allocations across the whole window.
+    let scratch_ptr = writer.scratch_as_ptr();
+    let scratch_cap = writer.scratch_capacity();
+    let gpu_buf_size = engine.ingest_mut().gpu_ingest_buffer_size();
+    let mut record = LoopRecord::new();
+
+    let supports = engine.ctx().supports_timestamp_queries();
+    assert_eq!(
+        engine.timing_source(),
+        if supports {
+            TimingSource::GpuTimestampQuery
+        } else {
+            TimingSource::CpuWallClockFallback
+        },
+        "timing_source must match adapter TIMESTAMP_QUERY support"
+    );
+
+    // Warmup: first-config sync + pipeline compilation + first ring cycles.
+    for _ in 0..WARMUP_FRAMES {
+        feed_with(&mut engine, &mut writer, &mut capture, 1000);
+        {
+            let frame = engine.render_frame(&cfg, &inputs).expect("warmup frame");
+            assert_eq!(frame.render_passes_executed, PASSES_5);
+        }
+    }
+
+    let baseline = countme::get::<LoopRecord>();
+    assert!(
+        baseline.total > 0,
+        "countme must be active (`features = [\"enable\"]`)"
+    );
+    let misses_before = engine.counters().pipeline_cache_misses;
+
+    // Steady-state window: the readback ring (arm -> strict poll -> attribute
+    // -> unmap) recycles every frame without a single heap allocation.
+    for _ in 0..STEADY_FRAMES {
+        feed_with(&mut engine, &mut writer, &mut capture, 1000);
+        {
+            let frame = engine.render_frame(&cfg, &inputs).expect("steady frame");
+            assert_eq!(frame.render_passes_executed, PASSES_5);
+            assert_eq!(frame.ping_pong_swaps, SWAPS_5);
+            assert!(!frame.passthrough);
+        }
+        record.frames_rendered += 1;
+    }
+    let after = countme::get::<LoopRecord>();
+    assert_eq!(
+        after.total - baseline.total,
+        0,
+        "timestamp-readback steady-state loop must allocate zero LoopRecords"
+    );
+    assert_eq!(after.live, baseline.live);
+    assert_eq!(record.frames_rendered, STEADY_FRAMES);
+    assert_eq!(
+        engine.counters().pipeline_cache_misses,
+        misses_before,
+        "the loop must not build pipelines (cache-only)"
+    );
+
+    if supports {
+        eprintln!("render_loop_alloc: GPU timestamp branch — adapter supports TIMESTAMP_QUERY");
+        let timings = engine
+            .last_layer_timings()
+            .expect("the readback ring must complete within the loop");
+        // Engine-owned observability (finding 46): `countme` cannot see
+        // engine-side allocations (no marker), so the attribution storage is
+        // asserted directly. `layers` is reserved at compositor build
+        // (`Vec::with_capacity(span_slots)`); attribution `clear()` + push
+        // never reallocates it. A moved capacity means the attribution path
+        // allocated per frame — exactly the growth class this gate exists to
+        // catch. The capacity observable's own detection power is proven by
+        // `capacity_observable_detects_growth` below.
+        let cap_after_loop = timings.layers.capacity();
+        // Base blit: no instance -> unattributed.
+        assert!(
+            timings.unattributed_ns > 0,
+            "the base blit accrues to unattributed_ns"
+        );
+        // Cutout (id 1) + two filters (ids 2, 3): one pass each.
+        for id in [1u64, 2, 3] {
+            let sample = timings
+                .layers
+                .iter()
+                .find(|sample| sample.instance_id == id)
+                .unwrap_or_else(|| panic!("layer {id} missing from timings: {:?}", timings.layers));
+            assert_eq!(sample.passes, 1, "layer {id} draws one pass");
+        }
+        // Batched overlay ids 4 + 5: one shared pass, split evenly — each
+        // gets exactly one pass attribution.
+        for id in [4u64, 5] {
+            let sample = timings
+                .layers
+                .iter()
+                .find(|sample| sample.instance_id == id)
+                .unwrap_or_else(|| {
+                    panic!("overlay {id} missing from timings: {:?}", timings.layers)
+                });
+            assert_eq!(sample.passes, 1, "overlay {id} is in one batched pass");
+        }
+
+        // Ten more steady frames: the timings vec must not reallocate while
+        // attribution keeps refilling it (the engine-owned growth check).
+        for _ in 0..10 {
+            feed_with(&mut engine, &mut writer, &mut capture, 1000);
+            {
+                engine.render_frame(&cfg, &inputs).expect("post-loop frame");
+            }
+        }
+        let timings = engine
+            .last_layer_timings()
+            .expect("attribution must still complete after the extra frames");
+        assert_eq!(
+            timings.layers.capacity(),
+            cap_after_loop,
+            "attribution must not reallocate the timings vec"
+        );
+    } else {
+        eprintln!(
+            "render_loop_alloc: CPU wall-clock fallback branch — adapter lacks TIMESTAMP_QUERY (OPEN-UI-10)"
+        );
+        // OPEN-UI-10: the fallback never produces GPU per-layer samples.
+        assert!(
+            engine.last_layer_timings().is_none(),
+            "CpuWallClockFallback must not produce GPU samples"
+        );
+    }
+
+    // Every CPU/GPU buffer the loop writes into kept its allocation
+    // (engine-owned, finding 46 — not visible to the countme marker).
+    assert_eq!(writer.scratch_as_ptr(), scratch_ptr, "scratch reallocated");
+    assert_eq!(
+        writer.scratch_capacity(),
+        scratch_cap,
+        "scratch capacity changed"
+    );
+    assert_eq!(
+        engine.ingest_mut().gpu_ingest_buffer_size(),
+        gpu_buf_size,
+        "gpu ingest buffer resized mid-loop"
+    );
+}
+
+/// Self-test (finding 46): the engine-owned capacity observable actually
+/// detects growth. A `Vec` pushed past its reservation shows a larger
+/// capacity, and `clear()` preserves it — so the steady-state
+/// `capacity()` equality assertion would fail on a regressed attribution
+/// that reallocates per frame. (A counting allocator is impossible
+/// workspace-wide: `unsafe_code = "forbid"` covers every target.)
+#[test]
+fn capacity_observable_detects_growth() {
+    let mut timings = FrameGpuTimings {
+        layers: Vec::with_capacity(2),
+        unattributed_ns: 0,
+    };
+    let sample = LayerTimingSample {
+        instance_id: 1,
+        gpu_ns: 1,
+        passes: 1,
+    };
+    timings.layers.push(sample);
+    timings.layers.push(sample);
+    assert_eq!(timings.layers.capacity(), 2);
+
+    // The engine's attribution pattern: clear() + refill never reallocates.
+    timings.layers.clear();
+    assert_eq!(
+        timings.layers.capacity(),
+        2,
+        "clear() must preserve capacity"
+    );
+    timings.layers.push(sample);
+    timings.layers.push(sample);
+    assert_eq!(
+        timings.layers.capacity(),
+        2,
+        "refill within capacity must not grow"
+    );
+
+    // Push past the reservation: capacity MUST grow — the observable works.
+    timings.layers.push(sample);
+    assert!(
+        timings.layers.capacity() > 2,
+        "growth past the reservation must be observable via capacity()"
+    );
+}
+
+/// Finding 46: the explicitly ignored timestamp-capable hardware gate. On a
+/// runner whose adapter reports `TIMESTAMP_QUERY`, the FULL attribution path
+/// must run — the CPU-fallback branch may never silently stand in for it.
+///
+/// RUN (needs a timestamp-capable adapter, e.g. a desktop GPU with Vulkan
+/// 1.2+ timestamp queries):
+///
+/// ```sh
+/// cargo test -p greencam-gpu --test render_loop_alloc -- \
+///     --ignored --test-threads=1 timestamp_attribution_hardware_gate
+/// ```
+#[test]
+#[ignore = "requires an adapter reporting TIMESTAMP_QUERY (spec §5.8); run explicitly on hardware"]
+fn timestamp_attribution_hardware_gate() {
+    let (mut engine, mut capture) = build_engine();
+    assert!(
+        engine.ctx().supports_timestamp_queries(),
+        "the hardware gate requires an adapter reporting TIMESTAMP_QUERY"
+    );
+    assert_eq!(
+        engine.timing_source(),
+        TimingSource::GpuTimestampQuery,
+        "timing source must be the GPU timestamp path on this adapter"
+    );
+
+    engine.upload_matte_mask(&half_mask(255));
+    let png = solid_png(GREEN);
+    let handle = engine
+        .textures_mut()
+        .request_asset(0, AssetSource::EncodedPngBytes(Arc::from(png.as_slice())));
+    let ready = wait_asset_ready(&mut engine, &handle);
+    let slot = engine
+        .register_overlay_asset(&ready)
+        .expect("overlay asset registered");
+    let (cfg, inputs) = stack_5(slot);
+    let mut writer = engine.ingest_mut().writer();
+
+    for _ in 0..50 {
+        feed_with(&mut engine, &mut writer, &mut capture, 1000);
+        {
+            engine.render_frame(&cfg, &inputs).expect("frame");
+        }
+        if engine.last_layer_timings().is_some() {
+            break;
+        }
+    }
+    let timings = engine
+        .last_layer_timings()
+        .expect("full GPU attribution must complete on a timestamp-capable adapter");
+    assert!(
+        timings.unattributed_ns > 0,
+        "the base blit accrues to unattributed_ns"
+    );
+    for id in [1u64, 2, 3, 4, 5] {
+        assert!(
+            timings.layers.iter().any(|s| s.instance_id == id),
+            "layer {id} missing from full attribution: {:?}",
+            timings.layers
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -57,3 +57,12 @@ name = "visible"
 kind = "toggle"
 index = 4
 default = true
+
+# M5 (spec §6.1A): optional user-picked sticker file. `ParamValue::File(None)`
+# (the default) keeps the bundled `asset` choice; a picked path renders the
+# custom file instead. 0 WGSL uniform bytes — resolved host-side off the hot path.
+[[params]]
+name = "custom_file"
+kind = "file"
+index = 5
+extensions = ["png", "jpg", "jpeg", "gif"]

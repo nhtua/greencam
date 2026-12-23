@@ -1,0 +1,2860 @@
+//! Window state and the winit event loop (M5 plan Task 11).
+//!
+//! [`EguiAppRunner`] implements `ApplicationHandler<AppEvent>`. The windowed
+//! wiring lives in an inner [`Studio`] built during `resumed`, in the exact
+//! spec §6.6 startup order:
+//!
+//! 1. hidden `Arc<Window>`,
+//! 2. `InstanceDescriptor::new_with_display_handle` → `wgpu::Instance`,
+//! 3. `Surface<'static>` over `Arc<Window>` (rwh 0.6 Arc blankets make the
+//!    window a valid `'static` surface target — infallibly safe, no `unsafe`
+//!    anywhere in this crate),
+//! 4. `GpuContext::new_with_instance_and_surface` on the SAME instance +
+//!    surface (finding 6): one surface-compatible adapter; injected into
+//!    [`PipelineSession::with_context`] (Capture/Output threads wake the
+//!    loop through [`AppEvent::FrameReady`]),
+//! 5. [`PreviewPresenter`] + [`EguiBackend`] on the session engine's
+//!    `Device`/`Queue`/adapter (single submitter, AM-29),
+//! 6. [`EguiFrontend`] (egui 0.35 + egui-winit + AccessKit), then
+//!    `set_visible(true)`.
+//!
+//! # Tick driving (deviation, reported to the lead)
+//!
+//! [`crate::surface::AppRuntime::tick`] owns its controller by value with no
+//! accessor, so the egui frontend's shell cannot be injected into it. Instead
+//! [`Studio::run_tick`] mirrors the runtime's exact step order (flush frame
+//! boundary → render tick → generation sync → cadence gate → UI pass →
+//! effects → present). [`AppController`] is owned by value by [`EguiFrontend`]
+//! — it embeds a `Box<dyn PipelinePort>` with no `Send`/`Sync` bound, so it
+//! cannot live in an `Arc<Mutex<..>>` — and the studio reaches it only
+//! through [`EguiFrontend::with_controller`], strictly between passes, never
+//! nested inside [`UiFrontend::run`].
+//!
+//! UI-only ticks (no capture arrival) still render + present so menus, hover,
+//! and the quit modal stay responsive when the capture stream is idle; they
+//! skip the render tick and the cadence gate (the governor counts capture
+//! arrivals, not UI repaints). Capture wakeups ([`AppEvent::FrameReady`]) set
+//! the arrival flag only — never an egui repaint request (finding 11), so a
+//! governor-shed arrival cannot resurface as a UI-only tick; egui's actual
+//! repaint delay is recorded via the repaint callback and honored by
+//! `set_wait_until` instead of collapsed to "now".
+//!
+//! # Residual risks (reported to the lead)
+//!
+//! * **Asset warnings:** `StatusSnapshot::asset_warnings` are RETAINED by
+//!   `poll_status` (finding 19 — polling is idempotent, nothing is drained
+//!   before projection) and invalidated on config publish; `warnings_revision()`
+//!   lets consumers force a VM rebuild. The studio itself still projects only
+//!   the sink state — the dedicated warning surface is T13/controller territory.
+
+use std::error::Error;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use egui::{
+    epaint::textures::TexturesDelta, epaint::ClippedPrimitive, RequestRepaintInfo, ViewportId,
+};
+use winit::{
+    application::ApplicationHandler,
+    error::EventLoopError,
+    event::WindowEvent,
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    window::{Window, WindowAttributes, WindowId},
+};
+
+use crate::app::command::UiCommand;
+use crate::app::controller::{AppController, WindowFitInput};
+use crate::app::diagnostics::{FrameTotals, GateEvaluation, LayerCostSample, TimingSourceKind};
+use crate::app::i18n::StringTable;
+use crate::app::keys::StrKey;
+use crate::app::persistence::{DeviceViewPrefs, SettingsError, SettingsStore};
+use crate::app::pipeline::PipelineSession;
+use crate::app::port::{ActiveSink, RenderError};
+use crate::app::view_model::UiViewModel;
+use crate::app::AppEffect;
+use crate::app::PipelinePort;
+use crate::frontend::egui::panels::diagnostics::DiagnosticsBarData;
+use crate::frontend::egui::panels::io_bar::{CameraOption, CaptureModeOption, SinkOption};
+use crate::frontend::egui::panels::viewport::{CadencePill, ViewportPreview};
+use crate::frontend::egui::panels::{
+    diagnostics, io_bar, viewport, ShellData, ShellLayout, ShellPass, StudioShell, WindowFitRequest,
+};
+use crate::frontend::egui::renderer::{preview_texture_id, EguiWgpu31Renderer, ScreenDescriptor};
+use crate::frontend::egui::theme;
+use crate::surface::{
+    FrameInput, PaintOutput, PortHandle, PresenterError, PresenterPort, PresenterSync,
+    PreviewCadence, PreviewCadenceGovernor, PreviewPresenter, PreviewSource, SurfaceApi,
+    SurfaceFactory, SurfaceFrameOutcome, UiFrontend, UiRendererBackend, WgpuSurfaceApi,
+    WindowAttention, PREVIEW_SLOTS,
+};
+use greencam_core::{CaptureReq, FrameFormat, HostPlatform, ParamValue, SinkKind, SinkState};
+use greencam_gpu::compositor::{PreviewSlot, TimingSource};
+use greencam_gpu::ingest::GpuContext;
+use greencam_gpu::limits::GpuLimits;
+use greencam_io::host::{
+    current_platform, enumerate_capture_devices, enumerate_output_sinks,
+    vcam_setup_helper_available, MOCK_DEVICE_ID,
+};
+use greencam_io::RawCaptureFormat;
+use greencam_plugin::manifest::PluginManifest;
+
+/// Window title for a clean Look draft.
+const TITLE_CLEAN: &str = "GreenCam Studio";
+/// Window title for a dirty Look draft (ui-ux §4.6: dirty `*` in the title).
+const TITLE_DIRTY: &str = "GreenCam Studio *";
+/// AccessKit root label for a dirty draft (ui-ux §4.6, verbatim).
+const A11Y_TITLE_DIRTY: &str = "Studio, unsaved changes";
+
+/// Periodic output-sink / camera re-enumeration while the window is visible
+/// (spec §6.6: focus regain re-probes `NeedsSystemInstall` too).
+const REPROBE_INTERVAL: Duration = Duration::from_secs(2);
+
+// ---------------------------------------------------------------------------
+// User events
+// ---------------------------------------------------------------------------
+
+/// Events the winit loop reacts to: capture arrival, AccessKit activity, and
+/// the two native-picker results ([`AppEffect::OpenRvmDirPicker`] /
+/// [`AppEffect::OpenPluginFilePicker`] answered off the frame tick).
+#[derive(Debug)]
+pub enum AppEvent {
+    /// A captured frame is ready (the Capture Thread woke this loop).
+    FrameReady,
+    /// An `accesskit_winit` adapter event for the studio window.
+    AccessKit(egui_winit::accesskit_winit::Event),
+    /// The RVM weights directory picker closed (`None` = cancelled).
+    RvmDirPicked(Option<PathBuf>),
+    /// The layer `file` param picker closed (`None` = cancelled).
+    PluginFilePicked {
+        instance_id: u64,
+        param_name: String,
+        path: Option<PathBuf>,
+        dimensions: Option<(u32, u32)>,
+    },
+}
+
+impl From<egui_winit::accesskit_winit::Event> for AppEvent {
+    fn from(event: egui_winit::accesskit_winit::Event) -> Self {
+        Self::AccessKit(event)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Run options / errors
+// ---------------------------------------------------------------------------
+
+/// Everything [`EguiAppRunner::run`] needs before the event loop starts.
+pub struct RunOptions {
+    /// `--mock`: open the built-in mock camera instead of a real device.
+    pub mock: bool,
+    /// Directories scanned for `.gcplug` plugin packages (sorted order).
+    pub plugins_dirs: Vec<PathBuf>,
+    /// Settings + Looks store (OS default or `--config-dir`).
+    pub store: SettingsStore,
+}
+
+/// Irrecoverable run failure. Startup errors inside `resumed` cannot
+/// propagate through the handler trait, so [`EguiAppRunner`] stashes them and
+/// [`EguiAppRunner::run`] returns [`RunError::Startup`] after the loop ends.
+#[derive(Debug)]
+pub enum RunError {
+    /// Startup failed inside the event loop (window/GPU/pipeline init).
+    Startup(String),
+    /// The winit event loop could not be built or ran.
+    EventLoop(EventLoopError),
+}
+
+impl fmt::Display for RunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Startup(msg) => write!(f, "startup failed: {msg}"),
+            Self::EventLoop(err) => write!(f, "event loop failed: {err}"),
+        }
+    }
+}
+
+impl Error for RunError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Startup(_) => None,
+            Self::EventLoop(err) => Some(err),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frontend → backend pass handoff
+// ---------------------------------------------------------------------------
+
+/// One tick's tessellated UI, stashed by [`EguiFrontend::run`] and drained by
+/// [`EguiBackend::prepare_and_encode`] (both sides live on the winit main
+/// thread; the mutex is contention-free bookkeeping, not a hot-path lock).
+#[derive(Default)]
+pub struct PassState {
+    paint_jobs: Vec<ClippedPrimitive>,
+    screen: Option<ScreenDescriptor>,
+    /// Texture deltas awaiting application (F34): the frontend APPENDS every
+    /// tick's delta and the backend applies them in order at the next
+    /// successful prepare. Deltas survive acquisition failures (Timeout /
+    /// Outdated / Occluded / Lost / Validation skip `prepare_and_encode`)
+    /// instead of being overwritten by the next frontend pass.
+    pending_deltas: Vec<TexturesDelta>,
+}
+
+/// The [`UiRendererBackend`] over [`EguiWgpu31Renderer`]: drains the shared
+/// [`PassState`] and encodes it onto the acquired surface texture.
+pub struct EguiBackend {
+    renderer: EguiWgpu31Renderer,
+    pass: Arc<Mutex<PassState>>,
+    /// One-shot guard: the frozen backend contract is infallible, so any
+    /// `RendererError` is logged once instead of spamming every frame.
+    error_logged: bool,
+}
+
+impl EguiBackend {
+    #[must_use]
+    pub fn new(renderer: EguiWgpu31Renderer, pass: Arc<Mutex<PassState>>) -> Self {
+        Self {
+            renderer,
+            pass,
+            error_logged: false,
+        }
+    }
+
+    /// One-shot guard: the frozen backend contract is infallible, so any
+    /// `RendererError` is logged once instead of spamming every frame.
+    fn log_render_error(
+        &mut self,
+        result: Result<(), crate::frontend::egui::renderer::RendererError>,
+    ) {
+        if result.is_err() && !self.error_logged {
+            self.error_logged = true;
+            eprintln!("greencam: egui backend encode error (UI may be stale)");
+        }
+    }
+}
+
+impl UiRendererBackend for EguiBackend {
+    fn bind_external_texture(&mut self, slot: PreviewSlot, view: &wgpu::TextureView) {
+        self.renderer.bind_external_texture(slot, view);
+    }
+
+    fn prepare_and_encode(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+    ) {
+        let (paint_jobs, screen, pending_deltas) = {
+            let mut st = self.pass.lock().expect("pass state mutex poisoned");
+            (
+                std::mem::take(&mut st.paint_jobs),
+                st.screen,
+                std::mem::take(&mut st.pending_deltas),
+            )
+        };
+        let Some(screen) = screen else {
+            // No UI pass ran this tick (frontend declined) — encode nothing.
+            return;
+        };
+        // F34: apply every queued delta in order (they survived ticks whose
+        // acquisition failed). Stop encoding after a failed prepare: the GPU
+        // texture state is out of sync, and encoding against it would tear.
+        for delta in &pending_deltas {
+            let result = self.renderer.prepare(delta);
+            if result.is_err() {
+                self.log_render_error(result);
+                return;
+            }
+        }
+        let encoded = self
+            .renderer
+            .encode(encoder, target, &paint_jobs, &screen, clear_color());
+        self.log_render_error(encoded);
+    }
+
+    fn rebuild_on_device_lost(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface_format: wgpu::TextureFormat,
+    ) {
+        self.renderer
+            .rebuild_on_device_lost(device, queue, surface_format);
+    }
+}
+
+/// Viewport clear color: the Studio Dark viewport background (theme token),
+/// shown behind the preview quad until the first frame lands.
+fn clear_color() -> wgpu::Color {
+    let c = theme::BG_VIEWPORT;
+    wgpu::Color {
+        r: f64::from(c.r()) / 255.0,
+        g: f64::from(c.g()) / 255.0,
+        b: f64::from(c.b()) / 255.0,
+        a: f64::from(c.a()) / 255.0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EguiFrontend
+// ---------------------------------------------------------------------------
+
+/// Per-tick context the studio hands the frontend before [`UiFrontend::run`]
+/// (state the shell cannot derive from `UiViewModel` + `&AppController` alone).
+pub struct TickContext {
+    sink_state: SinkState,
+    preview_slot: PreviewSlot,
+    capture_dims: (u32, u32),
+    cadence: PreviewCadence,
+    present_fps: f32,
+    frame_ms: f32,
+    preview_drops: u64,
+    fps_sheds: u64,
+    first_frame: bool,
+}
+
+/// One rendered frame's production diagnostics (finding F14): real engine
+/// state + UI measurements. Owned by [`Studio`] with reused buffers, so the
+/// steady-state tick never allocates; copied into the frontend/shell per
+/// arrival tick (the layer vec moves by reference, the capture summary string
+/// is rebuilt only when the capture signature changes).
+#[derive(Default)]
+pub struct FrameDiag {
+    /// Total active frame time for this frame — the render tick's CPU wall
+    /// time. `greencam-gpu` exposes no per-stage samples to the UI thread,
+    /// so this wall time is the honest total-active input to the system gate.
+    pub total_active_ns: u32,
+    /// UI-thread CPU delta for the PREVIOUS tick (view-model build + egui
+    /// pass + tessellation, `05` §9); `None` until the first UI pass
+    /// completes. One tick behind by design: the gate input (`total_active`)
+    /// must land in the SAME pass's fold, the UI delta cannot.
+    pub ui_cpu_delta_ns: Option<u32>,
+    /// GPU time not attributable to a layer (GPU-timestamp mode only).
+    pub unattributed_gpu_ns: u32,
+    /// Per-layer GPU timing samples (GPU-timestamp mode only).
+    pub layers: Vec<LayerCostSample>,
+    /// `true` when layer timings come from GPU timestamp queries.
+    pub timing_source_gpu: bool,
+    /// Pipeline cache occupancy (entry count); `None` while the compositor
+    /// is transiently absent.
+    pub cache_used: Option<u32>,
+    /// Pipeline cache cap (`GpuLimits::max_pipelines`).
+    pub cache_total: Option<u32>,
+    /// Texture VRAM in use (decoded asset bytes, MiB).
+    pub vram_used_mib: Option<f32>,
+    /// The process texture budget (`GpuLimits::max_texture_bytes_process`).
+    pub vram_total_mib: Option<f32>,
+    /// Capture summary cell (`"1080p60 YUYV"` shape), cached by the studio.
+    pub capture_summary: Option<String>,
+    /// `(width, height, fps, mjpg)` signature `capture_summary` was built
+    /// from — the frontend rebuilds the string only when this changes.
+    pub capture_key: (u32, u32, u32, bool),
+    /// Latched asset VRAM budget overrun (diagnostics strip cell).
+    pub asset_budget_exceeded: bool,
+}
+
+/// Engine-state cells for the diagnostics strip (finding F14), owned by
+/// [`EguiFrontend`] and refreshed each arrival tick by
+/// [`EguiFrontend::record_frame_diagnostics`]. The capture summary string is
+/// rebuilt only when `capture_key` changes — no per-tick String allocation.
+#[derive(Default)]
+struct DiagCells {
+    capture_key: (u32, u32, u32, bool),
+    capture_summary: Option<String>,
+    vram_used_mib: Option<f32>,
+    vram_total_mib: Option<f32>,
+    timestamp_source_gpu: bool,
+    pipeline_cache_used: Option<u32>,
+    pipeline_cache_total: Option<u32>,
+    asset_budget_exceeded: bool,
+}
+
+/// The replaceable egui frontend (spec §6.6, plan Task 8b): owns the egui
+/// context + egui-winit state, the [`StudioShell`], the plugin manifests, and
+/// the [`AppController`] itself. The controller is owned (not shared): it
+/// embeds a `Box<dyn PipelinePort>` with no `Send`/`Sync` bound, so it cannot
+/// live in an `Arc<Mutex<..>>`; the studio reaches it only through
+/// [`Self::with_controller`], strictly between frontend passes (never nested
+/// inside [`UiFrontend::run`]).
+pub struct EguiFrontend {
+    ctx: egui::Context,
+    winit: egui_winit::State,
+    controller: AppController,
+    window: Arc<Window>,
+    shell: StudioShell,
+    manifests: Vec<PluginManifest>,
+    pass: Arc<Mutex<PassState>>,
+    /// Effects the shell dispatch produced this tick; the studio drains them.
+    pending_effects: Vec<AppEffect>,
+    /// Platform output (AccessKit/clipboard/cursor) the studio finishes.
+    pending_platform_output: Option<egui::PlatformOutput>,
+    tick: TickContext,
+    /// Persistent shell data (F38): the enumeration-backed fields
+    /// (cameras/sinks/vcam helper) are rewritten ONLY when the re-probe
+    /// invalidates them ([`Self::set_enumeration`]); [`refresh_shell_data`]
+    /// updates the per-pass fields in place — no enumeration clone and no
+    /// capture-ladder rebuild per pass.
+    shell_data: ShellData,
+    /// Engine-state diagnostics cells (finding F14), refreshed each arrival
+    /// tick by [`Self::record_frame_diagnostics`].
+    diag_cells: DiagCells,
+}
+
+impl EguiFrontend {
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        ctx: egui::Context,
+        winit: egui_winit::State,
+        controller: AppController,
+        window: Arc<Window>,
+        manifests: Vec<PluginManifest>,
+        pass: Arc<Mutex<PassState>>,
+        platform: HostPlatform,
+        vcam_helper: bool,
+    ) -> Self {
+        Self {
+            ctx,
+            winit,
+            controller,
+            window,
+            shell: StudioShell::new(),
+            manifests,
+            pass,
+            pending_effects: Vec::new(),
+            pending_platform_output: None,
+            tick: TickContext::default(),
+            shell_data: ShellData {
+                cameras: Vec::new(),
+                capture_modes: capture_mode_ladder(),
+                sinks: Vec::new(),
+                platform,
+                vcam_helper_available: vcam_helper,
+                camera_state: None,
+                sink_state: SinkState::Ready,
+                virtual_camera_live: false,
+                preview: None,
+                camera_selected: false,
+                capture_dims: TickContext::default().capture_dims,
+                negotiated_codec: None,
+                cadence: CadencePill::Idle,
+                now_ms: 0,
+                diag_data: DiagnosticsBarData::default(),
+            },
+            diag_cells: DiagCells::default(),
+        }
+    }
+
+    /// Feed winit window events to egui-winit; returns `true` when egui wants
+    /// a repaint (the studio then requests one).
+    pub fn on_window_event(&mut self, window: &Window, event: &WindowEvent) -> bool {
+        self.winit.on_window_event(window, event).repaint
+    }
+
+    /// Borrow the owned [`AppController`] for off-pass studio operations
+    /// (frame boundary, view model, picker feedback, dirty check). Callers
+    /// must not nest this inside a running [`UiFrontend::run`] pass.
+    pub fn with_controller<R>(&mut self, f: impl FnOnce(&mut AppController) -> R) -> R {
+        f(&mut self.controller)
+    }
+
+    /// An AccessKit `ActionRequest` for this window.
+    pub fn on_accesskit_action(&mut self, request: egui::accesskit::ActionRequest) {
+        self.winit.on_accesskit_action_request(request);
+    }
+
+    /// Raise the unsaved-Look quit modal (winit `CloseRequested` on dirty).
+    pub fn request_close(&mut self) {
+        self.shell.request_close();
+    }
+
+    /// Drain the shell's re-probe request (`CheckAgain` / focus regain).
+    pub fn take_reprobe(&mut self) -> bool {
+        self.shell.take_reprobe()
+    }
+
+    /// Drain the shell's one-shot window re-lock request (VL / Task 2).
+    pub fn take_window_lock(&mut self) -> Option<WindowFitRequest> {
+        self.shell.take_window_lock()
+    }
+
+    /// Read the current shell geometry with the controller's fresh preferences.
+    /// The winit loop combines this with LIVE window and monitor facts. Before
+    /// the first shell pass T2 has no `last_layout`; use the initial tier chrome
+    /// so the first-map `Resized` can still lock the initial default window.
+    pub fn window_lock_geometry(&self) -> Option<WindowFitRequest> {
+        if let Some(req) = self.shell.current_window_fit(&self.controller) {
+            return Some(req);
+        }
+        let prefs = self.controller.prefs();
+        let logical_width = self.window.inner_size().width as f32
+            / (self.window.scale_factor() as f32 * prefs.ui_scale);
+        Some(initial_window_lock_geometry(prefs, logical_width))
+    }
+
+    /// Arm the non-blocking "fit limited" explanation toast (UX-09 / Task 12:
+    /// the work-area clamp or the WM outcome made an exact fit impossible).
+    pub fn arm_window_fit_explained(&mut self) {
+        self.shell.arm_window_fit_explained()
+    }
+
+    /// Drain the effects the shell dispatch produced this tick.
+    pub fn take_effects(&mut self) -> Vec<AppEffect> {
+        std::mem::take(&mut self.pending_effects)
+    }
+
+    /// Finding F14: feed one rendered frame's REAL engine diagnostics into
+    /// the shell's aggregator (record → fold → gate) and refresh the strip's
+    /// engine-state cells. The studio calls this on arrival ticks BEFORE the
+    /// UI pass, so this frame's total-active sample lands in this pass's
+    /// fold (the gate never evaluates a stale window after a real frame).
+    pub fn record_frame_diagnostics(&mut self, diag: &FrameDiag) {
+        let source = if diag.timing_source_gpu {
+            TimingSourceKind::GpuTimestampQuery
+        } else {
+            TimingSourceKind::CpuWallClockFallback
+        };
+        self.shell.record_frame_totals(FrameTotals {
+            total_active_ns: diag.total_active_ns,
+            ui_cpu_delta_ns: diag.ui_cpu_delta_ns,
+            unattributed_gpu_ns: diag.unattributed_gpu_ns,
+            layers: &diag.layers,
+            timing_source: source,
+        });
+        // Finding 15: the running Measure Δ measurement consumes this
+        // frame's REAL total-active time — BaselineComplete re-enables the
+        // layer, Complete restores the pre-measurement state.
+        self.controller.measure_delta_record(diag.total_active_ns);
+        // Capture summary: rebuilt only when the capture signature changes
+        // (no per-tick String allocation in steady state).
+        if diag.capture_key != self.diag_cells.capture_key {
+            self.diag_cells.capture_key = diag.capture_key;
+            self.diag_cells.capture_summary = diag.capture_summary.clone();
+        }
+        self.diag_cells.vram_used_mib = diag.vram_used_mib;
+        self.diag_cells.vram_total_mib = diag.vram_total_mib;
+        self.diag_cells.timestamp_source_gpu = diag.timing_source_gpu;
+        self.diag_cells.pipeline_cache_used = diag.cache_used;
+        self.diag_cells.pipeline_cache_total = diag.cache_total;
+        self.diag_cells.asset_budget_exceeded = diag.asset_budget_exceeded;
+    }
+
+    /// Finding F14: the shell's last folded gate evaluation — the studio
+    /// feeds its p95/budget to [`PreviewCadenceGovernor::note_gate_sample`]
+    /// so over-budget frames shed 60→30. `None` until the first fold.
+    #[must_use]
+    pub fn folded_gate(&self) -> Option<GateEvaluation> {
+        self.shell.last_gate()
+    }
+
+    /// Set this tick's context (studio → frontend, before [`Self::run`]).
+    pub fn set_tick_context(&mut self, tick: TickContext) {
+        self.tick = tick;
+    }
+
+    /// Refresh the device/sink enumeration (studio re-probe path). F38: this
+    /// is the ONLY write path for the enumeration fields — the per-pass
+    /// refresh never clones them. Returns whether anything actually changed
+    /// (F39): the re-probe path requests a repaint only on a real change, so
+    /// an idle window does not repaint every [`REPROBE_INTERVAL`] but a
+    /// hot-plugged device still reaches the screen.
+    pub fn set_enumeration(
+        &mut self,
+        cameras: Vec<CameraOption>,
+        sinks: Vec<SinkOption>,
+        vcam_helper: bool,
+    ) -> bool {
+        let changed = enumeration_changed(
+            &self.shell_data.cameras,
+            &self.shell_data.sinks,
+            self.shell_data.vcam_helper_available,
+            &cameras,
+            &sinks,
+            vcam_helper,
+        );
+        self.shell_data.cameras = cameras;
+        self.shell_data.sinks = sinks;
+        self.shell_data.vcam_helper_available = vcam_helper;
+        changed
+    }
+
+    /// Apply the platform output (AccessKit tree, clipboard, cursor icon) —
+    /// called by the studio after [`Self::run`] with the live event loop.
+    pub fn finish_platform_output(&mut self, window: &Window, event_loop: &ActiveEventLoop) {
+        if let Some(output) = self.pending_platform_output.take() {
+            self.winit
+                .handle_platform_output_with_event_loop(window, event_loop, output);
+        }
+    }
+}
+
+/// Refresh the per-pass fields of the persistent [`ShellData`] (F38). The
+/// enumeration-backed fields (cameras/sinks/vcam helper) are NOT touched
+/// here — they change only on re-probe invalidation
+/// ([`EguiFrontend::set_enumeration`]) — and the capture-mode ladder is
+/// built once at construction, so a pass clones nothing and rebuilds no
+/// enumeration. `camera_selected` is the pref the shell derives per pass;
+/// `active_sink` is the pipeline's REAL live identity (finding 12) — liveness
+/// is never inferred from a preference plus a `Ready` state (a fresh session
+/// is inactive but Ready).
+/// F39: compare two enumerations by identity (device/sink id) and display
+/// label — a re-probe that produced the same list changed nothing, so no
+/// repaint is needed. `CameraOption`/`SinkOption` live in `panels/**`
+/// (frozen, no `PartialEq`), hence the field-wise compare here.
+fn enumeration_changed(
+    old_cameras: &[CameraOption],
+    old_sinks: &[SinkOption],
+    old_vcam: bool,
+    new_cameras: &[CameraOption],
+    new_sinks: &[SinkOption],
+    new_vcam: bool,
+) -> bool {
+    if old_vcam != new_vcam {
+        return true;
+    }
+    let cameras_same = old_cameras.len() == new_cameras.len()
+        && old_cameras
+            .iter()
+            .zip(new_cameras)
+            .all(|(x, y)| x.id == y.id && x.name == y.name);
+    let sinks_same = old_sinks.len() == new_sinks.len()
+        && old_sinks
+            .iter()
+            .zip(new_sinks)
+            .all(|(x, y)| x.id == y.id && x.name == y.name);
+    !(cameras_same && sinks_same)
+}
+
+// The shell-data refresh carries the per-pass state bundle (enumeration,
+// liveness, negotiated codec, cadence, diagnostics cells) — same shape as
+// `StudioShell::run`, which also carries the allow.
+#[allow(clippy::too_many_arguments)]
+fn refresh_shell_data(
+    data: &mut ShellData,
+    camera_selected: bool,
+    active_sink: Option<&ActiveSink>,
+    negotiated_codec: Option<RawCaptureFormat>,
+    compare_hold: bool,
+    tick: &TickContext,
+    cells: &DiagCells,
+    input: FrameInput,
+) {
+    data.sink_state = tick.sink_state.clone();
+    // Finding 12: the live indicator follows the REAL active sink identity —
+    // a virtual-camera primary that is actually started and Ready — never a
+    // preference plus a bare `Ready` state.
+    data.virtual_camera_live = active_sink.is_some_and(|sink| sink.kind == SinkKind::VirtualCamera);
+    // Finding 17: the negotiated-mode row follows the codec the device
+    // ACTUALLY negotiated — never the requested one.
+    data.negotiated_codec = negotiated_codec;
+    // Finding 35: Compare holds the well on the CameraBase slot (the raw
+    // capture before compositing); otherwise the well follows the engine's
+    // reported composite target (ping-pong A/B).
+    let well_slot = if compare_hold {
+        PreviewSlot::CameraBase
+    } else {
+        tick.preview_slot
+    };
+    // Finding 8: preview visibility follows ACTUAL capture state — a frame
+    // has rendered — not whether a camera id is persisted. Default and
+    // `--mock` open capture with `camera_id = None`, so gating on
+    // `camera_selected` hid a live preview.
+    data.preview = tick.first_frame.then(|| ViewportPreview {
+        texture_id: preview_texture_id(well_slot),
+        width: tick.capture_dims.0,
+        height: tick.capture_dims.1,
+    });
+    data.camera_selected = camera_selected;
+    data.capture_dims = tick.capture_dims;
+    data.cadence = cadence_pill(tick);
+    data.now_ms = input.now_ms;
+    // Finding F14: engine-state cells from the REAL RenderEngine (refreshed
+    // per arrival tick by `record_frame_diagnostics`). Field-wise update —
+    // the capture summary string is copied only when it changed, so the
+    // steady-state tick performs no String allocation here.
+    if cells.capture_summary != data.diag_data.capture_summary {
+        data.diag_data.capture_summary = cells.capture_summary.clone();
+    }
+    data.diag_data.vram_used_mib = cells.vram_used_mib;
+    data.diag_data.vram_total_mib = cells.vram_total_mib;
+    data.diag_data.timestamp_source_gpu = cells.timestamp_source_gpu;
+    data.diag_data.pipeline_cache_used = cells.pipeline_cache_used;
+    data.diag_data.pipeline_cache_total = cells.pipeline_cache_total;
+    data.diag_data.asset_budget_exceeded = cells.asset_budget_exceeded;
+    data.diag_data.preview_drops = Some(tick.preview_drops);
+    data.diag_data.fps_sheds = Some(tick.fps_sheds);
+}
+
+impl Default for TickContext {
+    fn default() -> Self {
+        Self {
+            sink_state: SinkState::Ready,
+            preview_slot: PreviewSlot::TargetA,
+            capture_dims: (1920, 1080),
+            cadence: PreviewCadence::Hz60,
+            present_fps: 0.0,
+            frame_ms: 0.0,
+            preview_drops: 0,
+            fps_sheds: 0,
+            first_frame: false,
+        }
+    }
+}
+
+impl UiFrontend for EguiFrontend {
+    fn run(
+        &mut self,
+        vm: &UiViewModel,
+        strings: &StringTable,
+        input: FrameInput,
+    ) -> (Vec<UiCommand>, PaintOutput) {
+        let raw_input = self.winit.take_egui_input(&self.window);
+        // F38: refresh the persistent shell data in place (disjoint field
+        // borrows); the enumeration fields are rewritten only on re-probe
+        // invalidation, never cloned per pass.
+        let camera_selected = self.controller.prefs().camera_id.is_some();
+        refresh_shell_data(
+            &mut self.shell_data,
+            camera_selected,
+            self.controller.active_sink(),
+            self.controller.negotiated_codec(),
+            self.shell.compare_hold,
+            &self.tick,
+            &self.diag_cells,
+            input,
+        );
+        let mut pass = ShellPass::default();
+
+        // Render phase: the shell paints the whole studio into the root
+        // viewport and collects intents/actions/commands into `pass`.
+        let ctx = self.ctx.clone();
+        let output = ctx.run_ui(raw_input, |ui| {
+            self.shell.run(
+                ui,
+                &self.controller,
+                vm,
+                strings,
+                &self.shell_data,
+                &self.manifests,
+                &mut pass,
+            );
+        });
+        let dirty = self.controller.is_dirty();
+
+        // Dispatch phase: apply the collected pass to the controller and
+        // collect the effects the studio executes off the render.
+        let effects = self.shell.dispatch(&mut self.controller, &mut pass);
+        self.pending_effects.extend(effects);
+
+        // AccessKit root label: the app title (dirty → verbatim spec string).
+        let mut output = output;
+        if let Some(mut update) = output.platform_output.accesskit_update.take() {
+            let root = egui::accesskit_root_id().accesskit_id();
+            for (id, node) in &mut update.nodes {
+                if *id == root {
+                    node.set_label(if dirty { A11Y_TITLE_DIRTY } else { TITLE_CLEAN });
+                    break;
+                }
+            }
+            output.platform_output.accesskit_update = Some(update);
+        }
+        self.pending_platform_output = Some(output.platform_output);
+
+        // Tessellate + hand off to the backend over the shared pass state.
+        let paint_jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        let size = self.window.inner_size();
+        let screen = ScreenDescriptor {
+            size_in_pixels: [size.width, size.height],
+            pixels_per_point: output.pixels_per_point,
+        };
+        let mut st = self.pass.lock().expect("pass state mutex poisoned");
+        st.paint_jobs = paint_jobs;
+        st.screen = Some(screen);
+        // F34: append, never overwrite — an unapplied delta from a tick whose
+        // acquisition failed must survive until the next successful prepare.
+        st.pending_deltas.push(output.textures_delta);
+
+        // Commands were applied inside `dispatch`; nothing flows back.
+        (Vec::new(), PaintOutput { painted: true })
+    }
+}
+
+/// The selectable capture-mode ladder (ui-ux §4.1: 1080p60 Raw YUYV vs
+/// 1080p30 MJPG family). These are [`PanelIntent::SetCaptureMode`]s the shell
+/// translates into device prefs + a capture reconfigure (no frozen `UiCommand`
+/// exists for them).
+fn capture_mode_ladder() -> Vec<CaptureModeOption> {
+    [(60, false), (30, false), (60, true), (30, true)]
+        .into_iter()
+        .map(|(fps, mjpg)| CaptureModeOption { fps, mjpg })
+        .collect()
+}
+
+/// Map the governor cadence + measured present rate onto the viewport pill.
+fn cadence_pill(tick: &TickContext) -> CadencePill {
+    match tick.cadence {
+        PreviewCadence::Hz1 => CadencePill::Idle,
+        PreviewCadence::Hz30 => CadencePill::Shed { fps: 30 },
+        PreviewCadence::Hz60 => CadencePill::Live {
+            fps: tick.present_fps,
+            frame_ms: tick.frame_ms,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EguiAppRunner (winit event loop)
+// ---------------------------------------------------------------------------
+
+/// The windowed shell: owns the run options until `resumed` builds the
+/// [`Studio`], then delegates every loop event to it.
+pub struct EguiAppRunner {
+    opts: Option<RunOptions>,
+    studio: Option<Studio>,
+    startup_error: Option<String>,
+    /// Created before `run_app` (winit 0.30 exposes `create_proxy` only on
+    /// `EventLoop`, not `ActiveEventLoop`).
+    proxy: Option<EventLoopProxy<AppEvent>>,
+}
+
+/// The fully-wired windowed application (created in `resumed`, owned by
+/// [`EguiAppRunner`]). Drives the frame tick in `about_to_wait`, mirroring
+/// [`crate::surface::AppRuntime::tick`].
+#[allow(clippy::struct_excessive_bools)]
+struct Studio {
+    start: Instant,
+    window: Arc<Window>,
+    proxy: EventLoopProxy<AppEvent>,
+    port: PortHandle<PipelineSession>,
+    presenter: PreviewPresenter,
+    backend: EguiBackend,
+    frontend: EguiFrontend,
+    governor: PreviewCadenceGovernor,
+    ctx: egui::Context,
+    // Tick bookkeeping.
+    frame_ready: bool,
+    needs_first_paint: bool,
+    focused: bool,
+    occluded: bool,
+    next_probe: Instant,
+    last_sink_state: SinkState,
+    preview_slot: PreviewSlot,
+    capture_dims: (u32, u32),
+    /// VL (Task 3): physical target and imprecision of the last deferred
+    /// window-lock request.
+    pending_lock_target: Option<(u32, u32, bool)>,
+    first_frame: bool,
+    last_render_ms: f32,
+    /// Finding F14: per-frame production diagnostics (reused buffers — the
+    /// steady-state tick never allocates here).
+    diag: FrameDiag,
+    /// Cached capture-summary cell + the signature it was built from.
+    capture_summary: Option<String>,
+    capture_summary_key: (u32, u32, u32, bool),
+    present_count: u32,
+    present_fps: f32,
+    fps_window_start: Instant,
+    tdr_reported: bool,
+    /// Finding 11: the deadline of the pending egui repaint, as ns since
+    /// [`Self::start`] (0 = none). Written by the repaint callback, read by
+    /// [`Self::set_wait_until`] so a delayed repaint request is honored
+    /// instead of collapsed to "now".
+    repaint_deadline_ns: Arc<AtomicU64>,
+}
+
+impl EguiAppRunner {
+    /// Build the event loop and run it. Startup errors inside `resumed` are
+    /// stashed and returned as [`RunError::Startup`] after the loop ends.
+    pub fn run(opts: RunOptions) -> Result<(), RunError> {
+        let mut builder = EventLoop::<AppEvent>::with_user_event();
+        let event_loop = builder.build().map_err(RunError::EventLoop)?;
+        let proxy = event_loop.create_proxy();
+        let mut runner = Self {
+            opts: Some(opts),
+            studio: None,
+            startup_error: None,
+            proxy: Some(proxy),
+        };
+        event_loop
+            .run_app(&mut runner)
+            .map_err(RunError::EventLoop)?;
+        match runner.startup_error {
+            Some(err) => Err(RunError::Startup(err)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl ApplicationHandler<AppEvent> for EguiAppRunner {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        let (Some(opts), Some(proxy)) = (self.opts.take(), self.proxy.take()) else {
+            return;
+        };
+        match Studio::startup(opts, event_loop, proxy) {
+            Ok(studio) => self.studio = Some(studio),
+            Err(err) => {
+                // Surface through `run`'s `Err` so the CLI exits nonzero.
+                self.startup_error = Some(err);
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if let Some(studio) = self.studio.as_mut() {
+            studio.window_event(event_loop, window_id, event);
+        }
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
+        if let Some(studio) = self.studio.as_mut() {
+            studio.user_event(event_loop, event);
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(studio) = self.studio.as_mut() {
+            studio.about_to_wait(event_loop);
+        }
+    }
+}
+
+/// A saved physical inner size is usable only when both dimensions are nonzero.
+fn saved_initial_size(prefs: &DeviceViewPrefs) -> Option<(u32, u32)> {
+    match prefs.window_size {
+        Some([width, height]) if width > 0 && height > 0 => Some((width, height)),
+        _ => None,
+    }
+}
+
+/// Finish a normal exit, saving the physical size unless the window is
+/// minimized or zero-sized. The exit is requested even when saving fails.
+fn finish_exit_with_size_save(
+    is_minimized: Option<bool>,
+    size: [u32; 2],
+    save: impl FnOnce([u32; 2]) -> Result<(), SettingsError>,
+    exit: impl FnOnce(),
+) -> Result<(), SettingsError> {
+    let result = if is_minimized == Some(true) || size[0] == 0 || size[1] == 0 {
+        Ok(())
+    } else {
+        save(size)
+    };
+    exit();
+    result
+}
+
+impl Studio {
+    /// The full spec §6.6 startup sequence; `Err` aborts with a user-facing
+    /// message (the handler surfaces it through [`EguiAppRunner::run`]).
+    #[allow(clippy::too_many_lines)]
+    fn startup(
+        opts: RunOptions,
+        event_loop: &ActiveEventLoop,
+        proxy: EventLoopProxy<AppEvent>,
+    ) -> Result<Self, String> {
+        // Settings → initial capture request. Finding 26: the load issue is
+        // NOT dropped here — `AppController::new` (below) retains it from the
+        // same store and the shell surfaces the one-time notice.
+        let (prefs, _issue) = opts.store.load_settings();
+        let req = initial_capture_req(&prefs, opts.mock);
+
+        // 1. Hidden window.
+        let attrs = WindowAttributes::default()
+            .with_title(TITLE_CLEAN)
+            .with_visible(false);
+        let attrs = match saved_initial_size(&prefs) {
+            Some((width, height)) => {
+                attrs.with_inner_size(winit::dpi::PhysicalSize::new(width, height))
+            }
+            None => attrs.with_inner_size(winit::dpi::LogicalSize::new(1600.0, 1000.0)),
+        };
+        let window: Arc<Window> = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .map_err(|err| format!("window creation failed: {err}"))?,
+        );
+
+        // 2. Display-handle instance.
+        let display = event_loop.owned_display_handle();
+        let desc = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(display));
+        let instance = wgpu::Instance::new(desc);
+
+        // 3. Surface over the window ('static via rwh Arc blankets).
+        let surface = instance
+            .create_surface(Arc::clone(&window))
+            .map_err(|err| format!("surface creation failed: {err}"))?;
+
+        // 4. GPU context on THIS instance + surface (finding 6): the adapter
+        // is requested surface-compatible and the session consumes the SAME
+        // context — one adapter for capture-plane, compositor, presentation,
+        // and recovery (no second adapter request that can disagree).
+        let ctx = GpuContext::new_with_instance_and_surface(instance.clone(), &surface)
+            .map_err(|err| format!("gpu context failed: {err}"))?;
+
+        // 5. Pipeline session: capture/output threads wake the loop.
+        let dirs: Vec<&Path> = opts.plugins_dirs.iter().map(|p| p.as_path()).collect();
+        let wake_proxy = proxy.clone();
+        let wake: Option<Box<dyn Fn() + Send + Sync>> = Some(Box::new(move || {
+            let _ = wake_proxy.send_event(AppEvent::FrameReady);
+        }));
+        let session = PipelineSession::with_context(&dirs, req, wake, ctx)
+            .map_err(|err| format!("pipeline session failed: {err}"))?;
+        let port = PortHandle::new(session);
+
+        // Plugin manifests for the layer rail (finding 2): single source —
+        // the session's own registry (no second discovery scan). Every
+        // manifest is registered with the controller below so Add Layer can
+        // instantiate it (`instantiate_layer` requires prior registration).
+        let manifests = port.with(|p| p.manifests());
+        if manifests.is_empty() {
+            eprintln!(
+                "greencam: no plugins discovered in {:?} (pass --plugins-dir <DIR>)",
+                opts.plugins_dirs
+            );
+        }
+
+        // The controller shares the same session handle (single submitter).
+        // It is owned by the frontend (no `Arc<Mutex<..>>`: the embedded
+        // `Box<dyn PipelinePort>` is not `Send`/`Sync`); the studio reaches
+        // it only through `EguiFrontend::with_controller` between passes.
+        let mut controller =
+            AppController::new(Box::new(port.clone()), opts.store, current_platform());
+        for manifest in &manifests {
+            controller.register_manifest(manifest.clone());
+        }
+
+        // 6. Presenter + backend on the engine's device/queue — and the
+        // SAME surface-compatible adapter the context already holds (finding
+        // 6): no independent adapter request, so capabilities and recovery
+        // can never disagree with the session's context.
+        let (device, queue, adapter) = port.with(|p| {
+            let ctx = p.engine().ctx();
+            (
+                ctx.device().clone(),
+                ctx.queue().clone(),
+                ctx.adapter().clone(),
+            )
+        });
+        let caps = surface.get_capabilities(&adapter);
+        let size = window.inner_size();
+
+        let window_for_factory = Arc::clone(&window);
+        let factory: SurfaceFactory = Box::new(move || {
+            instance
+                .create_surface(Arc::clone(&window_for_factory))
+                .map(|s| Box::new(WgpuSurfaceApi::new(s)) as Box<dyn SurfaceApi>)
+                .map_err(|err| PresenterError::SurfaceCreation(err.to_string()))
+        });
+        let mut presenter = PreviewPresenter::new(device.clone(), queue.clone(), Some(factory));
+        presenter
+            .attach_surface(
+                Box::new(WgpuSurfaceApi::new(surface)),
+                &caps,
+                (size.width, size.height),
+            )
+            .map_err(|err| format!("surface configure failed: {err}"))?;
+
+        let format = presenter.surface_format();
+        let pass = Arc::new(Mutex::new(PassState::default()));
+        let renderer = EguiWgpu31Renderer::new(&device, &queue, format);
+        let backend = EguiBackend::new(renderer, Arc::clone(&pass));
+
+        // 7. egui context + egui-winit state + AccessKit.
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        // Finding 11: record egui's ACTUAL repaint deadline so
+        // [`Studio::set_wait_until`] honors it instead of collapsing every
+        // pending repaint to "now" — an immediate request records `now` (the
+        // loop still wakes at once), a delayed one records `now + delay`.
+        // Single-viewport app: the viewport id needs no filtering. Absurd
+        // delays (checked_add overflow / ns overflow) degrade to "immediate"
+        // rather than freezing a pending repaint.
+        let repaint_origin = Instant::now();
+        let repaint_deadline_ns = Arc::new(AtomicU64::new(0));
+        let deadline_cell = Arc::clone(&repaint_deadline_ns);
+        ctx.set_request_repaint_callback(move |info: RequestRepaintInfo| {
+            let deadline = repaint_origin
+                .checked_add(info.delay)
+                .unwrap_or(repaint_origin);
+            let ns = deadline
+                .saturating_duration_since(repaint_origin)
+                .as_nanos();
+            deadline_cell.store(u64::try_from(ns).unwrap_or(0), Ordering::Relaxed);
+        });
+        let mut winit_state = egui_winit::State::new(
+            ctx.clone(),
+            ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            Some(device.limits().max_texture_dimension_2d as usize),
+        );
+        winit_state.init_accesskit(event_loop, &window, proxy.clone());
+
+        let mut studio = Self {
+            start: repaint_origin,
+            window: Arc::clone(&window),
+            proxy,
+            port,
+            presenter,
+            backend,
+            frontend: EguiFrontend::new(
+                ctx.clone(),
+                winit_state,
+                controller,
+                Arc::clone(&window),
+                manifests,
+                pass,
+                current_platform(),
+                vcam_setup_helper_available(),
+            ),
+            governor: PreviewCadenceGovernor::new(),
+            ctx,
+            frame_ready: false,
+            needs_first_paint: true,
+            focused: true,
+            occluded: false,
+            next_probe: Instant::now() + REPROBE_INTERVAL,
+            last_sink_state: SinkState::Ready,
+            preview_slot: PreviewSlot::TargetA,
+            capture_dims: initial_capture_dims(&prefs),
+            pending_lock_target: None,
+            first_frame: false,
+            last_render_ms: 0.0,
+            diag: FrameDiag::default(),
+            capture_summary: None,
+            capture_summary_key: (0, 0, 0, false),
+            present_count: 0,
+            present_fps: 0.0,
+            fps_window_start: Instant::now(),
+            tdr_reported: false,
+            repaint_deadline_ns,
+        };
+
+        // Bind the preview slots up front (TDR/resize rebind them later),
+        // enumerate devices/sinks, then show the window.
+        studio.rebind_preview_slots();
+        studio.reprobe();
+        window.set_visible(true);
+        Ok(studio)
+    }
+
+    /// Re-enumerate cameras + output sinks into the frontend.
+    fn reprobe(&mut self) {
+        let cameras = enumerate_capture_devices()
+            .into_iter()
+            .map(|dev| CameraOption {
+                id: dev.device_id,
+                name: dev.label,
+            })
+            .collect();
+        let sinks = enumerate_output_sinks()
+            .into_iter()
+            .map(|sink| SinkOption {
+                id: sink.sink_id.to_owned(),
+                name: sink_name(sink.kind).to_owned(),
+            })
+            .collect();
+        let changed = self
+            .frontend
+            .set_enumeration(cameras, sinks, vcam_setup_helper_available());
+        // F39: a changed enumeration must reach the screen even when idle —
+        // request a repaint so `about_to_wait` schedules a UI pass that
+        // publishes the new devices (an unchanged probe repaints nothing).
+        if changed {
+            self.ctx.request_repaint();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        if self.window.id() != window_id {
+            return;
+        }
+        let repaint = self.frontend.on_window_event(&self.window, &event);
+        match event {
+            WindowEvent::CloseRequested => {
+                let dirty = self.frontend.with_controller(|ctrl| ctrl.is_dirty());
+                if dirty {
+                    // Unsaved-Look quit confirmation modal (the only M5 modal).
+                    self.frontend.request_close();
+                } else {
+                    self.exit_with_remembered_size(event_loop);
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                let regained = focused && !self.focused;
+                self.focused = focused;
+                if regained && matches!(self.last_sink_state, SinkState::NeedsSystemInstall { .. })
+                {
+                    self.reprobe();
+                }
+                self.update_attention();
+            }
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                self.update_attention();
+            }
+            WindowEvent::Resized(size) => {
+                // F33: the swapchain must follow the window's physical size —
+                // reconfigure before the next acquisition (zero-sized
+                // minimized windows are skipped inside). On immediate-apply
+                // platforms (including Wayland floating windows), applying the
+                // lock updates `window.inner_size()` synchronously with no
+                // follow-up `Resized`, so reconfigure once with the final size.
+                let current = (size.width, size.height);
+                let mut target_surface = current;
+                // VL (Task 3): consume the next one-shot echo, lock first.
+                // The pending slot is the single-shot contract: an echoed
+                // event never falls through to another derivation. An
+                // off-tolerance echo explains once and issues no request.
+                let mut consumed_echo = false;
+                if let Some((width, height, imprecise)) = self.pending_lock_target.take() {
+                    consumed_echo = true;
+                    let target = (width, height);
+                    let action = window_lock_action(current, Some(current), Some(target));
+                    if action == LockAction::ConsumeEcho
+                        && window_lock_echo_needs_explanation(current, target, imprecise)
+                    {
+                        self.frontend.arm_window_fit_explained();
+                    }
+                }
+                if !consumed_echo {
+                    // A user-driven Resized (including the first-map lock of
+                    // the initial default) reads CURRENT geometry and fresh
+                    // preferences; it never reuses an armed payload or a
+                    // previous pass's last_layout directly.
+                    if let Some(req) = self.frontend.window_lock_geometry() {
+                        if let Some(applied) = self.apply_window_lock(&req, event_loop) {
+                            if applied.0 > 0 && applied.1 > 0 {
+                                target_surface = applied;
+                            }
+                        }
+                    }
+                }
+                self.presenter.reconfigure_for_size(target_surface);
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                // F33: physical size is unchanged, so no surface reconfigure;
+                // scale-dependent state is read per pass by the frontend and
+                // egui-winit requested the repaint for the new scale.
+            }
+            _ => {}
+        }
+        if repaint {
+            self.ctx.request_repaint();
+        }
+    }
+
+    /// VL (Task 3): derive and request ONE width-preserving window lock from
+    /// live window facts. The target is remembered only for a deferred request;
+    /// its echo is consumed by `Resized` without deriving another request.
+    /// Returns the immediate size on synchronous platforms (including Wayland
+    /// floating windows), where no follow-up `Resized` arrives.
+    fn apply_window_lock(
+        &mut self,
+        req: &WindowFitRequest,
+        event_loop: &ActiveEventLoop,
+    ) -> Option<(u32, u32)> {
+        let inner = self.window.inner_size();
+        let current = (inner.width, inner.height);
+        let os_scale = self.window.scale_factor() as f32;
+        // winit 0.30 exposes the full primary-monitor size, not a work area;
+        // Wayland may report no monitor, which means no clamp bound.
+        let work_area = event_loop
+            .primary_monitor()
+            .map(|monitor| monitor.size())
+            .map(|size| (size.width, size.height));
+        let target = self.frontend.with_controller(|ctrl| {
+            ctrl.plan_window_lock(&WindowFitInput {
+                inner_px: current,
+                os_scale,
+                output_aspect_px: req.output_aspect_px,
+                chrome_w_pts: req.chrome_w_pts,
+                chrome_h_pts: req.chrome_h_pts,
+                work_area_px: work_area,
+            })
+        });
+        let target_px = (target.width_px, target.height_px);
+        let (width, height) = match window_lock_action(current, None, Some(target_px)) {
+            LockAction::Request(width, height) => (width, height),
+            LockAction::Keep => {
+                if target.imprecise {
+                    self.frontend.arm_window_fit_explained();
+                }
+                return None;
+            }
+            LockAction::ConsumeEcho => return None,
+        };
+
+        let applied = self
+            .window
+            .request_inner_size(winit::dpi::PhysicalSize::new(width, height))
+            .map(|size| (size.width, size.height));
+        if lock_request_has_deferred_echo(applied) {
+            // Only `None` means the display system will deliver the echo.
+            self.pending_lock_target = Some((target.width_px, target.height_px, target.imprecise));
+            return None;
+        }
+        if let Some(applied) = applied {
+            // `Some` is an immediate result, not proof of a later `Resized`;
+            // in particular, native Wayland may return the current size when
+            // the compositor refuses the request, or resize immediately on a
+            // floating window. Never leave a stale echo slot.
+            if window_lock_echo_needs_explanation(applied, target_px, target.imprecise) {
+                self.frontend.arm_window_fit_explained();
+            }
+            return Some(applied);
+        }
+        None
+    }
+
+    /// Reconfigure the swapchain after a synchronous `request_inner_size`
+    /// result. Returns `true` when the surface size actually changed so the
+    /// current tick skips presenting a frame tessellated for the old size and
+    /// schedules a repaint at the new size.
+    fn apply_immediate_resize(&mut self, applied: (u32, u32)) -> bool {
+        let before = self.presenter.surface_size();
+        let Some(size) = immediate_resize_reconfigure(before, applied) else {
+            return false;
+        };
+        self.presenter.reconfigure_for_size(size);
+        if self.presenter.surface_size() == before {
+            return false;
+        }
+        self.ctx.request_repaint();
+        true
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
+        match event {
+            AppEvent::FrameReady => {
+                // Finding 11: a capture wakeup must NOT become an egui repaint
+                // request. The `frame_ready` flag alone drives the arrival tick
+                // in `about_to_wait`; requesting a repaint here would leave a
+                // pending repaint that the governor-shed arrival cannot clear
+                // (the UI pass never runs), so the next tick would accept it as
+                // a UI-only tick and present anyway — bypassing the cadence
+                // governor. Capture-driven presents are gated solely by the
+                // governor in `run_tick`.
+                self.frame_ready = true;
+            }
+            AppEvent::AccessKit(ev) => {
+                let ours = self.window.id() == ev.window_id;
+                if ours {
+                    match ev.window_event {
+                        egui_winit::accesskit_winit::WindowEvent::InitialTreeRequested => {
+                            // Force a pass that emits the AccessKit tree.
+                            self.ctx.request_repaint();
+                        }
+                        egui_winit::accesskit_winit::WindowEvent::ActionRequested(request) => {
+                            self.frontend.on_accesskit_action(request);
+                            // F39: the action mutates UI state — schedule the
+                            // pass that renders it (idle windows get none from
+                            // capture wakeups).
+                            self.ctx.request_repaint();
+                        }
+                        egui_winit::accesskit_winit::WindowEvent::AccessibilityDeactivated => {}
+                    }
+                }
+            }
+            AppEvent::RvmDirPicked(Some(path)) => {
+                let dir = path.to_string_lossy().into_owned();
+                let result = self.frontend.with_controller(|ctrl| {
+                    let mut prefs = ctrl.prefs().clone();
+                    prefs.rvm_weights_dir = Some(dir);
+                    ctrl.apply_device_prefs(prefs)
+                });
+                if let Err(err) = result {
+                    eprintln!("greencam: failed to persist RVM weights dir: {err}");
+                }
+                // F39: the picked directory changed device prefs — schedule
+                // the pass that shows the new state.
+                self.ctx.request_repaint();
+            }
+            AppEvent::RvmDirPicked(None) => {}
+            AppEvent::PluginFilePicked {
+                instance_id,
+                param_name,
+                path: Some(path),
+                dimensions,
+            } => {
+                let mut commands = vec![UiCommand::SetLayerParam {
+                    instance_id,
+                    name: param_name,
+                    value: ParamValue::File(Some(path)),
+                }];
+                if let Some((img_w, img_h)) = dimensions {
+                    let rect_cmd = self.frontend.with_controller(|ctrl| {
+                        let (pos_param, size_param) = ctrl.rect_param_pair(instance_id)?;
+                        let (out_w, out_h) = match ctrl.prefs().output_resolution {
+                            360 => greencam_core::OutputPreset::P360,
+                            720 => greencam_core::OutputPreset::P720,
+                            _ => greencam_core::OutputPreset::P1080,
+                        }
+                        .dimensions();
+                        let [x, y, w, h] = crate::app::viewport_math::centered_rect_for_image(
+                            img_w, img_h, out_w, out_h,
+                        );
+                        Some(UiCommand::UpdateLayerRect {
+                            instance_id,
+                            pos_param,
+                            pos: [x, y],
+                            size_param,
+                            size: [w, h],
+                            dragging: false,
+                        })
+                    });
+                    if let Some(cmd) = rect_cmd {
+                        commands.push(cmd);
+                    }
+                }
+                self.apply_commands(commands, event_loop);
+                // F39: the applied param changed layer state — schedule the
+                // pass that shows it.
+                self.ctx.request_repaint();
+            }
+            AppEvent::PluginFilePicked { path: None, .. } => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now = Instant::now();
+        if now >= self.next_probe {
+            self.next_probe = now + REPROBE_INTERVAL;
+            if !self.occluded {
+                self.reprobe();
+            }
+        }
+        let arrival = std::mem::take(&mut self.frame_ready);
+        let needs_first_paint = self.needs_first_paint;
+        self.needs_first_paint = false;
+        // Finding 11: honor egui's ACTUAL repaint state — a pending repaint
+        // schedules a tick only once its recorded deadline is due (immediate
+        // requests record `now`; delayed ones record `now + delay`). Capture
+        // wakeups never request a repaint, so a governor-shed arrival cannot
+        // leave a pending repaint that the next UI-only tick would accept
+        // and present anyway.
+        let repaint_pending = self.ctx.has_requested_repaint();
+        if !repaint_pending {
+            self.repaint_deadline_ns.store(0, Ordering::Relaxed);
+        }
+        if !wake_schedules_tick(
+            needs_first_paint,
+            arrival,
+            repaint_pending,
+            self.repaint_due(now),
+        ) {
+            self.set_wait_until(event_loop, now);
+            return;
+        }
+        self.run_tick(event_loop, arrival);
+    }
+
+    /// The pending egui repaint's recorded deadline (finding 11), relative
+    /// to [`Self::start`]; `None` when no repaint is pending.
+    fn repaint_deadline(&self) -> Option<Instant> {
+        let ns = self.repaint_deadline_ns.load(Ordering::Relaxed);
+        (ns != 0).then(|| self.start + Duration::from_nanos(ns))
+    }
+
+    /// True once the pending repaint's recorded delay has elapsed (`None`
+    /// deadline = treat as due, so an unknown deadline never freezes a UI
+    /// repaint).
+    fn repaint_due(&self, now: Instant) -> bool {
+        self.repaint_deadline()
+            .is_none_or(|deadline| now >= deadline)
+    }
+
+    /// One frame tick, mirroring [`crate::surface::AppRuntime::tick`]'s exact
+    /// step order. `arrival` = a capture frame arrived since the last tick.
+    #[allow(clippy::too_many_lines)]
+    fn run_tick(&mut self, event_loop: &ActiveEventLoop, arrival: bool) {
+        let now = Instant::now();
+        let now_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        // 1. Frame boundary: at most one coalesced config publish.
+        self.frontend
+            .with_controller(|ctrl| ctrl.flush_frame_boundary());
+
+        // 2 + 3. Render tick + generation sync (capture arrivals only).
+        let mut skip_ui = false;
+        if arrival {
+            let render_start = Instant::now();
+            match self.port.with(|p| p.tick_render()) {
+                Err(RenderError::DeviceLost(msg)) => {
+                    // Finding 7: `render_frame` auto-recovers before returning
+                    // this error, so the engine is either already rebuilt
+                    // (sync's DeviceRebuild arm completes the handover) or
+                    // recovery is still failing. Retry it here; once healthy
+                    // again, complete the presenter/backend handover now.
+                    self.report_device_lost(&msg);
+                    skip_ui = true;
+                    let recovered = self
+                        .port
+                        .with(|p| p.engine_mut().recover_from_device_lost())
+                        .is_ok();
+                    if recovered {
+                        let (device_gen, target_gen) = self.port.with(|p| {
+                            let engine = p.engine();
+                            (engine.ctx().generation(), engine.target_generation())
+                        });
+                        self.finish_tdr_recovery(device_gen, target_gen);
+                    }
+                }
+                Ok(outcome) => {
+                    self.last_render_ms = render_start.elapsed().as_secs_f32() * 1000.0;
+                    self.preview_slot = preview_slot_of(outcome.preview_slot);
+                    self.capture_dims = (outcome.width.max(1), outcome.height.max(1));
+                    self.first_frame = true;
+                    match self
+                        .presenter
+                        .sync_generations(outcome.device_generation, outcome.target_generation)
+                    {
+                        PresenterSync::UpToDate => {}
+                        PresenterSync::TargetRebind => self.rebind_preview_slots(),
+                        PresenterSync::DeviceRebuild => {
+                            // Finding 7: the engine rebuilt (new device, bumped
+                            // epoch); the presenter deliberately still holds the
+                            // OLD handles until `reconfigure_for_tdr` installs
+                            // them. Complete the handover, then resume ticking.
+                            self.finish_tdr_recovery(
+                                outcome.device_generation,
+                                outcome.target_generation,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if skip_ui {
+            self.set_wait_until(event_loop, now);
+            return;
+        }
+
+        // 4. Cadence governor (finding 11: every capture-driven present
+        //    passes the governor — capture wakeups never carry a repaint
+        //    request, so a shed arrival cannot resurface as a UI-only tick).
+        //    UI-only ticks stay ungated for UI responsiveness.
+        if !arrival_presents(arrival, &mut self.governor, now) {
+            self.set_wait_until(event_loop, now);
+            return;
+        }
+
+        // 5. UI pass (frontend + present).
+        // Finding F14: record this frame's REAL engine diagnostics before the
+        // pass so this tick's fold sees them; arrival ticks only (a render
+        // happened this tick).
+        if arrival {
+            self.refresh_frame_diag();
+            self.frontend.record_frame_diagnostics(&self.diag);
+        }
+        let snapshot = self.port.with(|p| p.poll_status());
+        self.last_sink_state = snapshot.sink_state.clone();
+        let sink_state = snapshot.sink_state;
+        // Finding F14: UI CPU delta = view-model build + egui pass +
+        // tessellation (`05` §9), measured around the UI boundary.
+        let ui_start = Instant::now();
+        let (vm, ui_scale, mirror_preview, mirror_output) = self.frontend.with_controller(|ctrl| {
+            (
+                ctrl.build_view_model(now_ms),
+                ctrl.prefs().ui_scale,
+                ctrl.prefs().mirror_preview,
+                ctrl.mirror_output(),
+            )
+        });
+        self.ctx.set_zoom_factor(ui_scale);
+        // The compositor mirrors the source into TargetA/B whenever either
+        // mirror flag is enabled so plugins and future AI operate on the
+        // mirrored source. The renderer only adds a draw-time UV flip when
+        // Compare holds raw CameraBase (applying `mirror_preview`), or when
+        // only `mirror_output` is set (un-flipping the mirrored composite for
+        // the unmirrored self-view).
+        let well_slot = if self.frontend.shell.compare_hold {
+            PreviewSlot::CameraBase
+        } else {
+            self.preview_slot
+        };
+        let preview_flip = if self.frontend.shell.compare_hold {
+            mirror_preview
+        } else {
+            mirror_output && !mirror_preview
+        };
+        self.backend
+            .renderer
+            .set_preview_mirror(well_slot, preview_flip);
+        self.frontend.set_tick_context(TickContext {
+            sink_state,
+            preview_slot: self.preview_slot,
+            capture_dims: self.capture_dims,
+            cadence: self.governor.cadence(),
+            present_fps: self.present_fps,
+            frame_ms: self.last_render_ms,
+            // Finding 41: governor-shed drops PLUS presenter acquisition
+            // drops (timeout/validation failures the presenter counted).
+            preview_drops: preview_drop_count(&self.governor, self.presenter.frames_dropped()),
+            fps_sheds: self.governor.shed_events(),
+            first_frame: self.first_frame,
+        });
+        let strings = StringTable::new();
+        let (width, height) = self.presenter.surface_size();
+        let input = FrameInput {
+            surface_width: width,
+            surface_height: height,
+            now_ms,
+        };
+        let (_commands, paint) = self.frontend.run(&vm, &strings, input);
+        self.diag.ui_cpu_delta_ns =
+            Some(u32::try_from(ui_start.elapsed().as_nanos()).unwrap_or(u32::MAX));
+        self.frontend
+            .finish_platform_output(&self.window, event_loop);
+        // Finding F14: feed the folded gate to the cadence governor (arrival
+        // ticks only — F11 keeps UI-only ticks ungated), so over-budget frames
+        // shed 60→30 at the next arrival gate.
+        if arrival {
+            if let Some(gate) = self.frontend.folded_gate() {
+                self.governor
+                    .note_gate_sample(now, u64::from(gate.p95_ns), gate.budget_ns);
+            }
+        }
+        if self.frontend.take_reprobe() {
+            self.reprobe();
+        }
+
+        // 6. Effects the shell/studio produced.
+        let effects = self.frontend.take_effects();
+        self.dispatch_effects(effects, event_loop);
+
+        // 6b. VL (Task 2/3): drain the shell's re-lock request; skip presenting
+        // a frame tessellated for the old size if the display backend applied
+        // the resize synchronously (Wayland floating windows).
+        let mut resized_in_tick = false;
+        if let Some(req) = self.frontend.take_window_lock() {
+            if let Some(applied) = self.apply_window_lock(&req, event_loop) {
+                resized_in_tick = self.apply_immediate_resize(applied);
+            }
+        }
+
+        // 7. Present (tick 2 of the AM-29 submit model). Finding 41: only a
+        // successful present counts toward FPS — a failed acquisition
+        // (Dropped/Reconfigured/…) is presenter-side drop accounting, never a
+        // presented frame. Skip presenting a frame tessellated for the old
+        // size if step 6b synchronously resized the swapchain.
+        if paint.painted && !resized_in_tick {
+            let outcome = self.presenter.present(&mut self.backend);
+            if present_counts(outcome) {
+                self.note_present(now);
+            }
+        }
+        self.update_window_title();
+        self.set_wait_until(event_loop, now);
+    }
+
+    /// Finding F14: refill `self.diag` from REAL engine state + this tick's
+    /// measurements. Called on arrival ticks AFTER `tick_render` and BEFORE
+    /// the UI pass, so the sample lands in this pass's fold. Split borrows:
+    /// `port.with` immutably borrows the port handle; the closure mutates the
+    /// (disjoint) `diag` buffers in place — zero steady-state allocation.
+    fn refresh_frame_diag(&mut self) {
+        let Self {
+            port,
+            diag,
+            capture_dims,
+            frontend,
+            capture_summary,
+            capture_summary_key,
+            last_render_ms,
+            ..
+        } = self;
+
+        // Total active = this tick's render wall time — the honest UI-side
+        // measure of active frame time (`greencam-gpu` exposes no per-stage
+        // samples to the UI thread).
+        diag.total_active_ns =
+            u32::try_from((*last_render_ms * 1_000_000.0) as u64).unwrap_or(u32::MAX);
+
+        // Engine timing state (read-only access between frames).
+        port.with(|p| {
+            let engine = p.engine();
+            diag.timing_source_gpu =
+                matches!(engine.timing_source(), TimingSource::GpuTimestampQuery);
+            diag.layers.clear();
+            if let Some(timings) = engine.last_layer_timings() {
+                diag.unattributed_gpu_ns = timings.unattributed_ns;
+                for sample in &timings.layers {
+                    diag.layers.push(LayerCostSample {
+                        instance_id: sample.instance_id,
+                        gpu_ns: sample.gpu_ns,
+                        passes: sample.passes,
+                    });
+                }
+            } else {
+                diag.unattributed_gpu_ns = 0;
+            }
+            if let Some(stats) = engine.cache_stats() {
+                diag.cache_used = Some(u32::try_from(stats.occupancy).unwrap_or(u32::MAX));
+                diag.cache_total =
+                    Some(u32::try_from(GpuLimits::default().max_pipelines).unwrap_or(u32::MAX));
+            } else {
+                diag.cache_used = None;
+                diag.cache_total = None;
+            }
+            diag.vram_used_mib =
+                Some(engine.textures().total_vram_bytes() as f32 / (1024.0 * 1024.0));
+            diag.vram_total_mib =
+                Some(GpuLimits::default().max_texture_bytes_process as f32 / (1024.0 * 1024.0));
+        });
+        diag.asset_budget_exceeded = port.with(|p| p.asset_budget_exceeded());
+
+        // Capture summary cell — rebuilt only when dims/fps/codec change.
+        // Finding 17: the codec half follows the device's ACTUAL negotiated
+        // wire format when the backend reports one; the requested codec is
+        // only the fallback (mock / codec-blind backend).
+        let (fps, requested_mjpg, negotiated_codec) = frontend.with_controller(|ctrl| {
+            let prefs = ctrl.prefs();
+            (
+                prefs.capture_fps,
+                prefs.capture_mjpg,
+                ctrl.negotiated_codec(),
+            )
+        });
+        let mjpg = match negotiated_codec {
+            Some(RawCaptureFormat::Mjpg) => true,
+            Some(_) => false,
+            None => requested_mjpg,
+        };
+        let key = (capture_dims.0, capture_dims.1, fps, mjpg);
+        diag.capture_key = key;
+        if key != *capture_summary_key {
+            *capture_summary_key = key;
+            *capture_summary = Some(format!(
+                "{}p{} {}",
+                capture_dims.1,
+                fps,
+                if mjpg { "MJPG" } else { "YUYV" }
+            ));
+            diag.capture_summary.clone_from(capture_summary);
+        }
+    }
+
+    /// Save the final physical inner size, report a failure, then exit either way.
+    fn exit_with_remembered_size(&mut self, event_loop: &ActiveEventLoop) {
+        let size = self.window.inner_size();
+        let result = finish_exit_with_size_save(
+            self.window.is_minimized(),
+            [size.width, size.height],
+            |size| {
+                self.frontend
+                    .with_controller(|ctrl| ctrl.remember_window_size(size))
+            },
+            || event_loop.exit(),
+        );
+        if let Err(err) = result {
+            eprintln!("greencam: failed to remember window size: {err}");
+        }
+    }
+
+    /// Execute effects outside the frame tick (mirrors
+    /// `AppRuntime::dispatch_effects`).
+    fn dispatch_effects(&mut self, effects: Vec<AppEffect>, event_loop: &ActiveEventLoop) {
+        for effect in effects {
+            match effect {
+                AppEffect::UnquarantineShader(plugin_id) => {
+                    self.port.with(|p| p.unquarantine_shader(&plugin_id));
+                }
+                AppEffect::ReconfigureCapture(req) => {
+                    self.port.with(|p| p.reconfigure_capture(req));
+                }
+                AppEffect::SendOutputCmd(cmd) => {
+                    self.port.with(|p| p.send_output_cmd(cmd));
+                }
+                AppEffect::QuitNow => self.exit_with_remembered_size(event_loop),
+                AppEffect::CopyToClipboard(text) => self.ctx.copy_text(text),
+                AppEffect::OpenRvmDirPicker => self.spawn_rvm_picker(),
+                AppEffect::OpenPluginFilePicker {
+                    instance_id,
+                    param_name,
+                    extensions,
+                } => self.spawn_file_picker(instance_id, param_name, extensions),
+                // Reserved (M5: `vcam_setup_helper_available() == false`).
+                AppEffect::LaunchVcamSetupHelper => {}
+            }
+        }
+    }
+
+    /// Apply frozen commands directly (picker results fed back off-tick).
+    fn apply_commands(&mut self, cmds: Vec<UiCommand>, event_loop: &ActiveEventLoop) {
+        let effects = self.frontend.with_controller(|ctrl| {
+            let mut effects = Vec::new();
+            for cmd in cmds {
+                effects.extend(ctrl.apply(cmd));
+            }
+            effects
+        });
+        self.dispatch_effects(effects, event_loop);
+    }
+
+    fn update_attention(&mut self) {
+        self.governor.set_attention(self.attention());
+    }
+
+    fn attention(&self) -> WindowAttention {
+        if self.occluded {
+            WindowAttention::Occluded
+        } else if self.focused {
+            WindowAttention::Focused
+        } else {
+            WindowAttention::Unfocused
+        }
+    }
+
+    fn update_window_title(&mut self) {
+        let dirty = self.frontend.with_controller(|ctrl| ctrl.is_dirty());
+        self.window
+            .set_title(if dirty { TITLE_DIRTY } else { TITLE_CLEAN });
+    }
+
+    fn rebind_preview_slots(&mut self) {
+        for slot in PREVIEW_SLOTS {
+            if let Some(view) = self.port.with(|p| p.preview_view(slot)) {
+                self.backend.bind_external_texture(slot, &view);
+            }
+        }
+    }
+
+    /// Finding 7: complete the TDR handover once the engine recovered —
+    /// presenter reconfigure on the NEW device → backend atlas rebuild → all
+    /// preview slot rebinds (strictly ordered, mirroring
+    /// [`crate::surface::AppRuntime::recover_tdr`]). No cross-device command
+    /// ever reaches the old handles.
+    fn finish_tdr_recovery(&mut self, device_generation: u64, target_generation: u64) {
+        let (device, queue) = self.port.with(|p| {
+            let ctx = p.engine().ctx();
+            (ctx.device().clone(), ctx.queue().clone())
+        });
+        self.presenter.reconfigure_for_tdr(
+            device.clone(),
+            queue.clone(),
+            device_generation,
+            target_generation,
+        );
+        self.backend
+            .rebuild_on_device_lost(&device, &queue, self.presenter.surface_format());
+        self.rebind_preview_slots();
+        // Finding 29: re-hand the fresh worker handles — the Capture Thread
+        // still holds the old writer (dropped ring) and the Output Thread
+        // only re-hands on explicit Attach; without this both stall after an
+        // otherwise successful rebuild.
+        self.port.with(|p| p.renew_worker_handles());
+        // Re-arm the one-shot loss log for the next recovery cycle.
+        self.tdr_reported = false;
+    }
+
+    fn note_present(&mut self, now: Instant) {
+        self.present_count = self.present_count.saturating_add(1);
+        let elapsed = now.saturating_duration_since(self.fps_window_start);
+        if elapsed >= Duration::from_secs(1) {
+            self.present_fps = self.present_count as f32 / elapsed.as_secs_f32().max(0.001);
+            self.present_count = 0;
+            self.fps_window_start = now;
+        }
+    }
+
+    fn report_device_lost(&mut self, msg: &str) {
+        if !self.tdr_reported {
+            self.tdr_reported = true;
+            eprintln!("greencam: GPU device lost ({msg}); recovering — preview paused until recovery completes");
+        }
+    }
+
+    fn set_wait_until(&mut self, event_loop: &ActiveEventLoop, now: Instant) {
+        // Finding 11: never collapse a pending egui repaint to "now" — wait
+        // at most the cadence interval, and at the repaint's recorded
+        // deadline when it is sooner (an immediate request records `now`, so
+        // it still wakes at once; a delayed one is honored).
+        let mut deadline = now + self.governor.target_interval();
+        if let Some(d) = self.repaint_deadline() {
+            deadline = deadline.min(d);
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+    }
+
+    // -- native pickers (non-blocking: rfd on a worker thread) --------------
+
+    fn spawn_rvm_picker(&self) {
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let path = rfd::FileDialog::new()
+                .set_title("Select RVM weights directory")
+                .pick_folder();
+            let _ = proxy.send_event(AppEvent::RvmDirPicked(path));
+        });
+    }
+
+    fn spawn_file_picker(&self, instance_id: u64, param_name: String, extensions: Vec<String>) {
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Select layer asset file");
+            if !extensions.is_empty() {
+                dialog = dialog.add_filter("Layer assets", &extensions);
+            }
+            let path = dialog.pick_file();
+            let dimensions = path
+                .as_deref()
+                .and_then(greencam_gpu::texture::probe_asset_dimensions);
+            let _ = proxy.send_event(AppEvent::PluginFilePicked {
+                instance_id,
+                param_name,
+                path,
+                dimensions,
+            });
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup helpers
+// ---------------------------------------------------------------------------
+
+/// Initial capture request from persisted prefs + the `--mock` flag.
+fn initial_capture_req(prefs: &DeviceViewPrefs, mock: bool) -> CaptureReq {
+    let (width, height) = initial_capture_dims(prefs);
+    CaptureReq {
+        device_id: if mock {
+            Some(MOCK_DEVICE_ID.to_owned())
+        } else {
+            prefs.camera_id.clone()
+        },
+        width,
+        height,
+        fps: prefs.capture_fps.max(1),
+        preferred_formats: vec![FrameFormat::Yuyv, FrameFormat::Nv12],
+        // Finding 17: the capture-mode control's codec preference drives
+        // negotiation — MJPG ranks ahead when the user picked MJPG.
+        prefer_mjpg: prefs.capture_mjpg,
+    }
+}
+
+/// Persisted output resolution → physical capture dimensions (16:9).
+fn initial_capture_dims(prefs: &DeviceViewPrefs) -> (u32, u32) {
+    match prefs.output_resolution {
+        360 => (640, 360),
+        720 => (1280, 720),
+        _ => (1920, 1080),
+    }
+}
+
+/// Sink option label: `Preview (In-App)` first, then `Virtual Camera`.
+fn sink_name(kind: SinkKind) -> &'static str {
+    match kind {
+        SinkKind::Preview => StringTable::new().get(StrKey::SinkPreviewName),
+        SinkKind::VirtualCamera | SinkKind::Bridge => {
+            StringTable::new().get(StrKey::SinkVirtualCameraName)
+        }
+    }
+}
+
+/// Frozen `PreviewSlot` discriminants (`CameraBase = 0`, `TargetA = 1`,
+/// `TargetB = 2`); unknown values clamp to `TargetB`.
+fn preview_slot_of(value: u32) -> PreviewSlot {
+    match value {
+        0 => PreviewSlot::CameraBase,
+        1 => PreviewSlot::TargetA,
+        _ => PreviewSlot::TargetB,
+    }
+}
+
+/// Finding 11: does this event-loop wakeup schedule a frame tick?
+/// Framework-independent (no winit/egui) so tests drive the exact scheduling
+/// the window uses. Capture wakeups ([`AppEvent::FrameReady`]) set `arrival`
+/// only and never an egui repaint request; a pending repaint schedules a tick
+/// only once its recorded deadline is due ([`Studio::repaint_due`]).
+fn wake_schedules_tick(
+    needs_first_paint: bool,
+    arrival: bool,
+    repaint_pending: bool,
+    repaint_due: bool,
+) -> bool {
+    needs_first_paint || arrival || (repaint_pending && repaint_due)
+}
+
+/// Finding 11: does a capture arrival present? Only arrival-driven presents
+/// consult the cadence governor (the governor counts capture frames, not UI
+/// repaints); UI-only ticks skip the gate so menus/hover stay responsive.
+fn arrival_presents(arrival: bool, governor: &mut PreviewCadenceGovernor, now: Instant) -> bool {
+    !arrival || governor.on_capture_frame(now)
+}
+
+/// Finding 41: does a present outcome count toward presented FPS? Only the
+/// two successful outcomes — `Presented` and `PresentedSuboptimal` (the
+/// presenter returns `PresentedSuboptimal` when the swapchain went suboptimal;
+/// it reconfigures on the next tick). Every failed acquisition
+/// (`Dropped`/`Reconfigured`/`Occluded`/…) is drop accounting, not a present.
+fn present_counts(outcome: SurfaceFrameOutcome) -> bool {
+    matches!(
+        outcome,
+        SurfaceFrameOutcome::Presented | SurfaceFrameOutcome::PresentedSuboptimal
+    )
+}
+
+/// Finding 41: total preview drops = governor-shed frames (cap/shed/idle)
+/// PLUS the presenter's own acquisition drops. Both feed the diagnostics
+/// panel's drop count.
+fn preview_drop_count(governor: &PreviewCadenceGovernor, presenter_drops: u64) -> u64 {
+    governor.frames_dropped().saturating_add(presenter_drops)
+}
+
+/// First-pass chrome for the initial window lock. T2's `last_layout` is not
+/// available yet; after the first pass, `current_window_fit` remains the sole
+/// geometry source. The narrow gutter mirrors T2's private 28 px constant.
+fn initial_window_lock_geometry(prefs: &DeviceViewPrefs, logical_width: f32) -> WindowFitRequest {
+    const NARROW_GUTTER_PTS: f32 = 28.0;
+
+    let layout = ShellLayout::from_width(logical_width);
+    let left_w = prefs.rail_widths[0].clamp(240, 360) as f32;
+    let right_w = prefs.rail_widths[1].clamp(260, 400) as f32;
+    let chrome_w_pts = match layout {
+        ShellLayout::Wide | ShellLayout::Standard => left_w + right_w,
+        ShellLayout::Compact => right_w,
+        ShellLayout::Narrow => NARROW_GUTTER_PTS,
+    };
+    let diag_h = if prefs.diagnostics_open {
+        diagnostics::DRAWER_HEIGHT
+    } else {
+        diagnostics::BAR_HEIGHT
+    };
+    WindowFitRequest {
+        chrome_w_pts,
+        chrome_h_pts: io_bar::IO_BAR_HEIGHT + diag_h + viewport::VIEWPORT_TOOLBAR_HEIGHT,
+        output_aspect_px: initial_capture_dims(prefs),
+    }
+}
+
+/// The result of one window-lock resize decision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LockAction {
+    Keep,
+    ConsumeEcho,
+    Request(u32, u32),
+}
+
+/// Largest per-axis difference, in physical pixels. The lock uses a ±2 px
+/// rounding tolerance on each axis; an echo is consumed even when it is outside
+/// that tolerance so the caller can explain the refused resize without retrying.
+fn window_lock_offset(a: (u32, u32), b: (u32, u32)) -> u32 {
+    a.0.abs_diff(b.0).max(a.1.abs_diff(b.1))
+}
+
+/// An exactly applied but imprecise lock still needs the explain-once notice.
+fn window_lock_echo_needs_explanation(
+    current: (u32, u32),
+    target: (u32, u32),
+    imprecise: bool,
+) -> bool {
+    imprecise || window_lock_offset(current, target) > 2
+}
+
+/// Decide whether a `Resized` is our lock echo or whether a new lock request is
+/// needed. `echo` is present only for an event consumed against a pending target;
+/// its payload is used by the caller to diagnose an off-tolerance echo.
+fn window_lock_action(
+    current: (u32, u32),
+    echo: Option<(u32, u32)>,
+    target: Option<(u32, u32)>,
+) -> LockAction {
+    if echo.is_some() {
+        return LockAction::ConsumeEcho;
+    }
+    let Some((width, height)) = target else {
+        return LockAction::Keep;
+    };
+    if window_lock_offset(current, (width, height)) <= 2 {
+        LockAction::Keep
+    } else {
+        LockAction::Request(width, height)
+    }
+}
+
+/// Only `None` defers an echo; an immediate `Some` must not leave a stale slot.
+fn lock_request_has_deferred_echo(applied: Option<(u32, u32)>) -> bool {
+    applied.is_none()
+}
+
+/// Immediate `request_inner_size` results (such as Wayland floating windows)
+/// update `window.inner_size()` without emitting a follow-up `Resized`.
+/// Returns the size to reconfigure the swapchain to when nonzero and changed.
+fn immediate_resize_reconfigure(
+    current_surface: (u32, u32),
+    applied: (u32, u32),
+) -> Option<(u32, u32)> {
+    (applied.0 > 0 && applied.1 > 0 && applied != current_surface).then_some(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_initial_size_returns_valid_physical_dimensions() {
+        let prefs = DeviceViewPrefs {
+            window_size: Some([1440, 900]),
+            ..DeviceViewPrefs::default()
+        };
+        assert_eq!(saved_initial_size(&prefs), Some((1440, 900)));
+    }
+
+    #[test]
+    fn saved_initial_size_defaults_for_missing_or_zero_dimensions() {
+        for window_size in [None, Some([0, 900]), Some([1440, 0]), Some([0, 0])] {
+            let prefs = DeviceViewPrefs {
+                window_size,
+                ..DeviceViewPrefs::default()
+            };
+            assert_eq!(saved_initial_size(&prefs), None);
+        }
+    }
+
+    #[test]
+    fn exit_save_uses_physical_size_and_always_exits() {
+        let mut saved = None;
+        let mut exited = false;
+        let result = finish_exit_with_size_save(
+            None,
+            [1440, 900],
+            |size| {
+                saved = Some(size);
+                Ok(())
+            },
+            || exited = true,
+        );
+        assert!(result.is_ok());
+        assert_eq!(saved, Some([1440, 900]));
+        assert!(exited);
+    }
+
+    #[test]
+    fn exit_save_skips_minimized_and_zero_sized_windows() {
+        for (minimized, size) in [
+            (Some(true), [1440, 900]),
+            (None, [0, 900]),
+            (Some(false), [1440, 0]),
+        ] {
+            let mut saves = 0;
+            let mut exits = 0;
+            let result = finish_exit_with_size_save(
+                minimized,
+                size,
+                |_| {
+                    saves += 1;
+                    Ok(())
+                },
+                || exits += 1,
+            );
+            assert!(result.is_ok());
+            assert_eq!(saves, 0, "the save must be skipped");
+            assert_eq!(exits, 1, "the requested exit must still happen");
+        }
+    }
+
+    #[test]
+    fn exit_save_returns_failure_after_requesting_exit() {
+        let mut exited = false;
+        let result = finish_exit_with_size_save(
+            Some(false),
+            [1440, 900],
+            |_| {
+                Err(crate::app::persistence::SettingsError::Io(
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, "read-only settings"),
+                ))
+            },
+            || exited = true,
+        );
+        assert!(result.is_err());
+        assert!(exited, "a save failure must not block quit");
+    }
+
+    /// Finding 11: counts presents through the window's real wake decision
+    /// ([`wake_schedules_tick`]) and the real cadence governor
+    /// ([`arrival_presents`]) — the acceptance gate is the present count, not
+    /// governor return values. Mirrors `about_to_wait` → `run_tick`'s gate
+    /// order: wake decision → governor gate → UI pass (a scheduled tick
+    /// paints and presents).
+    struct PresentCounter {
+        governor: PreviewCadenceGovernor,
+        presents: u64,
+    }
+
+    impl PresentCounter {
+        fn wake(&mut self, arrival: bool, repaint_pending: bool, repaint_due: bool, now: Instant) {
+            if !wake_schedules_tick(false, arrival, repaint_pending, repaint_due) {
+                return;
+            }
+            if !arrival_presents(arrival, &mut self.governor, now) {
+                return;
+            }
+            self.presents = self.presents.saturating_add(1);
+        }
+    }
+
+    /// The old bug chain: every `FrameReady` requested an egui repaint, so a
+    /// governor-shed arrival left that repaint pending and the next UI-only
+    /// tick accepted it and presented anyway — 60 presents/s while idle at
+    /// 1 Hz. Capture wakeups now carry arrival only; presents come solely
+    /// from governor-gated arrival ticks.
+    #[test]
+    fn capture_wakeups_present_only_at_the_cadence_rate() {
+        let mut counter = PresentCounter {
+            governor: PreviewCadenceGovernor::new(),
+            presents: 0,
+        };
+        counter.governor.set_attention(WindowAttention::Unfocused); // idle 1 Hz
+        let base = Instant::now();
+        for i in 0..60u64 {
+            let t = base
+                .checked_add(Duration::from_millis(i * 16))
+                .expect("instant");
+            counter.wake(true, false, false, t);
+        }
+        assert!(
+            counter.presents <= 2,
+            "idle 1 Hz over 1 s of 60 fps capture must present ≤ 2 frames, got {}",
+            counter.presents
+        );
+    }
+
+    /// A shed capture arrival must not leave a pending repaint: the very next
+    /// wakeup (no arrival, no repaint request) schedules no tick and presents
+    /// nothing. This is the exact bypass the finding names.
+    #[test]
+    fn shed_arrival_leaves_no_pending_repaint_and_no_followup_present() {
+        let mut counter = PresentCounter {
+            governor: PreviewCadenceGovernor::new(),
+            presents: 0,
+        };
+        counter.governor.set_attention(WindowAttention::Occluded); // idle 1 Hz
+        let base = Instant::now();
+        // First arrival presents (the first frame of a session always does).
+        counter.wake(true, false, false, base);
+        // Second arrival 16 ms later: shed (1 Hz) — and leaves NO repaint.
+        let t1 = base
+            .checked_add(Duration::from_millis(16))
+            .expect("instant");
+        counter.wake(true, false, false, t1);
+        // Next wakeup: no arrival, no repaint request → no tick, no present.
+        let t2 = base
+            .checked_add(Duration::from_millis(32))
+            .expect("instant");
+        counter.wake(false, false, false, t2);
+        assert_eq!(
+            counter.presents, 1,
+            "only the first frame may present while idle (shed arrival must not resurface)"
+        );
+    }
+
+    /// Focused 60 fps: the governor caps 120 fps arrival to 60 presents over
+    /// 1 s — the wake decision never adds or removes presents.
+    #[test]
+    fn focused_capture_wakeups_present_at_the_60fps_cap() {
+        let mut counter = PresentCounter {
+            governor: PreviewCadenceGovernor::new(),
+            presents: 0,
+        };
+        let base = Instant::now();
+        // 120 fps arrival (8_333_334 ns spacing) over 1 s → 60 fps cap: 60.
+        for i in 0..120u64 {
+            let t = base
+                .checked_add(Duration::from_nanos(i * 8_333_334))
+                .expect("instant");
+            counter.wake(true, false, false, t);
+        }
+        assert_eq!(
+            counter.presents, 60,
+            "60 fps cap over 1 s of 120 fps capture (cadence.rs parity)"
+        );
+    }
+
+    /// A genuine UI repaint request still schedules its tick (immediate
+    /// deadline due → tick); a delayed one waits for its deadline.
+    #[test]
+    fn ui_repaint_requests_schedule_ticks_at_their_deadline() {
+        assert!(
+            wake_schedules_tick(false, false, true, true),
+            "an immediate (due) repaint must schedule a tick"
+        );
+        assert!(
+            !wake_schedules_tick(false, false, true, false),
+            "a not-yet-due delayed repaint must NOT schedule a tick"
+        );
+    }
+
+    /// Finding 41: only the two successful outcomes count toward presented
+    /// FPS; every failed acquisition (and every non-present outcome) is drop
+    /// accounting, never a present. Enumerates ALL `SurfaceFrameOutcome`
+    /// variants so a new variant cannot slip through uncounted.
+    #[test]
+    fn only_successful_presents_count_toward_fps() {
+        assert!(present_counts(SurfaceFrameOutcome::Presented));
+        assert!(
+            present_counts(SurfaceFrameOutcome::PresentedSuboptimal),
+            "suboptimal-but-presented still counts"
+        );
+        for outcome in [
+            SurfaceFrameOutcome::Reconfigured,
+            SurfaceFrameOutcome::Dropped,
+            SurfaceFrameOutcome::Occluded,
+            SurfaceFrameOutcome::SurfaceRecreated,
+            SurfaceFrameOutcome::DeviceLost,
+            SurfaceFrameOutcome::Shed,
+            SurfaceFrameOutcome::NotPainted,
+            SurfaceFrameOutcome::NoSurface,
+        ] {
+            assert!(
+                !present_counts(outcome),
+                "{outcome:?} is not a successful present and must not count"
+            );
+        }
+    }
+
+    /// Finding 41: the diagnostics drop count includes BOTH the governor's
+    /// shed frames and the presenter's acquisition drops — not governor drops
+    /// alone.
+    #[test]
+    fn preview_drop_count_includes_presenter_drops() {
+        let mut governor = PreviewCadenceGovernor::new();
+        let base = Instant::now();
+        // 8 ms-spaced arrivals beat the 16.67 ms cadence minimum: the excess
+        // is shed and counted by the governor.
+        for i in 0..10u64 {
+            let t = base
+                .checked_add(Duration::from_millis(i * 8))
+                .expect("instant");
+            governor.on_capture_frame(t);
+        }
+        let governor_drops = governor.frames_dropped();
+        assert!(governor_drops > 0, "test setup: arrivals must shed");
+        assert_eq!(
+            preview_drop_count(&governor, 0),
+            governor_drops,
+            "without presenter drops the count is the governor's"
+        );
+        assert_eq!(
+            preview_drop_count(&governor, 7),
+            governor_drops + 7,
+            "presenter acquisition drops must be included"
+        );
+        // Saturating: no wraparound on absurd inputs.
+        assert_eq!(preview_drop_count(&governor, u64::MAX), u64::MAX);
+    }
+
+    /// F34: deltas queued across ticks whose acquisition failed survive and
+    /// are applied in order by the next successful prepare — the old code
+    /// kept a single `textures_delta` slot that every frontend pass
+    /// overwrote, so a Timeout/Outdated/Occluded/Lost/Validation tick lost
+    /// the tick's allocations/patches/frees.
+    #[test]
+    fn queued_deltas_survive_acquisition_failures() {
+        use egui::epaint::{
+            textures::TextureOptions, Color32, ColorImage, ImageData, ImageDelta, TextureId,
+        };
+
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let renderer =
+            EguiWgpu31Renderer::new(ctx.device(), ctx.queue(), wgpu::TextureFormat::Rgba8Unorm);
+        let pass = Arc::new(Mutex::new(PassState::default()));
+        let mut backend = EguiBackend::new(renderer, Arc::clone(&pass));
+
+        // Two frontend passes with no presentation between them (tick 1's
+        // acquisition failed): both deltas queue instead of overwriting.
+        for (id, gray) in [
+            (TextureId::Managed(0), 0x11u8),
+            (TextureId::Managed(1), 0x77),
+        ] {
+            let image = ImageData::Color(Arc::new(ColorImage::filled(
+                [4, 4],
+                Color32::from_gray(gray),
+            )));
+            pass.lock()
+                .expect("pass state")
+                .pending_deltas
+                .push(TexturesDelta {
+                    set: vec![(id, ImageDelta::full(image, TextureOptions::default()))],
+                    free: vec![],
+                });
+        }
+        // The tick that finally presents: screen + empty paint jobs.
+        pass.lock().expect("pass state").screen = Some(ScreenDescriptor {
+            size_in_pixels: [4, 4],
+            pixels_per_point: 1.0,
+        });
+
+        let target = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("f34-target"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            texture_binding_view_dimension: None,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
+        });
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("f34-encode"),
+            });
+        backend.prepare_and_encode(
+            &mut encoder,
+            &target.create_view(&wgpu::TextureViewDescriptor::default()),
+        );
+
+        // Both queued deltas landed — nothing was overwritten.
+        let mut ids = backend.renderer.shadowed_texture_ids();
+        ids.sort();
+        assert_eq!(ids, vec![TextureId::Managed(0), TextureId::Managed(1)]);
+    }
+
+    /// F38: the per-pass refresh touches ONLY the per-pass fields — the
+    /// enumeration fields (cameras/sinks/vcam helper) and the capture-mode
+    /// ladder are untouched (the old code cloned the camera/sink
+    /// enumerations and rebuilt the ladder on every pass).
+    #[test]
+    fn refresh_shell_data_touches_only_per_pass_fields() {
+        let ladder = capture_mode_ladder();
+        let mut data = ShellData {
+            cameras: vec![CameraOption {
+                id: "cam-0".to_owned(),
+                name: "Webcam".to_owned(),
+            }],
+            capture_modes: ladder.clone(),
+            sinks: vec![SinkOption {
+                id: "preview".to_owned(),
+                name: "Preview".to_owned(),
+            }],
+            platform: HostPlatform::Linux,
+            vcam_helper_available: true,
+            camera_state: None,
+            sink_state: SinkState::ProducerNotConnected,
+            virtual_camera_live: false,
+            preview: None,
+            camera_selected: false,
+            capture_dims: (1920, 1080),
+            negotiated_codec: None,
+            cadence: CadencePill::Idle,
+            now_ms: 0,
+            diag_data: DiagnosticsBarData::default(),
+        };
+        let tick = TickContext {
+            capture_dims: (640, 480),
+            first_frame: true,
+            ..TickContext::default()
+        };
+        refresh_shell_data(
+            &mut data,
+            true,
+            None,
+            None,
+            false,
+            &tick,
+            &DiagCells::default(),
+            FrameInput {
+                surface_width: 640,
+                surface_height: 480,
+                now_ms: 42,
+            },
+        );
+
+        // Enumeration fields untouched — refresh never rewrites them.
+        assert_eq!(data.cameras.len(), 1);
+        assert_eq!(data.cameras[0].id, "cam-0");
+        assert_eq!(data.sinks[0].id, "preview");
+        assert!(data.vcam_helper_available);
+        // The ladder is intact — refresh does not rebuild it.
+        assert_eq!(data.capture_modes, ladder);
+        // Per-pass fields DID update.
+        assert_eq!(data.capture_dims, (640, 480));
+        assert_eq!(data.now_ms, 42);
+        assert!(data.camera_selected);
+        assert!(data.preview.is_some());
+        assert_eq!(data.sink_state, tick.sink_state);
+
+        // Finding 12: liveness follows the REAL active sink identity —
+        // no sink → not live; a virtual-camera primary → live; a preview
+        // primary → not live — regardless of the `Ready` state or prefs.
+        assert!(!data.virtual_camera_live);
+        let vcam = ActiveSink {
+            id: "vcam-0".to_owned(),
+            kind: SinkKind::VirtualCamera,
+            generation: 1,
+        };
+        refresh_shell_data(
+            &mut data,
+            true,
+            Some(&vcam),
+            Some(RawCaptureFormat::Mjpg),
+            false,
+            &tick,
+            &DiagCells::default(),
+            FrameInput {
+                surface_width: 640,
+                surface_height: 480,
+                now_ms: 43,
+            },
+        );
+        assert!(data.virtual_camera_live);
+        assert_eq!(
+            data.negotiated_codec,
+            Some(RawCaptureFormat::Mjpg),
+            "finding 17: the shell data carries the negotiated codec, not the requested one"
+        );
+        let preview = ActiveSink {
+            id: "preview".to_owned(),
+            kind: SinkKind::Preview,
+            generation: 2,
+        };
+        refresh_shell_data(
+            &mut data,
+            true,
+            Some(&preview),
+            None,
+            false,
+            &tick,
+            &DiagCells::default(),
+            FrameInput {
+                surface_width: 640,
+                surface_height: 480,
+                now_ms: 44,
+            },
+        );
+        assert!(!data.virtual_camera_live);
+    }
+
+    /// Finding 35: Compare holds the well on the CameraBase slot; without it
+    /// the well follows the engine-reported composite target (ping-pong).
+    #[test]
+    fn compare_hold_selects_the_camera_base_slot() {
+        let mut data = ShellData {
+            cameras: Vec::new(),
+            capture_modes: capture_mode_ladder(),
+            sinks: Vec::new(),
+            platform: HostPlatform::Linux,
+            vcam_helper_available: false,
+            camera_state: None,
+            sink_state: SinkState::ProducerNotConnected,
+            virtual_camera_live: false,
+            preview: None,
+            camera_selected: false,
+            capture_dims: (1920, 1080),
+            negotiated_codec: None,
+            cadence: CadencePill::Idle,
+            now_ms: 0,
+            diag_data: DiagnosticsBarData::default(),
+        };
+        let tick = TickContext {
+            capture_dims: (640, 480),
+            first_frame: true,
+            preview_slot: PreviewSlot::TargetB,
+            ..TickContext::default()
+        };
+        let input = FrameInput {
+            surface_width: 640,
+            surface_height: 480,
+            now_ms: 0,
+        };
+
+        // No compare: the well follows the reported target.
+        refresh_shell_data(
+            &mut data,
+            false,
+            None,
+            None,
+            false,
+            &tick,
+            &DiagCells::default(),
+            input,
+        );
+        assert_eq!(
+            data.preview.map(|preview| preview.texture_id),
+            Some(preview_texture_id(PreviewSlot::TargetB))
+        );
+
+        // Compare hold: the well switches to CameraBase (raw capture).
+        refresh_shell_data(
+            &mut data,
+            false,
+            None,
+            None,
+            true,
+            &tick,
+            &DiagCells::default(),
+            input,
+        );
+        assert_eq!(
+            data.preview.map(|preview| preview.texture_id),
+            Some(preview_texture_id(PreviewSlot::CameraBase))
+        );
+    }
+
+    /// F14: the engine-state diag cells land in `diag_data` — the strip shows
+    /// REAL engine state, not the old hardcoded `None`/`false` placeholders.
+    /// The capture summary is copied through; an unchanged cell reuses the
+    /// existing string (no per-tick allocation).
+    #[test]
+    fn diag_cells_flow_into_shell_data() {
+        let mut data = ShellData {
+            cameras: Vec::new(),
+            capture_modes: capture_mode_ladder(),
+            sinks: Vec::new(),
+            platform: HostPlatform::Linux,
+            vcam_helper_available: false,
+            camera_state: None,
+            sink_state: SinkState::ProducerNotConnected,
+            virtual_camera_live: false,
+            preview: None,
+            camera_selected: false,
+            capture_dims: (1920, 1080),
+            negotiated_codec: None,
+            cadence: CadencePill::Idle,
+            now_ms: 0,
+            diag_data: DiagnosticsBarData::default(),
+        };
+        let tick = TickContext::default();
+        let cells = DiagCells {
+            capture_key: (1920, 1080, 60, false),
+            capture_summary: Some("1080p60 YUYV".to_owned()),
+            vram_used_mib: Some(1.2),
+            vram_total_mib: Some(256.0),
+            timestamp_source_gpu: true,
+            pipeline_cache_used: Some(7),
+            pipeline_cache_total: Some(192),
+            asset_budget_exceeded: true,
+        };
+        refresh_shell_data(
+            &mut data,
+            false,
+            None,
+            None,
+            false,
+            &tick,
+            &cells,
+            FrameInput {
+                surface_width: 1920,
+                surface_height: 1080,
+                now_ms: 0,
+            },
+        );
+        assert_eq!(
+            data.diag_data.capture_summary.as_deref(),
+            Some("1080p60 YUYV")
+        );
+        assert_eq!(data.diag_data.vram_used_mib, Some(1.2));
+        assert_eq!(data.diag_data.vram_total_mib, Some(256.0));
+        assert!(data.diag_data.timestamp_source_gpu);
+        assert_eq!(data.diag_data.pipeline_cache_used, Some(7));
+        assert_eq!(data.diag_data.pipeline_cache_total, Some(192));
+        assert!(data.diag_data.asset_budget_exceeded);
+    }
+
+    /// F39: re-probe change detection — an unchanged enumeration reports
+    /// "unchanged" (an idle window does not repaint every REPROBE_INTERVAL),
+    /// while a hot-plugged camera, a renamed camera, a sink change, or the
+    /// vcam-helper flag reports "changed" (the re-probe requests a repaint).
+    /// Composition with the wake decision (F11 pattern): a pending repaint
+    /// whose deadline is due schedules a tick even with nothing arriving —
+    /// the idle/no-capture case the finding describes.
+    #[test]
+    fn enumeration_change_detection_schedules_idle_ticks() {
+        let cam = |id: &str, name: &str| CameraOption {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        };
+        let sink = |id: &str, name: &str| SinkOption {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        };
+        let base_cameras = vec![cam("cam-0", "Webcam")];
+        let base_sinks = vec![sink("preview", "Preview (In-App)")];
+
+        // Identical lists: unchanged — no repaint, no idle tick.
+        assert!(!enumeration_changed(
+            &base_cameras,
+            &base_sinks,
+            false,
+            &base_cameras,
+            &base_sinks,
+            false
+        ));
+        assert!(!wake_schedules_tick(false, false, false, false));
+
+        // A hot-plugged camera appears.
+        let mut added = base_cameras.clone();
+        added.push(cam("cam-1", "Capture card"));
+        assert!(enumeration_changed(
+            &base_cameras,
+            &base_sinks,
+            false,
+            &added,
+            &base_sinks,
+            false
+        ));
+
+        // A camera disappears.
+        assert!(enumeration_changed(
+            &base_cameras,
+            &base_sinks,
+            false,
+            &[],
+            &base_sinks,
+            false
+        ));
+
+        // A camera is renamed (same id, new label).
+        let renamed = vec![cam("cam-0", "Webcam HD")];
+        assert!(enumeration_changed(
+            &base_cameras,
+            &base_sinks,
+            false,
+            &renamed,
+            &base_sinks,
+            false
+        ));
+
+        // The sink list changes.
+        assert!(enumeration_changed(
+            &base_cameras,
+            &base_sinks,
+            false,
+            &base_cameras,
+            &[],
+            false
+        ));
+
+        // The vcam-helper flag flips.
+        assert!(enumeration_changed(
+            &base_cameras,
+            &base_sinks,
+            false,
+            &base_cameras,
+            &base_sinks,
+            true
+        ));
+
+        // A changed enumeration → repaint requested → immediate deadline due
+        // → the wake decision schedules a tick with no capture flowing.
+        assert!(wake_schedules_tick(false, false, true, true));
+    }
+
+    #[test]
+    fn window_lock_consumes_matching_and_off_tolerance_echoes() {
+        assert_eq!(
+            window_lock_action((1600, 1000), Some((1600, 1000)), Some((1600, 1000))),
+            LockAction::ConsumeEcho
+        );
+        assert_eq!(
+            window_lock_action((1600, 1000), Some((1200, 900)), Some((1600, 1000))),
+            LockAction::ConsumeEcho
+        );
+    }
+
+    #[test]
+    fn window_lock_requests_only_a_materially_different_target() {
+        assert_eq!(
+            window_lock_action((1600, 1000), None, Some((1603, 1000))),
+            LockAction::Request(1603, 1000)
+        );
+        assert_eq!(
+            window_lock_action((1600, 1000), None, Some((1602, 1002))),
+            LockAction::Keep
+        );
+        assert_eq!(
+            window_lock_action((1200, 900), Some((1200, 900)), Some((1600, 1000))),
+            LockAction::ConsumeEcho
+        );
+    }
+
+    #[test]
+    fn window_lock_imprecise_echo_needs_explanation() {
+        assert!(window_lock_echo_needs_explanation(
+            (800, 600),
+            (800, 600),
+            true
+        ));
+        assert!(!window_lock_echo_needs_explanation(
+            (800, 600),
+            (800, 600),
+            false
+        ));
+        assert!(window_lock_echo_needs_explanation(
+            (803, 600),
+            (800, 600),
+            false
+        ));
+    }
+
+    #[test]
+    fn window_lock_only_defers_none_results() {
+        assert!(!lock_request_has_deferred_echo(Some((1600, 1000))));
+        assert!(lock_request_has_deferred_echo(None));
+    }
+
+    #[test]
+    fn initial_window_lock_geometry_uses_fresh_preferences_before_first_layout() {
+        let prefs = DeviceViewPrefs {
+            diagnostics_open: true,
+            rail_widths: [300, 350],
+            ..DeviceViewPrefs::default()
+        };
+        let req = initial_window_lock_geometry(&prefs, 1600.0);
+        assert_eq!(req.chrome_w_pts, 650.0);
+        assert_eq!(req.chrome_h_pts, 264.0);
+        assert_eq!(req.output_aspect_px, (1920, 1080));
+    }
+
+    #[test]
+    fn initial_window_lock_geometry_uses_the_narrow_gutter_before_first_layout() {
+        let prefs = DeviceViewPrefs::default();
+        let req = initial_window_lock_geometry(&prefs, 800.0);
+        assert_eq!(req.chrome_w_pts, 28.0);
+        assert_eq!(req.chrome_h_pts, 104.0);
+        assert_eq!(req.output_aspect_px, (1920, 1080));
+    }
+
+    #[test]
+    fn initial_window_lock_geometry_uses_the_requested_output_aspect() {
+        let prefs = DeviceViewPrefs {
+            output_resolution: 720,
+            ..DeviceViewPrefs::default()
+        };
+        let req = initial_window_lock_geometry(&prefs, 1600.0);
+        assert_eq!(req.output_aspect_px, (1280, 720));
+    }
+
+    #[test]
+    fn immediate_resize_reconfigure_tracks_changed_nonzero_sizes() {
+        assert_eq!(
+            immediate_resize_reconfigure((1264, 537), (1264, 646)),
+            Some((1264, 646))
+        );
+        assert_eq!(immediate_resize_reconfigure((1264, 646), (1264, 646)), None);
+        assert_eq!(immediate_resize_reconfigure((1264, 537), (0, 646)), None);
+        assert_eq!(immediate_resize_reconfigure((1264, 537), (1264, 0)), None);
+    }
+}

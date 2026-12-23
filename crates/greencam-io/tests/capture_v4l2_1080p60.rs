@@ -37,6 +37,7 @@ fn mock_capture_to_gpu_unpack_end_to_end() {
             height: HEIGHT,
             fps: 60,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         })
         .expect("MockCapture::open should succeed");
 
@@ -372,6 +373,7 @@ mod linux_tests {
                 height: 1080,
                 fps: 60,
                 preferred_formats: vec![FrameFormat::Nv12, FrameFormat::Yuyv],
+                prefer_mjpg: false,
             })
             .expect("V4l2Capture::open should negotiate 1080p stream");
 

@@ -165,6 +165,24 @@ pub enum ParamDescriptor {
         min: [f32; 2],
         max: [f32; 2],
     },
+    /// User-selectable overlay asset file (M5 `file` kind): 0 WGSL uniform bytes
+    /// — shaders never see OS paths (M5 spec §6.1A). `extensions` lists the
+    /// accepted lowercase ASCII suffixes (no dots), validated at load.
+    File {
+        name: String,
+        index: u32,
+        #[serde(default = "default_image_extensions")]
+        extensions: Vec<String>,
+    },
+}
+
+/// Default accepted extensions for a `file` param (M5 spec §6.1A):
+/// `["png", "jpg", "jpeg", "gif"]`.
+fn default_image_extensions() -> Vec<String> {
+    ["png", "jpg", "jpeg", "gif"]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
 }
 
 impl ParamDescriptor {
@@ -175,6 +193,7 @@ impl ParamDescriptor {
             Self::Choice { name, .. } => name,
             Self::Color { name, .. } => name,
             Self::Vec2 { name, .. } => name,
+            Self::File { name, .. } => name,
         }
     }
 
@@ -184,7 +203,8 @@ impl ParamDescriptor {
             | Self::Toggle { index, .. }
             | Self::Choice { index, .. }
             | Self::Color { index, .. }
-            | Self::Vec2 { index, .. } => *index,
+            | Self::Vec2 { index, .. }
+            | Self::File { index, .. } => *index,
         }
     }
 }
@@ -661,6 +681,31 @@ fn validate_params(
         }
         validate_param_bounds(param, kind, asset_names)?;
     }
+    // Review finding 43: `file` params are Overlay-only — the UI requests
+    // custom assets only for Overlay layers — and exactly ONE: overlay
+    // resolution uses a single selected file param, so additional file
+    // params would be silently ignored. Reject both shapes at load instead
+    // of honoring configurations the host cannot.
+    let file_params: Vec<&str> = manifest
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            ParamDescriptor::File { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    if !file_params.is_empty() && kind != LayerKind::Overlay {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "file param \"{}\" requires kind = \"overlay\": the host resolves custom asset files only for Overlay layers",
+            file_params[0]
+        )));
+    }
+    if file_params.len() > 1 {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "at most one file param is supported (found {}): overlay resolution uses a single selected asset file",
+            file_params.len()
+        )));
+    }
     // Unique indices, each < count, with exactly `count` entries ⇒ contiguous 0..count.
     Ok(())
 }
@@ -746,6 +791,30 @@ fn validate_param_bounds(
                 if min[i] > default[i] || default[i] > max[i] {
                     return Err(RejectionReason::ManifestInvalid(format!(
                         "vec2 \"{name}\" component {i} violates min <= default <= max"
+                    )));
+                }
+            }
+        }
+        ParamDescriptor::File {
+            name, extensions, ..
+        } => {
+            // M5 spec §6.1A: `1..=16` extensions, each `1..=8` lowercase ASCII
+            // alphanumeric chars (no dots — suffixes only, e.g. "png").
+            if extensions.is_empty() || extensions.len() > 16 {
+                return Err(RejectionReason::ManifestInvalid(format!(
+                    "file \"{name}\" needs 1..=16 extensions, found {}",
+                    extensions.len()
+                )));
+            }
+            for extension in extensions {
+                if extension.is_empty()
+                    || extension.len() > 8
+                    || !extension
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                {
+                    return Err(RejectionReason::ManifestInvalid(format!(
+                        "file \"{name}\" extension \"{extension}\" invalid: 1..=8 lowercase ASCII alphanumeric chars"
                     )));
                 }
             }
@@ -1453,6 +1522,59 @@ path = "assets/big.png"
             validate_manifest(&manifest, pkg.path()).unwrap_err(),
             RejectionReason::ManifestInvalid(_)
         ));
+    }
+
+    // Review finding 43: `file` params are configurations the host cannot
+    // honor — the UI requests custom assets only for Overlay layers, and
+    // overlay resolution uses a SINGLE selected file param (extra ones are
+    // silently ignored). Reject both shapes at load instead.
+
+    #[test]
+    fn file_param_on_filter_kind_is_rejected() {
+        let pkg = TempPackage::new("p");
+        pkg.write("shaders/tint.wgsl", b"// tint");
+        let raw = format!(
+            "{}\n[[params]]\nname = \"custom\"\nkind = \"file\"\nindex = 1\nextensions = [\"png\"]\n",
+            filter_toml("p")
+        );
+        let manifest = parse_manifest_toml(&raw).unwrap();
+        assert!(
+            matches!(
+                validate_manifest(&manifest, pkg.path()).unwrap_err(),
+                RejectionReason::ManifestInvalid(_)
+            ),
+            "file param on a Filter manifest must be rejected at load"
+        );
+    }
+
+    #[test]
+    fn single_file_param_on_overlay_kind_is_accepted() {
+        let pkg = TempPackage::new("p");
+        pkg.write("assets/orb.png", b"");
+        let raw = format!(
+            "{}\n[[params]]\nname = \"custom\"\nkind = \"file\"\nindex = 1\nextensions = [\"png\"]\n",
+            overlay_toml("p")
+        );
+        let manifest = parse_manifest_toml(&raw).unwrap();
+        validate_manifest(&manifest, pkg.path()).unwrap();
+    }
+
+    #[test]
+    fn multiple_file_params_are_rejected() {
+        let pkg = TempPackage::new("p");
+        pkg.write("assets/orb.png", b"");
+        let raw = format!(
+            "{}\n[[params]]\nname = \"custom_a\"\nkind = \"file\"\nindex = 1\nextensions = [\"png\"]\n\n[[params]]\nname = \"custom_b\"\nkind = \"file\"\nindex = 2\nextensions = [\"png\"]\n",
+            overlay_toml("p")
+        );
+        let manifest = parse_manifest_toml(&raw).unwrap();
+        assert!(
+            matches!(
+                validate_manifest(&manifest, pkg.path()).unwrap_err(),
+                RejectionReason::ManifestInvalid(_)
+            ),
+            "multiple file params must be rejected (only one asset is resolvable)"
+        );
     }
 
     #[test]

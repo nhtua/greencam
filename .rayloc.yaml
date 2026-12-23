@@ -1,5 +1,17 @@
 version: "1"
 accepted:
+  # j3hfg: code identifier ("inspector…" test-file citation) in
+  # docs/modules/m5-desktop-ui/final-review.md matched the Block Protocol
+  # API-key rule (medium confidence). Verified: a file name, not a secret.
+  - "j3hfg"
+  # k70yn: code identifier ("platform_open_capture") in
+  # docs/modules/m5-desktop-ui/final-review.md matched the Block Protocol
+  # API-key rule (medium confidence). Verified: a function name, not a secret.
+  - "k70yn"
+  # 4bzt7: wgpu "request_adapter" call lines in
+  # crates/greencam-ui/src/frontend/egui/window.rs matched a credential
+  # pattern. Verified: wgpu API call, not a secret (M5 Task 11).
+  - "4bzt7"
   - "vya2e"
   - "t2wp4"
   - "xpnjv"

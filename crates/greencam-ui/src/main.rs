@@ -1,0 +1,221 @@
+//! Desktop binary entrypoint (M5 plan Task 11).
+//!
+//! CLI: `--mock`, `--plugins-dir` (repeatable), `--config-dir`, `--help`.
+//! `--help` prints usage and exits 0 headlessly (no GPU, no capture, no
+//! window). The windowed run delegates to [`EguiAppRunner::run`]; startup
+//! failures inside the event loop surface as a nonzero exit code.
+
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use greencam_ui::app::persistence::SettingsStore;
+use greencam_ui::frontend::egui::window::{EguiAppRunner, RunOptions};
+
+const USAGE: &str = "\
+GreenCam Studio — desktop virtual-camera studio
+
+USAGE:
+    greencam [OPTIONS]
+
+OPTIONS:
+    --mock                Open the built-in mock camera (no hardware needed)
+    --plugins-dir <DIR>   Scan DIR for .gcplug plugin packages (repeatable;
+                          default: ./plugins)
+    --config-dir <DIR>    Read/write settings.toml + looks under DIR
+                          (default: the OS config directory)
+    -h, --help            Print this help and exit
+";
+
+fn main() -> ExitCode {
+    match parse_args(env::args().skip(1)) {
+        Ok(Some(options)) => match EguiAppRunner::run(options) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("greencam: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Ok(None) => {
+            print!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("greencam: {message}\n\n{USAGE}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `Ok(None)` = `--help` (print usage, exit 0); `Err` = bad usage (nonzero
+/// exit with the usage on stderr).
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<RunOptions>, String> {
+    let mut mock = false;
+    let mut plugins_dirs = Vec::new();
+    let mut config_dir: Option<PathBuf> = None;
+    let mut args = args.peekable();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(None),
+            "--mock" => mock = true,
+            "--plugins-dir" => {
+                let dir = args.next().ok_or("--plugins-dir needs a path")?;
+                plugins_dirs.push(PathBuf::from(dir));
+            }
+            "--config-dir" => {
+                let dir = args.next().ok_or("--config-dir needs a path")?;
+                config_dir = Some(PathBuf::from(dir));
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+
+    if plugins_dirs.is_empty() {
+        let exe_path = env::current_exe().ok();
+        let manifest_dir = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+        plugins_dirs.push(resolve_default_plugins_dir(
+            Path::new("plugins"),
+            exe_path.as_deref(),
+            manifest_dir.as_deref(),
+        ));
+    }
+    let store = match config_dir {
+        Some(dir) => SettingsStore::with_root(dir),
+        None => SettingsStore::open_default()
+            .ok_or("no OS config directory found (pass --config-dir)")?,
+    };
+    Ok(Some(RunOptions {
+        mock,
+        plugins_dirs,
+        store,
+    }))
+}
+
+/// Resolve the default `.gcplug` scan directory when `--plugins-dir` is omitted:
+/// 1. `./plugins` in the current working directory (existing default),
+/// 2. `<exe_dir>/plugins` (packaged binary layout),
+/// 3. `<exe_dir>/../../plugins` (workspace `target/{debug,release}/greencam`),
+/// 4. `$CARGO_MANIFEST_DIR/../../plugins` (`cargo run` from `crates/greencam-ui`
+///    with an external `CARGO_TARGET_DIR`).
+///
+/// Falls back to `cwd_plugins` if none exist.
+fn resolve_default_plugins_dir(
+    cwd_plugins: &Path,
+    exe_path: Option<&Path>,
+    manifest_dir: Option<&Path>,
+) -> PathBuf {
+    if cwd_plugins.is_dir() {
+        return cwd_plugins.to_path_buf();
+    }
+    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
+        for rel in ["plugins", "../../plugins"] {
+            let candidate = exe_dir.join(rel);
+            if candidate.is_dir() {
+                return candidate;
+            }
+        }
+    }
+    if let Some(dir) = manifest_dir {
+        let candidate = dir.join("../../plugins");
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+    cwd_plugins.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicUsize = AtomicUsize::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path =
+                env::temp_dir().join(format!("greencam-main-{tag}-{}-{seq}", std::process::id()));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolve_default_plugins_dir_prefers_cwd_then_exe_then_manifest() {
+        let tmp = TempDir::new("resolve");
+        let missing_cwd = tmp.0.join("missing/plugins");
+        let exe_dir = tmp.0.join("repo/target/debug");
+        let exe_path = exe_dir.join("greencam");
+        let manifest_dir = tmp.0.join("ext/crates/greencam-ui");
+
+        // None exist: returns cwd_plugins verbatim.
+        assert_eq!(
+            resolve_default_plugins_dir(&missing_cwd, Some(&exe_path), Some(&manifest_dir)),
+            missing_cwd
+        );
+
+        // Only CARGO_MANIFEST_DIR/../../plugins exists.
+        let ext_plugins = tmp.0.join("ext/plugins");
+        fs::create_dir_all(&manifest_dir).expect("manifest dir");
+        fs::create_dir_all(&ext_plugins).expect("ext plugins");
+        assert_eq!(
+            resolve_default_plugins_dir(&missing_cwd, Some(&exe_path), Some(&manifest_dir)),
+            manifest_dir.join("../../plugins")
+        );
+
+        // Workspace target/{debug,release}/greencam beats CARGO_MANIFEST_DIR.
+        let repo_plugins = tmp.0.join("repo/plugins");
+        fs::create_dir_all(&exe_dir).expect("exe dir");
+        fs::create_dir_all(&repo_plugins).expect("repo plugins");
+        assert_eq!(
+            resolve_default_plugins_dir(&missing_cwd, Some(&exe_path), Some(&manifest_dir)),
+            exe_dir.join("../../plugins")
+        );
+
+        // Adjacent <exe_dir>/plugins beats ../../plugins.
+        let adj_plugins = exe_dir.join("plugins");
+        fs::create_dir_all(&adj_plugins).expect("adj plugins");
+        assert_eq!(
+            resolve_default_plugins_dir(&missing_cwd, Some(&exe_path), Some(&manifest_dir)),
+            adj_plugins
+        );
+
+        // cwd/plugins always wins.
+        let cwd_plugins = tmp.0.join("cwd/plugins");
+        fs::create_dir_all(&cwd_plugins).expect("cwd plugins");
+        assert_eq!(
+            resolve_default_plugins_dir(&cwd_plugins, Some(&exe_path), Some(&manifest_dir)),
+            cwd_plugins
+        );
+    }
+
+    #[test]
+    fn explicit_plugins_dir_overrides_default_resolution() {
+        let tmp = TempDir::new("explicit");
+        let custom = tmp.0.join("custom");
+        let cfg = tmp.0.join("cfg");
+        let opts = parse_args(
+            [
+                "--plugins-dir",
+                custom.to_str().expect("utf8"),
+                "--config-dir",
+                cfg.to_str().expect("utf8"),
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        )
+        .expect("parse ok")
+        .expect("not help");
+        assert_eq!(opts.plugins_dirs, vec![custom]);
+    }
+}

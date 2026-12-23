@@ -1,0 +1,2338 @@
+//! `PipelineSession` (M5 plan Task 7): the live [`crate::app::port::PipelinePort`]
+//! implementation driving `greencam-gpu` (render ticks), `greencam-io`
+//! capture/output backends, and the status mailbox, per M5 spec §6.5.
+//!
+//! # Threading model (spec §6.5)
+//!
+//! * **Capture Thread** — owns the [`greencam_core::Capture`] and feeds captured
+//!   frames into the Render-owned [`CaptureIngestWriter`] (latest-frame-wins,
+//!   never blocks). [`PipelinePort::reconfigure_capture`] rebuilds ingest on the
+//!   UI thread and hands the fresh writer to this thread over a channel; every
+//!   arriving frame fires the injected wake closure (`EventLoopProxy` in
+//!   windowed mode, no-op headless). Shutdown is an explicit command plus a join
+//!   on drop: the OS-blind host facade does not expose the Linux-only
+//!   `CancelHandle`, and `Capture::poll` never blocks by contract, so the
+//!   `recv_timeout` loop observes shutdown within one poll interval.
+//! * **UI/Render thread (main, single GPU submitter, AM-29)** —
+//!   [`PipelinePort::tick_render`] runs `PluginHost::prepare_frame` into
+//!   **stack-local** `[PreparedLayer; 32]` / `[LayerFrameInput<'_>; 32]` arrays
+//!   (never stored as struct fields), resolves overlay assets strictly through
+//!   the pre-built cache, and calls `RenderEngine::render_frame` once.
+//! * **Output Thread** — handles [`OutputCmd`]::{Start, Stop, Retry} off the UI
+//!   thread: builds a fresh `create_output_sink` + `OutputRouter` on Start/Retry,
+//!   drains the readback ring into it, and publishes [`StatusSnapshot`] sink
+//!   state over a channel (no mutex).
+//!
+//! # Preview-only readback skip (spec §6.5)
+//!
+//! While no output sink has been started, the engine **never** attaches the
+//! `OutputReadbackRing`: Preview-only mode pays zero WGSL pack passes and zero
+//! PCIe readback. Attach happens on the `OutputCmd::Start` transition — the
+//! Output Thread requests it over a channel and the UI thread applies it at the
+//! next `tick_render` boundary (the engine is UI-thread owned). `OutputCmd::Stop`
+//! tears the session down to Preview-only: the Output Thread drops the sink and
+//! router, stops draining, and requests an engine detach at the next tick
+//! boundary — `RenderEngine::detach_output()` clears the ring, so Preview-only
+//! mode literally pays zero GPU pack + PCIe readback cost.
+//!
+//! `RenderEngine::detach_output()` clears the ring, reader, and output config
+//! (greencam-gpu `recovery.rs`), so a later `OutputCmd::Start` re-attach
+//! rebuilds from the current preset; a device-loss rebuild re-attaches on the
+//! next explicit Start. Stale reader handles consume gracefully (`None`).
+//!
+//! # Status mailbox
+//!
+//! The Output Thread publishes sink-state-only snapshots; asset warnings are
+//! produced on the UI thread. [`PipelinePort::poll_status`] merges the latest of
+//! both and **drains** pending warnings (inline, one-shot UI reporting).
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use greencam_core::{
+    Capture, CaptureReq, FrameContext, FrameLayout, HostError, LayerKind, ParamValue,
+    PermissionState, PipelineConfig, PipelineError, SinkKind, SinkState, YuvColorSpace,
+};
+use greencam_gpu::compositor::{CompositorError, LayerFrameInput, OverlayInstanceInput};
+use greencam_gpu::limits::GpuLimits;
+use greencam_gpu::output::{OutputReadbackReader, RingConfig};
+use greencam_gpu::recovery::RenderEngine;
+use greencam_gpu::texture::{select_gif_slice, AssetSource, TextureHandle, TextureManager};
+use greencam_gpu::{
+    CaptureIngestWriter, FilterPluginShaderDesc, GpuContext, GpuInitError, IngestError,
+    IngestPipeline,
+};
+use greencam_io::preview::OutputRouter;
+use greencam_io::{
+    create_output_sink, open_capture, probe_capture_permission, RawCaptureFormat, MOCK_DEVICE_ID,
+    PREVIEW_SINK_ID,
+};
+use greencam_plugin::host::{PluginHost, PluginRegistry, PreparedLayer};
+use greencam_plugin::manifest::PluginManifest;
+use greencam_plugin::uniform::{eval_overlay_layer, OverlayAssetRef, OverlayEval};
+
+use crate::app::port::{
+    ActiveSink, LayerAssetWarning, OutputCmd, PipelinePort, RenderError, RenderTickOutcome,
+    StatusSnapshot,
+};
+
+/// Stack-local layer stack capacity — [`GpuLimits::max_layers`] (spec §6.5).
+const MAX_LAYERS: usize = 32;
+
+/// Poll interval for both worker threads' command `recv_timeout` loops: short
+/// enough to observe shutdown/commands within milliseconds, long enough to keep
+/// idle CPU cost negligible.
+const THREAD_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Construction failure for [`PipelineSession::new`] /
+/// [`PipelineSession::new_headless_mock`] (spec §6.6 startup ladder).
+#[derive(Debug)]
+pub enum SessionError {
+    /// `greencam_io::open_capture` failed (permission, busy device, …).
+    Capture(HostError),
+    /// Headless `wgpu` context creation failed.
+    Gpu(GpuInitError),
+    /// Ingest pipeline allocation failed.
+    Ingest(IngestError),
+    /// Compositor/engine allocation failed.
+    Compositor(CompositorError),
+    /// A worker thread could not be spawned.
+    Spawn(std::io::Error),
+    /// The named plugin is not loaded or ships no usable shader.
+    Plugin(String),
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+/// UI thread → Capture Thread control messages.
+enum CaptureThreadCmd {
+    /// Hand off the fresh writer after [`PipelinePort::reconfigure_capture`].
+    NewWriter(CaptureIngestWriter),
+    /// Finding 9: reopen the device with this request. The Capture Thread owns
+    /// the open (worker-side blocking I/O) and reports the negotiated layout or
+    /// the failure back over [`CaptureStatus`]. `epoch` tags the request so a
+    /// stale report (superseded by a newer reopen) is discarded by the UI.
+    Reopen { epoch: u64, req: CaptureReq },
+    /// Session drop: exit and join.
+    Shutdown,
+}
+
+/// Capture Thread → UI thread reopen reports (finding 9). Consumed at the
+/// `tick_render` boundary; the UI applies the fresh negotiated layout or the
+/// named failure state, keyed by the request `epoch`.
+#[derive(Debug)]
+enum CaptureStatus {
+    /// The reopen succeeded; `layout` is the newly negotiated geometry and
+    /// `wire_format` the codec the device actually negotiated (finding 17 —
+    /// the negotiated-mode display source; `None` = backend reports none).
+    Reopened {
+        epoch: u64,
+        layout: FrameLayout,
+        wire_format: Option<RawCaptureFormat>,
+    },
+    /// The reopen's `open_capture` failed; the old device keeps running.
+    OpenFailed { epoch: u64, err: HostError },
+    /// Finding 18: the capture device disconnected/gone mid-stream. Polling
+    /// has stopped (a dead device would error forever); the thread stays alive
+    /// for [`CaptureThreadCmd::Reopen`]. The UI surfaces the named state for
+    /// the backoff ladder.
+    DeviceDisconnected { err: HostError },
+}
+
+/// Finding 18: house remediation for a PROBED (pre-open) camera permission
+/// denial — the probe carries no errno-specific detail, so the UI shows the
+/// generic grant-and-restart path (06 §6: the UI prompts deliberately).
+const PERMISSION_REMEDIATION: &str = "Grant camera access to this application, then restart it.";
+
+/// Finding 18: probe camera permission BEFORE the first open (06 §6 / §9.1),
+/// so a denial surfaces the named [`HostError::PermissionDenied`] state
+/// instead of an open attempt that aborts startup. `None` = proceed;
+/// `Some` = the named error to surface. The mock device requires no permission
+/// step ([`open_capture`] contract), so it never blocks.
+fn permission_block(req: &CaptureReq) -> Option<HostError> {
+    if req.device_id.as_deref() == Some(MOCK_DEVICE_ID) {
+        return None;
+    }
+    if let PermissionState::Denied(denied_by) = probe_capture_permission() {
+        return Some(HostError::PermissionDenied {
+            denied_by,
+            remediation: Cow::Borrowed(PERMISSION_REMEDIATION),
+        });
+    }
+    None
+}
+
+/// UI thread → Output Thread control messages.
+enum OutputThreadCmd {
+    /// A frozen [`OutputCmd`] from the UI.
+    Cmd(OutputCmd),
+    /// Session drop: exit and join.
+    Shutdown,
+}
+
+/// Output Thread → UI thread render-plane control (the engine is UI-thread
+/// owned; applied at the next `tick_render` boundary).
+enum OutputCtl {
+    /// Attach the readback ring for this config (`OutputCmd::Start`).
+    Attach(RingConfig),
+    /// Detach the readback ring (`OutputCmd::Stop`) — Preview-only skip.
+    Detach,
+}
+
+/// One decoded + registered overlay asset, cached OFF the hot path (spec §6.5).
+struct CachedAsset {
+    /// Generation-tagged texture identity (finding 20): device recovery bumps
+    /// generations, and [`PipelineSession::resolve_overlay`] re-validates this
+    /// handle before use — a stale generation never renders.
+    handle: TextureHandle,
+    /// Compositor overlay slot from [`RenderEngine::register_overlay_asset`].
+    slot: u32,
+    /// Clamped per-slice GIF delays (empty for still assets).
+    delays_ms: Vec<u32>,
+    /// `true` for multi-layer GIFs; drives [`select_gif_slice`] animation.
+    animated: bool,
+}
+
+/// A requested-but-not-yet-registered asset, keyed by its texture slot index.
+/// The SOURCE identity rides with the entry (finding 20): an in-flight decode
+/// is tagged with the asset index / file path it was requested for, so an
+/// older pending decode can never populate a newer selection.
+#[derive(Clone)]
+enum PendingKind {
+    /// The manifest's bundled asset for this layer instance.
+    Bundled {
+        instance_id: u64,
+        asset_index: usize,
+    },
+    /// A user-picked custom file for this layer instance.
+    Custom { instance_id: u64, path: PathBuf },
+}
+
+/// The live [`PipelinePort`]: Capture Thread, Output Thread, UI-thread render
+/// ticks, the off-hot-path overlay asset cache, and the Preview-only readback
+/// skip (M5 spec §6.5).
+pub struct PipelineSession {
+    // --- UI-thread-owned render plane (single GPU submitter, AM-29) ---
+    engine: RenderEngine,
+    host: PluginHost,
+    registry: PluginRegistry,
+    /// Latest published config snapshot (AM-6). `tick_render` reads it by ref.
+    config: Arc<PipelineConfig>,
+    /// Negotiated capture dimensions — `CompositorFrame` carries no size, so the
+    /// outcome's `width`/`height` come from here (TDR rebuild preserves them).
+    capture_dims: (u32, u32),
+    /// The layout the capture device ACTUALLY negotiated at open time
+    /// (finding 17): the data source for the negotiated-mode display. Tracked
+    /// so the UI can show what the device negotiated rather than what was
+    /// requested; refreshed from the reopened capture's negotiation on reopen.
+    negotiated_layout: FrameLayout,
+    /// Finding 17: the wire codec the device actually negotiated (`Mjpg` vs
+    /// raw) — the negotiated-mode display source. `None` when the backend or
+    /// mock does not report one; the display must never invent a codec.
+    negotiated_wire_format: Option<RawCaptureFormat>,
+
+    // --- Capture Thread ---
+    capture_cmd_tx: Sender<CaptureThreadCmd>,
+    capture_thread: Option<JoinHandle<()>>,
+    /// Set `false` when the Capture Thread exits (test observability).
+    capture_alive: Arc<AtomicBool>,
+    /// Finding 9: Capture Thread → UI reopen reports (negotiated layout /
+    /// open failure), drained at the `tick_render` boundary.
+    capture_status_rx: Receiver<CaptureStatus>,
+    /// Finding 9: latest requested reopen epoch. A report whose `epoch` is
+    /// older was superseded by a newer reopen and is discarded.
+    reopen_epoch: u64,
+
+    // --- Output Thread ---
+    output_cmd_tx: Sender<OutputThreadCmd>,
+    output_thread: Option<JoinHandle<()>>,
+    /// Set `false` when the Output Thread exits (test observability).
+    output_alive: Arc<AtomicBool>,
+    /// `true` between a successful `OutputCmd::Start` and `Stop` (test
+    /// observability for the attach/detach transition).
+    output_active: Arc<AtomicBool>,
+    /// Finding 12: the sink identity actually live right now, maintained by
+    /// the Output Thread (id + kind + generation). Published through
+    /// [`PipelinePort::active_sink`] — liveness is never inferred from a
+    /// preference plus a `Ready` state.
+    output_sink: Arc<std::sync::Mutex<Option<ActiveSink>>>,
+
+    // --- Render <-> Output Thread channels (no mutex, spec §6.5) ---
+    /// Output Thread → UI thread: ring attach/detach requests at the
+    /// `OutputCmd::{Start,Stop}` transitions.
+    output_ctl_rx: Receiver<OutputCtl>,
+    /// UI thread → Output Thread: the fresh reader after each attach.
+    reader_tx: Sender<OutputReadbackReader>,
+
+    // --- Status mailbox (no mutex) ---
+    status_rx: Receiver<StatusSnapshot>,
+    /// Latest sink state reported by the Output Thread.
+    sink_state: SinkState,
+    /// Inline asset warnings, RETAINED until projected (finding 19): every
+    /// `poll_status` returns the full set — a destructive drain could lose
+    /// warnings before any component displays them. Invalidated on
+    /// `publish_config` (stale selections no longer apply).
+    pending_warnings: Vec<LayerAssetWarning>,
+    /// Warning dedup keys: `(instance_id, path)` — one warning per file.
+    /// Cleared with `pending_warnings` on publish so a re-published invalid
+    /// file re-warns.
+    warned: BTreeSet<(u64, String)>,
+    /// Finding 19: monotonic counter of warning-set changes (new warning
+    /// pushed, or stale set invalidated) — consumers force a VM rebuild when
+    /// it changes, so a late-arriving warning is never masked by a cached VM.
+    warnings_revision: u64,
+
+    // --- Off-hot-path overlay asset cache (spec §6.5) ---
+    /// `(instance_id, asset_index)` → registered BUNDLED asset slot (finding
+    /// 20: keyed by source identity — switching the bundled asset never
+    /// resolves through the old selection's entry, and stale entries are
+    /// invalidated on publish).
+    bundled_slot: BTreeMap<(u64, usize), CachedAsset>,
+    /// `instance_id` → (custom file path → registered asset slot) (finding 20:
+    /// keyed by the SELECTED source path — an A→B custom change never resolves
+    /// through the old file).
+    custom_slot: BTreeMap<u64, BTreeMap<PathBuf, CachedAsset>>,
+    /// Finding 20: the custom file currently selected per instance. Rebuilt on
+    /// every publish; `resolve_overlay` validates the cache against it.
+    custom_selection: BTreeMap<u64, PathBuf>,
+    /// Requested assets awaiting async decode (texture slot index + kind).
+    pending_assets: Vec<(u32, PendingKind)>,
+    /// Finding F14: latched once an asset decode exceeds a VRAM budget
+    /// (`PipelineError::AssetBudgetExceeded`) — the diagnostics strip's
+    /// budget-exceeded cell. Latched per session (a budget overrun is a
+    /// warning the user should see, never silently retried away).
+    asset_budget_exceeded: bool,
+
+    // --- Frame timing (non-allocating `FrameContext` source) ---
+    session_start: Instant,
+    last_tick: Instant,
+}
+
+impl PipelineSession {
+    /// Headless E2E constructor (plan Task 7): mock capture via
+    /// [`greencam_io::open_capture`] with [`greencam_io::MOCK_DEVICE_ID`], a
+    /// headless wgpu context, and a no-op wake closure. Plugin discovery runs
+    /// over `plugin_dirs` (pass the repo `plugins/` dir in tests).
+    pub fn new_headless_mock(plugin_dirs: &[&Path], req: CaptureReq) -> Result<Self, SessionError> {
+        Self::new(plugin_dirs, req, None)
+    }
+
+    /// Full constructor (spec §6.6): opens the capture, builds the headless GPU
+    /// plane, discovers plugins, and spawns both worker threads. `wake` is the
+    /// injected frame-arrival closure — `EventLoopProxy::send_event` in windowed
+    /// mode, `None` headless.
+    pub fn new(
+        plugin_dirs: &[&Path],
+        req: CaptureReq,
+        wake: Option<Box<dyn Fn() + Send + Sync>>,
+    ) -> Result<Self, SessionError> {
+        let ctx = GpuContext::new_headless().map_err(SessionError::Gpu)?;
+        Self::with_context(plugin_dirs, req, wake, ctx)
+    }
+
+    /// Constructor with an injected [`GpuContext`] (finding 6): the windowed
+    /// path builds the context from its own instance + surface via
+    /// [`GpuContext::new_with_instance_and_surface`], so the adapter is
+    /// surface-compatible and ONE adapter serves capture-plane, compositor,
+    /// and presentation (no second, disagreeing adapter request).
+    pub fn with_context(
+        plugin_dirs: &[&Path],
+        req: CaptureReq,
+        wake: Option<Box<dyn Fn() + Send + Sync>>,
+        ctx: GpuContext,
+    ) -> Result<Self, SessionError> {
+        // Finding 18: probe permission BEFORE opening (06 §6 / §9.1) — a
+        // denial surfaces the named PermissionDenied state instead of an open
+        // attempt that aborts startup.
+        if let Some(err) = permission_block(&req) {
+            return Err(SessionError::Capture(err));
+        }
+        let opened = open_capture(req).map_err(SessionError::Capture)?;
+        let layout = opened.layout;
+        let ingest = IngestPipeline::new(&ctx, layout.width, layout.height, layout.byte_len())
+            .map_err(SessionError::Ingest)?;
+        let limits = GpuLimits::default();
+        let textures = TextureManager::new(ctx.device(), ctx.queue(), limits);
+        let mut engine =
+            RenderEngine::new(ctx, ingest, textures).map_err(SessionError::Compositor)?;
+        let registry = PluginRegistry::discover_from_dirs(plugin_dirs);
+        // Finding 2: register every discovered plugin's lint-passed filter
+        // shader BEFORE any config publishes — the compositor skips filters
+        // with no registered shader, so production wiring must not depend on
+        // an explicit per-plugin call. Failures propagate (construction-time,
+        // never the hot path).
+        for diag in registry.plugins() {
+            let Some(plugin) = registry.get(&diag.plugin_id) else {
+                continue;
+            };
+            if plugin.manifest.shaders.is_empty() {
+                // Overlay-only plugin (assets, no filter shader): nothing to
+                // register — not an error (finding 2 covers filter shaders).
+                continue;
+            }
+            register_filter_shader(&mut engine, &registry, &diag.plugin_id)?;
+        }
+        let host = PluginHost::new(limits.max_layers);
+        let capture_dims = (layout.width, layout.height);
+
+        let (capture_cmd_tx, capture_cmd_rx) = mpsc::channel();
+        let (capture_status_tx, capture_status_rx) = mpsc::channel();
+        let (output_cmd_tx, output_cmd_rx) = mpsc::channel();
+        let (output_ctl_tx, output_ctl_rx) = mpsc::channel();
+        let (reader_tx, reader_rx) = mpsc::channel();
+        let (status_tx, status_rx) = mpsc::channel();
+
+        let writer = engine.ingest_mut().writer();
+        let capture_alive = Arc::new(AtomicBool::new(true));
+        let capture_thread = spawn_capture(
+            capture_cmd_rx,
+            capture_status_tx,
+            writer,
+            opened.capture,
+            wake,
+            Arc::clone(&capture_alive),
+        )?;
+        let output_alive = Arc::new(AtomicBool::new(true));
+        let output_active = Arc::new(AtomicBool::new(false));
+        let output_sink = Arc::new(std::sync::Mutex::new(None));
+        let output_thread = match spawn_output(
+            output_cmd_rx,
+            output_ctl_tx,
+            reader_rx,
+            status_tx.clone(),
+            Arc::clone(&output_alive),
+            Arc::clone(&output_active),
+            Arc::clone(&output_sink),
+        ) {
+            Ok(handle) => handle,
+            Err(err) => {
+                // Finding 18: guard partial construction — the Capture Thread
+                // is already spawned; shut it down and join before failing so
+                // no detached worker outlives the failed session.
+                let _ = capture_cmd_tx.send(CaptureThreadCmd::Shutdown);
+                let _ = capture_thread.join();
+                return Err(err);
+            }
+        };
+
+        Ok(Self {
+            engine,
+            host,
+            registry,
+            config: Arc::new(PipelineConfig::default()),
+            capture_dims,
+            negotiated_layout: layout,
+            negotiated_wire_format: opened.wire_format,
+            capture_cmd_tx,
+            capture_thread: Some(capture_thread),
+            capture_alive,
+            capture_status_rx,
+            reopen_epoch: 0,
+            output_cmd_tx,
+            output_thread: Some(output_thread),
+            output_alive,
+            output_active,
+            output_sink,
+            output_ctl_rx,
+            reader_tx,
+            status_rx,
+            sink_state: SinkState::Ready,
+            pending_warnings: Vec::new(),
+            warned: BTreeSet::new(),
+            warnings_revision: 0,
+            bundled_slot: BTreeMap::new(),
+            custom_slot: BTreeMap::new(),
+            custom_selection: BTreeMap::new(),
+            pending_assets: Vec::new(),
+            asset_budget_exceeded: false,
+            session_start: Instant::now(),
+            last_tick: Instant::now(),
+        })
+    }
+}
+
+/// Spawns the Capture Thread: polls `capture` into the writer's cached-RAM
+/// scratch, fires `wake` on every arriving frame, and swaps in fresh writers on
+/// `reconfigure_capture`.
+fn spawn_capture(
+    cmd_rx: Receiver<CaptureThreadCmd>,
+    status_tx: Sender<CaptureStatus>,
+    mut writer: CaptureIngestWriter,
+    mut capture: Box<dyn Capture>,
+    wake: Option<Box<dyn Fn() + Send + Sync>>,
+    alive: Arc<AtomicBool>,
+) -> Result<JoinHandle<()>, SessionError> {
+    thread::Builder::new()
+        .name("greencam-capture".to_owned())
+        .spawn(move || {
+            // Finding 9: between a successful device reopen and the UI handing
+            // back a writer sized for the freshly negotiated layout, writing is
+            // paused (the old writer's geometry no longer matches the device).
+            let mut reopen_pending = false;
+            // Finding 18: a disconnected/gone device errors on every poll —
+            // stop polling it (it would run forever) and stay alive for Reopen.
+            let mut polling = true;
+            loop {
+                if polling && !reopen_pending {
+                    match writer.fill_from_capture(&mut *capture) {
+                        Ok(Some(_)) => {
+                            if let Some(wake) = &wake {
+                                wake();
+                            }
+                        }
+                        // `Ok(None)`: no writable slot or no frame ready —
+                        // latest-frame-wins.
+                        Ok(None) => {}
+                        // Finding 18: the device is gone (disconnected). Report
+                        // the named error once, stop polling, and stay alive —
+                        // a later Reopen swaps in a fresh device.
+                        Err(err)
+                            if matches!(
+                                err,
+                                HostError::DeviceLost | HostError::ProducerNotConnected
+                            ) =>
+                        {
+                            polling = false;
+                            let _ = status_tx.send(CaptureStatus::DeviceDisconnected { err });
+                        }
+                        // Any other error (stale writer mid-rebuild, transient
+                        // capture error): keep polling — shutdown is still
+                        // observed within one interval.
+                        Err(_) => {}
+                    }
+                }
+                match cmd_rx.recv_timeout(THREAD_POLL_INTERVAL) {
+                    Ok(CaptureThreadCmd::NewWriter(next)) => {
+                        writer = next;
+                        reopen_pending = false;
+                    }
+                    Ok(CaptureThreadCmd::Reopen { epoch, req }) => {
+                        // Worker-owned open: the blocking device I/O stays off
+                        // the UI thread. Success swaps the device and reports the
+                        // negotiated layout; failure keeps the old device and
+                        // reports the named error for the UI's backoff ladder.
+                        reopen_pending = true;
+                        match open_capture(req) {
+                            Ok(fresh) => {
+                                capture = fresh.capture;
+                                // A fresh device resumes polling (finding 18).
+                                polling = true;
+                                let _ = status_tx.send(CaptureStatus::Reopened {
+                                    epoch,
+                                    layout: fresh.layout,
+                                    wire_format: fresh.wire_format,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = status_tx.send(CaptureStatus::OpenFailed { epoch, err });
+                                reopen_pending = false;
+                            }
+                        }
+                    }
+                    Ok(CaptureThreadCmd::Shutdown) => break,
+                    // Timeout (or sender gone — Shutdown always precedes any
+                    // sender drop, so breaking here is unreachable in practice).
+                    Err(_) => {}
+                }
+            }
+            alive.store(false, Ordering::Relaxed);
+        })
+        .map_err(SessionError::Spawn)
+}
+
+/// Spawns the Output Thread: builds `create_output_sink` + `OutputRouter` on
+/// Start/Retry, requests the readback ring attach from the UI thread, drains the
+/// reader into the router, and publishes sink-state changes.
+fn spawn_output(
+    cmd_rx: Receiver<OutputThreadCmd>,
+    ctl_tx: Sender<OutputCtl>,
+    reader_rx: Receiver<OutputReadbackReader>,
+    status_tx: Sender<StatusSnapshot>,
+    alive: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+    output_sink: Arc<std::sync::Mutex<Option<ActiveSink>>>,
+) -> Result<JoinHandle<()>, SessionError> {
+    thread::Builder::new()
+        .name("greencam-output".to_owned())
+        .spawn(move || {
+            let mut router: Option<OutputRouter> = None;
+            let mut reader: Option<OutputReadbackReader> = None;
+            let mut last_start: Option<(String, FrameLayout)> = None;
+            let mut last_published: Option<SinkState> = None;
+            // Finding 12: bumps on every (re)start so a stale liveness can
+            // never masquerade as the current sink instance.
+            let mut generation = 0u64;
+
+            loop {
+                // Pick up fresh readers produced by UI-thread attaches.
+                while let Ok(next) = reader_rx.try_recv() {
+                    reader = Some(next);
+                }
+
+                match cmd_rx.recv_timeout(THREAD_POLL_INTERVAL) {
+                    Ok(OutputThreadCmd::Cmd(OutputCmd::Start { sink_id, layout })) => {
+                        match create_output_sink(&sink_id) {
+                            Ok(sink) => {
+                                let mut fresh = OutputRouter::with_primary(sink, sink_id.clone());
+                                // AM-33: the sink starts first; the ring is sized
+                                // from the negotiated layout it echoes back.
+                                fresh.start(layout);
+                                // Finding 3: Preview selection stays DETACHED —
+                                // zero readback, zero pack passes. Only a
+                                // virtual-camera primary that actually reached
+                                // `Ready` may request the readback-ring attach;
+                                // a degraded/not-connected primary publishes its
+                                // named state through the router drain below
+                                // instead of attaching a ring nothing consumes.
+                                let primary_ready = sink_id != PREVIEW_SINK_ID
+                                    && fresh.primary_state() == Some(SinkState::Ready);
+                                router = Some(fresh);
+                                // Finding 12: record the live sink identity on
+                                // every successful start (the published liveness
+                                // is still gated on `active`, i.e. a Ready
+                                // virtual-camera primary).
+                                generation += 1;
+                                if let Ok(mut slot) = output_sink.lock() {
+                                    *slot = Some(ActiveSink {
+                                        id: sink_id.clone(),
+                                        kind: sink_kind_of(&sink_id),
+                                        generation,
+                                    });
+                                }
+                                last_start = Some((sink_id.clone(), layout));
+                                reader = None;
+                                if primary_ready {
+                                    let _ = ctl_tx.send(OutputCtl::Attach(RingConfig::new(
+                                        layout,
+                                        YuvColorSpace::for_raw_yuv(layout.height),
+                                    )));
+                                    active.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            Err(err) => {
+                                let state = SinkState::from(err);
+                                publish_status(&status_tx, state.clone());
+                                last_published = Some(state);
+                            }
+                        }
+                    }
+                    Ok(OutputThreadCmd::Cmd(OutputCmd::Stop)) => {
+                        // Preview-only teardown: drop the sink/router and
+                        // request the engine detach at the next tick boundary
+                        // (spec §6.5 literal readback skip).
+                        router = None;
+                        reader = None;
+                        last_start = None;
+                        let _ = ctl_tx.send(OutputCtl::Detach);
+                        active.store(false, Ordering::Relaxed);
+                        // Finding 12: the sink is no longer live.
+                        if let Ok(mut slot) = output_sink.lock() {
+                            *slot = None;
+                        }
+                        publish_status(&status_tx, SinkState::Ready);
+                        last_published = Some(SinkState::Ready);
+                    }
+                    Ok(OutputThreadCmd::Cmd(OutputCmd::Retry)) => {
+                        // Rebuild a degraded sink after a backoff step (05 §5);
+                        // the attached ring and its reader are unchanged.
+                        if let Some((sink_id, layout)) = last_start.clone() {
+                            match create_output_sink(&sink_id) {
+                                Ok(sink) => {
+                                    let mut fresh =
+                                        OutputRouter::with_primary(sink, sink_id.clone());
+                                    fresh.start(layout);
+                                    // Finding 3: a rebuilt virtual-camera primary
+                                    // that reached Ready re-requests the attach
+                                    // (the ring was detached while degraded);
+                                    // Preview stays detached.
+                                    let primary_ready = sink_id != PREVIEW_SINK_ID
+                                        && fresh.primary_state() == Some(SinkState::Ready);
+                                    router = Some(fresh);
+                                    // Finding 12: a rebuilt sink is a NEW
+                                    // generation of the same identity.
+                                    generation += 1;
+                                    if let Ok(mut slot) = output_sink.lock() {
+                                        *slot = Some(ActiveSink {
+                                            id: sink_id.clone(),
+                                            kind: sink_kind_of(&sink_id),
+                                            generation,
+                                        });
+                                    }
+                                    if primary_ready {
+                                        let _ = ctl_tx.send(OutputCtl::Attach(RingConfig::new(
+                                            layout,
+                                            YuvColorSpace::for_raw_yuv(layout.height),
+                                        )));
+                                        active.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                                Err(err) => publish_status(&status_tx, SinkState::from(err)),
+                            }
+                        }
+                    }
+                    Ok(OutputThreadCmd::Shutdown) => break,
+                    Err(_) => {}
+                }
+
+                // Drain the readback ring into the router (Output Thread only).
+                if let Some(reader_ref) = reader.as_mut() {
+                    reader_ref.try_consume(|frame| {
+                        if let Some(rt) = router.as_mut() {
+                            let _ = rt.submit(*frame);
+                        }
+                    });
+                }
+                if let Some(rt) = router.as_ref() {
+                    let current = router_state(rt);
+                    if Some(current.clone()) != last_published {
+                        last_published = Some(current.clone());
+                        publish_status(&status_tx, current);
+                    }
+                }
+            }
+            active.store(false, Ordering::Relaxed);
+            // Finding 12: thread teardown clears the live identity.
+            if let Ok(mut slot) = output_sink.lock() {
+                *slot = None;
+            }
+            alive.store(false, Ordering::Relaxed);
+        })
+        .map_err(SessionError::Spawn)
+}
+
+/// Finding 12: classify a started sink id into its [`SinkKind`]. The preview
+/// sink id is the only non-virtual-camera identity the output thread starts.
+fn sink_kind_of(sink_id: &str) -> SinkKind {
+    if sink_id == PREVIEW_SINK_ID {
+        SinkKind::Preview
+    } else {
+        SinkKind::VirtualCamera
+    }
+}
+
+impl PipelinePort for PipelineSession {
+    fn publish_config(&mut self, cfg: Arc<PipelineConfig>) {
+        self.config = Arc::clone(&cfg);
+        // Finding 19: invalidate stale warnings — the new config re-evaluates
+        // every asset request below, so a warning about the previous selection
+        // (removed layer, changed file) no longer applies. Clearing `warned`
+        // too lets a re-published invalid file warn again (the dedup set would
+        // otherwise suppress it forever). Bump the revision so consumers drop
+        // a stale projection.
+        if !self.pending_warnings.is_empty() {
+            self.pending_warnings.clear();
+            self.warned.clear();
+            self.warnings_revision = self.warnings_revision.wrapping_add(1);
+        }
+        // Off-hot-path asset requests (spec §6.5): bundled + custom files are
+        // requested here; async decode + registration happens in `refresh_assets`.
+        // Finding 20: the custom selection is rebuilt from scratch and stale
+        // cache/pending entries are invalidated below — a changed bundled asset
+        // or custom file must never resolve through (or be filled by) the OLD
+        // selection's entry.
+        self.custom_selection.clear();
+        let mut wanted_bundled: BTreeSet<(u64, usize)> = BTreeSet::new();
+        for layer in cfg.layers.iter().filter(|layer| layer.enabled) {
+            if layer.kind != LayerKind::Overlay {
+                continue;
+            }
+            let (asset_index, bundled_path) = self
+                .registry
+                .get(&layer.plugin_id)
+                .map(|plugin| {
+                    let index = eval_overlay_layer(&plugin.manifest, layer)
+                        .map_or(0, |eval| eval.asset_index);
+                    (index, plugin.asset_paths.get(index).cloned())
+                })
+                .unwrap_or((0, None));
+            wanted_bundled.insert((layer.instance_id, asset_index));
+            self.request_bundled(layer.instance_id, asset_index, bundled_path.as_deref());
+            for (_, value) in &layer.params {
+                if let ParamValue::File(Some(path)) = value {
+                    // First file param wins (mirrors the evaluator's resolution
+                    // order); later ones are not selected and get pruned below.
+                    self.custom_selection
+                        .entry(layer.instance_id)
+                        .or_insert_with(|| path.clone());
+                    self.request_custom(layer.instance_id, path);
+                }
+            }
+        }
+        // Invalidate stale entries (finding 20): drop cached assets and
+        // in-flight decodes that no longer match the current selection
+        // (A→B switch, removed layer, cleared file param).
+        for (instance_id, inner) in self.custom_slot.iter_mut() {
+            match self.custom_selection.get(instance_id) {
+                Some(path) => inner.retain(|cached_path, _| cached_path == path),
+                None => inner.clear(),
+            }
+        }
+        self.custom_slot.retain(|_, inner| !inner.is_empty());
+        self.bundled_slot
+            .retain(|key, _| wanted_bundled.contains(key));
+        self.pending_assets.retain(|(_, kind)| match kind {
+            PendingKind::Bundled {
+                instance_id,
+                asset_index,
+            } => wanted_bundled.contains(&(*instance_id, *asset_index)),
+            PendingKind::Custom { instance_id, path } => self
+                .custom_selection
+                .get(instance_id)
+                .is_some_and(|selected| selected == path),
+        });
+    }
+
+    fn reconfigure_capture(&mut self, req: CaptureReq) {
+        // Finding 9: reopen the device on the Capture Thread with the new
+        // request (worker-owned open). The ingest rebuild + fresh writer happen
+        // when the thread reports the freshly negotiated layout back (the
+        // writer must be sized for what the device ACTUALLY negotiates, which
+        // can differ from the request). The old device keeps running until the
+        // reopen succeeds; an open failure surfaces as a named state for the
+        // backoff ladder.
+        self.reopen_epoch = self.reopen_epoch.wrapping_add(1);
+        let _ = self.capture_cmd_tx.send(CaptureThreadCmd::Reopen {
+            epoch: self.reopen_epoch,
+            req,
+        });
+    }
+
+    fn send_output_cmd(&mut self, cmd: OutputCmd) {
+        let _ = self.output_cmd_tx.send(OutputThreadCmd::Cmd(cmd));
+    }
+
+    fn unquarantine_shader(&mut self, plugin_id: &str) {
+        // Best-effort: an unknown or quarantine-free shader is a no-op (05 §4).
+        let _ = self.engine.unquarantine_shader(plugin_id);
+    }
+
+    fn poll_status(&mut self) -> StatusSnapshot {
+        while let Ok(update) = self.status_rx.try_recv() {
+            self.sink_state = update.sink_state;
+        }
+        StatusSnapshot {
+            sink_state: self.sink_state.clone(),
+            // Finding 19: warnings are RETAINED, not drained — polling is
+            // idempotent, so multiple pollers (window tick + controller VM
+            // build) see the same set and no warning vanishes before it is
+            // projected. Stale warnings are invalidated on `publish_config`.
+            asset_warnings: self.pending_warnings.clone(),
+        }
+    }
+
+    /// Finding 12: publish the Output Thread's real sink identity. Only a
+    /// live (active) sink reports — a fresh session, Preview, or a degraded
+    /// primary all return `None`, so liveness is never inferred from a
+    /// preference plus a `Ready` state.
+    fn active_sink(&self) -> Option<ActiveSink> {
+        if !self.output_active.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.output_sink.lock().ok()?.clone()
+    }
+
+    /// Finding 17: the wire codec the capture device actually negotiated —
+    /// the negotiated-mode display source; `None` when the backend reports
+    /// none (mock or a backend without codec visibility).
+    fn negotiated_wire_format(&self) -> Option<RawCaptureFormat> {
+        self.negotiated_wire_format
+    }
+
+    fn tick_render(&mut self) -> Result<RenderTickOutcome, RenderError> {
+        // 1 — apply Output Thread attach/detach requests at the tick boundary
+        // (the engine is UI-thread owned; single GPU submitter, AM-29).
+        while let Ok(ctl) = self.output_ctl_rx.try_recv() {
+            match ctl {
+                OutputCtl::Attach(config) => match self.engine.attach_output(&config) {
+                    Ok(reader) => {
+                        let _ = self.reader_tx.send(reader);
+                    }
+                    // Finding 3: attach failures propagate. The frozen
+                    // StatusSnapshot carries no ring-config state, so surface
+                    // the backoff-retrying named `DeviceLost` state + a
+                    // one-shot log (the retry ladder re-Starts the sink).
+                    Err(err) => {
+                        eprintln!("greencam: readback ring attach failed ({err}); output detached");
+                        self.sink_state = SinkState::DeviceLost;
+                    }
+                },
+                OutputCtl::Detach => self.engine.detach_output(),
+            }
+        }
+        // 1b — apply Capture Thread reopen reports at the tick boundary
+        // (finding 9): adopt the freshly negotiated layout, rebuild ingest +
+        // writer for it, or surface the open failure as a named state.
+        while let Ok(status) = self.capture_status_rx.try_recv() {
+            match status {
+                CaptureStatus::Reopened {
+                    epoch,
+                    layout,
+                    wire_format,
+                } => {
+                    if epoch != self.reopen_epoch {
+                        // Superseded by a newer reopen request — discard.
+                        continue;
+                    }
+                    self.negotiated_layout = layout;
+                    // Finding 17: the negotiated-mode display follows the
+                    // fresh codec, not the requested one.
+                    self.negotiated_wire_format = wire_format;
+                    self.capture_dims = (layout.width, layout.height);
+                    // RGBA worst case (4 B/px) bounds any YUYV/NV12 frame at the
+                    // negotiated geometry.
+                    let max_frame_bytes = usize::try_from(layout.width)
+                        .ok()
+                        .and_then(|width| {
+                            usize::try_from(layout.height)
+                                .ok()
+                                .and_then(|height| width.checked_mul(height))
+                        })
+                        .and_then(|pixels| pixels.checked_mul(4));
+                    if let Some(max_frame_bytes) = max_frame_bytes {
+                        if let Ok(writer) = self.engine.reconfigure_capture(
+                            layout.width,
+                            layout.height,
+                            max_frame_bytes,
+                        ) {
+                            let _ = self
+                                .capture_cmd_tx
+                                .send(CaptureThreadCmd::NewWriter(writer));
+                        }
+                    }
+                }
+                CaptureStatus::OpenFailed { epoch, err } => {
+                    if epoch != self.reopen_epoch {
+                        continue;
+                    }
+                    // The frozen StatusSnapshot carries no capture-side state,
+                    // so the named failure rides the sink state (backoff-ladder
+                    // input); the old device keeps running meanwhile.
+                    eprintln!("greencam: capture reopen failed ({err}); keeping previous device");
+                    self.sink_state = SinkState::from(err);
+                }
+                CaptureStatus::DeviceDisconnected { err } => {
+                    // Finding 18: the capture device is gone — surface the named
+                    // state for the backoff ladder. The Capture Thread stopped
+                    // polling (a dead device would error forever) and stays
+                    // alive; a later reopen resumes it.
+                    eprintln!(
+                        "greencam: capture device disconnected ({err}); frames paused until reopen"
+                    );
+                    self.sink_state = SinkState::from(err);
+                }
+            }
+        }
+        // 2 — promote decoded assets into the cache (off the steady-state path).
+        self.refresh_assets();
+
+        // 3 — prepare the layer stack into STACK-LOCAL arrays (spec §6.5:
+        // never struct fields, zero heap on the frame loop).
+        let mut prepared = [PreparedLayer::default(); MAX_LAYERS];
+        let written = self.host.prepare_frame(
+            &self.registry,
+            &self.frame_context(),
+            &self.config,
+            &mut prepared,
+        );
+        debug_assert!(written <= MAX_LAYERS);
+
+        let mut inputs = empty_inputs();
+        let elapsed_ms =
+            u64::try_from(self.session_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // Overlays resolve FIRST, collected into stack-local slots: finding 20
+        // lets `resolve_overlay` re-register a stale texture after device
+        // recovery (a `&mut self` step), which must finish before the
+        // `&self.host` uniform borrows below — and before `inputs` holds
+        // references into `self.host` from earlier iterations.
+        let mut overlays: [Option<OverlayInstanceInput>; MAX_LAYERS] = [None; MAX_LAYERS];
+        for (index, layer) in prepared.iter().enumerate().take(written) {
+            if let Some(eval) = layer.overlay {
+                overlays[index] = self
+                    .resolve_overlay(layer.instance_id, eval, elapsed_ms)
+                    .map(|(slot, array_slice)| OverlayInstanceInput {
+                        asset: slot,
+                        array_slice,
+                        rect: eval.rect,
+                        uv_rect: eval.uv_rect,
+                        opacity: eval.opacity,
+                    });
+            }
+        }
+
+        for (index, layer) in prepared.iter().enumerate().take(written) {
+            let uniform_bytes = match layer.uniform_slot {
+                Some(slot) => self.host.uniform_slice(slot, layer.uniform_len),
+                None => &[],
+            };
+            let overlay = overlays[index];
+            let active = match layer.overlay {
+                // An overlay whose asset is not decoded yet skips its GPU pass
+                // (AM-32) instead of trapping the layer.
+                Some(_) => layer.active && overlay.is_some(),
+                None => layer.active,
+            };
+            inputs[index] = LayerFrameInput {
+                instance_id: layer.instance_id,
+                active,
+                uniform_bytes,
+                overlay,
+            };
+        }
+
+        // 4 — one encoder, one submit (AM-29). Finding 8: sample generations
+        // AFTER the frame borrow ends — `render_frame` can replace preview
+        // views inside the render (first install / structure change bumps the
+        // epoch there), and a pre-render sample would report the stale epoch
+        // to the presenter, leaving the preview blank or stale.
+        let frame = self
+            .engine
+            .render_frame(&self.config, &inputs[..written])
+            .map_err(|err| {
+                // The frozen port carries ONE error variant: engine Ingest/Asset
+                // failures surface as DeviceLost diagnostics too (residual risk —
+                // AppRuntime's TDR path rebuilds and recovers either way).
+                RenderError::DeviceLost(err.to_string())
+            })?;
+        // Copy the Copy scalars out of the frame; the last field access ends
+        // the borrow so the generation reads below are disjoint borrows.
+        let preview_slot = frame.preview_slot;
+        let passthrough = frame.passthrough;
+        let render_passes_executed = frame.render_passes_executed;
+        let ping_pong_swaps = frame.ping_pong_swaps;
+        let device_generation = self.engine.ctx().generation();
+        let target_generation = self.engine.target_generation();
+        let outcome = RenderTickOutcome {
+            preview_slot: preview_slot as u32,
+            width: self.capture_dims.0,
+            height: self.capture_dims.1,
+            passthrough,
+            render_passes_executed,
+            ping_pong_swaps,
+            device_generation,
+            target_generation,
+        };
+        self.last_tick = Instant::now();
+        Ok(outcome)
+    }
+}
+
+impl PipelineSession {
+    /// Read-only engine access for the surface presenter (Task 8a): preview
+    /// views, timing rings, and counters.
+    #[must_use]
+    pub fn engine(&self) -> &RenderEngine {
+        &self.engine
+    }
+
+    /// Mutable engine access (Task 8a TDR wiring).
+    pub fn engine_mut(&mut self) -> &mut RenderEngine {
+        &mut self.engine
+    }
+
+    /// The layout the capture device actually negotiated at open time
+    /// (finding 17): the data source for the negotiated-mode display. Clone at
+    /// startup / off the frame path — never called per-frame.
+    #[must_use]
+    pub fn negotiated_layout(&self) -> FrameLayout {
+        self.negotiated_layout
+    }
+
+    /// Finding 19: monotonic revision of the retained warning set — bumped on
+    /// every new warning and on stale-set invalidation (publish). Consumers
+    /// force a VM rebuild when it changes, so a warning that arrives after a
+    /// cached VM was built is never masked. Read at startup / off the frame
+    /// path — never called per-frame.
+    #[must_use]
+    pub const fn warnings_revision(&self) -> u64 {
+        self.warnings_revision
+    }
+
+    /// Finding F14: `true` once an asset decode exceeded a VRAM budget this
+    /// session (latched). Read off the frame path by the diagnostics strip.
+    #[must_use]
+    pub const fn asset_budget_exceeded(&self) -> bool {
+        self.asset_budget_exceeded
+    }
+
+    /// `true` while an `OutputReadbackRing` is attached (spec §6.5 Preview-only
+    /// skip: `false` before the first `OutputCmd::Start` and again after
+    /// `Stop` detaches it).
+    #[must_use]
+    pub fn has_output_ring(&self) -> bool {
+        self.engine.output_reader().is_some()
+    }
+
+    /// `true` while both worker threads are alive (diagnostics / test gate).
+    #[must_use]
+    pub fn workers_alive(&self) -> bool {
+        self.capture_alive.load(Ordering::Relaxed) && self.output_alive.load(Ordering::Relaxed)
+    }
+
+    /// Finding 29: re-hand the fresh render-plane handles to the workers after
+    /// engine recovery succeeds. The Capture Thread keeps its OLD writer (it
+    /// points at the dropped ring and drains gracefully), and the Output
+    /// Thread only receives a reader on explicit `Attach` — without this
+    /// re-hand both workers stall after an otherwise successful rebuild.
+    ///
+    /// Re-hand: the Capture Thread gets a writer for the rebuilt ingest ring;
+    /// the Output Thread gets the fresh reader when a readback ring is
+    /// attached (Preview-only: no ring, nothing to re-hand). Each worker swaps
+    /// on its next command poll (bounded by `THREAD_POLL_INTERVAL`). Recovery
+    /// stays pending engine-side until every render resource succeeds
+    /// (`recover_from_device_lost` retries); this re-hand runs only after that
+    /// (the shell calls it on recovery completion).
+    pub fn renew_worker_handles(&mut self) {
+        let writer = self.engine.ingest_mut().writer();
+        let _ = self
+            .capture_cmd_tx
+            .send(CaptureThreadCmd::NewWriter(writer));
+        if let Some(reader) = self.engine.output_reader() {
+            let _ = self.reader_tx.send(reader);
+        }
+    }
+
+    /// `true` between a successful `OutputCmd::Start` and `Stop` — the Output
+    /// Thread's attach/detach transition state (test observability).
+    #[must_use]
+    pub fn output_active(&self) -> bool {
+        self.output_active.load(Ordering::Relaxed)
+    }
+
+    /// Number of decoded + registered overlay assets (bundled + custom) — lets
+    /// tests wait for the async decode without poking engine internals.
+    #[must_use]
+    pub fn overlay_cache_len(&self) -> usize {
+        self.bundled_slot.len()
+            + self
+                .custom_slot
+                .values()
+                .map(|inner| inner.len())
+                .sum::<usize>()
+    }
+
+    /// Registers a loaded plugin's lint-passed WGSL as a Tier-1 filter shader
+    /// (spec §5.6B). The source comes from the registry's loaded plugin — never
+    /// a retyped copy (m4 QA pattern). Construction registers every discovered
+    /// plugin automatically (finding 2), so an explicit re-register of an
+    /// already-present plugin is a no-op, not an error.
+    pub fn register_filter_shader(&mut self, plugin_id: &str) -> Result<(), SessionError> {
+        match register_filter_shader(&mut self.engine, &self.registry, plugin_id) {
+            Err(SessionError::Compositor(CompositorError::ShaderRejected(msg)))
+                if msg == "duplicate plugin_id" =>
+            {
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    /// The discovered plugin manifests (finding 2): the window registers each
+    /// with the controller so Add Layer can instantiate layers. Clone at
+    /// startup — never called on the frame path.
+    #[must_use]
+    pub fn manifests(&self) -> Vec<PluginManifest> {
+        self.registry
+            .plugins()
+            .iter()
+            .filter_map(|diag| self.registry.get(&diag.plugin_id))
+            .map(|plugin| plugin.manifest.clone())
+            .collect()
+    }
+
+    /// Requests the bundled manifest asset for one overlay layer instance.
+    /// Finding 20: dedup is keyed by the FULL source identity (instance +
+    /// asset index) — a different bundled asset for the same instance is a
+    /// new request, never skipped by an old selection's entry.
+    fn request_bundled(&mut self, instance_id: u64, asset_index: usize, path: Option<&Path>) {
+        let cached = self.bundled_slot.contains_key(&(instance_id, asset_index));
+        let pending = self.pending_assets.iter().any(|(_, kind)| {
+            matches!(kind, PendingKind::Bundled { instance_id: id, asset_index: idx }
+                if *id == instance_id && *idx == asset_index)
+        });
+        if cached || pending {
+            return;
+        }
+        let Some(source) = path.and_then(asset_source_for) else {
+            return;
+        };
+        let handle = self
+            .engine
+            .textures_mut()
+            .request_asset(instance_hint(instance_id), source);
+        self.pending_assets.push((
+            handle.index,
+            PendingKind::Bundled {
+                instance_id,
+                asset_index,
+            },
+        ));
+    }
+
+    /// Validates + requests a user-picked custom file (spec §6.5). Missing or
+    /// unsupported files warn inline and fall back to the bundled asset.
+    /// Finding 20: dedup is keyed by the FULL source identity (instance +
+    /// file path) — a different custom file for the same instance is a new
+    /// request, never skipped by an old selection's entry.
+    fn request_custom(&mut self, instance_id: u64, path: &Path) {
+        let cached = self
+            .custom_slot
+            .get(&instance_id)
+            .is_some_and(|inner| inner.contains_key(path));
+        let pending = self.pending_assets.iter().any(|(_, kind)| {
+            matches!(kind, PendingKind::Custom { instance_id: id, path: p }
+                if *id == instance_id && p == path)
+        });
+        if cached || pending {
+            return;
+        }
+        let invalid = if !path.is_file() {
+            Some("file not found")
+        } else {
+            match asset_source_for(path) {
+                Some(_) => None,
+                None => Some("unsupported extension"),
+            }
+        };
+        if let Some(reason) = invalid {
+            self.warn_asset(instance_id, path, reason);
+            return;
+        }
+        let source = asset_source_for(path).expect("validated above");
+        let handle = self
+            .engine
+            .textures_mut()
+            .request_asset(instance_hint(instance_id), source);
+        self.pending_assets.push((
+            handle.index,
+            PendingKind::Custom {
+                instance_id,
+                path: path.to_path_buf(),
+            },
+        ));
+    }
+
+    /// Queues one deduplicated inline warning (spec §6.5).
+    fn warn_asset(&mut self, instance_id: u64, path: &Path, reason: &str) {
+        let key = (instance_id, path.to_string_lossy().into_owned());
+        if !self.warned.insert(key) {
+            return; // one inline warning per (instance, file)
+        }
+        self.pending_warnings.push(LayerAssetWarning {
+            instance_id,
+            detail: format!(
+                "custom sticker {reason}: {}; falling back to the bundled asset",
+                path.display()
+            ),
+        });
+        // Finding 19: a new warning is a set change — consumers force a VM
+        // rebuild so the late-arriving warning is never masked by a cached VM.
+        self.warnings_revision = self.warnings_revision.wrapping_add(1);
+    }
+
+    /// Promotes assets whose async decode finished into the cache (zero disk I/O
+    /// and zero allocations on the steady-state hot path).
+    fn refresh_assets(&mut self) {
+        if self.pending_assets.is_empty() {
+            return;
+        }
+        if let Err(err) = self.engine.textures_mut().poll_decoded() {
+            // Finding F14: a VRAM budget overrun latches the diagnostics
+            // strip's budget-exceeded cell (a decode failure does not).
+            if matches!(err, PipelineError::AssetBudgetExceeded(_)) {
+                self.asset_budget_exceeded = true;
+            }
+            // M5-UX-T3 / Review Focus #5: a custom decode failure (oversized
+            // file past the compressed cap, oversized decode, ...) gets the
+            // SAME inline amber warning as the request-time validation path —
+            // the budget-strip cell alone is not the per-file notice spec
+            // §6.5 promises. The error does not name the failing slot, so
+            // every in-flight custom selection is treated as fallen back (and
+            // dropped below — the next `publish_config` re-requests).
+            let reason = match &err {
+                PipelineError::AssetBudgetExceeded(_) => "file too large",
+                _ => "file unreadable",
+            };
+            let failed_customs: Vec<(u64, PathBuf)> = self
+                .pending_assets
+                .iter()
+                .filter_map(|(_, kind)| {
+                    if let PendingKind::Custom { instance_id, path } = kind {
+                        Some((*instance_id, path.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (instance_id, path) in &failed_customs {
+                self.warn_asset(*instance_id, path, reason);
+            }
+            // Budget/decode failure: assets stay inactive; drop the custom
+            // pendings so the next `publish_config` re-requests (spec §6.5
+            // warn path) but KEEP bundled pendings — clearing those too (the
+            // old behavior) left the bundled fallback unregistered until the
+            // next publish, so "falls back to the bundled asset" only became
+            // true on a re-publish. Bundled fixtures are repo-committed and
+            // cannot hit the budget caps, so a retained bundled pending is
+            // never a dead entry in practice.
+            self.pending_assets
+                .retain(|(_, kind)| matches!(kind, PendingKind::Bundled { .. }));
+            return;
+        }
+        let mut ready: Vec<(u32, PendingKind)> = Vec::new();
+        self.pending_assets.retain(|entry| {
+            if self.engine.textures().current_handle(entry.0).is_some() {
+                ready.push((entry.0, entry.1.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        for (index, kind) in ready {
+            let Some(handle) = self.engine.textures().current_handle(index) else {
+                continue;
+            };
+            let Some(slot) = self.engine.register_overlay_asset(&handle) else {
+                continue;
+            };
+            let (delays_ms, animated) = self
+                .engine
+                .textures()
+                .resolve(&handle)
+                .map(|view| (view.delays_ms.to_vec(), view.layers > 1))
+                .unwrap_or_default();
+            let asset = CachedAsset {
+                handle,
+                slot,
+                delays_ms,
+                animated,
+            };
+            // Finding 20: promotion is keyed by the entry's SOURCE identity —
+            // an older pending decode lands under its own old key and can
+            // never populate a newer selection's lookup.
+            match kind {
+                PendingKind::Bundled {
+                    instance_id,
+                    asset_index,
+                } => {
+                    self.bundled_slot.insert((instance_id, asset_index), asset);
+                }
+                PendingKind::Custom { instance_id, path } => {
+                    self.custom_slot
+                        .entry(instance_id)
+                        .or_default()
+                        .insert(path, asset);
+                }
+            }
+        }
+    }
+
+    /// Resolves one overlay layer's registered slot + GIF slice off the cache.
+    /// Finding 20: the lookup is keyed by the CURRENT source identity — the
+    /// bundled asset index or the selected custom file path — so a changed
+    /// asset/file never resolves through the old selection's entry. The cached
+    /// texture handle is generation-validated: after device recovery the
+    /// generation bumps and the stale entry is re-registered from the texture
+    /// manager's fresh handle (a stale generation never renders). Custom files
+    /// fall back to the bundled asset while unavailable (spec §6.5).
+    fn resolve_overlay(
+        &mut self,
+        instance_id: u64,
+        eval: OverlayEval,
+        elapsed_ms: u64,
+    ) -> Option<(u32, u32)> {
+        // 1 — the cache entry for the current selection.
+        let asset = match eval.asset_source {
+            OverlayAssetRef::Bundled(index) => self.bundled_slot.get_mut(&(instance_id, index)),
+            OverlayAssetRef::CustomFileParam(_) => {
+                let selected = self.custom_selection.get(&instance_id);
+                let custom =
+                    selected.and_then(|path| self.custom_slot.get_mut(&instance_id)?.get_mut(path));
+                // Fall back to the bundled asset while the custom file is
+                // unavailable (AM-32: never traps the layer).
+                match custom {
+                    Some(custom) => Some(custom),
+                    None => self.bundled_slot.get_mut(&(instance_id, eval.asset_index)),
+                }
+            }
+        }?;
+        // 2 — generation validation (finding 20). A device recovery bumps the
+        // texture generation; the cached handle is stale until re-registered.
+        let current = self.engine.textures().current_handle(asset.handle.index);
+        if current != Some(asset.handle) {
+            // Slot gone or still re-decoding: skip the GPU pass (AM-32).
+            let handle = current?;
+            let slot = self.engine.register_overlay_asset(&handle)?;
+            asset.handle = handle;
+            asset.slot = slot;
+            let (delays_ms, animated) = self
+                .engine
+                .textures()
+                .resolve(&handle)
+                .map(|view| (view.delays_ms.to_vec(), view.layers > 1))
+                .unwrap_or_default();
+            asset.delays_ms = delays_ms;
+            asset.animated = animated;
+        }
+        // 3 — GIF slice selection.
+        let array_slice = if asset.animated && !asset.delays_ms.is_empty() {
+            select_gif_slice(elapsed_ms, &asset.delays_ms)
+        } else {
+            0
+        };
+        Some((asset.slot, array_slice))
+    }
+
+    fn frame_context(&self) -> FrameContext {
+        let elapsed = self.session_start.elapsed();
+        FrameContext {
+            dt_sec: self.last_tick.elapsed().as_secs_f32(),
+            time_sec: elapsed.as_secs_f32(),
+            pts_ns: u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
+            width: self.capture_dims.0,
+            height: self.capture_dims.1,
+        }
+    }
+}
+
+impl Drop for PipelineSession {
+    fn drop(&mut self) {
+        // Both workers poll their command channel within THREAD_POLL_INTERVAL,
+        // so shutdown + join are bounded (acceptance: clean join on drop).
+        let _ = self.output_cmd_tx.send(OutputThreadCmd::Shutdown);
+        let _ = self.capture_cmd_tx.send(CaptureThreadCmd::Shutdown);
+        if let Some(handle) = self.capture_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.output_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Registers one loaded plugin's first lint-passed WGSL as a Tier-1 filter
+/// shader on the engine (spec §5.6B). Shared by construction-time bulk
+/// registration (finding 2) and the explicit [`PipelineSession::register_filter_shader`]
+/// re-register seam.
+fn register_filter_shader(
+    engine: &mut RenderEngine,
+    registry: &PluginRegistry,
+    plugin_id: &str,
+) -> Result<(), SessionError> {
+    let plugin = registry
+        .get(plugin_id)
+        .ok_or_else(|| SessionError::Plugin(format!("{plugin_id} is not loaded")))?;
+    let entry = plugin
+        .manifest
+        .shaders
+        .first()
+        .ok_or_else(|| SessionError::Plugin(format!("{plugin_id} declares no shader")))?;
+    let source = plugin
+        .shaders
+        .first()
+        .ok_or_else(|| SessionError::Plugin(format!("{plugin_id} has no lint-passed WGSL")))?;
+    engine
+        .register_filter_plugin_shader(FilterPluginShaderDesc {
+            plugin_id: &plugin.manifest.id,
+            wgsl: source.source(),
+            vertex_entry: &entry.vertex_entry,
+            fragment_entry: &entry.entry,
+        })
+        .map_err(SessionError::Compositor)
+}
+
+fn instance_hint(instance_id: u64) -> u32 {
+    u32::try_from(instance_id).unwrap_or(0)
+}
+
+fn asset_source_for(path: &Path) -> Option<AssetSource> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Some(AssetSource::PngFile(path.to_path_buf())),
+        "jpg" | "jpeg" => Some(AssetSource::JpegFile(path.to_path_buf())),
+        "gif" => Some(AssetSource::GifFile(path.to_path_buf())),
+        _ => None,
+    }
+}
+
+fn empty_inputs<'a>() -> [LayerFrameInput<'a>; MAX_LAYERS] {
+    [LayerFrameInput {
+        instance_id: 0,
+        active: false,
+        uniform_bytes: &[],
+        overlay: None,
+    }; MAX_LAYERS]
+}
+
+fn router_state(router: &OutputRouter) -> SinkState {
+    router
+        .degraded_state()
+        .cloned()
+        .or_else(|| router.primary_state())
+        .unwrap_or(SinkState::Ready)
+}
+
+fn publish_status(status_tx: &Sender<StatusSnapshot>, sink_state: SinkState) {
+    // Asset warnings are UI-thread-owned; the mailbox carries sink state only.
+    let _ = status_tx.send(StatusSnapshot {
+        sink_state,
+        asset_warnings: Vec::new(),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use greencam_core::FrameFormat;
+    use greencam_io::MOCK_DEVICE_ID;
+    use std::path::PathBuf;
+
+    /// Repo `plugins/` dir (first-party tint-color + image-sticker fixtures).
+    fn plugins_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")
+    }
+
+    fn mock_req(width: u32, height: u32, fps: u32) -> CaptureReq {
+        CaptureReq {
+            device_id: Some(MOCK_DEVICE_ID.to_owned()),
+            width,
+            height,
+            fps,
+            preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
+        }
+    }
+
+    fn mock_session() -> PipelineSession {
+        let dir = plugins_dir();
+        // Finding 2: construction registers every discovered plugin's filter
+        // shader (tint-color) automatically — no explicit call needed.
+        PipelineSession::new_headless_mock(&[dir.as_path()], mock_req(160, 120, 60))
+            .expect("headless mock session builds")
+    }
+
+    fn registry() -> PluginRegistry {
+        let dir = plugins_dir();
+        PluginRegistry::discover_from_dirs(&[dir.as_path()])
+    }
+
+    /// tint-color filter (instance 1) + image-sticker overlay (instance 2),
+    /// manifest defaults, optionally with a picked custom file.
+    fn layered_config(custom_file: Option<PathBuf>) -> Arc<PipelineConfig> {
+        let registry = registry();
+        let mut tint = registry
+            .instantiate_layer("tint-color", 1)
+            .expect("tint-color layer");
+        let mut sticker = registry
+            .instantiate_layer("image-sticker", 2)
+            .expect("image-sticker layer");
+        tint.enabled = true;
+        sticker.enabled = true;
+        if let Some(path) = custom_file {
+            for (_, value) in sticker.params.iter_mut() {
+                if matches!(value, ParamValue::File(_)) {
+                    *value = ParamValue::File(Some(path.clone()));
+                }
+            }
+        }
+        Arc::new(PipelineConfig {
+            layers: vec![tint, sticker],
+            ..PipelineConfig::default()
+        })
+    }
+
+    fn output_layout() -> FrameLayout {
+        FrameLayout {
+            width: 160,
+            height: 120,
+            stride_bytes: 320,
+            format: FrameFormat::Yuyv,
+        }
+    }
+
+    fn start_output(session: &mut PipelineSession) {
+        session.send_output_cmd(OutputCmd::Start {
+            sink_id: "preview".to_owned(),
+            layout: output_layout(),
+        });
+    }
+
+    fn tick_n(session: &mut PipelineSession, count: usize) {
+        for _ in 0..count {
+            session.tick_render().expect("tick_render");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Ticks until the bundled sticker asset decodes + registers (async worker).
+    fn wait_overlay_ready(session: &mut PipelineSession) {
+        for _ in 0..400 {
+            session.tick_render().expect("tick_render");
+            if session.overlay_cache_len() >= 1 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("bundled sticker asset never became Ready");
+    }
+
+    #[test]
+    fn preview_only_attaches_zero_readback_ring() {
+        let mut session = mock_session();
+        session.publish_config(layered_config(None));
+        tick_n(&mut session, 5);
+
+        // Spec §6.5: no sink started → the engine never attaches the ring.
+        assert!(!session.has_output_ring());
+        assert!(!session.output_active());
+        assert!(session.engine().counters().frames_rendered >= 5);
+        // Finding 12: no sink live → no published identity.
+        assert!(session.active_sink().is_none());
+    }
+
+    /// Finding 12 (hermetic half): Preview never publishes a live identity —
+    /// it stays detached, so the CTA/tally must keep showing Start. The
+    /// virtual-camera `Some` path needs a real node and lives in the ignored
+    /// hardware test `tests/vcam_attach_after_ready.rs`.
+    #[test]
+    fn preview_start_never_publishes_an_active_sink() {
+        let mut session = mock_session();
+        session.publish_config(layered_config(None));
+        tick_n(&mut session, 3);
+        start_output(&mut session);
+        tick_n(&mut session, 20);
+        assert!(!session.output_active());
+        assert!(session.active_sink().is_none());
+    }
+
+    /// Finding 6: the injection seam — a caller-built [`GpuContext`] (the
+    /// windowed path builds one from its instance + surface via
+    /// `new_with_instance_and_surface`) drives the session, and the engine
+    /// renders through the injected context.
+    #[test]
+    fn with_context_injects_the_caller_built_gpu_context() {
+        let dir = plugins_dir();
+        let ctx = GpuContext::new_headless().expect("headless context");
+        let generation = ctx.generation();
+        let mut session =
+            PipelineSession::with_context(&[dir.as_path()], mock_req(160, 120, 60), None, ctx)
+                .expect("injected-context session builds");
+        session.publish_config(layered_config(None));
+        tick_n(&mut session, 5);
+        assert!(session.engine().counters().frames_rendered >= 5);
+        assert_eq!(session.engine().ctx().generation(), generation);
+    }
+
+    /// Finding 8: the outcome samples generations AFTER `render_frame`, so a
+    /// view-replacement bump inside the render is never reported stale. The
+    /// first install bumps the target epoch, hence the first tick must already
+    /// report it (a pre-render sample would report the old value).
+    #[test]
+    fn outcome_generations_are_sampled_after_render() {
+        let mut session = mock_session();
+        session.publish_config(layered_config(None));
+
+        let first = session.tick_render().expect("first tick_render");
+        // The first render installs the preview targets and bumps the epoch
+        // (engine-side fix: bump on EVERY view replacement including the
+        // first); sampling after the render must surface it.
+        assert!(
+            first.target_generation >= 2,
+            "first render must bump the target epoch, got {}",
+            first.target_generation
+        );
+        assert_eq!(
+            first.target_generation,
+            session.engine().target_generation()
+        );
+        assert_eq!(first.device_generation, session.engine().ctx().generation());
+
+        // Steady-state ticks keep reporting the engine's live generations.
+        let second = session.tick_render().expect("second tick_render");
+        assert_eq!(
+            second.target_generation,
+            session.engine().target_generation()
+        );
+        assert_eq!(
+            second.device_generation,
+            session.engine().ctx().generation()
+        );
+    }
+
+    /// Finding 17: the session exposes the layout the capture device actually
+    /// negotiated at open (the negotiated-mode display data source). The mock
+    /// device negotiates the requested geometry.
+    #[test]
+    fn negotiated_layout_is_exposed_from_open() {
+        let mut session = mock_session();
+        let negotiated = session.negotiated_layout();
+        assert_eq!(negotiated.width, 160);
+        assert_eq!(negotiated.height, 120);
+        // The negotiated layout is the live stream geometry, not a zeroed stub.
+        assert!(negotiated.byte_len() > 0);
+        let _ = session.tick_render().expect("tick_render");
+    }
+
+    /// Finding 9: `reconfigure_capture` reopens the device on the Capture
+    /// Thread and adopts the freshly negotiated layout. A distinct geometry is a
+    /// distinct negotiated mode — the old device/mode must not persist.
+    #[test]
+    fn reconfigure_reopens_device_and_adopts_negotiated_layout() {
+        let mut session = mock_session(); // 160x120
+        session.publish_config(layered_config(None));
+        tick_n(&mut session, 3);
+        assert_eq!(session.negotiated_layout().width, 160);
+
+        // Reopen at a distinct geometry (a different negotiated mode).
+        session.reconfigure_capture(mock_req(320, 240, 30));
+
+        // Tick until the worker-owned reopen round-trip lands: device open on
+        // the capture thread, negotiated layout back over the status channel,
+        // ingest + writer rebuilt for it at the tick boundary.
+        let mut reopened = false;
+        for _ in 0..200 {
+            session.tick_render().expect("tick_render");
+            if session.negotiated_layout().width == 320 {
+                reopened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(reopened, "reopen must adopt the freshly negotiated layout");
+        assert_eq!(session.negotiated_layout().width, 320);
+        assert_eq!(session.negotiated_layout().height, 240);
+        assert_eq!(session.capture_dims, (320, 240));
+    }
+
+    /// Finding 9: a reopen whose `open_capture` fails surfaces a named state
+    /// (backoff-ladder input) instead of failing silently; the previous device
+    /// keeps running. A bogus non-mock device id cannot open on any platform.
+    #[test]
+    fn reconfigure_open_failure_publishes_named_state() {
+        let mut session = mock_session();
+        session.publish_config(layered_config(None));
+        tick_n(&mut session, 3);
+
+        session.reconfigure_capture(CaptureReq {
+            device_id: Some("/dev/greencam-no-such-device".to_owned()),
+            width: 160,
+            height: 120,
+            fps: 60,
+            preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
+        });
+
+        // Tick until the failed reopen reports a named (non-Ready) state.
+        let mut named = false;
+        for _ in 0..200 {
+            session.tick_render().expect("tick_render");
+            if session.sink_state != SinkState::Ready {
+                named = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            named,
+            "a failed reopen must publish a named state, got {:?}",
+            session.sink_state
+        );
+    }
+
+    /// Finding 18: the pre-open permission probe never blocks the mock device
+    /// (open_capture contract: no permission step). A denied probe on a real
+    /// device surfaces the named PermissionDenied state instead of an open
+    /// attempt that aborts startup — the errno-specific denial mapping is
+    /// greencam-io's tested territory.
+    #[test]
+    fn permission_probe_never_blocks_the_mock_device() {
+        assert!(permission_block(&mock_req(160, 120, 60)).is_none());
+    }
+
+    /// Finding 18: a disconnected/gone capture device must not spin forever.
+    /// The Capture Thread stops polling it, reports the named error once,
+    /// stays ALIVE (it did not break out of the loop), and a later reopen
+    /// swaps in a fresh device and resumes polling. Shutdown still works.
+    #[test]
+    fn capture_disconnect_stops_polling_and_stays_alive_for_reopen() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let ingest = IngestPipeline::new(&ctx, 160, 120, 160 * 120 * 4).expect("ingest pipeline");
+        let writer = ingest.writer();
+
+        let mut capture = greencam_core::MockCapture::fixed();
+        capture.open(mock_req(160, 120, 60)).expect("mock open");
+        // The device "disconnects": every poll errors.
+        capture.set_poll_error(Some(HostError::DeviceLost));
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (status_tx, status_rx) = mpsc::channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let handle = spawn_capture(
+            cmd_rx,
+            status_tx,
+            writer,
+            Box::new(capture),
+            None,
+            Arc::clone(&alive),
+        )
+        .expect("spawn capture thread");
+
+        // The dead device reports its disconnect…
+        let status = status_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("disconnect report");
+        assert!(
+            matches!(status, CaptureStatus::DeviceDisconnected { .. }),
+            "expected DeviceDisconnected, got {status:?}"
+        );
+
+        // …the thread stays ALIVE (no infinite error spin, no exit)…
+        assert!(
+            alive.load(Ordering::Relaxed),
+            "thread must stay alive for reopen"
+        );
+
+        // …and still services a reopen: a fresh mock device resumes polling.
+        cmd_tx
+            .send(CaptureThreadCmd::Reopen {
+                epoch: 1,
+                req: mock_req(160, 120, 60),
+            })
+            .expect("send reopen");
+        let status = status_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reopen report");
+        assert!(
+            matches!(status, CaptureStatus::Reopened { .. }),
+            "expected Reopened after disconnect, got {status:?}"
+        );
+        assert!(alive.load(Ordering::Relaxed));
+
+        // Shutdown still works after the disconnect/reopen cycle.
+        cmd_tx.send(CaptureThreadCmd::Shutdown).expect("shutdown");
+        handle.join().expect("join");
+        assert!(!alive.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn preview_start_stays_detached_and_unknown_sink_publishes_named_state() {
+        let mut session = mock_session();
+        session.publish_config(layered_config(None));
+        tick_n(&mut session, 3);
+        assert!(!session.has_output_ring());
+
+        // Finding 3: Preview selection must remain DETACHED — no ring, no
+        // readback, zero pack passes — even after an explicit Start.
+        start_output(&mut session);
+        tick_n(&mut session, 8);
+        assert!(!session.has_output_ring());
+        assert!(!session.output_active());
+        assert_eq!(session.poll_status().sink_state, SinkState::Ready);
+
+        // Stop tears the preview router down (router = None), so the next
+        // Start's named failure state is not overwritten by a router drain.
+        session.send_output_cmd(OutputCmd::Stop);
+        std::thread::sleep(Duration::from_millis(20));
+        tick_n(&mut session, 3);
+        assert!(!session.output_active());
+        assert!(!session.has_output_ring());
+        assert_eq!(session.poll_status().sink_state, SinkState::Ready);
+
+        // A stale/vanished sink id publishes its named state (the retry
+        // ladder's backoff input), never a silent Ready.
+        session.send_output_cmd(OutputCmd::Start {
+            sink_id: "no-such-sink".to_owned(),
+            layout: output_layout(),
+        });
+        tick_n(&mut session, 4);
+        assert_eq!(session.poll_status().sink_state, SinkState::DeviceLost);
+        assert!(!session.has_output_ring());
+    }
+
+    #[test]
+    fn reconfigure_and_layer_reorder_reuse_cached_pipelines() {
+        let mut session = mock_session();
+        session.publish_config(layered_config(None));
+        wait_overlay_ready(&mut session);
+        tick_n(&mut session, 5);
+
+        let misses_before = session.engine().counters().pipeline_cache_misses;
+
+        session.reconfigure_capture(mock_req(160, 120, 60));
+        tick_n(&mut session, 5);
+
+        // Structural reorder (sticker first): `sync_pipelines` re-runs, but the
+        // per-layer pipeline cache must hit — zero new misses (acceptance gate).
+        let registry = registry();
+        let mut tint = registry
+            .instantiate_layer("tint-color", 1)
+            .expect("tint layer");
+        let mut sticker = registry
+            .instantiate_layer("image-sticker", 2)
+            .expect("sticker layer");
+        tint.enabled = true;
+        sticker.enabled = true;
+        session.publish_config(Arc::new(PipelineConfig {
+            layers: vec![sticker, tint],
+            ..PipelineConfig::default()
+        }));
+        tick_n(&mut session, 8);
+
+        assert_eq!(
+            session.engine().counters().pipeline_cache_misses,
+            misses_before,
+            "reconfigure + layer reorder must reuse cached pipelines"
+        );
+    }
+
+    #[test]
+    fn capture_and_output_threads_join_cleanly_on_drop() {
+        let mut session = mock_session();
+        let capture_alive = Arc::clone(&session.capture_alive);
+        let output_alive = Arc::clone(&session.output_alive);
+        session.publish_config(layered_config(None));
+        tick_n(&mut session, 3);
+
+        // Drop must signal + join both workers within milliseconds.
+        drop(session);
+        assert!(!capture_alive.load(Ordering::Relaxed));
+        assert!(!output_alive.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn missing_custom_file_warns_and_falls_back_to_bundled() {
+        let mut session = mock_session();
+        let missing = std::env::temp_dir().join("greencam-t7-missing-sticker.png");
+        let _ = std::fs::remove_file(&missing);
+
+        session.publish_config(layered_config(Some(missing.clone())));
+        tick_n(&mut session, 2);
+
+        let status = session.poll_status();
+        assert_eq!(status.asset_warnings.len(), 1);
+        assert_eq!(status.asset_warnings[0].instance_id, 2);
+        assert!(status.asset_warnings[0].detail.contains("falling back"));
+
+        // The layer stays renderable: the bundled badge decodes and the ticks
+        // keep succeeding through the fallback (AM-32, never traps).
+        wait_overlay_ready(&mut session);
+        tick_n(&mut session, 3);
+        assert!(session.engine().counters().frames_rendered >= 5);
+    }
+
+    /// Finding 19: warnings are RETAINED across polls (the destructive drain
+    /// could lose them before any component displays them), re-warn on a
+    /// re-published invalid file, and are invalidated when the config changes.
+    /// The revision counter tracks both so consumers can force a VM rebuild.
+    #[test]
+    fn asset_warnings_are_retained_and_invalidated_on_publish() {
+        let mut session = mock_session();
+        let missing = std::env::temp_dir().join("greencam-t19-missing-sticker.png");
+        let _ = std::fs::remove_file(&missing);
+
+        session.publish_config(layered_config(Some(missing.clone())));
+        tick_n(&mut session, 2);
+
+        assert!(
+            session.warnings_revision() > 0,
+            "a new warning bumps the revision"
+        );
+
+        // Repeated polls return the SAME warning — retention, not a drain.
+        let first = session.poll_status();
+        assert_eq!(first.asset_warnings.len(), 1);
+        let second = session.poll_status();
+        assert_eq!(
+            second.asset_warnings.len(),
+            1,
+            "the warning must survive repeated polls until projected"
+        );
+        assert_eq!(second.asset_warnings, first.asset_warnings);
+
+        // Re-publishing the SAME invalid file re-warns: the dedup set is
+        // cleared with the stale set, otherwise the warning would vanish
+        // permanently after the first publish.
+        let rev_before = session.warnings_revision();
+        session.publish_config(layered_config(Some(missing.clone())));
+        assert!(
+            session.warnings_revision() > rev_before,
+            "invalidation + re-warning bump the revision"
+        );
+        assert_eq!(
+            session.poll_status().asset_warnings.len(),
+            1,
+            "a re-published invalid file must warn again"
+        );
+
+        // Publishing a config without the invalid file invalidates the stale
+        // warning and bumps the revision (consumers drop the stale projection).
+        let rev_before = session.warnings_revision();
+        session.publish_config(layered_config(None));
+        assert!(
+            session.warnings_revision() > rev_before,
+            "invalidation bumps the revision"
+        );
+        assert!(session.poll_status().asset_warnings.is_empty());
+    }
+
+    /// Sticker layer eval for the CURRENT config (finding 20 tests).
+    fn sticker_eval(session: &PipelineSession) -> OverlayEval {
+        let layer = session
+            .config
+            .layers
+            .iter()
+            .find(|layer| layer.instance_id == 2)
+            .expect("sticker layer");
+        let plugin = session
+            .registry
+            .get("image-sticker")
+            .expect("image-sticker plugin");
+        eval_overlay_layer(&plugin.manifest, layer).expect("sticker eval")
+    }
+
+    /// Sticker-only config with the bundled `asset` choice pinned — the
+    /// bundled A→B fixture (finding 20).
+    fn sticker_choice_config(choice: i32) -> Arc<PipelineConfig> {
+        let registry = registry();
+        let mut sticker = registry
+            .instantiate_layer("image-sticker", 2)
+            .expect("image-sticker layer");
+        for (name, value) in sticker.params.iter_mut() {
+            if name == "asset" {
+                *value = ParamValue::Choice(choice);
+            }
+        }
+        Arc::new(PipelineConfig {
+            layers: vec![sticker],
+            ..PipelineConfig::default()
+        })
+    }
+
+    /// Ticks until the custom file for one instance decodes + registers.
+    fn wait_custom_ready(session: &mut PipelineSession, instance_id: u64, path: &Path) {
+        for _ in 0..400 {
+            session.tick_render().expect("tick_render");
+            if session
+                .custom_slot
+                .get(&instance_id)
+                .is_some_and(|inner| inner.contains_key(path))
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("custom sticker {} never became Ready", path.display());
+    }
+
+    /// Ticks until the bundled asset (instance, index) decodes + registers.
+    fn wait_bundled_ready(session: &mut PipelineSession, instance_id: u64, asset_index: usize) {
+        for _ in 0..400 {
+            session.tick_render().expect("tick_render");
+            if session
+                .bundled_slot
+                .contains_key(&(instance_id, asset_index))
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("bundled asset ({instance_id}, {asset_index}) never became Ready");
+    }
+
+    /// Finding 20: switching the custom sticker file A→B must resolve the NEW
+    /// file — never the stale texture — and the stale entry is invalidated on
+    /// publish. While B decodes, resolution falls back to the bundled asset.
+    #[test]
+    fn custom_asset_change_a_to_b_resolves_the_new_file() {
+        let mut session = mock_session();
+        let asset_a = plugins_dir().join("image-sticker.gcplug/assets/badge.png");
+        let asset_b = plugins_dir().join("image-sticker.gcplug/assets/frame.jpg");
+        assert!(
+            asset_a.is_file() && asset_b.is_file(),
+            "test fixtures must exist"
+        );
+
+        session.publish_config(layered_config(Some(asset_a.clone())));
+        wait_custom_ready(&mut session, 2, &asset_a);
+        let handle_a = session
+            .custom_slot
+            .get(&2)
+            .and_then(|inner| inner.get(&asset_a))
+            .expect("custom A cached")
+            .handle;
+
+        // Switch to B: the stale A entry is invalidated at publish.
+        session.publish_config(layered_config(Some(asset_b.clone())));
+        assert!(
+            !session
+                .custom_slot
+                .get(&2)
+                .is_some_and(|inner| inner.contains_key(&asset_a)),
+            "the stale A entry must be invalidated on publish"
+        );
+        // Before B finishes decoding, resolution falls back to the bundled
+        // asset — it must NOT render the stale A texture.
+        let eval = sticker_eval(&session);
+        let (fallback_slot, _) = session
+            .resolve_overlay(2, eval, 0)
+            .expect("bundled fallback");
+        assert_eq!(
+            fallback_slot,
+            session
+                .bundled_slot
+                .get(&(2, eval.asset_index))
+                .expect("bundled cached")
+                .slot,
+            "the fallback must be the bundled asset, never the stale custom texture"
+        );
+
+        wait_custom_ready(&mut session, 2, &asset_b);
+        let handle_b = session
+            .custom_slot
+            .get(&2)
+            .and_then(|inner| inner.get(&asset_b))
+            .expect("custom B cached")
+            .handle;
+        assert_ne!(handle_b, handle_a, "B must be a fresh texture, not A's");
+        let (slot_b, _) = session
+            .resolve_overlay(2, sticker_eval(&session), 0)
+            .expect("B resolves");
+        // Only B remains cached for the instance, and resolve returns B's slot.
+        let inner = session.custom_slot.get(&2).expect("instance 2 cached");
+        assert_eq!(inner.len(), 1);
+        assert!(inner.contains_key(&asset_b));
+        assert_eq!(
+            slot_b,
+            inner.get(&asset_b).expect("B cached").slot,
+            "resolve returns B's registered slot"
+        );
+    }
+
+    /// Finding 20: switching the bundled asset choice A→B must resolve the NEW
+    /// bundled asset — never the stale one — and the stale entry is invalidated
+    /// on publish.
+    #[test]
+    fn bundled_asset_change_a_to_b_resolves_the_new_asset() {
+        let mut session = mock_session();
+        // A = badge (choice 0), the manifest default.
+        session.publish_config(sticker_choice_config(0));
+        wait_bundled_ready(&mut session, 2, 0);
+        let handle_a = session
+            .bundled_slot
+            .get(&(2, 0))
+            .expect("bundled A cached")
+            .handle;
+
+        // Switch to B = frame (choice 1): the stale badge entry is invalidated.
+        session.publish_config(sticker_choice_config(1));
+        assert!(
+            !session.bundled_slot.contains_key(&(2, 0)),
+            "the stale bundled entry must be invalidated on publish"
+        );
+        // Before B finishes decoding, the layer must NOT resolve through the
+        // stale badge texture.
+        let eval = sticker_eval(&session);
+        assert_eq!(eval.asset_index, 1, "eval must track the new choice");
+        assert!(
+            session.resolve_overlay(2, eval, 0).is_none(),
+            "the stale asset must never render while B decodes"
+        );
+
+        wait_bundled_ready(&mut session, 2, 1);
+        let handle_b = session
+            .bundled_slot
+            .get(&(2, 1))
+            .expect("bundled B cached")
+            .handle;
+        assert_ne!(handle_b, handle_a, "B must be a fresh texture, not A's");
+        assert!(session.resolve_overlay(2, eval, 0).is_some(), "B resolves");
+        assert_eq!(session.bundled_slot.len(), 1, "only B remains cached");
+    }
+
+    /// Finding 20: an older pending decode (old selection) must never populate
+    /// the NEW selection — publish invalidates it, and promotion is keyed by
+    /// source identity.
+    #[test]
+    fn stale_pending_decode_cannot_fill_the_new_selection() {
+        let mut session = mock_session();
+        let asset_a = plugins_dir().join("image-sticker.gcplug/assets/badge.png");
+        let asset_b = plugins_dir().join("image-sticker.gcplug/assets/frame.jpg");
+        assert!(
+            asset_a.is_file() && asset_b.is_file(),
+            "test fixtures must exist"
+        );
+
+        // Publish A, then immediately switch to B — A's decode is still in
+        // flight (no tick between the publishes).
+        session.publish_config(layered_config(Some(asset_a.clone())));
+        session.publish_config(layered_config(Some(asset_b.clone())));
+        assert!(
+            !session.pending_assets.iter().any(|(_, kind)| {
+                matches!(kind, PendingKind::Custom { path, .. } if path == &asset_a)
+            }),
+            "the stale pending decode must be invalidated on publish"
+        );
+
+        wait_custom_ready(&mut session, 2, &asset_b);
+        assert!(
+            !session
+                .custom_slot
+                .get(&2)
+                .is_some_and(|inner| inner.contains_key(&asset_a)),
+            "A must never be cached, even if its decode finished later"
+        );
+        assert!(session
+            .resolve_overlay(2, sticker_eval(&session), 0)
+            .is_some());
+    }
+
+    /// Finding 20: after a device recovery bumps the texture generation, the
+    /// cached handle is stale — `resolve_overlay` must re-register from the
+    /// fresh handle, never render the stale generation.
+    #[test]
+    fn resolve_overlay_reregisters_after_device_lost_generation_bump() {
+        let mut session = mock_session();
+        session.publish_config(layered_config(None));
+        wait_overlay_ready(&mut session);
+        let old_handle = session
+            .bundled_slot
+            .get(&(2, 0))
+            .expect("bundled cached")
+            .handle;
+
+        // Simulated texture-level device loss: generation bump + disk re-decode.
+        {
+            let textures = session.engine.textures_mut();
+            textures.on_device_lost();
+            textures.redecode_all_from_disk();
+        }
+        for _ in 0..400 {
+            if let Err(err) = session.engine.textures_mut().poll_decoded() {
+                panic!("poll_decoded failed: {err}");
+            }
+            if session
+                .engine
+                .textures()
+                .current_handle(old_handle.index)
+                .is_some()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let current = session
+            .engine
+            .textures()
+            .current_handle(old_handle.index)
+            .expect("re-uploaded after recovery");
+        assert_ne!(
+            current.generation, old_handle.generation,
+            "generation must bump"
+        );
+
+        // The stale cache entry must re-register — never render the old
+        // generation.
+        let eval = sticker_eval(&session);
+        let (slot, _) = session
+            .resolve_overlay(2, eval, 0)
+            .expect("resolve re-registers after recovery");
+        let cached = session.bundled_slot.get(&(2, 0)).expect("cache updated");
+        assert_eq!(
+            cached.handle, current,
+            "the cache entry adopts the fresh generation"
+        );
+        assert_eq!(slot, cached.slot);
+    }
+
+    /// Finding 29: after engine recovery succeeds the fresh render handles are
+    /// re-handed to the workers — otherwise the Capture Thread keeps the old
+    /// writer (dropped ring) and output re-hands only on explicit Attach, so
+    /// both stall after an otherwise successful rebuild.
+    #[test]
+    fn renew_worker_handles_after_recovery_keeps_the_pipeline_flow() {
+        let mut session = mock_session();
+        session.publish_config(layered_config(None));
+        tick_n(&mut session, 3);
+        let before = session.engine().counters().frames_rendered;
+        assert!(before > 0, "precondition: frames render");
+
+        // Simulated TDR: the next tick detects the loss, auto-recovers, and
+        // reports DeviceLost; the retry call completes recovery.
+        session.engine_mut().ctx().simulate_device_lost();
+        let err = session
+            .tick_render()
+            .expect_err("the device loss must surface");
+        assert!(matches!(err, RenderError::DeviceLost(_)), "{err:?}");
+        session
+            .engine_mut()
+            .recover_from_device_lost()
+            .expect("recovery completes");
+        assert_eq!(
+            session.engine().ctx().generation(),
+            2,
+            "recovery rebuilt the device"
+        );
+
+        // Re-hand the fresh handles, then keep ticking: workers survive,
+        // rendering resumes, and the sink state stays Ready.
+        session.renew_worker_handles();
+        tick_n(&mut session, 5);
+        assert!(
+            session.workers_alive(),
+            "workers must survive recovery + re-hand"
+        );
+        assert!(
+            session.engine().counters().frames_rendered > before,
+            "rendering must resume after recovery"
+        );
+        assert_eq!(session.poll_status().sink_state, SinkState::Ready);
+    }
+
+    #[test]
+    fn headless_mock_runs_sixty_frames_preview_then_output() {
+        let mut session = mock_session();
+
+        // Preview-only: zero readback ring before any Start (acceptance gate).
+        assert!(!session.has_output_ring());
+        session.publish_config(layered_config(None));
+
+        // Finding 3: an explicit Preview Start stays detached — the ring is
+        // only ever attached for a Ready virtual-camera primary (covered by
+        // the ignored `vcam_start_attaches_after_ready` hardware test).
+        start_output(&mut session);
+
+        let mut last: Option<RenderTickOutcome> = None;
+        for _ in 0..60 {
+            last = Some(session.tick_render().expect("tick_render"));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let outcome = last.expect("60 ticks ran");
+
+        assert!(!outcome.passthrough, "tint + sticker layers must composite");
+        assert_ne!(
+            outcome.preview_slot, 0,
+            "composited frames land on a target"
+        );
+        assert!(outcome.render_passes_executed >= 1);
+        assert!(session.engine().counters().frames_rendered >= 60);
+        assert!(
+            !session.has_output_ring(),
+            "preview stays readback-detached"
+        );
+        assert_eq!(session.poll_status().sink_state, SinkState::Ready);
+        // Drop joins both threads cleanly (covered by the join test above).
+    }
+}

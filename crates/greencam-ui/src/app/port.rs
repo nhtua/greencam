@@ -1,0 +1,232 @@
+//! [`PipelinePort`] — the seam between the app core and the render/output
+//! machinery (M5 spec §6.3/§6.5), plus the frozen status/outcome types.
+//! Implemented by `PipelineSession` (live, Task 7) and by [`MockPipeline`]
+//! (deterministic headless tests).
+
+use std::fmt;
+use std::sync::Arc;
+
+use greencam_core::{CaptureReq, FrameLayout, PipelineConfig, SinkKind, SinkState};
+use greencam_io::RawCaptureFormat;
+
+/// Output-sink commands handled by the Output Thread off the UI thread
+/// (spec §6.5).
+#[derive(Clone, Debug)]
+pub enum OutputCmd {
+    /// Start the given sink with the given frame layout; builds a fresh
+    /// `create_output_sink` + `OutputRouter` and attaches the readback ring.
+    Start {
+        sink_id: String,
+        layout: FrameLayout,
+    },
+    /// Stop the active sink and detach the readback ring, so Preview-only
+    /// mode pays zero GPU pack + PCIe readback cost (spec §6.5).
+    Stop,
+    /// Rebuild a degraded sink after a backoff step (`DeviceBusy`/
+    /// `DeviceLost`).
+    Retry,
+}
+
+/// Inline per-layer asset warning (spec §6.5): a custom-file overlay whose
+/// file is missing, oversized, or of an unsupported extension falls back to
+/// the bundled asset and reports here — never traps the layer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LayerAssetWarning {
+    pub instance_id: u64,
+    pub detail: String,
+}
+
+/// Lock-free status mailbox payload polled by the UI (spec §6.5).
+#[derive(Clone, Debug)]
+pub struct StatusSnapshot {
+    /// Current UI-facing sink state (frozen `greencam_core::SinkState`).
+    pub sink_state: SinkState,
+    /// Pending inline asset warnings (spec §6.5).
+    pub asset_warnings: Vec<LayerAssetWarning>,
+}
+
+/// The output sink actually live right now (finding 12). Published through
+/// [`PipelinePort::active_sink`] — liveness is the pipeline's real sink
+/// identity, never inferred from a preference plus a `Ready` state (a fresh
+/// session is inactive but `Ready`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveSink {
+    /// The started sink's id (e.g. `"preview"` or a virtual-camera id).
+    pub id: String,
+    /// What the sink is.
+    pub kind: SinkKind,
+    /// Sink-instance generation: bumps on every (re)start, so a stale
+    /// liveness can never masquerade as the current one.
+    pub generation: u64,
+}
+
+impl Default for StatusSnapshot {
+    fn default() -> Self {
+        Self {
+            sink_state: SinkState::Ready,
+            asset_warnings: Vec::new(),
+        }
+    }
+}
+
+/// Owned result of one render tick (spec §6.5): returned by value so
+/// `AppRuntime` never holds a `&mut` borrow across a tick (zero borrow
+/// locks).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RenderTickOutcome {
+    /// Preview slot id, mapping 1:1 onto `greencam-gpu`'s `PreviewSlot`
+    /// (lands with Task 3a): 0 = `CameraBase`, 1 = `TargetA`, 2 = `TargetB`.
+    /// Typed `u32` here so this frozen Task 1 contract compiles before the
+    /// gpu-side enum exists.
+    pub preview_slot: u32,
+    pub width: u32,
+    pub height: u32,
+    /// `true` when zero layers are enabled (AM-28 zero-pass passthrough).
+    pub passthrough: bool,
+    pub render_passes_executed: u32,
+    pub ping_pong_swaps: u32,
+    /// `GpuContext` device generation; a change signals a TDR rebuild
+    /// (spec §6.6).
+    pub device_generation: u64,
+    /// Render-target generation; bumps on startup/reconfigure/preset changes
+    /// (spec §6.2).
+    pub target_generation: u64,
+}
+
+/// Render-tick failure. `Err(RenderError::DeviceLost(_))` (or a changed
+/// `device_generation`) triggers `AppRuntime`'s TDR recovery path
+/// (spec §6.6).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RenderError {
+    /// The wgpu device was lost (TDR); carries a diagnostic.
+    DeviceLost(String),
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DeviceLost(detail) => write!(f, "gpu device lost: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+/// The app-core ↔ render/output seam (exact frozen method set, spec §6.3).
+pub trait PipelinePort {
+    /// Publish an immutable pipeline config snapshot (`Arc`, AM-6/AM-35).
+    fn publish_config(&mut self, cfg: Arc<PipelineConfig>);
+    /// Rebuild capture ingest for a new capture request.
+    fn reconfigure_capture(&mut self, req: CaptureReq);
+    /// Forward an output-sink command to the Output Thread.
+    fn send_output_cmd(&mut self, cmd: OutputCmd);
+    /// Restore a shader quarantined after a TDR trap.
+    fn unquarantine_shader(&mut self, plugin_id: &str);
+    /// Poll the latest lock-free status snapshot.
+    fn poll_status(&mut self) -> StatusSnapshot;
+    /// Run one render tick and return the owned outcome (zero borrow lock).
+    fn tick_render(&mut self) -> Result<RenderTickOutcome, RenderError>;
+    /// The output sink actually live right now, if any (finding 12). The
+    /// default `None` keeps every existing implementer source-compatible;
+    /// the live `PipelineSession` overrides it from its Output Thread state
+    /// so the controller derives the Stop CTA from real liveness.
+    fn active_sink(&self) -> Option<ActiveSink> {
+        None
+    }
+    /// The wire codec the capture device ACTUALLY negotiated (finding 17:
+    /// the "negotiated/requested format & rate" display source). Default
+    /// `None` keeps every existing implementer source-compatible; the live
+    /// `PipelineSession` overrides it from the open/reopen negotiation.
+    fn negotiated_wire_format(&self) -> Option<RawCaptureFormat> {
+        None
+    }
+}
+
+/// Deterministic headless [`PipelinePort`] (spec §6.3): records every call
+/// for assertions and returns canned outcomes — zero GPU, zero threads.
+/// Public fields keep tests able to drive statuses, generations, and TDR
+/// simulation without extra API surface.
+#[derive(Debug)]
+pub struct MockPipeline {
+    /// Status returned by `poll_status`.
+    pub status: StatusSnapshot,
+    /// Result returned by `tick_render`; set
+    /// `Err(RenderError::DeviceLost(..))` to simulate a TDR (spec §6.6).
+    pub tick_outcome: Result<RenderTickOutcome, RenderError>,
+    /// Recorded `publish_config` calls.
+    pub published_configs: Vec<Arc<PipelineConfig>>,
+    /// Recorded `reconfigure_capture` requests.
+    pub reconfigure_requests: Vec<CaptureReq>,
+    /// Recorded `send_output_cmd` commands.
+    pub output_commands: Vec<OutputCmd>,
+    /// Recorded `unquarantine_shader` plugin ids.
+    pub unquarantine_calls: Vec<String>,
+    /// `tick_render` call count.
+    pub ticks: u64,
+    /// The [`ActiveSink`] returned by [`PipelinePort::active_sink`] (finding
+    /// 12); set it to drive the Stop CTA / tally in headless tests.
+    pub active_sink: Option<ActiveSink>,
+    /// The [`PipelinePort::negotiated_wire_format`] value (finding 17); set
+    /// it to drive the negotiated-mode display in headless tests.
+    pub negotiated_codec: Option<RawCaptureFormat>,
+}
+
+impl Default for MockPipeline {
+    fn default() -> Self {
+        Self {
+            status: StatusSnapshot::default(),
+            tick_outcome: Ok(RenderTickOutcome {
+                preview_slot: 0,
+                width: 640,
+                height: 360,
+                passthrough: true,
+                render_passes_executed: 0,
+                ping_pong_swaps: 0,
+                device_generation: 1,
+                target_generation: 1,
+            }),
+            published_configs: Vec::new(),
+            reconfigure_requests: Vec::new(),
+            output_commands: Vec::new(),
+            unquarantine_calls: Vec::new(),
+            ticks: 0,
+            active_sink: None,
+            negotiated_codec: None,
+        }
+    }
+}
+
+impl PipelinePort for MockPipeline {
+    fn publish_config(&mut self, cfg: Arc<PipelineConfig>) {
+        self.published_configs.push(cfg);
+    }
+
+    fn reconfigure_capture(&mut self, req: CaptureReq) {
+        self.reconfigure_requests.push(req);
+    }
+
+    fn send_output_cmd(&mut self, cmd: OutputCmd) {
+        self.output_commands.push(cmd);
+    }
+
+    fn unquarantine_shader(&mut self, plugin_id: &str) {
+        self.unquarantine_calls.push(plugin_id.to_owned());
+    }
+
+    fn poll_status(&mut self) -> StatusSnapshot {
+        self.status.clone()
+    }
+
+    fn tick_render(&mut self) -> Result<RenderTickOutcome, RenderError> {
+        self.ticks += 1;
+        self.tick_outcome.clone()
+    }
+
+    fn active_sink(&self) -> Option<ActiveSink> {
+        self.active_sink.clone()
+    }
+
+    fn negotiated_wire_format(&self) -> Option<RawCaptureFormat> {
+        self.negotiated_codec
+    }
+}

@@ -81,6 +81,7 @@ fn build_engine() -> (RenderEngine, MockCapture) {
             height: H,
             fps: 60,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         })
         .expect("MockCapture::open should succeed");
     let ingest = IngestPipeline::new(&ctx, layout.width, layout.height, layout.byte_len())
@@ -460,6 +461,7 @@ mod linux_real_capture {
                 height: 1080,
                 fps: 60,
                 preferred_formats: vec![FrameFormat::Nv12, FrameFormat::Yuyv],
+                prefer_mjpg: false,
             })
             .expect("V4l2Capture::open should negotiate a 1080p stream");
 

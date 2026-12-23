@@ -79,6 +79,9 @@ impl PackUniforms {
     pub const FLAG_BT601: u32 = 1 << 1;
     /// Bit 2: test-only frame-stamp watermark enable (AM-15; off in production).
     pub const FLAG_WATERMARK: u32 = 1 << 2;
+    /// Bit 3: flip the packed output horizontally (un-mirror a mirrored source
+    /// when `mirror_preview && !mirror_output`).
+    pub const FLAG_MIRROR_X: u32 = 1 << 3;
 
     /// 32-bit `"GCLT"` magic preamble of the row-0 watermark (spec §5.1).
     pub const WATERMARK_MAGIC: u32 = 0x4743_4C54;
@@ -134,6 +137,17 @@ impl PackUniforms {
             watermark_seq_lo,
             watermark_seq_hi,
         })
+    }
+
+    /// Sets or clears [`Self::FLAG_MIRROR_X`] on these pack uniforms.
+    #[must_use]
+    pub const fn with_mirror_x(mut self, mirror_x: bool) -> Self {
+        if mirror_x {
+            self.flags |= Self::FLAG_MIRROR_X;
+        } else {
+            self.flags &= !Self::FLAG_MIRROR_X;
+        }
+        self
     }
 
     /// Serializes the 8 `u32` fields as 32 little-endian bytes without `unsafe`

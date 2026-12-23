@@ -190,6 +190,7 @@ fn open_real_capture(hint: Option<String>) -> Result<CaptureSetup, String> {
             height: REAL_H,
             fps: REAL_FPS,
             preferred_formats: vec![FrameFormat::Nv12, FrameFormat::Yuyv],
+            prefer_mjpg: false,
         })
         .map_err(|err| format!("capture open failed: {err}"))?;
     if let Some(diag) = cap.diagnostics() {
@@ -229,6 +230,7 @@ fn open_mock_capture() -> CaptureSetup {
             height: MOCK_H,
             fps: REAL_FPS,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         })
         .expect("MockCapture::open should succeed");
     println!(

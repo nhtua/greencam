@@ -38,7 +38,10 @@
 //! zero pipelines (AM-30).
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::fmt;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 
 use greencam_core::{
     budget::MAX_UNIFORM_BYTES,
@@ -174,6 +177,19 @@ pub struct LayerFrameInput<'a> {
     pub overlay: Option<OverlayInstanceInput>,
 }
 
+/// Which texture a composited frame landed on, for the UI preview presenter
+/// (spec §6.2 item 2). The explicit discriminants are part of the port
+/// contract: `preview_slot` crosses the crate boundary as a plain `u32`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum PreviewSlot {
+    /// Zero-pass passthrough: the frame IS the `camera_base` texture (AM-28).
+    CameraBase = 0,
+    /// Ping-pong target `targets[0]`.
+    TargetA = 1,
+    /// Ping-pong target `targets[1]`.
+    TargetB = 2,
+}
+
 /// The composited frame handle returned by [`LayerCompositor::encode_frame`].
 /// Mirrors [`crate::limits::GpuFrame`] plus the per-frame pass/swap counts.
 #[derive(Clone, Copy, Debug)]
@@ -183,6 +199,8 @@ pub struct CompositorFrame<'a> {
     pub texture: &'a wgpu::Texture,
     /// A view of [`Self::texture`] for downstream sinks.
     pub view: &'a wgpu::TextureView,
+    /// Which preview texture [`Self::texture`] is (spec §6.2 item 2).
+    pub preview_slot: PreviewSlot,
     /// `true` when the config enabled zero layers (AM-28).
     pub passthrough: bool,
     /// Compositor render passes encoded this frame (matte passes excluded).
@@ -227,15 +245,132 @@ struct PluginEntry {
 }
 
 /// Optional GPU timestamp plumbing (spec §5.7 step 5, gated on
-/// `GpuContext::supports_timestamp_queries()`). The copy into a `MAP_READ`
-/// readback and the `PollType::Poll` loop belong to Task 9's single-submitter
-/// render loop; this struct owns the query set and resolve staging buffer.
+/// `GpuContext::supports_timestamp_queries()`). Task 3b (spec §6.2 item 3)
+/// extends it with the non-blocking 2-slot `MAP_READ | COPY_DST` readback
+/// ring: the resolve staging copies into the frame's slot, and the render
+/// loop's pump ([`LayerCompositor::poll_timestamp_readback`]) maps,
+/// attributes, and unmaps completed slots without ever blocking.
 struct TimestampState {
     query_set: wgpu::QuerySet,
     /// `QUERY_RESOLVE | COPY_SRC` resolve target, 8 B per query.
     staging: wgpu::Buffer,
     /// Total timestamp queries allocated (2 per compositor pass).
     query_count: u32,
+    /// 2-slot `MAP_READ | COPY_DST` readback ring, one slot per in-flight
+    /// frame: the staging resolve target copies into the frame's slot.
+    readback: [wgpu::Buffer; TIMESTAMP_READBACK_SLOTS],
+    /// Pre-allocated tri-state map signals (zero-alloc `map_async` arming,
+    /// mirroring `output/ring.rs`): `MAP_PENDING` / `MAP_OK` / `MAP_ERR`.
+    /// Reset when re-armed so a stale completion never outranks the current
+    /// copy; `MAP_ERR` recycles the slot instead of wedging it (finding 31).
+    map_signals: [Arc<AtomicU8>; TIMESTAMP_READBACK_SLOTS],
+    /// Render-private per-slot lifecycle; never shared across threads.
+    phases: [TsSlotPhase; TIMESTAMP_READBACK_SLOTS],
+    /// Per-slot pass-span tables + frame metadata.
+    slots: [TimestampSlotData; TIMESTAMP_READBACK_SLOTS],
+    /// Monotonic stamp counter (finding 31): `begin_timestamp_frame` assigns
+    /// the next value to a slot; attribution compares it against
+    /// `last_attributed_seq` so an older completion can never overwrite a
+    /// newer frame's timings.
+    next_frame_seq: u64,
+    /// The highest `frame_seq` already attributed into `last` (finding 31):
+    /// completions at or below it are stale — dropped, slot recycled.
+    last_attributed_seq: u64,
+    /// The most recent completed frame's per-layer timings. The `Vec`
+    /// capacity is reserved at build; attribution `clear()`s + refills it,
+    /// so steady state never reallocates. `last_valid` flips on the first
+    /// completed attribution: until then `LayerCompositor::last_layer_timings()`
+    /// reports `None` (no GPU sample has ever completed — the UI uses the CPU
+    /// wall-clock ring, OPEN-UI-10).
+    last: FrameGpuTimings,
+    last_valid: bool,
+}
+
+/// Depth of the timestamp readback ring (spec §6.2 item 3): two slots keep
+/// one frame's copy in flight while the next frame records.
+const TIMESTAMP_READBACK_SLOTS: usize = 2;
+
+/// Tri-state map signals, mirroring `output/ring.rs`'s `MAP_*` values
+/// (finding 31): `MAP_PENDING` = in flight, `MAP_OK` = completed,
+/// `MAP_ERR` = failed — a failed map RECYCLES the slot instead of wedging
+/// it pending forever (the pre-fix boolean could not tell failed from
+/// in-flight, so both slots could stay pending until a rebuild).
+const MAP_PENDING: u8 = 0;
+const MAP_OK: u8 = 1;
+const MAP_ERR: u8 = 2;
+
+/// One recorded timestamped pass (Task 3b): the query pair bracketing the
+/// pass plus the layer it belongs to. `None` accrues to `unattributed_ns`
+/// (base blit / `MatteEdge`); a batched `Overlay` pass records one entry per
+/// batched `instance_id`, all sharing the pass's query pair.
+#[derive(Clone, Copy)]
+pub(super) struct PassSpan {
+    pub(super) instance_id: Option<u64>,
+    pub(super) start_q: u32,
+    pub(super) end_q: u32,
+}
+
+/// Per-slot render-private readback lifecycle (mirrors `output/ring.rs`'s
+/// `ReadbackSlotPhase`, minus the mailbox hand-off: attribution happens
+/// Render-Thread-side and a slot never crosses a thread boundary).
+#[derive(Debug, Default)]
+enum TsSlotPhase {
+    /// Slot free: unmapped, nothing in flight.
+    #[default]
+    Unmapped,
+    /// staging -> slot copy encoded (submitted with this frame's single
+    /// `Queue::submit`); the next pump arms the map.
+    CopyPending,
+    /// `map_async(Read)` in flight; the pre-allocated signal decides.
+    MapPending,
+}
+
+/// One readback slot's frame metadata + pre-allocated span table.
+struct TimestampSlotData {
+    /// Pre-allocated span table sized `(query_count / 2)` at build — one
+    /// entry per possible timestamped pass, never hardcoded (spec §6.2
+    /// item 3). Sentinel-filled beyond `spans_written` (never read).
+    /// `RefCell` keeps the frame-loop span writes `&self`-only (the pass
+    /// encoders hold cache/bind-group borrows across them); borrows are
+    /// strictly scoped and single-threaded, so the borrow can never panic.
+    spans: RefCell<Vec<PassSpan>>,
+    /// Spans recorded this frame (valid prefix of `spans`).
+    spans_written: u32,
+    /// The frame this slot carries (finding 31): stamped monotonically by
+    /// `begin_timestamp_frame`, compared against `last_attributed_seq` at
+    /// attribution so a stale completion never overwrites newer timings.
+    frame_seq: u64,
+}
+
+/// Per-layer GPU timing sample (spec §6.2 item 3): one entry per
+/// `instance_id` per frame — the sum of the layer's attributed pass
+/// durations and the number of passes it drew.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LayerTimingSample {
+    pub instance_id: u64,
+    pub gpu_ns: u32,
+    pub passes: u16,
+}
+
+/// One frame's per-layer GPU timings (spec §6.2 item 3): attributed layer
+/// samples plus everything the base blit / `MatteEdge` passes accrued
+/// without an `instance_id`. Pre-allocated once per compositor lifetime;
+/// attribution refills it (`clear()` + push), so steady state never
+/// reallocates.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FrameGpuTimings {
+    pub layers: Vec<LayerTimingSample>,
+    pub unattributed_ns: u32,
+}
+
+/// Where per-layer timing comes from (spec §6.2 item 3, OPEN-UI-10).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TimingSource {
+    /// `TIMESTAMP_QUERY`-backed GPU timestamps (spec §5.7 step 5).
+    GpuTimestampQuery,
+    /// The adapter lacks `TIMESTAMP_QUERY`: the UI distributes the
+    /// `StageId::Composite` CPU wall-clock median across enabled layers.
+    CpuWallClockFallback,
 }
 
 /// How the compositor reaches the [`MattePipeline`]: [`LayerCompositor::new`]
@@ -577,8 +712,18 @@ impl<'m> LayerCompositor<'m> {
             .collect();
 
         // Optional GPU timestamps (spec §5.7 step 5): two queries per possible
-        // compositor pass (base blit + one per layer), never inside passes.
-        let query_count = 2 * u32::try_from(limits.max_layers + 2).expect("pass count fits u32");
+        // compositor pass, never inside passes. Finding 31: sized for the
+        // WORST case — a `Background` layer encodes four passes (down/h/v/up),
+        // so `4 * max_layers + 2` covers every possible span (the +2 margin
+        // is the base blit plus headroom); the old `max_layers + 2` undercounted
+        // and dropped tail spans. `MatteEdge` passes carry `timestamp_writes:
+        // None` (matte.rs) and consume zero queries — explicitly accounted
+        // for, not instrumented. Task 3b (spec §6.2 item 3): the 2-slot
+        // `MAP_READ | COPY_DST` readback ring, its pre-allocated tri-state map
+        // signals, and the per-slot pass-span tables sized `(query_count / 2)`
+        // — never hardcoded — are all allocated here, off the hot path.
+        let query_count =
+            2 * u32::try_from(4 * limits.max_layers + 2).expect("pass count fits u32");
         let timestamps = ctx.supports_timestamp_queries().then(|| {
             let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("greencam-compositor-timestamps"),
@@ -591,10 +736,42 @@ impl<'m> LayerCompositor<'m> {
                 usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
+            let readback = std::array::from_fn(|i| {
+                let label = format!("greencam-compositor-ts-readback-{i}");
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(&label),
+                    size: u64::from(query_count) * 8,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            });
+            let span_slots = (query_count / 2) as usize;
             TimestampState {
                 query_set,
                 staging,
                 query_count,
+                readback,
+                map_signals: std::array::from_fn(|_| Arc::new(AtomicU8::new(MAP_PENDING))),
+                phases: std::array::from_fn(|_| TsSlotPhase::Unmapped),
+                slots: std::array::from_fn(|_| TimestampSlotData {
+                    spans: RefCell::new(vec![
+                        PassSpan {
+                            instance_id: None,
+                            start_q: 0,
+                            end_q: 0,
+                        };
+                        span_slots
+                    ]),
+                    spans_written: 0,
+                    frame_seq: 0,
+                }),
+                next_frame_seq: 0,
+                last_attributed_seq: 0,
+                last: FrameGpuTimings {
+                    layers: Vec::with_capacity(span_slots),
+                    unattributed_ns: 0,
+                },
+                last_valid: false,
             }
         });
 
@@ -815,7 +992,9 @@ fn overlay_shader_id(blend: BlendMode) -> u64 {
 /// 0.25× chain and clamped to the shader's `MAX_TAPS_PER_SIDE` (16), matching
 /// the matte's CPU-side radius clamp. Returns `None` when the layer declares
 /// no positive radius — a bare `Background` stays a zero-pass no-op.
-fn background_blur_radius(layer: &LayerInstance) -> Option<u32> {
+/// `pub(crate)` so the engine's structural sync key derives the same
+/// `needs_blur` bit the blur prewarm keys on (finding 27).
+pub(crate) fn background_blur_radius(layer: &LayerInstance) -> Option<u32> {
     let value = layer.params.iter().find_map(|(name, value)| {
         (name == "radius")
             .then_some(value)
@@ -863,9 +1042,216 @@ impl<'m> LayerCompositor<'m> {
         &self.timing
     }
 
+    /// The most recent completed frame's per-layer GPU timings (Task 3b,
+    /// spec §6.2 item 3). `None` when the adapter lacks `TIMESTAMP_QUERY`
+    /// (the CPU wall-clock fallback applies — OPEN-UI-10), or when no readback
+    /// has completed yet.
+    #[must_use]
+    pub fn last_layer_timings(&self) -> Option<&FrameGpuTimings> {
+        self.timestamps
+            .as_ref()
+            .filter(|ts| ts.last_valid)
+            .map(|ts| &ts.last)
+    }
+
+    /// Non-blocking timestamp readback pump (Task 3b, spec §6.2 item 3):
+    /// arms the map for submitted copies, strict-polls (`PollType::Poll` —
+    /// never blocks), attributes completed frames into
+    /// [`Self::last_layer_timings`], and unmaps. Render-Thread exclusive
+    /// (`unmap`); no `BufferView` survives the call (the scoped view drops
+    /// before `unmap`, mirroring `output/ring.rs`).
+    ///
+    /// Diagnostics are best-effort but never wedge (finding 31): a slot whose
+    /// map is still in flight stays busy (the next frame may skip attribution
+    /// when both slots are busy); a FAILED map recycles the slot to `Unmapped`
+    /// (attribution drops for that frame — better than the pre-fix permanent
+    /// pending wedge); a stale completion (older `frame_seq` than the last
+    /// attributed) is dropped without overwriting newer timings. The frame
+    /// loop never waits.
+    pub fn poll_timestamp_readback(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let Some(ts) = self.timestamps.as_mut() else {
+            return;
+        };
+        let period = queue.get_timestamp_period();
+
+        // 1 — arm the read map for submitted copies: the tri-state signal
+        // resets to `MAP_PENDING` first (a stale completion must never outrank
+        // this copy) and the callback captures only an `Arc` clone — no heap
+        // allocation per arm.
+        for slot in 0..TIMESTAMP_READBACK_SLOTS {
+            if matches!(ts.phases[slot], TsSlotPhase::CopyPending) {
+                ts.map_signals[slot].store(MAP_PENDING, Ordering::Release);
+                let signal_cb = Arc::clone(&ts.map_signals[slot]);
+                ts.readback[slot]
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |res| {
+                        signal_cb.store(
+                            if res.is_ok() { MAP_OK } else { MAP_ERR },
+                            Ordering::Release,
+                        );
+                    });
+                ts.phases[slot] = TsSlotPhase::MapPending;
+            }
+        }
+
+        let _ = device.poll(wgpu::PollType::Poll);
+
+        // 2 — attribute completed frames (latest-frame-wins via `frame_seq`)
+        // and recycle every slot, failed or stale included (finding 31).
+        for slot in 0..TIMESTAMP_READBACK_SLOTS {
+            if !matches!(ts.phases[slot], TsSlotPhase::MapPending) {
+                continue;
+            }
+            match ts.map_signals[slot].load(Ordering::Acquire) {
+                MAP_PENDING => continue, // still in flight: the strict poll did not complete it
+                MAP_ERR => {
+                    // Map failed (device-loss territory): recycle instead of
+                    // wedging — attribution drops for this frame; a rebuild
+                    // replaces the whole state. The buffer was never mapped,
+                    // so no `unmap`.
+                    ts.phases[slot] = TsSlotPhase::Unmapped;
+                    continue;
+                }
+                _ => {} // MAP_OK
+            }
+            let data = &ts.slots[slot];
+            if data.frame_seq <= ts.last_attributed_seq {
+                // Finding 31: an OLDER frame's completion arrived after a
+                // newer frame was already attributed — drop its timings
+                // (`last` keeps the newer sample) and recycle. The buffer IS
+                // mapped (MAP_OK), so `unmap` before releasing the slot.
+                ts.readback[slot].unmap();
+                ts.phases[slot] = TsSlotPhase::Unmapped;
+                continue;
+            }
+            let Ok(view) = ts.readback[slot].slice(..).get_mapped_range() else {
+                // Unreachable while `MAP_OK` (the buffer is mapped): recycle
+                // defensively instead of wedging.
+                ts.phases[slot] = TsSlotPhase::Unmapped;
+                continue;
+            };
+            // Scoped `RefCell` borrow: attribution is a pure read of the
+            // span table and never re-enters a span write, so the borrow
+            // cannot conflict (frame loop is single-threaded).
+            let spans = data.spans.borrow();
+            attribute_spans(
+                |q| {
+                    let off = usize::try_from(q).ok()?.checked_mul(8)?;
+                    let end = off.checked_add(8)?;
+                    if end > view.len() {
+                        return None;
+                    }
+                    let mut bytes = [0u8; 8];
+                    bytes.copy_from_slice(&view[off..end]);
+                    Some(u64::from_le_bytes(bytes))
+                },
+                &spans[..data.spans_written as usize],
+                period,
+                &mut ts.last,
+            );
+            drop(spans);
+            drop(view);
+            ts.last_attributed_seq = data.frame_seq;
+            ts.last_valid = true;
+            ts.readback[slot].unmap();
+            ts.phases[slot] = TsSlotPhase::Unmapped;
+        }
+    }
+
+    /// Picks this frame's timestamp readback slot (Task 3b): the first unmapped
+    /// slot of the 2-slot ring. `None` when both slots are in flight — the
+    /// frame still writes queries but skips the readback copy (attribution
+    /// drops, the frame never blocks). Called once per `encode_frame`
+    /// ([`frame_loop`]); no GPU construction, no allocation.
+    fn begin_timestamp_frame(&mut self, state: &mut frame_loop::FrameState) {
+        let Some(ts) = self.timestamps.as_mut() else {
+            return;
+        };
+        if let Some(slot) = ts
+            .phases
+            .iter()
+            .position(|phase| matches!(phase, TsSlotPhase::Unmapped))
+        {
+            // Finding 31: monotonic frame stamp — attribution compares it
+            // against `last_attributed_seq` so an older completion can never
+            // overwrite a newer frame's timings (latest-frame-wins).
+            ts.next_frame_seq = ts.next_frame_seq.wrapping_add(1);
+            ts.slots[slot].frame_seq = ts.next_frame_seq;
+            state.ts_slot = Some(slot);
+            state.spans_written = 0;
+        }
+    }
+
+    /// Closes one timestamped single-instance pass: records its span (query
+    /// pair + optional `instance_id`) into this frame's slot table and
+    /// advances the query index. `None` accrues to `unattributed_ns` at
+    /// attribution (base blit / `MatteEdge`). Called from [`frame_loop`] only
+    /// when the pass carried timestamp writes. `&self`-only: the span table is
+    /// a `RefCell`, so the pass encoders (which hold cache/bind-group borrows
+    /// across the call) keep a shared borrow.
+    fn end_timestamped_pass(&self, state: &mut frame_loop::FrameState, instance_id: Option<u64>) {
+        self.push_pass_span(state, instance_id);
+        state.query_idx += 2;
+    }
+
+    /// Closes one batched `Overlay` pass: records one span per batched
+    /// `instance_id` — all sharing the pass's query pair, so attribution
+    /// splits the measured duration evenly across the batch (spec §6.2
+    /// item 3). Called from [`frame_loop`] only when the pass carried
+    /// timestamp writes.
+    fn record_batch_pass_spans(
+        &self,
+        state: &mut frame_loop::FrameState,
+        layers: &[LayerInstance],
+    ) {
+        for layer in layers {
+            self.push_pass_span(state, Some(layer.instance_id));
+        }
+        state.query_idx += 2;
+    }
+
+    /// Writes one span into this frame's slot table. Stack-only bookkeeping:
+    /// the table was pre-sized `(query_count / 2)` at build, so a stack that
+    /// would overflow it drops the tail spans (diagnostics are
+    /// best-effort); no allocation, no GPU construction. The `RefCell` borrow
+    /// is strictly scoped: the frame loop is single-threaded and never
+    /// re-enters a span write while this borrow lives, so it can never panic.
+    fn push_pass_span(&self, state: &mut frame_loop::FrameState, instance_id: Option<u64>) {
+        let Some(slot) = state.ts_slot else {
+            return;
+        };
+        let Some(ts) = self.timestamps.as_ref() else {
+            return;
+        };
+        let idx = state.spans_written as usize;
+        let mut spans = ts.slots[slot].spans.borrow_mut();
+        if idx < spans.len() {
+            let start_q = state.query_idx;
+            spans[idx] = PassSpan {
+                instance_id,
+                start_q,
+                end_q: start_q + 1,
+            };
+            state.spans_written += 1;
+        }
+    }
+
     /// CH-10 pipeline-cache churn snapshot.
     pub fn cache_stats(&self) -> PipelineCacheStats {
         self.cache.stats()
+    }
+
+    /// The preview view for `slot` (spec §6.2 item 2): `CameraBase` is the
+    /// camera-bound view built by the last [`Self::sync_pipelines`] (hence
+    /// `None` before the first sync), `TargetA`/`TargetB` are the ping-pong
+    /// target views that exist from construction. `&self` only — the UI
+    /// presenter reads it between frames without blocking the render loop.
+    pub fn preview_view(&self, slot: PreviewSlot) -> Option<&wgpu::TextureView> {
+        match slot {
+            PreviewSlot::CameraBase => self.camera_view.as_ref(),
+            PreviewSlot::TargetA => Some(&self.targets[0].view),
+            PreviewSlot::TargetB => Some(&self.targets[1].view),
+        }
     }
 
     /// The matte pipeline this compositor drives (borrowed or owned — the
@@ -1619,6 +2005,83 @@ fn plugin_error(err: PipelineError) -> CompositorError {
     }
 }
 
+/// Attributes one frame's recorded spans + resolved ticks into `out`
+/// (spec §6.2 item 3, Task 3b): `None`-instance spans (base blit /
+/// `MatteEdge`) accrue to `unattributed_ns`; contiguous spans sharing a
+/// query pair (one batched `Overlay` pass) split the measured duration
+/// evenly across the batched `instance_id`s — the odd remainder is dropped,
+/// never re-attributed; samples aggregate per `instance_id` (duration sum +
+/// pass count). Resets `out` first (latest-frame-wins). `tick_at` reads the
+/// resolved tick for a query index, `None` outside the resolved range; a
+/// span whose pair is unresolved is skipped cleanly.
+fn attribute_spans(
+    tick_at: impl Fn(u32) -> Option<u64>,
+    spans: &[PassSpan],
+    period_ns: f32,
+    out: &mut FrameGpuTimings,
+) {
+    out.layers.clear();
+    out.unattributed_ns = 0;
+    let mut i = 0;
+    while i < spans.len() {
+        // Batch group: contiguous spans sharing the pass's query pair.
+        let mut j = i + 1;
+        while j < spans.len()
+            && spans[j].start_q == spans[i].start_q
+            && spans[j].end_q == spans[i].end_q
+        {
+            j += 1;
+        }
+        if let (Some(start), Some(end)) = (tick_at(spans[i].start_q), tick_at(spans[i].end_q)) {
+            let duration_ns = ticks_to_ns(end.saturating_sub(start), period_ns);
+            let batch = u32::try_from(j - i).expect("batch size fits u32");
+            let share = duration_ns / batch;
+            for span in &spans[i..j] {
+                match span.instance_id {
+                    Some(id) => add_sample(out, id, share),
+                    None => {
+                        out.unattributed_ns = out.unattributed_ns.saturating_add(share);
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+}
+
+/// Converts timestamp ticks to saturating nanoseconds via the adapter's
+/// `Queue::get_timestamp_period()` (ns per tick; wgpu 31 applies it manually
+/// on non-web backends). The product is computed in f64 (tick counts up to
+/// 2^32 need the mantissa); anything past the u32 sample saturates.
+fn ticks_to_ns(ticks: u64, period_ns: f32) -> u32 {
+    let nanos = (ticks as f64) * f64::from(period_ns);
+    if nanos >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        // `nanos` is finite and in [0, u32::MAX): the cast truncates safely.
+        nanos as u32
+    }
+}
+
+/// Aggregates one attributed pass share into `out`'s per-instance sample.
+fn add_sample(out: &mut FrameGpuTimings, instance_id: u64, gpu_ns: u32) {
+    match out
+        .layers
+        .iter_mut()
+        .find(|sample| sample.instance_id == instance_id)
+    {
+        Some(sample) => {
+            sample.gpu_ns = sample.gpu_ns.saturating_add(gpu_ns);
+            sample.passes = sample.passes.saturating_add(1);
+        }
+        None => out.layers.push(LayerTimingSample {
+            instance_id,
+            gpu_ns,
+            passes: 1,
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! AM-28 chain-wiring gates (review fix B): the Background blur chain and
@@ -1785,5 +2248,220 @@ mod tests {
             ctx.queue(),
             &vec![0u8; crate::matte::MASK_SIZE as usize * crate::matte::MASK_SIZE as usize],
         );
+    }
+
+    /// Syncs + encodes one frame against `camera` and returns the frame's
+    /// `PreviewSlot`. The slot is CPU-side bookkeeping, so no submit is
+    /// needed; the encoder is dropped unsubmitted.
+    fn render_preview(
+        ctx: &GpuContext,
+        compositor: &mut LayerCompositor<'_>,
+        camera: &wgpu::Texture,
+        config: &PipelineConfig,
+    ) -> PreviewSlot {
+        compositor.sync_pipelines(camera, config);
+        let inputs = config
+            .layers
+            .iter()
+            .map(|layer| input(layer.instance_id))
+            .collect::<Vec<_>>();
+        let mut encoder = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-preview-frame"),
+            });
+        let frame = compositor.encode_frame(&mut encoder, camera, config, &inputs);
+        frame.preview_slot
+    }
+
+    /// M5 Task 3a (spec §6.2 item 2): `PreviewSlot` tracks which texture
+    /// holds the frame — zero-pass passthrough shows `CameraBase`, the
+    /// aspect-blit passthrough lands on `targets[0]` (`TargetA`), and a
+    /// one-swap layer stack ends on `targets[1]` (`TargetB`).
+    #[test]
+    fn preview_slot_tracks_passthrough_and_ping_pong_targets() {
+        let ctx = headless();
+        let matte = MattePipeline::new(ctx.device(), ctx.queue());
+        let mut compositor = LayerCompositor::new(&ctx, &matte).expect("compositor");
+        let camera = camera_base(&ctx); // 640x360
+
+        // Before the first sync there is no camera view yet, but both
+        // ping-pong targets exist from construction.
+        assert!(compositor.preview_view(PreviewSlot::CameraBase).is_none());
+        assert!(compositor.preview_view(PreviewSlot::TargetA).is_some());
+        assert!(compositor.preview_view(PreviewSlot::TargetB).is_some());
+
+        // Zero-pass passthrough at matching dims: the frame IS camera_base.
+        let slot = render_preview(&ctx, &mut compositor, &camera, &config(Vec::new()));
+        assert_eq!(slot, PreviewSlot::CameraBase);
+        assert!(compositor.preview_view(PreviewSlot::CameraBase).is_some());
+
+        // Passthrough with an aspect mismatch blits into targets[0].
+        let mut wide = config(Vec::new());
+        wide.output_preset = OutputPreset::P720;
+        let slot = render_preview(&ctx, &mut compositor, &camera, &wide);
+        assert_eq!(slot, PreviewSlot::TargetA);
+
+        // One full-frame swap (PersonCutout) ends on targets[1].
+        let cutout = config(vec![layer(0, LayerKind::PersonCutout)]);
+        let slot = render_preview(&ctx, &mut compositor, &camera, &cutout);
+        assert_eq!(slot, PreviewSlot::TargetB);
+    }
+
+    /// When only `mirror_preview` is enabled, the compositor still mirrors the
+    /// source through the base blit into `TargetA` so plugins and future AI
+    /// operate on the mirrored frame instead of taking zero-pass CameraBase.
+    #[test]
+    fn mirror_preview_only_blits_source_into_target_a() {
+        let ctx = headless();
+        let matte = MattePipeline::new(ctx.device(), ctx.queue());
+        let mut compositor = LayerCompositor::new(&ctx, &matte).expect("compositor");
+        let camera = camera_base(&ctx);
+
+        let mut cfg = config(Vec::new());
+        cfg.mirror_preview = true;
+        cfg.mirror_output = false;
+        let slot = render_preview(&ctx, &mut compositor, &camera, &cfg);
+        assert_eq!(slot, PreviewSlot::TargetA);
+    }
+
+    /// The explicit discriminants are part of the UI port contract:
+    /// `preview_slot` crosses the crate boundary as a plain integer.
+    #[test]
+    fn preview_slot_discriminants_are_frozen() {
+        assert_eq!(PreviewSlot::CameraBase as u32, 0);
+        assert_eq!(PreviewSlot::TargetA as u32, 1);
+        assert_eq!(PreviewSlot::TargetB as u32, 2);
+    }
+
+    /// Task 3b attribution rules (spec §6.2 item 3): `None`-instance spans
+    /// (base blit / `MatteEdge`) accrue to `unattributed_ns`; contiguous spans
+    /// sharing one query pair (a batched `Overlay` pass) split the measured
+    /// duration evenly across the batched `instance_id`s; samples aggregate
+    /// per `instance_id` (duration sum + pass count).
+    #[test]
+    fn span_attribution_unattributes_blits_and_splits_overlay_batches() {
+        let spans = [
+            // Base blit: unattributed.
+            PassSpan {
+                instance_id: None,
+                start_q: 0,
+                end_q: 1,
+            },
+            // Single-instance cutout pass.
+            PassSpan {
+                instance_id: Some(7),
+                start_q: 2,
+                end_q: 3,
+            },
+            // One batched overlay pass: ids 8 and 9 share query pair (4, 5).
+            PassSpan {
+                instance_id: Some(8),
+                start_q: 4,
+                end_q: 5,
+            },
+            PassSpan {
+                instance_id: Some(9),
+                start_q: 4,
+                end_q: 5,
+            },
+            // Id 9 draws again in its own pass — aggregates (2 passes).
+            PassSpan {
+                instance_id: Some(9),
+                start_q: 6,
+                end_q: 7,
+            },
+        ];
+        // period = 1.0 ns/tick keeps the arithmetic exact.
+        let ticks = [100u64, 400, 500, 600, 700, 900, 950, 1150];
+        let mut out = FrameGpuTimings::default();
+        attribute_spans(|q| ticks.get(q as usize).copied(), &spans, 1.0, &mut out);
+
+        assert_eq!(
+            out.unattributed_ns, 300,
+            "blit 400-100 accrues unattributed"
+        );
+        assert_eq!(
+            out.layers,
+            vec![
+                LayerTimingSample {
+                    instance_id: 7,
+                    gpu_ns: 100,
+                    passes: 1
+                },
+                // Batch (4,5): 900-700 = 200 ns split evenly -> 100 each.
+                LayerTimingSample {
+                    instance_id: 8,
+                    gpu_ns: 100,
+                    passes: 1
+                },
+                // Id 9: 100 from the batch + 200 from its own pass.
+                LayerTimingSample {
+                    instance_id: 9,
+                    gpu_ns: 300,
+                    passes: 2
+                },
+            ],
+            "batch split + per-instance aggregation"
+        );
+    }
+
+    /// The even split drops the odd remainder (never re-attributed), and a
+    /// span whose query pair is outside the resolved ticks is skipped cleanly
+    /// (no panic, no sample).
+    #[test]
+    fn span_attribution_drops_remainder_and_skips_unresolved_spans() {
+        let spans = [
+            // One batched pass, three instances: 100 ns / 3 = 33 each.
+            PassSpan {
+                instance_id: Some(1),
+                start_q: 0,
+                end_q: 1,
+            },
+            PassSpan {
+                instance_id: Some(2),
+                start_q: 0,
+                end_q: 1,
+            },
+            PassSpan {
+                instance_id: Some(3),
+                start_q: 0,
+                end_q: 1,
+            },
+            // Beyond the tick table: skipped.
+            PassSpan {
+                instance_id: Some(4),
+                start_q: 8,
+                end_q: 9,
+            },
+        ];
+        let ticks = [0u64, 100];
+        let mut out = FrameGpuTimings::default();
+        attribute_spans(|q| ticks.get(q as usize).copied(), &spans, 1.0, &mut out);
+
+        assert_eq!(out.layers.len(), 3, "the unresolved span is skipped");
+        assert!(
+            out.layers.iter().all(|sample| sample.gpu_ns == 33),
+            "even split drops the remainder: {:?}",
+            out.layers
+        );
+        assert_eq!(out.unattributed_ns, 0);
+    }
+
+    /// Attribution resets the output on every frame (latest-frame-wins): a
+    /// stale sample from a previous frame never survives.
+    #[test]
+    fn span_attribution_replaces_previous_frame_content() {
+        let mut out = FrameGpuTimings {
+            layers: vec![LayerTimingSample {
+                instance_id: 99,
+                gpu_ns: 5,
+                passes: 1,
+            }],
+            unattributed_ns: 77,
+        };
+        attribute_spans(|_q| None, &[], 1.0, &mut out);
+        assert!(out.layers.is_empty());
+        assert_eq!(out.unattributed_ns, 0);
     }
 }

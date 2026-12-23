@@ -86,6 +86,7 @@ fn steady_state_300_frames_zero_alloc_and_zero_capacity_changes() {
             height: 240,
             fps: 60,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         })
         .expect("MockCapture::open");
 
@@ -184,6 +185,7 @@ fn multithread_capture_render_latest_frame_wins_stress() {
             height: 120,
             fps: 60,
             preferred_formats: vec![FrameFormat::Rgba8Unorm],
+            prefer_mjpg: false,
         })
         .expect("MockCapture::open");
 

@@ -2,7 +2,7 @@
 type: process
 summary: Index and agent handoff guide for the M5 (Desktop UI & Composable Layer Stack Editor) UI/UX design, technical spec, and parallel implementation plan
 status: approved
-date: 2026-12-19
+date: 2026-12-21
 ---
 
 # M5 — Desktop UI & Composable Layer Stack Editor (`greencam-ui`)
@@ -16,6 +16,9 @@ This directory holds the UI/UX specification, decoupled architecture specificati
 | [`ui-ux.md`](ui-ux.md) | `ui-ux` | Toolkit-agnostic GreenCam Desktop Studio design system: WCAG 2.1 AA contrast-verified Dark Neutral Studio tokens, responsive layout (`≥1440` / `1280` / `1024` / `<1024` tiling WMs), Look vs Device/View draft split, Undo/Redo, 7-state CTA & Remediation UX, and keyboard/AccessKit accessibility spec |
 | [`spec.md`](spec.md) | `spec` | Implementation-ready M5 contract spec: 3-layer UI decoupling (`app/` vs `surface/` vs `frontend/egui/`), `EguiWgpu31Renderer` `wgpu 31` + non-sRGB color & CPU atlas-shadow TDR design, `PreviewSlot` / `AppRuntime` / `PipelinePort`, minimal `greencam-{core,io,gpu}` extensions, `OPEN-UI-2`/`5`/`10` & `01` #7 closures, and test gates |
 | [`plan.md`](plan.md) | `plan` | Dependency-ordered TDD implementation plan (15 atomic tasks across 4 parallel waves), checkpoints, risk mitigations, and M5 exit-gate checklist |
+| [`ui-ux-remediation-plan.md`](ui-ux-remediation-plan.md) | `plan` | Dependency-ordered remediation plan for the screenshot-led UX review (`ui-ux-review.md`): 15 tasks closing UX-01…UX-11 + carryovers A1/I5, frozen copy surface, per-task `ui-ux.md` amendments, runtime-matrix exit gate |
+| [`viewport-window-lock-design.md`](viewport-window-lock-design.md) | `spec` | Viewport window-lock design: window height continuously derived from width + rails + chrome + output aspect (Task 12 geometry generalized), 800 px floor, work-area ceiling, stats/rail re-lock triggers |
+| [`viewport-window-lock-plan.md`](viewport-window-lock-plan.md) | `plan` | Dependency-ordered implementation plan for the viewport window-lock: controller derivation, shell re-lock triggers, echo-guarded winit wiring, real-WM example + docs amendment; 3 waves, Strata-prioritized |
 
 ## Reading order for implementing agents
 
