@@ -681,11 +681,11 @@ fn validate_params(
         }
         validate_param_bounds(param, kind, asset_names)?;
     }
-    // Review finding 43: `file` params are Overlay-only — the UI requests
-    // custom assets only for Overlay layers — and exactly ONE: overlay
-    // resolution uses a single selected file param, so additional file
-    // params would be silently ignored. Reject both shapes at load instead
-    // of honoring configurations the host cannot.
+    // `file` params are supported on Overlay layers and asset-backed Filter
+    // layers (non-empty `assets[]`), and at most ONE: asset resolution uses a
+    // single selected file param, so additional file params would be silently
+    // ignored. Reject unsupported shapes at load instead of honoring
+    // configurations the host cannot.
     let file_params: Vec<&str> = manifest
         .params
         .iter()
@@ -694,15 +694,17 @@ fn validate_params(
             _ => None,
         })
         .collect();
-    if !file_params.is_empty() && kind != LayerKind::Overlay {
+    let file_allowed =
+        kind == LayerKind::Overlay || (kind == LayerKind::Filter && !manifest.assets.is_empty());
+    if !file_params.is_empty() && !file_allowed {
         return Err(RejectionReason::ManifestInvalid(format!(
-            "file param \"{}\" requires kind = \"overlay\": the host resolves custom asset files only for Overlay layers",
+            "file param \"{}\" requires kind = \"overlay\" or an asset-backed kind = \"filter\" (with non-empty assets[])",
             file_params[0]
         )));
     }
     if file_params.len() > 1 {
         return Err(RejectionReason::ManifestInvalid(format!(
-            "at most one file param is supported (found {}): overlay resolution uses a single selected asset file",
+            "at most one file param is supported (found {}): asset resolution uses a single selected file",
             file_params.len()
         )));
     }
@@ -754,9 +756,13 @@ fn validate_param_bounds(
                     options.len() - 1
                 )));
             }
-            // Overlay manifests with a choice param named "asset": every option must
-            // match a declared assets[].name (spec.md §5.2 line 284).
-            if kind == LayerKind::Overlay && name == "asset" {
+            // Overlay and asset-backed Filter manifests with a choice param
+            // named "asset": every option must match a declared assets[].name
+            // (spec.md §5.2 line 284, M6 spec §6.4).
+            let check_asset_choice = (kind == LayerKind::Overlay
+                || (kind == LayerKind::Filter && !asset_names.is_empty()))
+                && name == "asset";
+            if check_asset_choice {
                 for option in options {
                     if !asset_names.contains(option) {
                         return Err(RejectionReason::ManifestInvalid(format!(
@@ -1727,5 +1733,108 @@ path = "assets/big.png"
                 "path {bad:?} must reject: {err}"
             );
         }
+    }
+
+    fn asset_filter_toml(id: &str) -> String {
+        format!(
+            r#"
+id = "{id}"
+version = "1.0.0"
+api_version = 1
+kind = "filter"
+
+[[shaders]]
+name = "vbg"
+path = "shaders/vbg.wgsl"
+entry = "fs_main"
+
+[[assets]]
+name = "studio"
+kind = "png"
+path = "assets/studio.png"
+
+[[params]]
+name = "asset"
+kind = "choice"
+index = 0
+default = 0
+options = ["studio"]
+
+[[params]]
+name = "custom_bg"
+kind = "file"
+index = 1
+extensions = ["png", "jpg"]
+"#
+        )
+    }
+
+    #[test]
+    fn asset_backed_filter_manifest_with_file_param_is_accepted() {
+        let pkg = TempPackage::new("vbg");
+        pkg.write("shaders/vbg.wgsl", b"// vbg");
+        pkg.write("assets/studio.png", b"\x89PNG");
+        let manifest = parse_manifest_toml(&asset_filter_toml("vbg")).unwrap();
+        assert_eq!(manifest.kind, Some(LayerKind::Filter));
+        assert_eq!(manifest.assets.len(), 1);
+        validate_manifest(&manifest, pkg.path()).unwrap();
+    }
+
+    #[test]
+    fn asset_backed_filter_choice_asset_must_match_declared_assets() {
+        let pkg = TempPackage::new("vbg");
+        pkg.write("shaders/vbg.wgsl", b"// vbg");
+        pkg.write("assets/studio.png", b"\x89PNG");
+        let raw = asset_filter_toml("vbg").replace(
+            "options = [\"studio\"]",
+            "options = [\"studio\", \"ghost\"]",
+        );
+        let manifest = parse_manifest_toml(&raw).unwrap();
+        assert!(
+            matches!(
+                validate_manifest(&manifest, pkg.path()).unwrap_err(),
+                RejectionReason::ManifestInvalid(_)
+            ),
+            "asset-backed Filter choice \"asset\" must match declared assets[].name"
+        );
+    }
+
+    #[test]
+    fn multiple_file_params_on_filter_are_rejected() {
+        let pkg = TempPackage::new("vbg");
+        pkg.write("shaders/vbg.wgsl", b"// vbg");
+        pkg.write("assets/studio.png", b"\x89PNG");
+        let raw = format!(
+            "{}\n[[params]]\nname = \"custom_extra\"\nkind = \"file\"\nindex = 2\nextensions = [\"png\"]\n",
+            asset_filter_toml("vbg")
+        );
+        let manifest = parse_manifest_toml(&raw).unwrap();
+        assert!(
+            matches!(
+                validate_manifest(&manifest, pkg.path()).unwrap_err(),
+                RejectionReason::ManifestInvalid(_)
+            ),
+            "more than one file param on Filter must be rejected"
+        );
+    }
+
+    #[test]
+    fn asset_backed_filter_enforces_untrusted_asset_ceiling() {
+        let pkg = TempPackage::new("many-filter-assets");
+        pkg.write("shaders/vbg.wgsl", b"// vbg");
+        let mut raw = String::from(
+            "id = \"many-filter-assets\"\nversion = \"1.0.0\"\napi_version = 1\nkind = \"filter\"\n\n[[shaders]]\nname = \"vbg\"\npath = \"shaders/vbg.wgsl\"\nentry = \"fs_main\"\n",
+        );
+        for i in 0..=UNTRUSTED_ASSET_LIMIT {
+            pkg.write(&format!("assets/a{i}.png"), b"\x89PNG");
+            raw.push_str(&format!(
+                "\n[[assets]]\nname = \"a{i}\"\nkind = \"png\"\npath = \"assets/a{i}.png\"\n"
+            ));
+        }
+        let manifest = parse_manifest_toml(&raw).unwrap();
+        assert!(matches!(
+            validate_manifest(&manifest, pkg.path()).unwrap_err(),
+            RejectionReason::AssetBudget(_)
+        ));
     }
 }

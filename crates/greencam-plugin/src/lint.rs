@@ -108,6 +108,27 @@ pub fn validate_tier1_filter_wgsl(
     max_uniform_bytes: usize,
     limits: &LintLimits,
 ) -> Result<LintedShader, PipelineError> {
+    validate_tier1_filter_wgsl_with_assets(
+        source,
+        vertex_entry,
+        fragment_entry,
+        max_uniform_bytes,
+        limits,
+        false,
+    )
+}
+
+/// Validates one Tier-1 filter WGSL shader at load time, optionally allowing
+/// asset-backed `@group(1)` bindings (`@binding(0) texture_2d_array<f32>` and
+/// `@binding(1) sampler`, M6 spec §6.4).
+pub fn validate_tier1_filter_wgsl_with_assets(
+    source: &str,
+    vertex_entry: &str,
+    fragment_entry: &str,
+    max_uniform_bytes: usize,
+    limits: &LintLimits,
+    has_assets: bool,
+) -> Result<LintedShader, PipelineError> {
     // Stage A — lexical pre-pass. naga 31 lowers `while` into
     // `Statement::Loop`, so the keyword must be caught before parsing.
     if contains_bare_while(source) {
@@ -139,7 +160,13 @@ pub fn validate_tier1_filter_wgsl(
     }
 
     // Stage C — Tier-1 filter binding & entry-point contract.
-    check_tier1_filter_contract(&module, vertex_entry, fragment_entry, max_uniform_bytes)?;
+    check_tier1_filter_contract(
+        &module,
+        vertex_entry,
+        fragment_entry,
+        max_uniform_bytes,
+        has_assets,
+    )?;
 
     Ok(LintedShader {
         source: source.to_owned(),
@@ -1000,15 +1027,18 @@ fn references_runtime(
 // ---------------------------------------------------------------------------
 
 /// Enforces the Tier-1 5-binding filter contract on the validated module
-/// (spec.md §5.3): both entry points present, no storage globals/textures,
-/// everything bound in `@group(0)`, binding(0) the single uniform whose byte
-/// span fits `max_uniform_bytes` and [`MAX_UNIFORM_BYTES`], bindings 1..=3
-/// `texture_2d<f32>`, binding 4 a non-comparison sampler.
+/// (spec.md §5.3, M6 spec §6.4): both entry points present, no storage
+/// globals/textures, binding(0) the single uniform whose byte span fits
+/// `max_uniform_bytes` and [`MAX_UNIFORM_BYTES`], bindings 1..=3
+/// `texture_2d<f32>`, binding 4 a non-comparison sampler. When `has_assets` is
+/// `true`, optional `@group(1) @binding(0) texture_2d_array<f32>` and
+/// `@group(1) @binding(1) sampler` are also permitted.
 fn check_tier1_filter_contract(
     module: &Module,
     vertex_entry: &str,
     fragment_entry: &str,
     max_uniform_bytes: usize,
+    has_assets: bool,
 ) -> Result<(), PipelineError> {
     // Entry points: exact name + stage match.
     if !module
@@ -1063,6 +1093,40 @@ fn check_tier1_filter_contract(
             }
             continue;
         };
+        if binding.group == 1 && has_assets {
+            match (
+                global.space,
+                binding.binding,
+                &module.types[global.ty].inner,
+            ) {
+                (
+                    AddressSpace::Handle,
+                    0,
+                    TypeInner::Image {
+                        dim: ImageDimension::D2,
+                        arrayed: true,
+                        class:
+                            ImageClass::Sampled {
+                                kind: ScalarKind::Float,
+                                multi: false,
+                            },
+                    },
+                ) => continue,
+                (AddressSpace::Handle, 1, TypeInner::Sampler { comparison: false }) => continue,
+                (AddressSpace::Handle, 1, TypeInner::Sampler { comparison: true }) => {
+                    return Err(rejected(
+                        "COMPARISON_SAMPLER_FORBIDDEN: sampler_comparison fails against SamplerBindingType::Filtering"
+                            .to_owned(),
+                    ));
+                }
+                _ => {
+                    return Err(rejected(format!(
+                        "UNEXPECTED_BINDING: @group(1) @binding({}) is not permitted; asset-backed Tier-1 filters allow only @binding(0) texture_2d_array<f32> and @binding(1) sampler",
+                        binding.binding
+                    )));
+                }
+            }
+        }
         if binding.group != 0 {
             return Err(rejected(format!(
                 "BINDING_OUTSIDE_GROUP_0: resource bound to group {} (Tier-1 allows @group(0) only)",
@@ -1164,5 +1228,188 @@ mod tests {
         assert!(!contains_bare_while(
             "let whilex = 1u; let y = meanwhile();\n"
         ));
+    }
+
+    fn filter_wgsl_with_group1(group1_decls: &str, sample_expr: &str) -> String {
+        format!(
+            r#"
+struct Tier1Params {{
+    dt_sec: f32,
+    time_sec: f32,
+    width: f32,
+    height: f32,
+    opacity: f32,
+    scope: u32,
+    matte_threshold: f32,
+    asset_slice: u32,
+}}
+
+@group(0) @binding(0) var<uniform> params: Tier1Params;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var cam_tex: texture_2d<f32>;
+@group(0) @binding(3) var mask_tex: texture_2d<f32>;
+@group(0) @binding(4) var linear_sampler: sampler;
+{group1_decls}
+
+@vertex
+fn vs_main() -> @builtin(position) vec4f {{
+    return vec4f(-1.0, -1.0, 0.0, 1.0);
+}}
+
+@fragment
+fn fs_main() -> @location(0) vec4f {{
+    let base = textureSample(src_tex, linear_sampler, vec2f(0.5, 0.5));
+    let _c = textureSample(cam_tex, linear_sampler, vec2f(0.5, 0.5));
+    let _m = textureSample(mask_tex, linear_sampler, vec2f(0.5, 0.5));
+    return {sample_expr} + base * 0.0 + _c * 0.0 + _m * 0.0;
+}}
+"#
+        )
+    }
+
+    #[test]
+    fn group1_asset_bindings_accepted_only_when_has_assets_true() {
+        let src = filter_wgsl_with_group1(
+            "@group(1) @binding(0) var asset_tex: texture_2d_array<f32>;\n@group(1) @binding(1) var asset_sampler: sampler;",
+            "textureSample(asset_tex, asset_sampler, vec2f(0.5, 0.5), i32(params.asset_slice))",
+        );
+        validate_tier1_filter_wgsl_with_assets(
+            &src,
+            "vs_main",
+            "fs_main",
+            32,
+            &LintLimits::default(),
+            true,
+        )
+        .expect("asset-backed filter must allow @group(1) texture_2d_array<f32> + sampler");
+
+        let err =
+            validate_tier1_filter_wgsl(&src, "vs_main", "fs_main", 32, &LintLimits::default())
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("BINDING_OUTSIDE_GROUP_0"),
+            "non-asset filter must reject @group(1): {err}"
+        );
+    }
+
+    #[test]
+    fn group1_optional_bindings_allow_only_texture_or_none() {
+        let tex_only = filter_wgsl_with_group1(
+            "@group(1) @binding(0) var asset_tex: texture_2d_array<f32>;",
+            "textureSample(asset_tex, linear_sampler, vec2f(0.5, 0.5), i32(params.asset_slice))",
+        );
+        validate_tier1_filter_wgsl_with_assets(
+            &tex_only,
+            "vs_main",
+            "fs_main",
+            32,
+            &LintLimits::default(),
+            true,
+        )
+        .expect("optional @group(1) @binding(0) without @binding(1) must pass");
+
+        let group0_only = filter_wgsl_with_group1("", "vec4f(params.opacity)");
+        validate_tier1_filter_wgsl_with_assets(
+            &group0_only,
+            "vs_main",
+            "fs_main",
+            32,
+            &LintLimits::default(),
+            true,
+        )
+        .expect("@group(0) only must pass even when has_assets=true");
+    }
+
+    #[test]
+    fn group1_rejects_wrong_types_bindings_and_higher_groups() {
+        let wrong_tex = filter_wgsl_with_group1(
+            "@group(1) @binding(0) var asset_tex: texture_2d<f32>;",
+            "textureSample(asset_tex, linear_sampler, vec2f(0.5, 0.5))",
+        );
+        let err = validate_tier1_filter_wgsl_with_assets(
+            &wrong_tex,
+            "vs_main",
+            "fs_main",
+            32,
+            &LintLimits::default(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("UNEXPECTED_BINDING"),
+            "texture_2d at @group(1) @binding(0) must reject: {err}"
+        );
+
+        let wrong_uint_array = filter_wgsl_with_group1(
+            "@group(1) @binding(0) var asset_tex: texture_2d_array<u32>;",
+            "vec4f(vec4u(textureLoad(asset_tex, vec2i(0, 0), 0, 0)))",
+        );
+        let err = validate_tier1_filter_wgsl_with_assets(
+            &wrong_uint_array,
+            "vs_main",
+            "fs_main",
+            32,
+            &LintLimits::default(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("UNEXPECTED_BINDING"),
+            "texture_2d_array<u32> at @group(1) @binding(0) must reject: {err}"
+        );
+
+        let wrong_slot = filter_wgsl_with_group1(
+            "@group(1) @binding(2) var asset_tex: texture_2d_array<f32>;",
+            "textureSample(asset_tex, linear_sampler, vec2f(0.5, 0.5), 0)",
+        );
+        let err = validate_tier1_filter_wgsl_with_assets(
+            &wrong_slot,
+            "vs_main",
+            "fs_main",
+            32,
+            &LintLimits::default(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("UNEXPECTED_BINDING"),
+            "@group(1) @binding(2) must reject: {err}"
+        );
+
+        let cmp_sampler = filter_wgsl_with_group1(
+            "@group(1) @binding(1) var asset_cmp: sampler_comparison;",
+            "vec4f(params.opacity)",
+        );
+        let err = validate_tier1_filter_wgsl_with_assets(
+            &cmp_sampler,
+            "vs_main",
+            "fs_main",
+            32,
+            &LintLimits::default(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("COMPARISON_SAMPLER_FORBIDDEN"),
+            "sampler_comparison at @group(1) @binding(1) must reject: {err}"
+        );
+
+        let group2 = filter_wgsl_with_group1(
+            "@group(2) @binding(0) var asset_tex: texture_2d_array<f32>;",
+            "textureSample(asset_tex, linear_sampler, vec2f(0.5, 0.5), 0)",
+        );
+        let err = validate_tier1_filter_wgsl_with_assets(
+            &group2,
+            "vs_main",
+            "fs_main",
+            32,
+            &LintLimits::default(),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("BINDING_OUTSIDE_GROUP_0"),
+            "@group(2) must reject even when has_assets=true: {err}"
+        );
     }
 }
