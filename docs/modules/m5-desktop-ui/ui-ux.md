@@ -2,7 +2,7 @@
 type: ui-ux
 summary: Visual design system, studio layout, interaction patterns, host-state UX, and WCAG 2.1 AA accessibility specification for M5 (greencam-ui)
 status: approved
-date: 2026-12-21
+date: 2026-12-22
 ---
 
 # UI/UX Design Spec: M5 — GreenCam Desktop Studio (`greencam-ui`)
@@ -90,7 +90,7 @@ All frontend themes consume semantic tokens — never raw hex literals in panel 
 │ [2] LAYERS & LOOK RAIL │ [3] LIVE VIEWPORT STAGE                   │ [4] INSPECTOR RAIL  │
 │ (280 px, 240–360, coll)│ ┌───────────────────────────────────────┐ │ (300 px, 260–400)   │
 │ Look: Studio * [Save]  │ │ [59.8 fps · 6.2 ms] [Guides] [Compare]│ │                     │
-│ [+ Add Layer ▾] [⋯]    │ ├───────────────────────────────────────┤ │ Layer: tint-color #1│
+│ 3 layers (2 on)  [⋯]   │ ├───────────────────────────────────────┤ │ Layer: tint-color #1│
 │ ▲ Foreground           │ │                                       │ │ [✓] Enabled         │
 │ ⠿ [✓] Image Sticker    │ │         Zero-copy GpuFrame            │ │ Layer opacity  100% │
 │       Overlay  0.2ms ⋯ │ │         native texture size           │ │ Scope [All|BG|FG]   │
@@ -181,7 +181,7 @@ Renders directly beneath the Top I/O Bar as part of the I/O region whenever capt
 * **Look Header (top of rail):**
   * Look selector dropdown (`Default`, user Looks, with `*` dirty indicator) + popover actions: **Save** (`Cmd/Ctrl+S`; triggers Save As on read-only `Default`), **Save As…** (`Cmd/Ctrl+Shift+S`), **Revert** (`Cmd/Ctrl+Shift+R`, undoable), **Rename**, **Delete** (inline confirm + undo toast).
   * Switching Look or triggering Reset while dirty pushes the previous Look onto the Undo ring and displays a non-blocking inline toast: `"Loaded 'Studio' — Undo"`.
-* **Stack Controls:** Header shows **`3 layers (2 on)`** (at cap `32/32`, `+ Add Layer` disables with `"Maximum 32 layers reached"`) and **`+ Add Layer ▾`** popover:
+* **Stack Controls & Plugin Picker:** Header shows **`3 layers (2 on)`** above an **always-open Plugin Picker** card (stays visible after adding layers; at cap `32/32`, plugin add buttons disable with `"Maximum 32 layers reached"`):
   * **Built-in:** `Person Cutout` and `Background Blur` shown **disabled in M5** with clear caption `"Requires AI Matting — available in M6"` (never presenting broken no-op controls!).
   * **Installed Plugins:** Displays humanized plugin name (e.g., `Tint Color`, `Image Sticker` — humanizing slug when manifest lacks a display title), **`Bundled`** badge for first-party shipped plugins vs **`Unverified`** (with tooltip) for community unsigned plugins, and a collapsible `Details ▸` toggle revealing `Tier 1 (WGSL)` / `requires[]` metadata. Rejected plugins appear in a muted footer section with inline `RejectionReason`.
   * Adding a layer inserts it **directly above the currently selected layer** (or at top if none selected) with a **stable never-reused instance number** (`#1`, `#2`, never shifting existing labels on add/delete) and optional user-editable label (`F2`).
@@ -194,13 +194,13 @@ Renders directly beneath the Top I/O Bar as part of the I/O region whenever capt
   * **Roving tabindex:** Entire Layer Stack list is **1 Tab stop** (never `32 × 4` tab stops!). `↑`/`↓` select rows, `Space` toggles enabled, `Enter` moves focus into Inspector, `Delete` removes (undoable via `Cmd/Ctrl+Z`).
   * **Keyboard reorder:** Both WAI-ARIA `Shift+Space` grab → `↑`/`↓` move → `Space` drop / `Esc` cancel AND quick `Alt+↑`/`Alt+↓`, announcing `"Moved Tint Color to position 2 of 3"`. Pointer drag auto-scrolls near rail top/bottom edges with a 2 px `accent.signal` insertion bar.
 * **Empty State (0 enabled layers — Zero-Pass Passthrough):**
-  * Friendly onboarding card: *"Showing your camera unchanged (0.0 ms effects)"* with 1-click starter buttons **`+ Warm tint`** and **`+ Add sticker`** (instantiating M4 proof plugins immediately so users feel live composability in 1 click!).
+  * Shows *"Showing your camera unchanged (0.0 ms effects)"* at the top of the always-open Plugin Picker card; the caption hides once at least one layer is enabled while the picker stays open.
 
 ### 4.4 Live Viewport Stage (`[3]`)
 
 * **Dedicated 28 px Viewport Toolbar (above the video well, in layout — NEVER overlapping top-right video/stickers!):**
   * Left: Live cadence pill (`59.8 fps · 6.2 ms`, amber `▲ 30 fps (shed)` during gate shedding, muted `1 fps (idle)` when unfocused).
-  * Right: `Guides` toggle (rule-of-thirds + 90% title-safe vector lines), **`Compare (\)`** hold-to-compare passthrough button, and **Output fit** — `Fit (whole frame)` / `Fill (center-crop)` radios — the output-side preference (never preview-only zoom; Fill crops, never stretches), collapsing into a labelled overflow menu in narrow tiers. *(No dead `Landmarks` toggle in M5 — lands in M7; no duplicate Mirror button — Mirror lives in `⚙ Camera & Output`.)*
+  * Right: `Guides` toggle (rule-of-thirds + 90% title-safe vector lines) and **`Compare (\)`** hold-to-compare passthrough button. *(Output fit `Fit (whole frame)` / `Fill (center-crop)` lives in `⚙ Camera & Output`; no window-fit button now that window-lock runs continuously. No dead `Landmarks` toggle in M5 — lands in M7; no duplicate Mirror button.)*
 * **Video Well (`#0B0D10`):** The whole available stage is painted with the neutral viewport token; window height is derived from width + visible chrome + output aspect so the stage matches the output aspect and the well fills it. The aspect-locked output rect stays centered around the native-resolution zero-copy `GpuFrame` texture (`TextureId::User`), with opposing letterbox areas balanced within 1 physical px, a 1 px hairline around the actual output, and AccessKit role/name (`"Live camera preview, 1920×1080, mirrored"`). If a re-lock is refused or clamped (imprecise), the centered letterbox remains the honest fallback.
 * **Direct On-Preview Layout Manipulation (Generic `ViewportGizmo`):** Any enabled layer exposing paired `position` + `size` `vec2` params (e.g., `image-sticker` — never hardcoded by `plugin_id`) projects an interactive vector selection box directly onto the live video frame (zero extra GPU passes):
   * **Click-to-select:** Clicking any visible overlay selects that `LayerInstance` (foreground-first hit-test) and focuses its Inspector. Clicking empty background keeps or clears gizmo focus cleanly.

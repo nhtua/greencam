@@ -8,8 +8,8 @@
 //! [`StrKey`]/[`StringTable`]); zero pipeline or `std::fs` calls.
 //!
 //! Layout: Look header (dropdown + `*` dirty + Save/SaveAs/Revert/Rename/
-//! Delete) → `"3 layers (2 on)"` count + `+ Add Layer ▾` popover → compact
-//! 2-line rows (top = foreground) → `Σ layers` footer → empty-state starters.
+//! Delete) → `"3 layers (2 on)"` count → always-open Plugin Picker card →
+//! compact 2-line rows (top = foreground) → `Σ layers` footer.
 
 use egui::{
     pos2, vec2, Align, Button, ComboBox, Event, Frame, Id, Key, Label, Layout, Margin, Popup,
@@ -26,12 +26,6 @@ use crate::app::keys::StrKey;
 use crate::app::persistence::DEFAULT_LOOK;
 use crate::app::view_model::{LayerRowView, UiViewModel};
 use crate::frontend::egui::theme;
-
-/// M4 proof-plugin ids for the one-click empty-state starters (`ui-ux` §4.3:
-/// "instantiating M4 proof plugins immediately"). These are internal plugin
-/// identifiers, not user-facing copy — button labels come from [`StrKey`].
-const STARTER_TINT_PLUGIN: &str = "tint-color";
-const STARTER_STICKER_PLUGIN: &str = "image-sticker";
 
 /// Layer-stack operations the frozen `UiCommand` set cannot express. The
 /// shell (Task 11) dispatches these to `AppController` mutators; panel code
@@ -81,8 +75,6 @@ pub struct LayerStackState {
     pub roving_index: Option<usize>,
     /// Row grabbed for WAI-ARIA `Shift+Space` → `↑`/`↓` → `Space`/`Esc`.
     pub grabbed: Option<usize>,
-    /// `+ Add Layer` popover open.
-    pub add_popover_open: bool,
     /// Inline Look-name editor (Save As / Rename).
     pub look_edit: Option<LookEdit>,
     /// Two-step inline confirm for Look delete: the Look awaiting it.
@@ -149,11 +141,9 @@ pub fn render(
         // UX-05: `border.subtle` hairline between the Look header and the
         // stack (the theme's noninteractive stroke IS `BORDER_SUBTLE`).
         ui.separator();
-        stack_controls(ui, vm, strings, state, manifests, actions);
+        stack_controls(ui, vm, strings);
         let enabled = vm.layers.iter().filter(|row| row.enabled).count();
-        if enabled == 0 {
-            empty_state(ui, strings, actions);
-        }
+        plugin_picker(ui, vm, strings, enabled == 0, manifests, actions);
         if !vm.layers.is_empty() {
             // UX-05: 4 px row/control gaps inside the stack block.
             ui.vertical(|ui| {
@@ -482,38 +472,130 @@ fn look_actions(
 }
 
 // ---------------------------------------------------------------------------
-// Empty state & footer
+// Stack controls & always-open Plugin Picker
 // ---------------------------------------------------------------------------
 
-/// Zero-enabled-layers onboarding card with 1-click M4 proof-plugin
-/// starters (`ui-ux` §4.3 "Empty State").
-fn empty_state(ui: &mut Ui, strings: &StringTable, actions: &mut Vec<LayerStackAction>) {
+fn stack_controls(ui: &mut Ui, vm: &UiViewModel, strings: &StringTable) {
+    let total = vm.layers.len();
+    let enabled = vm.layers.iter().filter(|row| row.enabled).count();
+    ui.horizontal(|ui| {
+        ui.strong(strings.layer_count(total, enabled));
+    });
+}
+
+/// Always-open Plugin Picker card (`ui-ux` §4.3): keeps discovered plugins,
+/// M6-disabled built-ins, `Bundled`/`Unverified` badges, `Details ▸`, and the
+/// `MAX_LAYERS` cap visible at all times. Shows the unchanged-camera caption
+/// only while zero layers are enabled.
+fn plugin_picker(
+    ui: &mut Ui,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    show_empty_caption: bool,
+    manifests: &[PluginManifest],
+    actions: &mut Vec<LayerStackAction>,
+) {
+    let at_cap = vm.layers.len() >= MAX_LAYERS;
     Frame::new()
         .fill(theme::BG_SURFACE)
         .corner_radius(theme::spacing::SM)
-        .inner_margin(theme::spacing::MD)
+        .inner_margin(theme::spacing::SM)
         .show(ui, |ui| {
-            ui.weak(strings.empty_state_card(0.0));
-            ui.add_space(theme::spacing::SM);
-            ui.horizontal(|ui| {
-                if ui
-                    .small_button(strings.get(StrKey::StarterWarmTint))
-                    .clicked()
-                {
-                    actions.push(LayerStackAction::AddLayer {
-                        plugin_id: STARTER_TINT_PLUGIN.to_owned(),
-                    });
-                }
-                if ui
-                    .small_button(strings.get(StrKey::StarterAddSticker))
-                    .clicked()
-                {
-                    actions.push(LayerStackAction::AddLayer {
-                        plugin_id: STARTER_STICKER_PLUGIN.to_owned(),
-                    });
-                }
+            ui.spacing_mut().item_spacing.y = 2.0;
+            if show_empty_caption {
+                ui.weak(strings.empty_state_card(0.0));
+            }
+            // Built-ins: disabled in M5 with a clear caption — never a broken
+            // no-op control (ui-ux §4.3).
+            let caption_size = theme::caption_font().size;
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled(
+                    false,
+                    Label::new(
+                        RichText::new(strings.get(StrKey::BuiltinPersonCutout)).size(caption_size),
+                    ),
+                );
+                ui.add_enabled(
+                    false,
+                    Label::new(
+                        RichText::new(strings.get(StrKey::BuiltinBackgroundBlur))
+                            .size(caption_size),
+                    ),
+                );
             });
+            ui.weak(RichText::new(strings.get(StrKey::RequiresAiMattingM6)).size(caption_size));
+            if !manifests.is_empty() {
+                ui.separator();
+            }
+            if at_cap {
+                ui.weak(RichText::new(strings.get(StrKey::MaxLayersReached)).size(caption_size));
+            }
+            for manifest in manifests {
+                plugin_picker_row(ui, strings, manifest, at_cap, actions);
+            }
         });
+}
+
+fn plugin_picker_row(
+    ui: &mut Ui,
+    strings: &StringTable,
+    manifest: &PluginManifest,
+    at_cap: bool,
+    actions: &mut Vec<LayerStackAction>,
+) {
+    let name = humanize(&manifest.id);
+    let caption_size = theme::caption_font().size;
+    ui.push_id(&manifest.id, |ui| {
+        let details_id = ui.make_persistent_id("details");
+        let mut details = egui::collapsing_header::CollapsingState::load_with_default_open(
+            ui.ctx(),
+            details_id,
+            false,
+        );
+        ui.horizontal_wrapped(|ui| {
+            let mut add_btn = ui.add_enabled(!at_cap, Button::new(name.as_str()).small());
+            if at_cap {
+                add_btn = add_btn.on_hover_text(strings.get(StrKey::MaxLayersReached));
+            }
+            if add_btn.clicked() {
+                actions.push(LayerStackAction::AddLayer {
+                    plugin_id: manifest.id.clone(),
+                });
+            }
+            // `Bundled` vs `Unverified`: `trusted` is host-derived and always
+            // `false` in v2.0, so community plugins render `Unverified` + tooltip.
+            let badge = if manifest.trusted {
+                strings.get(StrKey::BadgeBundled)
+            } else {
+                strings.get(StrKey::BadgeUnverified)
+            };
+            let badge_resp = ui.colored_label(
+                if manifest.trusted {
+                    theme::ACCENT_SIGNAL_TEXT
+                } else {
+                    theme::TEXT_MUTED
+                },
+                RichText::new(badge).size(caption_size),
+            );
+            if !manifest.trusted {
+                badge_resp.on_hover_text(strings.get(StrKey::BadgeUnverifiedTooltip));
+            }
+            if ui
+                .small_button(
+                    RichText::new(strings.get(StrKey::DetailsDisclosure)).size(caption_size),
+                )
+                .clicked()
+            {
+                details.toggle(ui);
+            }
+        });
+        details.show_body_unindented(ui, |ui| {
+            ui.weak(RichText::new(strings.get(StrKey::Tier1Wgsl)).size(caption_size));
+            for requirement in &manifest.requires {
+                ui.monospace(requirement);
+            }
+        });
+    });
 }
 
 /// `Σ layers 0.6 ms` footer: total active layer cost share.
@@ -528,143 +610,6 @@ fn rail_footer(ui: &mut Ui, strings: &StringTable, vm: &UiViewModel, folded: &Fo
     if total_ns > 0 {
         ui.weak(strings.sigma_total(total_ns as f32 / 1_000_000.0));
     }
-}
-
-// ---------------------------------------------------------------------------
-// Stack controls: count + `+ Add Layer` popover
-// ---------------------------------------------------------------------------
-
-fn stack_controls(
-    ui: &mut Ui,
-    vm: &UiViewModel,
-    strings: &StringTable,
-    state: &mut LayerStackState,
-    manifests: &[PluginManifest],
-    actions: &mut Vec<LayerStackAction>,
-) {
-    let total = vm.layers.len();
-    let enabled = vm.layers.iter().filter(|row| row.enabled).count();
-    let at_cap = total >= MAX_LAYERS;
-
-    let mut add_rect = Rect::ZERO;
-    ui.horizontal(|ui| {
-        ui.strong(strings.layer_count(total, enabled));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // UX-03: the `▾` glyph was a fallback box — the disclosure chevron
-            // is painted at the button's trailing edge instead; the label
-            // stays plain text.
-            let mut add_btn =
-                ui.add_enabled(!at_cap, Button::new(strings.get(StrKey::ActionAddLayer)));
-            if at_cap {
-                add_btn = add_btn.on_hover_text(strings.get(StrKey::MaxLayersReached));
-            }
-            let chevron = Rect::from_center_size(
-                add_btn.rect.right_center() - vec2(theme::spacing::MD, 0.0),
-                vec2(
-                    theme::spacing::SM + theme::spacing::XS,
-                    theme::spacing::SM + theme::spacing::XS,
-                ),
-            );
-            theme::paint_icon(
-                &ui.painter_at(chevron),
-                chevron,
-                theme::Icon::ChevronDown,
-                theme::TEXT_SECONDARY,
-            );
-            if add_btn.clicked() {
-                state.add_popover_open = !state.add_popover_open;
-            }
-            add_rect = add_btn.rect;
-        });
-    });
-
-    if state.add_popover_open {
-        add_layer_popover(ui, strings, state, manifests, actions, add_rect);
-    }
-}
-
-/// `+ Add Layer ▾` popover (ui-ux §4.3): M6-disabled built-ins, installed
-/// plugins with `Bundled`/`Unverified` badges and a collapsible `Details ▸`.
-fn add_layer_popover(
-    ui: &mut Ui,
-    strings: &StringTable,
-    state: &mut LayerStackState,
-    manifests: &[PluginManifest],
-    actions: &mut Vec<LayerStackAction>,
-    anchor: Rect,
-) {
-    // Plugin picks land in a local flag: `open_bool` holds the mutable borrow
-    // of `state.add_popover_open` for the duration of `show`.
-    let mut picked: Option<String> = None;
-
-    Popup::new(
-        Id::new("add_layer_popover"),
-        ui.ctx().clone(),
-        PopupAnchor::ParentRect(anchor),
-        ui.layer_id(),
-    )
-    .open_bool(&mut state.add_popover_open)
-    .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-    .show(|ui| {
-        // Built-ins: disabled in M5 with a clear caption — never a broken
-        // no-op control (ui-ux §4.3).
-        ui.add_enabled(false, Label::new(strings.get(StrKey::BuiltinPersonCutout)));
-        ui.add_enabled(
-            false,
-            Label::new(strings.get(StrKey::BuiltinBackgroundBlur)),
-        );
-        ui.weak(strings.get(StrKey::RequiresAiMattingM6));
-        if !manifests.is_empty() {
-            ui.separator();
-        }
-        for manifest in manifests {
-            plugin_popover_row(ui, strings, manifest, &mut picked);
-        }
-    });
-
-    if let Some(plugin_id) = picked {
-        actions.push(LayerStackAction::AddLayer { plugin_id });
-        state.add_popover_open = false;
-    }
-}
-
-fn plugin_popover_row(
-    ui: &mut Ui,
-    strings: &StringTable,
-    manifest: &PluginManifest,
-    picked: &mut Option<String>,
-) {
-    let name = humanize(&manifest.id);
-    ui.horizontal(|ui| {
-        if ui.selectable_label(false, name.as_str()).clicked() {
-            *picked = Some(manifest.id.clone());
-        }
-        // `Bundled` vs `Unverified`: `trusted` is host-derived and always
-        // `false` in v2.0, so community plugins render `Unverified` + tooltip.
-        let badge = if manifest.trusted {
-            strings.get(StrKey::BadgeBundled)
-        } else {
-            strings.get(StrKey::BadgeUnverified)
-        };
-        let badge_resp = ui.colored_label(
-            if manifest.trusted {
-                theme::ACCENT_SIGNAL_TEXT
-            } else {
-                theme::TEXT_MUTED
-            },
-            RichText::new(badge).size(theme::caption_font().size),
-        );
-        if !manifest.trusted {
-            badge_resp.on_hover_text(strings.get(StrKey::BadgeUnverifiedTooltip));
-        }
-    });
-    // Collapsible `Details ▸`: Tier + requires[] metadata.
-    ui.collapsing(strings.get(StrKey::DetailsDisclosure), |ui| {
-        ui.weak(strings.get(StrKey::Tier1Wgsl));
-        for requirement in &manifest.requires {
-            ui.monospace(requirement);
-        }
-    });
 }
 
 // ---------------------------------------------------------------------------

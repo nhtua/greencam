@@ -476,12 +476,6 @@ impl EguiFrontend {
         self.shell.take_reprobe()
     }
 
-    /// Drain the shell's one-shot window-fit request (UX-09 / Task 12:
-    /// viewport toolbar "Fit window to preview").
-    pub fn take_window_fit(&mut self) -> Option<WindowFitRequest> {
-        self.shell.take_window_fit()
-    }
-
     /// Drain the shell's one-shot window re-lock request (VL / Task 2).
     pub fn take_window_lock(&mut self) -> Option<WindowFitRequest> {
         self.shell.take_window_lock()
@@ -849,14 +843,8 @@ struct Studio {
     last_sink_state: SinkState,
     preview_slot: PreviewSlot,
     capture_dims: (u32, u32),
-    /// UX-09 (Task 12): the physical size the last one-shot window-fit
-    /// request asked for; the next `Resized` consumes it (mismatch beyond
-    /// rounding = the WM clamped further → explain once, never retry).
-    pending_fit_target: Option<(u32, u32)>,
     /// VL (Task 3): physical target and imprecision of the last deferred
-    /// window-lock request. Kept separate from the one-shot button-fit target
-    /// so either echo can be consumed without clearing the other request's
-    /// bookkeeping.
+    /// window-lock request.
     pending_lock_target: Option<(u32, u32, bool)>,
     first_frame: bool,
     last_render_ms: f32,
@@ -1027,6 +1015,12 @@ impl Studio {
         // manifest is registered with the controller below so Add Layer can
         // instantiate it (`instantiate_layer` requires prior registration).
         let manifests = port.with(|p| p.manifests());
+        if manifests.is_empty() {
+            eprintln!(
+                "greencam: no plugins discovered in {:?} (pass --plugins-dir <DIR>)",
+                opts.plugins_dirs
+            );
+        }
 
         // The controller shares the same session handle (single submitter).
         // It is owned by the frontend (no `Arc<Mutex<..>>`: the embedded
@@ -1133,7 +1127,6 @@ impl Studio {
             last_sink_state: SinkState::Ready,
             preview_slot: PreviewSlot::TargetA,
             capture_dims: initial_capture_dims(&prefs),
-            pending_fit_target: None,
             pending_lock_target: None,
             first_frame: false,
             last_render_ms: 0.0,
@@ -1218,15 +1211,16 @@ impl Studio {
             WindowEvent::Resized(size) => {
                 // F33: the swapchain must follow the window's physical size —
                 // reconfigure before the next acquisition (zero-sized
-                // minimized windows are skipped inside). egui-winit already
-                // requested the repaint that re-tessellates at the new size.
-                self.presenter
-                    .reconfigure_for_size((size.width, size.height));
+                // minimized windows are skipped inside). On immediate-apply
+                // platforms (including Wayland floating windows), applying the
+                // lock updates `window.inner_size()` synchronously with no
+                // follow-up `Resized`, so reconfigure once with the final size.
+                let current = (size.width, size.height);
+                let mut target_surface = current;
                 // VL (Task 3): consume the next one-shot echo, lock first.
                 // The pending slot is the single-shot contract: an echoed
                 // event never falls through to another derivation. An
                 // off-tolerance echo explains once and issues no request.
-                let current = (size.width, size.height);
                 let mut consumed_echo = false;
                 if let Some((width, height, imprecise)) = self.pending_lock_target.take() {
                     consumed_echo = true;
@@ -1237,15 +1231,6 @@ impl Studio {
                     {
                         self.frontend.arm_window_fit_explained();
                     }
-                } else if let Some(target) = self.pending_fit_target.take() {
-                    consumed_echo = true;
-                    // UX-09 (Task 12): the button-fit target has independent
-                    // bookkeeping. This event clears only the fit slot.
-                    let off = (i64::from(current.0) - i64::from(target.0)).abs()
-                        + (i64::from(current.1) - i64::from(target.1)).abs();
-                    if off > 2 {
-                        self.frontend.arm_window_fit_explained();
-                    }
                 }
                 if !consumed_echo {
                     // A user-driven Resized (including the first-map lock of
@@ -1253,9 +1238,14 @@ impl Studio {
                     // preferences; it never reuses an armed payload or a
                     // previous pass's last_layout directly.
                     if let Some(req) = self.frontend.window_lock_geometry() {
-                        self.apply_window_lock(&req, event_loop);
+                        if let Some(applied) = self.apply_window_lock(&req, event_loop) {
+                            if applied.0 > 0 && applied.1 > 0 {
+                                target_surface = applied;
+                            }
+                        }
                     }
                 }
+                self.presenter.reconfigure_for_size(target_surface);
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 // F33: physical size is unchanged, so no surface reconfigure;
@@ -1269,75 +1259,16 @@ impl Studio {
         }
     }
 
-    /// UX-09 (Task 12): apply the one-shot window-fit request — the controller
-    /// geometry computes the NEAREST inner size whose viewport stage matches
-    /// the output aspect, clamped to the monitor bound; request it ONCE and
-    /// remember the target so the next `Resized` can detect a WM clamp
-    /// (explained once, never retried). An already-fitted window is a no-op.
-    fn apply_window_fit(&mut self, req: &WindowFitRequest, event_loop: &ActiveEventLoop) {
-        let inner = self.window.inner_size();
-        let os_scale = self.window.scale_factor() as f32;
-        // winit 0.30 exposes NO work-area API (MonitorHandle has only the full
-        // monitor `size()`); the primary monitor's physical size is the best
-        // available clamp bound. Wayland reports no monitor → no clamp.
-        let work_area = event_loop
-            .primary_monitor()
-            .map(|monitor| monitor.size())
-            .map(|size| (size.width, size.height));
-        let target = self.frontend.with_controller(|ctrl| {
-            ctrl.plan_window_fit(&WindowFitInput {
-                inner_px: (inner.width, inner.height),
-                os_scale,
-                output_aspect_px: req.output_aspect_px,
-                chrome_w_pts: req.chrome_w_pts,
-                chrome_h_pts: req.chrome_h_pts,
-                work_area_px: work_area,
-            })
-        });
-        let same = target.width_px.abs_diff(inner.width) <= 1
-            && target.height_px.abs_diff(inner.height) <= 1;
-        if same && !target.imprecise {
-            // Already fitted: no request, no toast (idempotent, no loop).
-            return;
-        }
-        if target.imprecise {
-            // Clamped to the monitor bound (or a degenerate window smaller
-            // than its chrome): explain once; center-fit (Task 10) remains
-            // the fallback.
-            self.frontend.arm_window_fit_explained();
-        }
-        if !same {
-            // ONE request — the single-shot contract (never retried).
-            match self
-                .window
-                .request_inner_size(winit::dpi::PhysicalSize::new(
-                    target.width_px,
-                    target.height_px,
-                )) {
-                Some(applied) => {
-                    // Immediate-apply platform: the size landed (or was
-                    // refused — then the returned size is the current one).
-                    // No `Resized` is expected, so nothing pends; a refused
-                    // request beyond rounding drift explains once.
-                    let off = (i64::from(applied.width) - i64::from(target.width_px)).abs()
-                        + (i64::from(applied.height) - i64::from(target.height_px)).abs();
-                    if off > 2 {
-                        self.frontend.arm_window_fit_explained();
-                    }
-                }
-                None => {
-                    // X11/Wayland: the outcome arrives on the next `Resized`
-                    // (consumed there — single-shot).
-                    self.pending_fit_target = Some((target.width_px, target.height_px));
-                }
-            }
-        }
-    }
-
     /// VL (Task 3): derive and request ONE width-preserving window lock from
     /// live window facts. The target is remembered only for a deferred request;
     /// its echo is consumed by `Resized` without deriving another request.
-    fn apply_window_lock(&mut self, req: &WindowFitRequest, event_loop: &ActiveEventLoop) {
+    /// Returns the immediate size on synchronous platforms (including Wayland
+    /// floating windows), where no follow-up `Resized` arrives.
+    fn apply_window_lock(
+        &mut self,
+        req: &WindowFitRequest,
+        event_loop: &ActiveEventLoop,
+    ) -> Option<(u32, u32)> {
         let inner = self.window.inner_size();
         let current = (inner.width, inner.height);
         let os_scale = self.window.scale_factor() as f32;
@@ -1364,9 +1295,9 @@ impl Studio {
                 if target.imprecise {
                     self.frontend.arm_window_fit_explained();
                 }
-                return;
+                return None;
             }
-            LockAction::ConsumeEcho => return,
+            LockAction::ConsumeEcho => return None,
         };
 
         let applied = self
@@ -1376,14 +1307,36 @@ impl Studio {
         if lock_request_has_deferred_echo(applied) {
             // Only `None` means the display system will deliver the echo.
             self.pending_lock_target = Some((target.width_px, target.height_px, target.imprecise));
-        } else if let Some(applied) = applied {
+            return None;
+        }
+        if let Some(applied) = applied {
             // `Some` is an immediate result, not proof of a later `Resized`;
             // in particular, native Wayland may return the current size when
-            // the compositor refuses the request. Never leave a stale echo slot.
+            // the compositor refuses the request, or resize immediately on a
+            // floating window. Never leave a stale echo slot.
             if window_lock_echo_needs_explanation(applied, target_px, target.imprecise) {
                 self.frontend.arm_window_fit_explained();
             }
+            return Some(applied);
         }
+        None
+    }
+
+    /// Reconfigure the swapchain after a synchronous `request_inner_size`
+    /// result. Returns `true` when the surface size actually changed so the
+    /// current tick skips presenting a frame tessellated for the old size and
+    /// schedules a repaint at the new size.
+    fn apply_immediate_resize(&mut self, applied: (u32, u32)) -> bool {
+        let before = self.presenter.surface_size();
+        let Some(size) = immediate_resize_reconfigure(before, applied) else {
+            return false;
+        };
+        self.presenter.reconfigure_for_size(size);
+        if self.presenter.surface_size() == before {
+            return false;
+        }
+        self.ctx.request_repaint();
+        true
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
@@ -1654,24 +1607,22 @@ impl Studio {
         let effects = self.frontend.take_effects();
         self.dispatch_effects(effects, event_loop);
 
-        // 6b. UX-09 (Task 12): drain the viewport toolbar's one-shot window-fit
-        // request — compute the nearest aspect-matching size, clamp, request
-        // ONCE. The outcome lands on the next `Resized`; never retried.
-        if let Some(req) = self.frontend.take_window_fit() {
-            self.apply_window_fit(&req, event_loop);
-        }
-
-        // VL (Task 2/3): drain the shell's re-lock request and apply the same
-        // single-request/echo bookkeeping as the button-fit path.
+        // 6b. VL (Task 2/3): drain the shell's re-lock request; skip presenting
+        // a frame tessellated for the old size if the display backend applied
+        // the resize synchronously (Wayland floating windows).
+        let mut resized_in_tick = false;
         if let Some(req) = self.frontend.take_window_lock() {
-            self.apply_window_lock(&req, event_loop);
+            if let Some(applied) = self.apply_window_lock(&req, event_loop) {
+                resized_in_tick = self.apply_immediate_resize(applied);
+            }
         }
 
         // 7. Present (tick 2 of the AM-29 submit model). Finding 41: only a
         // successful present counts toward FPS — a failed acquisition
         // (Dropped/Reconfigured/…) is presenter-side drop accounting, never a
-        // presented frame.
-        if paint.painted {
+        // presented frame. Skip presenting a frame tessellated for the old
+        // size if step 6b synchronously resized the swapchain.
+        if paint.painted && !resized_in_tick {
             let outcome = self.presenter.present(&mut self.backend);
             if present_counts(outcome) {
                 self.note_present(now);
@@ -2105,6 +2056,16 @@ fn window_lock_action(
 /// Only `None` defers an echo; an immediate `Some` must not leave a stale slot.
 fn lock_request_has_deferred_echo(applied: Option<(u32, u32)>) -> bool {
     applied.is_none()
+}
+
+/// Immediate `request_inner_size` results (such as Wayland floating windows)
+/// update `window.inner_size()` without emitting a follow-up `Resized`.
+/// Returns the size to reconfigure the swapchain to when nonzero and changed.
+fn immediate_resize_reconfigure(
+    current_surface: (u32, u32),
+    applied: (u32, u32),
+) -> Option<(u32, u32)> {
+    (applied.0 > 0 && applied.1 > 0 && applied != current_surface).then_some(applied)
 }
 
 #[cfg(test)]
@@ -2848,5 +2809,16 @@ mod tests {
         };
         let req = initial_window_lock_geometry(&prefs, 1600.0);
         assert_eq!(req.output_aspect_px, (1280, 720));
+    }
+
+    #[test]
+    fn immediate_resize_reconfigure_tracks_changed_nonzero_sizes() {
+        assert_eq!(
+            immediate_resize_reconfigure((1264, 537), (1264, 646)),
+            Some((1264, 646))
+        );
+        assert_eq!(immediate_resize_reconfigure((1264, 646), (1264, 646)), None);
+        assert_eq!(immediate_resize_reconfigure((1264, 537), (0, 646)), None);
+        assert_eq!(immediate_resize_reconfigure((1264, 537), (1264, 0)), None);
     }
 }

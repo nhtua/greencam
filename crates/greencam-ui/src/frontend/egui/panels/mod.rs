@@ -69,11 +69,6 @@ pub enum PanelIntent {
     /// Viewport toolbar `Compare (\)` hold-to-compare (press = `true`,
     /// release = `false`).
     SetCompareHold(bool),
-    /// UX-09 (Task 12): "Fit window to preview" — one-shot window resize to
-    /// the output aspect (appended LAST; lead-approved extension: panels emit
-    /// only frozen `UiCommand`/`PanelIntent`, no window-fit variant existed,
-    /// and `AppEffect` is spec §6.3-frozen).
-    FitWindowToPreview,
 }
 
 /// One panel pass's output: frozen [`UiCommand`]s plus the shell-translated
@@ -579,15 +574,15 @@ const SPLIT_RATIO_MAX: f32 = 0.8;
 const DRAWER_MIN_PANE_H: f32 = 120.0;
 
 // UX-07: calibrated Layers-content model — headless measurement at 300 px
-// rail width, scale 1.0. Re-measured after UX-05 (Task 9): the 8 px outer
-// rail padding and the 8 px section / 4 px row gaps grew the rendered
-// content (n=0/1/8/32 measured 180/187/572/1892 px): chrome ≈ 132 px with
-// ≥ 1 layer, ≈ 55 px per row, 180 px empty. Drives the content-aware default
-// split so a 1-layer rail never claims half the column (UX-07 blank-area
-// finding).
-const LAYERS_CHROME_H: f32 = 132.0;
+// rail width, scale 1.0, 2 discovered manifests. Re-measured with the
+// always-open Plugin Picker (n=0/1/8/32 measured 221/292/677/2012 px):
+// chrome ≈ 237 px with ≥ 1 layer, ≈ 55 px per row, +15 px cap notice at
+// MAX_LAYERS, 221 px empty. Drives the content-aware default split so a
+// 1-layer rail never claims half the column (UX-07 blank-area finding).
+const LAYERS_CHROME_H: f32 = 237.0;
 const LAYER_ROW_H: f32 = 55.0;
-const LAYERS_EMPTY_H: f32 = 180.0;
+const LAYERS_EMPTY_H: f32 = 221.0;
+const LAYERS_CAP_NOTICE_H: f32 = 15.0;
 
 // UX-07: stable ScrollArea ids — the Layers/Inspector panes keep scroll
 // position across tiers and window resizes (same logical pane everywhere).
@@ -715,10 +710,6 @@ pub struct StudioShell {
     /// last render pass — banner chrome for the window-fit math (toasts are
     /// out-of-flow, Task 11: they are NOT chrome).
     last_banner_height: f32,
-    /// UX-09 (Task 12): one-shot window-fit request armed by the viewport
-    /// toolbar; the windowed frontend drains it via [`Self::take_window_fit`]
-    /// (the `take_reprobe` precedent).
-    pending_window_fit: Option<WindowFitRequest>,
     /// VL (viewport window-lock, Task 2): one-shot window re-lock request
     /// armed when the locked geometry changes after the initial lock — the
     /// stats-drawer toggle (vertical chrome) and a capture-dims change (new
@@ -780,7 +771,6 @@ impl StudioShell {
             last_pass: None,
             last_layout: None,
             last_banner_height: 0.0,
-            pending_window_fit: None,
             pending_window_lock: None,
             fit_explained_until: None,
         }
@@ -798,17 +788,10 @@ impl StudioShell {
         std::mem::take(&mut self.want_reprobe)
     }
 
-    /// Drain the one-shot window-fit request (UX-09 / Task 12: viewport
-    /// toolbar "Fit window to preview"). The windowed frontend combines it
-    /// with the window's physical facts and requests the resize ONCE.
-    pub fn take_window_fit(&mut self) -> Option<WindowFitRequest> {
-        self.pending_window_fit.take()
-    }
-
     /// Drain the one-shot window re-lock request (VL / Task 2): armed when
     /// the stats drawer toggles or the capture dims change. The windowed
     /// frontend combines it with the window's physical facts and requests
-    /// the resize ONCE (the [`Self::take_window_fit`] precedent).
+    /// the resize ONCE.
     pub fn take_window_lock(&mut self) -> Option<WindowFitRequest> {
         self.pending_window_lock.take()
     }
@@ -1219,11 +1202,6 @@ impl StudioShell {
         // renderer records into `pass` (no hardcoded duplicate).
         let (left_w, right_w) = Self::rail_widths(prefs);
         let mirror_preview = prefs.mirror_preview;
-        // UX-09 (Task 10): the output-side fit preference + tier awareness
-        // for the toolbar's Output fit control (inline beside Guides/Compare;
-        // a labelled overflow menu in the narrow tier).
-        let output_fit = prefs.aspect_fill;
-        let narrow_tier = matches!(layout, ShellLayout::Narrow);
 
         match layout {
             ShellLayout::Wide | ShellLayout::Standard => {
@@ -1246,8 +1224,6 @@ impl StudioShell {
                     mirror_preview,
                     mirror_output,
                     compare_hold,
-                    output_fit,
-                    narrow_tier,
                     center,
                     pass,
                 );
@@ -1276,8 +1252,6 @@ impl StudioShell {
                     mirror_preview,
                     mirror_output,
                     compare_hold,
-                    output_fit,
-                    narrow_tier,
                     center,
                     pass,
                 );
@@ -1342,8 +1316,6 @@ impl StudioShell {
                     mirror_preview,
                     mirror_output,
                     compare_hold,
-                    output_fit,
-                    narrow_tier,
                     viewport_rect,
                     pass,
                 );
@@ -1517,7 +1489,12 @@ impl StudioShell {
         if layer_count == 0 {
             LAYERS_EMPTY_H
         } else {
-            LAYERS_CHROME_H + LAYER_ROW_H * layer_count as f32
+            let cap_notice = if layer_count >= crate::app::controller::MAX_LAYERS {
+                LAYERS_CAP_NOTICE_H
+            } else {
+                0.0
+            };
+            LAYERS_CHROME_H + cap_notice + LAYER_ROW_H * layer_count as f32
         }
     }
 
@@ -1633,8 +1610,6 @@ impl StudioShell {
         mirror_preview: bool,
         mirror_output: bool,
         compare_hold: bool,
-        output_fit: bool,
-        narrow: bool,
         rect: Rect,
         pass: &mut ShellPass,
     ) {
@@ -1650,8 +1625,6 @@ impl StudioShell {
             mirror_output,
             compare_hold,
             cadence: data.cadence,
-            output_fit,
-            narrow,
         };
         let out = viewport::viewport(&mut vp, strings, vm, &ctx, &mut pass.out);
         pass.video_well = out.video_well;
@@ -1865,7 +1838,6 @@ impl StudioShell {
     }
 
     fn dismiss_popovers(&mut self) {
-        self.layer_stack.add_popover_open = false;
         self.layer_stack.context_menu_row = None;
         self.layer_stack.look_edit = None;
         self.layer_stack.pending_look_delete = None;
@@ -2102,16 +2074,6 @@ impl StudioShell {
             }
             PanelIntent::SetCompareHold(hold) => {
                 self.compare_hold = hold;
-            }
-            PanelIntent::FitWindowToPreview => {
-                // UX-09 (Task 12): one-shot window resize — arm the request
-                // with the CURRENT tier's visible chrome (never a tier
-                // switch); window.rs combines it with the window's physical
-                // facts and requests the resize ONCE. Never touches device
-                // prefs, the Look draft, or the output config. VL (Task 2):
-                // the chrome math lives in `current_window_fit` — the re-lock
-                // triggers share it.
-                self.pending_window_fit = self.current_window_fit(ctrl);
             }
         }
     }
@@ -2483,90 +2445,6 @@ mod shell_tests {
         );
     }
 
-    /// UX-09 (Task 12): the FitWindowToPreview intent arms a ONE-SHOT
-    /// window-fit request with the CURRENT tier's visible chrome — never a
-    /// tier switch: Wide/Standard both rails, Compact right rail only, Narrow
-    /// the 28 px gutter; height = I/O bar + measured banner + diagnostics +
-    /// viewport toolbar. The request drains once via `take_window_fit`;
-    /// device prefs, the Look draft, and the output config stay untouched;
-    /// no effects leave the shell.
-    #[test]
-    fn ux12_dispatch_arms_window_fit_with_tier_chrome() {
-        let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
-        let mut prefs = ctrl.prefs().clone();
-        prefs.rail_widths = [300, 350];
-        let _ = ctrl.apply_device_prefs(prefs);
-        let res_before = ctrl.prefs().output_resolution;
-        let (left, right) = (300.0, 350.0);
-        let base_chrome_h =
-            IO_BAR_HEIGHT + 0.0 + diagnostics::BAR_HEIGHT + viewport::VIEWPORT_TOOLBAR_HEIGHT;
-
-        for (tier, expected_w) in [
-            (ShellLayout::Wide, left + right),
-            (ShellLayout::Standard, left + right),
-            (ShellLayout::Compact, right),
-            (ShellLayout::Narrow, NARROW_GUTTER_WIDTH),
-        ] {
-            let mut shell = StudioShell::new();
-            shell.last_layout = Some(tier);
-            shell.last_banner_height = 0.0;
-            let mut effects = Vec::new();
-            shell.dispatch_intent(&mut ctrl, PanelIntent::FitWindowToPreview, &mut effects);
-            assert!(
-                effects.is_empty(),
-                "window fit emits no effects: {effects:?}"
-            );
-            let req = shell
-                .pending_window_fit
-                .expect("the intent arms the one-shot window-fit request");
-            assert_eq!(req.chrome_w_pts, expected_w, "{tier:?} tier chrome width");
-            assert_eq!(
-                req.chrome_h_pts, base_chrome_h,
-                "{tier:?} tier chrome height"
-            );
-            assert_eq!(
-                req.output_aspect_px,
-                (1920, 1080),
-                "aspect = the negotiated capture dims"
-            );
-            // Single-shot drain: the request is consumed exactly once.
-            assert!(
-                shell.take_window_fit().is_some(),
-                "take_window_fit drains the request"
-            );
-            assert!(
-                shell.take_window_fit().is_none(),
-                "the request never re-arms (no retry loop)"
-            );
-            // Invariants: prefs / dirty / output config untouched.
-            assert!(!ctrl.is_dirty(), "window fit never marks the Look dirty");
-            assert_eq!(ctrl.prefs().rail_widths, [300, 350], "rail prefs untouched");
-            assert_eq!(
-                ctrl.prefs().output_resolution,
-                res_before,
-                "output config untouched"
-            );
-        }
-
-        // The measured banner height + an open diagnostics drawer feed the
-        // chrome height; the Wide tier keeps both rails.
-        let mut shell = StudioShell::new();
-        shell.last_layout = Some(ShellLayout::Wide);
-        shell.last_banner_height = 30.0;
-        let mut prefs = ctrl.prefs().clone();
-        prefs.diagnostics_open = true;
-        let _ = ctrl.apply_device_prefs(prefs);
-        let mut effects = Vec::new();
-        shell.dispatch_intent(&mut ctrl, PanelIntent::FitWindowToPreview, &mut effects);
-        let req = shell.pending_window_fit.expect("armed");
-        assert_eq!(
-            req.chrome_h_pts,
-            IO_BAR_HEIGHT + 30.0 + diagnostics::DRAWER_HEIGHT + viewport::VIEWPORT_TOOLBAR_HEIGHT,
-            "measured banner + drawer feed the chrome height"
-        );
-        assert_eq!(req.chrome_w_pts, left + right, "Wide tier keeps both rails");
-    }
-
     /// VL (window-lock, Task 2): toggling the stats drawer changes the
     /// vertical chrome — each toggle arms exactly ONE window re-lock that
     /// reads the NEW drawer state (the arm runs AFTER `apply_device_prefs`):
@@ -2673,11 +2551,9 @@ mod shell_tests {
         );
     }
 
-    /// VL (window-lock, Task 2): `current_window_fit` reproduces the
-    /// FitWindowToPreview button's chrome math per tier — Wide/Standard both
-    /// rails, Compact the right rail, Narrow the 28 px gutter — and yields
-    /// `None` before the first layout pass. The button intent still arms
-    /// `pending_window_fit` from the same geometry (no regression).
+    /// VL (window-lock, Task 2): `current_window_fit` computes the chrome per
+    /// tier — Wide/Standard both rails, Compact the right rail, Narrow the
+    /// 28 px gutter — and yields `None` before the first layout pass.
     #[test]
     fn vl_t2_current_window_fit_tier_parity_with_button() {
         let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
@@ -2709,25 +2585,7 @@ mod shell_tests {
                 IO_BAR_HEIGHT + 12.0 + diagnostics::BAR_HEIGHT + viewport::VIEWPORT_TOOLBAR_HEIGHT,
                 "{tier:?} tier chrome height (closed drawer)"
             );
-            // Button parity: the intent arms pending_window_fit from the same math.
-            let mut effects = Vec::new();
-            shell.dispatch_intent(&mut ctrl, PanelIntent::FitWindowToPreview, &mut effects);
-            let armed = shell
-                .pending_window_fit
-                .expect("the button still arms the one-shot request");
-            assert_eq!(
-                armed.chrome_w_pts, fit.chrome_w_pts,
-                "{tier:?} width parity"
-            );
-            assert_eq!(
-                armed.chrome_h_pts, fit.chrome_h_pts,
-                "{tier:?} height parity"
-            );
-            assert_eq!(
-                armed.output_aspect_px, fit.output_aspect_px,
-                "{tier:?} aspect parity"
-            );
-            shell.pending_window_fit = None;
+            assert_eq!(fit.output_aspect_px, (1920, 1080));
         }
     }
 
@@ -4091,12 +3949,12 @@ mod shell_tests {
                     layers.min.x + pad
                 );
             }
-            // Right-aligned actions share the padded right edge.
-            for key in [
-                crate::app::keys::StrKey::A11yLookMenu,
-                crate::app::keys::StrKey::ActionAddLayer,
-            ] {
-                let label = ctrl.strings().get(key).to_owned();
+            // Right-aligned action shares the padded right edge.
+            {
+                let label = ctrl
+                    .strings()
+                    .get(crate::app::keys::StrKey::A11yLookMenu)
+                    .to_owned();
                 let (_, r) = nodes.iter().find(|(l, _)| *l == label).unwrap_or_else(|| {
                     panic!("{note}: no node labelled {label:?} in the Layers rail")
                 });

@@ -1021,6 +1021,14 @@ impl EguiWgpu31Renderer {
             0.0,
             1.0,
         );
+        // Bound scissors to the actual render target as well as the caller's
+        // screen descriptor so a lagging swapchain texture during resize can
+        // never violate wgpu's set_scissor_rect validation.
+        let target_size = target_view.texture().size();
+        let scissor_bounds = [
+            screen.size_in_pixels[0].min(target_size.width),
+            screen.size_in_pixels[1].min(target_size.height),
+        ];
 
         let mut index_slices = self.index_slices.iter();
         let mut vertex_slices = self.vertex_slices.iter();
@@ -1044,7 +1052,7 @@ impl EguiWgpu31Renderer {
                 .expect("upload_geometry must precede encode");
 
             let Some([x, y, width, height]) =
-                clamp_scissor(clip_rect, screen.pixels_per_point, screen.size_in_pixels)
+                clamp_scissor(clip_rect, screen.pixels_per_point, scissor_bounds)
             else {
                 continue; // zero-area after clamp: skip (OPEN-UI-5)
             };
@@ -2180,6 +2188,67 @@ mod tests {
         assert_eq!(
             clamp_scissor(&right_edge, 1.0, [1281, 721]),
             Some([1279, 0, 2, 10])
+        );
+    }
+
+    #[test]
+    fn encode_clamps_scissor_to_smaller_render_target() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let device = ctx.device();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut renderer = EguiWgpu31Renderer::new(device, ctx.queue(), format);
+        let tex = ctx.device().create_texture_with_data(
+            ctx.queue(),
+            &wgpu::TextureDescriptor {
+                label: Some("scissor-mismatch-preview"),
+                size: wgpu::Extent3d {
+                    width: 2,
+                    height: 2,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                texture_binding_view_dimension: None,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[format],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[255u8; 2 * 2 * 4],
+        );
+        renderer.bind_external_texture(
+            PreviewSlot::CameraBase,
+            &tex.create_view(&wgpu::TextureViewDescriptor::default()),
+        );
+
+        // Screen descriptor is taller than the acquired target (resize lag /
+        // immediate Wayland resize before the next UI pass).
+        let target = offscreen_target(&ctx, [126, 54]);
+        let screen = ScreenDescriptor {
+            size_in_pixels: [126, 65],
+            pixels_per_point: 1.0,
+        };
+        let jobs = preview_quad_jobs(preview_texture_id(PreviewSlot::CameraBase), [126, 65]);
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("greencam-preview-ui"),
+        });
+        renderer
+            .encode(
+                &mut encoder,
+                &target.create_view(&wgpu::TextureViewDescriptor::default()),
+                &jobs,
+                &screen,
+                wgpu::Color::BLACK,
+            )
+            .expect("encode");
+        let _cmd = encoder.finish();
+        let error = pop_validation_error(device, scope);
+        assert!(
+            error.is_none(),
+            "encode must clamp scissor to the render target, got: {error:?}"
         );
     }
 

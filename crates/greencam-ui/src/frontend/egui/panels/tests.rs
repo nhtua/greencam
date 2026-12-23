@@ -224,6 +224,21 @@ fn shift(modifiers: Modifiers) -> Modifiers {
 // Layer stack (§4.3)
 // ---------------------------------------------------------------------------
 
+fn accesskit_labels(output: &egui::FullOutput) -> Vec<String> {
+    output
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .map(|update| {
+            update
+                .nodes
+                .iter()
+                .filter_map(|(_, node)| node.label().or(node.value()).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 #[test]
 fn layer_stack_empty_state_renders_starters() {
     let (mut ctrl, _tmp) = controller("empty");
@@ -231,19 +246,28 @@ fn layer_stack_empty_state_renders_starters() {
     assert!(vm.layers.is_empty());
 
     let ctx = Context::default();
+    ctx.enable_accesskit();
     let strings = StringTable::new();
     let mut state = LayerStackState::default();
     let mut out: Vec<UiCommand> = Vec::new();
     let mut actions: Vec<LayerStackAction> = Vec::new();
     let folded = folded(0, &[]);
+    let manifests = vec![
+        fixture_manifest("tint-color"),
+        fixture_manifest("image-sticker"),
+    ];
 
-    run_frame(&ctx, 320.0, RawInput::default(), |ui| {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0))),
+        ..Default::default()
+    };
+    let empty_frame = ctx.run_ui(input.clone(), |ui| {
         super::layer_stack::render(
             ui,
             &vm,
             &strings,
             &ctrl,
-            &[],
+            &manifests,
             &folded,
             &mut state,
             &mut out,
@@ -252,6 +276,89 @@ fn layer_stack_empty_state_renders_starters() {
     });
     assert!(out.is_empty());
     assert!(actions.is_empty());
+    let empty_labels = accesskit_labels(&empty_frame);
+    assert!(
+        !empty_labels.iter().any(|l| l == "+ Add Layer"),
+        "Add Layer button must be removed: {empty_labels:?}"
+    );
+    assert!(empty_labels
+        .iter()
+        .any(|l| l == &strings.empty_state_card(0.0)));
+    assert!(empty_labels.iter().any(|l| l == "Tint Color"));
+    assert!(empty_labels.iter().any(|l| l == "Image Sticker"));
+    assert!(empty_labels
+        .iter()
+        .any(|l| l == strings.get(StrKey::BuiltinPersonCutout)));
+    assert!(empty_labels
+        .iter()
+        .any(|l| l == strings.get(StrKey::BuiltinBackgroundBlur)));
+
+    // After adding an enabled layer, the Plugin Picker stays open while the
+    // unchanged-camera caption hides.
+    let _ = ctrl.instantiate_layer("tint-color").expect("tint");
+    let vm_nonempty = ctrl.build_view_model(1);
+    let nonempty_frame = ctx.run_ui(input.clone(), |ui| {
+        super::layer_stack::render(
+            ui,
+            &vm_nonempty,
+            &strings,
+            &ctrl,
+            &manifests,
+            &folded,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    let nonempty_labels = accesskit_labels(&nonempty_frame);
+    assert!(
+        !nonempty_labels
+            .iter()
+            .any(|l| l == &strings.empty_state_card(0.0)),
+        "empty caption hides once a layer is enabled"
+    );
+    assert!(
+        nonempty_labels.iter().any(|l| l == "Image Sticker"),
+        "Plugin Picker remains visible after adding a layer: {nonempty_labels:?}"
+    );
+
+    // At MAX_LAYERS, the picker surfaces the cap notice and keeps buttons disabled.
+    for _ in 1..crate::app::controller::MAX_LAYERS {
+        let _ = ctrl.instantiate_layer("tint-color").expect("fill cap");
+    }
+    let vm_cap = ctrl.build_view_model(2);
+    let cap_frame = ctx.run_ui(input, |ui| {
+        super::layer_stack::render(
+            ui,
+            &vm_cap,
+            &strings,
+            &ctrl,
+            &manifests,
+            &folded,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    let cap_labels = accesskit_labels(&cap_frame);
+    assert!(cap_labels
+        .iter()
+        .any(|l| l == strings.get(StrKey::MaxLayersReached)));
+    let tint_disabled = cap_frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .is_some_and(|update| {
+            update.nodes.iter().any(|(_, node)| {
+                node.role() == egui::accesskit::Role::Button
+                    && node.label() == Some("Tint Color")
+                    && node.is_disabled()
+            })
+        });
+    assert!(
+        tint_disabled,
+        "plugin add button must disable at MAX_LAYERS"
+    );
 }
 
 #[test]
@@ -1150,8 +1257,6 @@ fn ux03_gizmo_handles_have_28px_hit_targets_and_names() {
         mirror_output: false,
         compare_hold: false,
         cadence: super::viewport::CadencePill::Idle,
-        output_fit: false,
-        narrow: false,
     };
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 768.0))),
