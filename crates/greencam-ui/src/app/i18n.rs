@@ -312,6 +312,7 @@ impl StringTable {
             // The em-dash is verified against the runtime charmap by the
             // ux03 frozen-copy gate; the colon variant is the fallback.
             StrKey::WindowFitLimited => "Window fit limited — the preview stays centered.",
+            StrKey::LookFileNameLabel => "File name:",
         }
     }
 
@@ -798,6 +799,7 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         A11yLookMenu,
         A11yResize,
         WindowFitLimited,
+        LookFileNameLabel,
     ]
 }
 

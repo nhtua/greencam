@@ -501,12 +501,9 @@ fn plugins_tab(
         ui.horizontal(|ui| {
             ui.monospace(manifest.id.as_str());
             ui.weak(strings.get(StrKey::Tier1Wgsl));
-            let (badge, color) = if manifest.trusted {
-                (strings.get(StrKey::BadgeBundled), theme::ACCENT_SIGNAL_TEXT)
-            } else {
-                (strings.get(StrKey::BadgeUnverified), theme::TEXT_MUTED)
-            };
-            ui.colored_label(color, badge);
+            if manifest.trusted {
+                ui.colored_label(theme::ACCENT_SIGNAL_TEXT, strings.get(StrKey::BadgeBundled));
+            }
             let traps = ctrl.gpu_trap_count(&manifest.id);
             if traps > 0 {
                 ui.colored_label(theme::STATE_ERROR_TEXT, traps.to_string());

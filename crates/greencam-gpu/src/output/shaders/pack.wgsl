@@ -31,8 +31,9 @@ const WATERMARK_PX: u32 = 384u; // 96 bits × 4 px/bit (AM-15)
 /// ever out of bounds.
 fn read_rgba_edge(x: u32, y: u32) -> vec4<f32> {
     let cx = min(x, u.width - 1u);
+    let sx = select(cx, (u.width - 1u) - cx, (u.flags & 8u) != 0u);
     let cy = min(y, u.height - 1u);
-    return textureLoad(src, vec2<i32>(i32(cx), i32(cy)), 0u);
+    return textureLoad(src, vec2<i32>(i32(sx), i32(cy)), 0u);
 }
 
 /// Watermark bit `bit_idx` (0..95), MSB-first: bits 0..31 are the `"GCLT"`

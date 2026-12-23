@@ -31,6 +31,9 @@ pub const IO_BAR_HEIGHT: f32 = 48.0;
 /// identity chrome rather than a control group (ui-ux §4.1).
 const LOGO_SLOT_SIZE: f32 = 32.0;
 
+/// Embedded 128×128 RGBA app icon for the leading I/O-bar logo slot.
+const LOGO_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icon-128x128.png");
+
 /// One enumerated capture device for the Camera dropdown. The shell filters
 /// GreenCam's own `v4l2loopback` output node (self-capture loopback guard,
 /// ui-ux §4.1) and appends `Mock Camera (Synthetic)` — names arrive as data,
@@ -148,25 +151,50 @@ pub fn io_bar(
 // Groups
 // ---------------------------------------------------------------------------
 
-/// UX-04: reserve the 32×32 logo slot at the bar's leading edge and paint
-/// the neutral placeholder (surface fill + hairline stroke) that stands in
-/// until the real GreenCam asset lands. Hover sense only — NOT a button
-/// (the review allows one only with a real action; there is none). The
+/// Decodes and caches [`LOGO_ICON_PNG`] once per egui context (zero decode on
+/// steady frames).
+fn logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let key = egui::Id::new("greencam.io_bar.logo_texture");
+    if let Some(handle) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        return Some(handle);
+    }
+    let source =
+        greencam_gpu::texture::AssetSource::EncodedPngBytes(std::sync::Arc::from(LOGO_ICON_PNG));
+    let decoded =
+        greencam_gpu::texture::decode_asset(&source, &greencam_gpu::limits::GpuLimits::default())
+            .ok()?;
+    let image = egui::ColorImage::from_rgba_premultiplied(
+        [decoded.width as usize, decoded.height as usize],
+        &decoded.pixels,
+    );
+    let handle = ctx.load_texture("greencam_logo", image, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(key, handle.clone()));
+    Some(handle)
+}
+
+/// UX-04: reserve the 32×32 logo slot at the bar's leading edge and paint the
+/// GreenCam icon. Hover sense only — NOT a button (no action to bind). The
 /// camera selector is allocated after this slot, so it can never fill it.
 fn logo_slot(ui: &mut egui::Ui) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(LOGO_SLOT_SIZE, LOGO_SLOT_SIZE),
         egui::Sense::hover(),
     );
-    let radius = ui.visuals().widgets.inactive.corner_radius;
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, radius, theme::BG_SURFACE);
-    painter.rect_stroke(
-        rect,
-        radius,
-        egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
-        egui::StrokeKind::Inside,
-    );
+    if let Some(texture) = logo_texture(ui.ctx()) {
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        ui.painter_at(rect)
+            .image(texture.id(), rect, uv, egui::Color32::WHITE);
+    } else {
+        let radius = ui.visuals().widgets.inactive.corner_radius;
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, radius, theme::BG_SURFACE);
+        painter.rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+    }
     response
 }
 
@@ -934,6 +962,10 @@ mod tests {
             assert!(
                 !resp.sense.interactive(),
                 "the logo slot must stay a non-interactive placeholder"
+            );
+            assert!(
+                logo_texture(ui.ctx()).is_some(),
+                "embedded icon-128x128.png must decode and cache"
             );
         });
 

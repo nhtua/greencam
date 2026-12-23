@@ -287,7 +287,7 @@ impl AppController {
             prefs,
             layers: Vec::new(),
             selected: None,
-            mirror_output: false,
+            mirror_output: true,
             matte_edge: MatteEdge::default(),
             look_name: crate::app::persistence::DEFAULT_LOOK.to_owned(),
             next_instance_id: 1,
@@ -1146,7 +1146,7 @@ impl AppController {
         if name == crate::app::persistence::DEFAULT_LOOK {
             self.layers.clear();
             self.selected = None;
-            self.mirror_output = false;
+            self.mirror_output = true;
             self.matte_edge = MatteEdge::default();
             self.next_instance_id = 1;
             return None;
@@ -2098,6 +2098,16 @@ impl AppController {
         self.layers[pos].blend = blend;
         self.mark_dirty();
         true
+    }
+
+    /// Returns `(pos_param, size_param)` when `instance_id`'s manifest
+    /// declares the paired `vec2` rect parameters (`position` + `size`).
+    #[must_use]
+    pub fn rect_param_pair(&self, instance_id: u64) -> Option<(String, String)> {
+        let layer = self.layers.iter().find(|l| l.instance_id == instance_id)?;
+        let manifest = self.manifest(&layer.plugin_id)?;
+        let (pos, size) = paired_vec2_params(manifest)?;
+        Some((pos.name().to_owned(), size.name().to_owned()))
     }
 
     /// The Look-draft `mirror_output` flag (drives the divergent-mirror
@@ -4246,23 +4256,23 @@ mod tests {
     #[test]
     fn mirror_output_setter_follows_device_prefs_treatment() {
         let (mut c, _tmp) = controller("mirror");
-        assert!(!c.mirror_output());
+        assert!(c.mirror_output());
         let revision = c.vm_revision();
 
-        c.set_mirror_output(true);
-        assert!(c.mirror_output());
+        c.set_mirror_output(false);
+        assert!(!c.mirror_output());
         assert!(!c.is_dirty(), "mirror output NEVER marks the Look dirty");
         assert!(!c.can_undo(), "mirror output NEVER pushes Undo");
         assert_eq!(c.vm_revision(), revision + 1, "but the view updates");
 
         // Immediate apply: the frame boundary publishes the new config.
         let cfg = c.flush_frame_boundary().expect("pending publish");
-        assert!(cfg.mirror_output);
+        assert!(!cfg.mirror_output);
         assert!(c.flush_frame_boundary().is_none());
 
         // Setting the same value again is a no-op.
         let revision = c.vm_revision();
-        c.set_mirror_output(true);
+        c.set_mirror_output(false);
         assert_eq!(c.vm_revision(), revision);
     }
 

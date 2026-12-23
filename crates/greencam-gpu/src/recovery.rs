@@ -765,13 +765,18 @@ impl RenderEngine {
                 ring.poll_and_publish(self.ctx.device());
             }
             if let (Some(meta), Some(ring)) = (meta, self.output_ring.as_mut()) {
-                submitted = ring.encode_pack_and_copy(
+                // When only preview is mirrored, the compositor already mirrored
+                // the source for plugins/AI; flip the packed output back so the
+                // virtual camera stays unmirrored.
+                let output_flip = config.mirror_preview && !config.mirror_output;
+                submitted = ring.encode_pack_and_copy_mirrored(
                     self.ctx.device(),
                     self.ctx.queue(),
                     &mut encoder,
                     frame.texture,
                     meta.seq,
                     meta.pts_ns,
+                    output_flip,
                 );
             }
         }
@@ -1146,9 +1151,12 @@ mod tests {
         // First frame runs the single startup sync.
         engine.render_frame(&cfg, &[]).expect("first frame");
         let baseline = engine.cache_stats().expect("cache stats");
+        let syncs_before = engine.counters().sync_runs;
         let gen_before = engine.target_generation();
 
-        // 60 Hz drag: non-structural fields churn for 10 frames.
+        // 60 Hz drag: non-structural fields churn for 10 frames. Toggling
+        // `mirror_preview` may hit the pre-warmed `SHADER_BLIT` pipeline, but
+        // must never trigger `sync_pipelines`, cache misses, or evictions.
         for step in 0..10u32 {
             cfg.layers[0].params = vec![(
                 "exposure".to_owned(),
@@ -1165,9 +1173,16 @@ mod tests {
             engine.render_frame(&cfg, &[]).expect("drag frame");
             let stats = engine.cache_stats().expect("cache stats");
             assert_eq!(
-                stats, baseline,
-                "drag frame {step} must not touch the pipeline cache (0 syncs)"
+                engine.counters().sync_runs,
+                syncs_before,
+                "drag frame {step} must run 0 sync_pipelines calls"
             );
+            assert_eq!(
+                stats.cache_misses, baseline.cache_misses,
+                "drag frame {step} must incur 0 cache misses"
+            );
+            assert_eq!(stats.evictions, baseline.evictions);
+            assert_eq!(stats.occupancy, baseline.occupancy);
         }
         assert_eq!(engine.target_generation(), gen_before);
         assert_eq!(engine.counters().frames_rendered, 11);

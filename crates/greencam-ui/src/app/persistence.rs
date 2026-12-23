@@ -161,7 +161,7 @@ impl Default for DeviceViewPrefs {
             capture_mjpg: false,
             output_resolution: 1080,
             aspect_fill: false,
-            mirror_preview: false,
+            mirror_preview: true,
             sink_id: None,
             model_id: "modnet".to_owned(),
             model_input: 256,
@@ -190,7 +190,7 @@ impl<'de> Deserialize<'de> for DeviceViewPrefs {
             output_resolution: u32,
             #[serde(default)]
             aspect_fill: bool,
-            #[serde(default)]
+            #[serde(default = "d_true")]
             mirror_preview: bool,
             #[serde(default)]
             sink_id: Option<String>,
@@ -333,7 +333,7 @@ pub struct LookFile {
     pub name: String,
     #[serde(default = "d_first_instance_id")]
     pub next_instance_id: u64,
-    #[serde(default)]
+    #[serde(default = "d_true")]
     pub mirror_output: bool,
     #[serde(default)]
     pub matte_edge: MatteEdgePrefs,
@@ -351,7 +351,7 @@ impl Default for LookFile {
             schema_version: SCHEMA_VERSION,
             name: DEFAULT_LOOK.to_owned(),
             next_instance_id: 1,
-            mirror_output: false,
+            mirror_output: true,
             matte_edge: MatteEdgePrefs::default(),
             layers: Vec::new(),
         }
@@ -1229,5 +1229,16 @@ mod tests {
         assert_eq!(issue, Some(LoadIssue::Io));
         assert!(look.layers.is_empty(), "Io → empty placeholder");
         assert_eq!(look.name, "Blocked");
+    }
+
+    #[test]
+    fn mirror_flags_default_to_true() {
+        assert!(DeviceViewPrefs::default().mirror_preview);
+        assert!(LookFile::default().mirror_output);
+
+        let prefs: DeviceViewPrefs = toml::from_str("").expect("default prefs");
+        assert!(prefs.mirror_preview);
+        let look: LookFile = toml::from_str("name = \"Default\"\n").expect("default look");
+        assert!(look.mirror_output);
     }
 }

@@ -220,6 +220,25 @@ pub fn apply_gizmo_drag(
     [new_x, new_y, new_w, new_h]
 }
 
+/// Returns the normalized centered `[x, y, w, h]` output-space rect for an
+/// image of `(img_w, img_h)` pixels on an `(out_w, out_h)` output frame.
+/// Preserves the image's original pixel size; scales down uniformly only if
+/// larger than the output frame.
+#[must_use]
+pub fn centered_rect_for_image(img_w: u32, img_h: u32, out_w: u32, out_h: u32) -> [f32; 4] {
+    if img_w == 0 || img_h == 0 || out_w == 0 || out_h == 0 {
+        return [0.0, 0.0, 0.2, 0.2];
+    }
+    let raw_w = img_w as f32 / out_w as f32;
+    let raw_h = img_h as f32 / out_h as f32;
+    let fit = (1.0 / raw_w).min(1.0 / raw_h).min(1.0);
+    let w = (raw_w * fit).clamp(0.01, 1.0);
+    let h = (raw_h * fit).clamp(0.01, 1.0);
+    let x = ((1.0 - w) * 0.5).clamp(0.0, 1.0);
+    let y = ((1.0 - h) * 0.5).clamp(0.0, 1.0);
+    [x, y, w, h]
+}
+
 fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
     if lo > hi {
         // Degenerate bound (min > max): pin to `lo` so callers never NaN.
@@ -449,5 +468,22 @@ mod tests {
         for v in r {
             assert!(v.is_finite(), "NaN escaped: {r:?}");
         }
+    }
+
+    #[test]
+    fn centered_rect_for_image_preserves_size_and_fits_oversized() {
+        // 480x270 on 1920x1080 -> exact 0.25x0.25 centered at (0.375, 0.375).
+        assert_rect_close(
+            centered_rect_for_image(480, 270, 1920, 1080),
+            [0.375, 0.375, 0.25, 0.25],
+        );
+        // 3840x1080 on 1920x1080 -> scaled 0.5x to fit width: (1.0, 0.5) centered.
+        assert_rect_close(
+            centered_rect_for_image(3840, 1080, 1920, 1080),
+            [0.0, 0.25, 1.0, 0.5],
+        );
+        // Zero dimensions fall back safely without NaNs.
+        let fallback = centered_rect_for_image(0, 100, 1920, 1080);
+        assert!(fallback.iter().all(|v| v.is_finite()));
     }
 }

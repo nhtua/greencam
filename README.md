@@ -1,4 +1,17 @@
-# GreenCam v2
+<div align="center">
+  <img src="crates/greencam-ui/assets/GreenCam-logo.jpeg" alt="GreenCam logo" width="220" />
+
+  <h1>GreenCam v2</h1>
+
+  <p>
+    <a href="https://github.com/nhtua/greencam/stargazers"><img src="https://img.shields.io/github/stars/nhtua/greencam?style=flat-square&amp;logo=github" alt="GitHub stars" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/github/license/nhtua/greencam?style=flat-square" alt="License" /></a>
+    <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.92%2B-orange?style=flat-square&amp;logo=rust" alt="Rust 1.92+" /></a>
+    <a href="https://github.com/nhtua/greencam"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-informational?style=flat-square" alt="Platforms" /></a>
+    <a href="https://greencam.netlify.app"><img src="https://img.shields.io/badge/v1%20demo-greencam.netlify.app-00C7B7?style=flat-square&amp;logo=netlify&amp;logoColor=white" alt="Live v1 demo" /></a>
+    <a href="https://github.com/nhtua/greencam/commits"><img src="https://img.shields.io/github/last-commit/nhtua/greencam?style=flat-square" alt="Last commit" /></a>
+  </p>
+</div>
 
 **GreenCam turns a webcam into a composited video source you can send to OBS, Zoom, Discord and
 friends** — background replaced, mattes kept, stickers animated, filters stacked, at 1080p60, and

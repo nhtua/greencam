@@ -364,59 +364,94 @@ fn look_header(
         });
     });
 
-    // Inline Look-name editor (Save As / Rename) — Enter commits, Esc cancels.
+    // Inline Look-name editor (Save As / Rename) — Enter or Save commits, Esc or Cancel discards.
     if let Some(edit) = state.look_edit.clone() {
         let (is_rename, from, mut buf) = match edit {
             LookEdit::SaveAs { buf } => (false, String::new(), buf),
             LookEdit::Rename { from, buf } => (true, from, buf),
         };
+        let mut commit = false;
+        let mut cancel = false;
         ui.horizontal(|ui| {
+            ui.small(strings.get(StrKey::LookFileNameLabel));
             ui.add(
                 TextEdit::singleline(&mut buf)
-                    .desired_width(120.0)
+                    .desired_width(ui.available_width().max(80.0))
                     .cursor_at_end(true),
             );
-            let enter = ui.ctx().input(|i| {
-                i.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        Event::Key {
-                            key: Key::Enter,
-                            pressed: true,
-                            ..
-                        }
-                    )
-                })
-            });
-            let esc = ui.ctx().input(|i| {
-                i.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        Event::Key {
-                            key: Key::Escape,
-                            pressed: true,
-                            ..
-                        }
-                    )
-                })
-            });
-            if enter && !buf.is_empty() {
-                if is_rename {
-                    out.push(UiCommand::Look(LookAction::Rename { from, to: buf }));
-                } else {
-                    out.push(UiCommand::Look(LookAction::SaveAs { name: buf }));
-                }
-                state.look_edit = None;
-            } else if esc {
-                state.look_edit = None;
-            } else {
-                state.look_edit = Some(if is_rename {
-                    LookEdit::Rename { from, buf }
-                } else {
-                    LookEdit::SaveAs { buf }
-                });
+        });
+        let can_save = !buf.trim().is_empty();
+        ui.horizontal(|ui| {
+            let save_label = strings.get(StrKey::ActionSave);
+            let save_btn = Button::new(save_label).small().min_size(vec2(64.0, 22.0));
+            if theme::icon_text_button(
+                ui,
+                can_save,
+                save_btn,
+                theme::Icon::Check,
+                theme::ACCENT_SIGNAL_TEXT,
+                save_label,
+            )
+            .clicked()
+            {
+                commit = true;
+            }
+            let cancel_label = strings.get(StrKey::QuitCancel);
+            let cancel_btn = Button::new(cancel_label).small().min_size(vec2(72.0, 22.0));
+            if theme::icon_text_button(
+                ui,
+                true,
+                cancel_btn,
+                theme::Icon::Cross,
+                theme::TEXT_SECONDARY,
+                cancel_label,
+            )
+            .clicked()
+            {
+                cancel = true;
             }
         });
+        let enter = ui.ctx().input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::Enter,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        });
+        let esc = ui.ctx().input(|i| {
+            i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Key {
+                        key: Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            })
+        });
+        if (commit || enter) && can_save {
+            let name = buf.trim().to_owned();
+            if is_rename {
+                out.push(UiCommand::Look(LookAction::Rename { from, to: name }));
+            } else {
+                out.push(UiCommand::Look(LookAction::SaveAs { name }));
+            }
+            state.look_edit = None;
+        } else if cancel || esc {
+            state.look_edit = None;
+        } else {
+            state.look_edit = Some(if is_rename {
+                LookEdit::Rename { from, buf }
+            } else {
+                LookEdit::SaveAs { buf }
+            });
+        }
     }
 
     // Two-step inline confirm for Look delete (ui-ux §4.3).
@@ -562,23 +597,13 @@ fn plugin_picker_row(
                     plugin_id: manifest.id.clone(),
                 });
             }
-            // `Bundled` vs `Unverified`: `trusted` is host-derived and always
-            // `false` in v2.0, so community plugins render `Unverified` + tooltip.
-            let badge = if manifest.trusted {
-                strings.get(StrKey::BadgeBundled)
-            } else {
-                strings.get(StrKey::BadgeUnverified)
-            };
-            let badge_resp = ui.colored_label(
-                if manifest.trusted {
-                    theme::ACCENT_SIGNAL_TEXT
-                } else {
-                    theme::TEXT_MUTED
-                },
-                RichText::new(badge).size(caption_size),
-            );
-            if !manifest.trusted {
-                badge_resp.on_hover_text(strings.get(StrKey::BadgeUnverifiedTooltip));
+            // Show `Bundled` only when verified by the host; omit `Unverified`
+            // until a plugin verification mechanism exists.
+            if manifest.trusted {
+                ui.colored_label(
+                    theme::ACCENT_SIGNAL_TEXT,
+                    RichText::new(strings.get(StrKey::BadgeBundled)).size(caption_size),
+                );
             }
             if ui
                 .small_button(
@@ -723,6 +748,23 @@ fn layer_row(
         .layer_label(row.instance_id)
         .map_or_else(|| humanize(&row.plugin_id), |l| l.to_owned());
     let total = vm.layers.len();
+
+    // Register the row background click BEFORE painting child widgets so the
+    // `⋯` menu button, enabled checkbox, drag handle, and re-enable button sit
+    // on top and receive primary clicks instead of being occluded.
+    let prev_rect = state
+        .last_row_rects
+        .iter()
+        .find(|(id, _)| *id == row.instance_id)
+        .map(|(_, rect)| *rect);
+    if let Some(rect) = prev_rect {
+        let row_resp = ui.interact(rect, row_id, Sense::click());
+        if row_resp.clicked() {
+            state.roving_index = Some(index);
+            ui.ctx().memory_mut(|m| m.request_focus(row_id));
+            out.push(UiCommand::SelectLayer(Some(row.instance_id)));
+        }
+    }
 
     let frame_resp = Frame::new()
         .fill(if selected {
@@ -917,15 +959,9 @@ fn layer_row(
 
     let row_rect = frame_resp.response.rect;
 
-    // Whole-row interaction: click selects (roving tabindex focus), the
-    // secondary button opens the context menu.
-    let row_resp = ui.interact(row_rect, row_id, Sense::click());
-    if row_resp.clicked() {
-        state.roving_index = Some(index);
-        ui.ctx().memory_mut(|m| m.request_focus(row_id));
-        out.push(UiCommand::SelectLayer(Some(row.instance_id)));
-    }
-    if row_resp.secondary_clicked() {
+    // Secondary-click context menu anywhere on the row (does not occlude
+    // primary clicks on child controls).
+    if ui.rect_contains_pointer(row_rect) && ui.input(|i| i.pointer.secondary_clicked()) {
         state.context_menu_row = Some(row.instance_id);
     }
 
@@ -966,7 +1002,7 @@ fn layer_row(
         Popup::new(
             Id::new(("row_menu", row.instance_id)),
             ui.ctx().clone(),
-            PopupAnchor::from(&row_resp),
+            PopupAnchor::from(row_rect),
             ui.layer_id(),
         )
         .open_bool(&mut menu_open)

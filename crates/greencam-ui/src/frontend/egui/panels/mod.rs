@@ -1353,6 +1353,24 @@ impl StudioShell {
                         Vec2::new(viewport_rect.width().clamp(0.0, 360.0), mid.height()),
                     );
                     pass.narrow_drawer_rect = Some(drawer);
+                    // Opaque drawer surface + right-edge divider so the
+                    // floating panes stay readable over the live preview, and
+                    // consume clicks so empty drawer space never hits gizmos.
+                    let drawer_painter = ui.painter_at(drawer);
+                    drawer_painter.rect_filled(
+                        drawer,
+                        0.0,
+                        crate::frontend::egui::theme::BG_CHROME,
+                    );
+                    drawer_painter.line_segment(
+                        [egui::pos2(drawer.max.x, drawer.min.y), drawer.max],
+                        egui::Stroke::new(1.0, crate::frontend::egui::theme::BORDER_SUBTLE),
+                    );
+                    let _ = ui.interact(
+                        drawer,
+                        egui::Id::new("greencam.narrow_drawer.bg"),
+                        egui::Sense::click(),
+                    );
                     // UX-07: TWO independent stacked scroll panes (content-
                     // aware split, no splitter widget in the drawer).
                     let layers_h = Self::layers_content_estimate(vm.layers.len()).clamp(
@@ -2732,7 +2750,7 @@ mod shell_tests {
         // Frame 2: click the toggle → the drawer opens beside the gutter.
         let center = toggle.center();
         let mut pass = ShellPass::default();
-        let _ = testutil::headless_in(
+        let open_frame = testutil::headless_in(
             &ctx,
             932.0,
             618.0,
@@ -2749,6 +2767,16 @@ mod shell_tests {
         let drawer = pass
             .narrow_drawer_rect
             .expect("the open drawer records its rect");
+        let has_drawer_bg = open_frame.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Rect(r) => {
+                r.rect == drawer && r.fill == crate::frontend::egui::theme::BG_CHROME
+            }
+            _ => false,
+        });
+        assert!(
+            has_drawer_bg,
+            "the floating drawer must paint an opaque BG_CHROME background"
+        );
         assert!(
             drawer.width() > 0.0 && drawer.height() > 0.0,
             "the drawer has real interior area for the panels"
@@ -2959,14 +2987,14 @@ mod shell_tests {
         let (_dir, mut ctrl) = controller_with_manifests();
         let mut shell = StudioShell::new();
         let mut pass = ShellPass::default();
-        pass.out.intent(PanelIntent::SetMirrorOutput(true));
+        pass.out.intent(PanelIntent::SetMirrorOutput(false));
         let effects = shell.dispatch(&mut ctrl, &mut pass);
         assert!(effects.is_empty());
-        assert!(ctrl.mirror_output());
+        assert!(!ctrl.mirror_output());
         assert!(!ctrl.is_dirty());
         assert!(!ctrl.can_undo());
         let cfg = ctrl.flush_frame_boundary().expect("mirror publishes");
-        assert!(cfg.mirror_output);
+        assert!(!cfg.mirror_output);
     }
 
     /// Finding 37: while the quit modal is active (close requested on a

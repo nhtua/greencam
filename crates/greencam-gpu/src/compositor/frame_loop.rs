@@ -151,10 +151,11 @@ impl<'m> LayerCompositor<'m> {
         let (pw, ph) = config.output_preset.dimensions();
 
         // Step 1 — zero-pass passthrough (AM-28).
+        let mirror_source = config.mirror_preview || config.mirror_output;
         if config.is_passthrough() {
             self.counters.passthrough_frames += 1;
             let size = camera_base.size();
-            if size.width == pw && size.height == ph && !config.mirror_output {
+            if size.width == pw && size.height == ph && !mirror_source {
                 let view: &'a wgpu::TextureView = self
                     .camera_view
                     .as_ref()
@@ -365,13 +366,14 @@ impl<'m> LayerCompositor<'m> {
     ) {
         let (pw, ph) = config.output_preset.dimensions();
         let size = camera_base.size();
+        let mirror_source = config.mirror_preview || config.mirror_output;
         let uv = compute_aspect_uv_scale_offset(
             size.width,
             size.height,
             pw,
             ph,
             config.aspect_mode,
-            config.mirror_output,
+            mirror_source,
         );
         let mut aspect = [0u8; 16];
         put_f32(&mut aspect, 0, uv[0]);

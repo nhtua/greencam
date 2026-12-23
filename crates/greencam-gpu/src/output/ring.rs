@@ -373,6 +373,23 @@ impl OutputReadbackRing {
         seq: FrameSeq,
         pts_ns: u64,
     ) -> Option<usize> {
+        self.encode_pack_and_copy_mirrored(device, queue, encoder, src, seq, pts_ns, false)
+    }
+
+    /// Same as [`Self::encode_pack_and_copy`], optionally flipping the packed
+    /// output horizontally (used when the compositor mirrored the source for
+    /// preview-only mirroring while `mirror_output` is `false`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_pack_and_copy_mirrored(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        src: &wgpu::Texture,
+        seq: FrameSeq,
+        pts_ns: u64,
+        mirror_x: bool,
+    ) -> Option<usize> {
         if self.in_flight >= self.max_in_flight {
             self.skipped += 1;
             return None;
@@ -383,6 +400,7 @@ impl OutputReadbackRing {
             self.skipped += 1;
             return None;
         };
+        let uniforms = uniforms.with_mirror_x(mirror_x);
         let Some(slot) = self.shared.mailbox.claim_free() else {
             self.skipped += 1;
             return None;

@@ -144,6 +144,31 @@ fn premultiply_in_place(pixels: &mut [u8]) {
     }
 }
 
+/// Probes an image file's pixel dimensions `(width, height)` from its header
+/// without decoding pixel data. Supports PNG, JPEG, and GIF.
+#[must_use]
+pub fn probe_asset_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let dims = if ext.as_deref() == Some("gif") {
+        let file = std::fs::File::open(path).ok()?;
+        let decoder = gif::DecodeOptions::new()
+            .read_info(std::io::BufReader::new(file))
+            .ok()?;
+        (u32::from(decoder.width()), u32::from(decoder.height()))
+    } else {
+        image::ImageReader::open(path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?
+            .into_dimensions()
+            .ok()?
+    };
+    (dims.0 > 0 && dims.1 > 0).then_some(dims)
+}
+
 /// Synchronously decodes a compressed [`AssetSource`] into premultiplied sRGB RGBA8.
 /// The render thread reaches this only through [`AssetWorker`]; tests call it directly
 /// for determinism (spec §5.5).
@@ -2016,5 +2041,43 @@ mod tests {
         assert_eq!(mgr.total_vram_bytes(), 2 * 2 * 4);
 
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn probe_asset_dimensions_reads_png_jpeg_and_gif() {
+        let tmp = std::env::temp_dir();
+        let pid = std::process::id();
+        let png_path = tmp.join(format!("greencam-probe-{pid}.png"));
+        let jpg_path = tmp.join(format!("greencam-probe-{pid}.jpg"));
+        let gif_path = tmp.join(format!("greencam-probe-{pid}.gif"));
+        std::fs::write(&png_path, png_bytes(12, 8, &vec![[255u8; 4]; 12 * 8])).unwrap();
+        std::fs::write(&jpg_path, jpeg_bytes(16, 10, &vec![[128u8; 3]; 16 * 10])).unwrap();
+        let mut gif_buf = Vec::new();
+        {
+            let mut enc = gif::Encoder::new(&mut gif_buf, 6, 4, &[]).unwrap();
+            enc.write_frame(&rgba_frame(
+                6,
+                4,
+                [0, 255, 0, 255],
+                10,
+                gif::DisposalMethod::Any,
+                0,
+                0,
+            ))
+            .unwrap();
+        }
+        std::fs::write(&gif_path, &gif_buf).unwrap();
+
+        assert_eq!(probe_asset_dimensions(&png_path), Some((12, 8)));
+        assert_eq!(probe_asset_dimensions(&jpg_path), Some((16, 10)));
+        assert_eq!(probe_asset_dimensions(&gif_path), Some((6, 4)));
+        assert_eq!(
+            probe_asset_dimensions(&tmp.join("does-not-exist.png")),
+            None
+        );
+
+        std::fs::remove_file(&png_path).ok();
+        std::fs::remove_file(&jpg_path).ok();
+        std::fs::remove_file(&gif_path).ok();
     }
 }

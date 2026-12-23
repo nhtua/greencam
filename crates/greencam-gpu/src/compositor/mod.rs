@@ -2308,6 +2308,23 @@ mod tests {
         assert_eq!(slot, PreviewSlot::TargetB);
     }
 
+    /// When only `mirror_preview` is enabled, the compositor still mirrors the
+    /// source through the base blit into `TargetA` so plugins and future AI
+    /// operate on the mirrored frame instead of taking zero-pass CameraBase.
+    #[test]
+    fn mirror_preview_only_blits_source_into_target_a() {
+        let ctx = headless();
+        let matte = MattePipeline::new(ctx.device(), ctx.queue());
+        let mut compositor = LayerCompositor::new(&ctx, &matte).expect("compositor");
+        let camera = camera_base(&ctx);
+
+        let mut cfg = config(Vec::new());
+        cfg.mirror_preview = true;
+        cfg.mirror_output = false;
+        let slot = render_preview(&ctx, &mut compositor, &camera, &cfg);
+        assert_eq!(slot, PreviewSlot::TargetA);
+    }
+
     /// The explicit discriminants are part of the UI port contract:
     /// `preview_slot` crosses the crate boundary as a plain integer.
     #[test]

@@ -515,4 +515,6 @@ pub enum StrKey {
     /// centered (Task 10 center-fit fallback). Lead-approved additive key
     /// (T5 `A11yLookMenu`/`A11yResize` precedent).
     WindowFitLimited,
+    /// Inline Look-name editor label: `"File name:"`.
+    LookFileNameLabel,
 }

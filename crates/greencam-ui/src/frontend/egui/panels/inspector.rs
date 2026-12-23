@@ -132,21 +132,8 @@ fn layer_section(
         ui.strong(format!("#{instance_id} {name}"));
         if let Some(manifest) = manifest {
             ui.weak(manifest.version.as_str());
-            let badge = if manifest.trusted {
-                strings.get(StrKey::BadgeBundled)
-            } else {
-                strings.get(StrKey::BadgeUnverified)
-            };
-            let badge_resp = ui.colored_label(
-                if manifest.trusted {
-                    theme::ACCENT_SIGNAL_TEXT
-                } else {
-                    theme::TEXT_MUTED
-                },
-                badge,
-            );
-            if !manifest.trusted {
-                badge_resp.on_hover_text(strings.get(StrKey::BadgeUnverifiedTooltip));
+            if manifest.trusted {
+                ui.colored_label(theme::ACCENT_SIGNAL_TEXT, strings.get(StrKey::BadgeBundled));
             }
         }
     });

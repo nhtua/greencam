@@ -32,7 +32,7 @@ pub const VIEWPORT_TOOLBAR_HEIGHT: f32 = 28.0;
 const HANDLE_SIZE_PX: f32 = 8.0;
 
 /// Divergent-mirror caption strip height in logical pixels (ui-ux §4.4).
-const CAPTION_HEIGHT_PX: f32 = 16.0;
+const CAPTION_HEIGHT_PX: f32 = 22.0;
 
 /// Live zero-copy preview source: the renderer's pre-bound preview-slot
 /// texture, addressable from egui as `TextureId::User(0..=2)`
@@ -91,14 +91,15 @@ pub struct ViewportCtx<'a> {
     pub cadence: CadencePill,
 }
 
-/// Finding 35: the well's ACTUAL display flip — the flag every gizmo
+/// Finding 35: the well's ACTUAL draw-time flip — the flag every gizmo
 /// projection / hit-test / drag must use, across all four mirror-flag
-/// combinations. The composite texture carries the render-time `mirror_output`
-/// flip (the compositor blit mirrors X via `compute_aspect_uv_scale_offset`);
-/// the renderer adds the draw-time `mirror_preview` flip per slot. The display
-/// therefore flips only when the two flags DIVERGE (XOR). Compare-hold shows
-/// CameraBase (raw capture — no render-time flip), where the flip is
-/// `mirror_preview` alone.
+/// combinations. The compositor mirrors the source before plugins run
+/// whenever `mirror_preview || mirror_output`, so the composite texture
+/// already carries the mirrored coordinate space whenever either flag is on;
+/// the renderer therefore only adds a draw-time flip when `mirror_output` is
+/// on and `mirror_preview` is off (un-flipping the mirrored composite for an
+/// unmirrored self-view). Compare-hold shows CameraBase (raw capture — no
+/// render-time flip), where the flip is `mirror_preview` alone.
 #[must_use]
 pub const fn display_mirrored(
     mirror_preview: bool,
@@ -108,7 +109,7 @@ pub const fn display_mirrored(
     if compare_hold {
         mirror_preview
     } else {
-        mirror_preview != mirror_output
+        mirror_output && !mirror_preview
     }
 }
 
@@ -155,10 +156,9 @@ pub fn viewport(
 ) -> ViewportOutput {
     viewport_toolbar(ui, strings, ctx, out);
     let (well_rect, stage_rect, response) = video_well(ui, strings, vm, ctx, out);
-    // Finding 35: gizmo projection/hit/drag use the well's ACTUAL display
-    // flip (render-time mirror_output ⊕ draw-time mirror_preview), never the
-    // raw `mirror_preview` — the handles stay aligned across all four flag
-    // combinations (and under Compare-hold's CameraBase source).
+    // Gizmo projection/hit/drag use the well's draw-time flip
+    // (`mirror_output && !mirror_preview`, or `mirror_preview` under Compare),
+    // staying aligned with plugin coordinates across all four flag combos.
     let mirrored = display_mirrored(ctx.mirror_preview, ctx.mirror_output, ctx.compare_hold);
     if let Some(rect) = well_rect {
         gizmo_overlay(ui, strings, vm, rect, mirrored, response, out);
@@ -364,7 +364,7 @@ fn video_well(
         stage_rect.min
             + egui::vec2(
                 ((stage_rect.width() - size.x) * 0.5).max(0.0),
-                ((stage_rect.height() - size.y) * 0.5).max(0.0),
+                ((usable.y - size.y) * 0.5).max(0.0),
             ),
         size,
     );
@@ -926,18 +926,17 @@ mod tests {
         }
     }
 
-    /// Finding 35: the gizmo's mirror flag must be the well's ACTUAL display
-    /// flip across all four flag combinations — the composite texture carries
-    /// the render-time `mirror_output` flip and the renderer adds the
-    /// draw-time `mirror_preview` flip, so the display flips only when the
-    /// flags DIVERGE (XOR). Compare-hold shows CameraBase (raw capture, no
-    /// render-time flip), where the display flip is `mirror_preview` alone.
+    /// The gizmo's mirror flag matches the renderer's draw-time flip across
+    /// all four flag combinations: the compositor mirrors the source whenever
+    /// either flag is on, so the composite is only flipped at draw time when
+    /// `mirror_output && !mirror_preview`. Compare-hold shows raw CameraBase,
+    /// where the draw-time flip is `mirror_preview` alone.
     #[test]
-    fn display_flip_is_xor_across_all_four_flag_combinations() {
-        // (mirror_preview, mirror_output) → expected display flip.
+    fn display_flip_matches_renderer_across_all_four_flag_combinations() {
+        // (mirror_preview, mirror_output) → expected draw-time display flip.
         let cases = [
             ((false, false), false),
-            ((true, false), true),
+            ((true, false), false),
             ((false, true), true),
             ((true, true), false),
         ];
@@ -1290,5 +1289,35 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn divergent_caption_has_full_strip_below_fitted_well() {
+        let strings = StringTable::new();
+        let live = ViewportSource::Live(ViewportPreview {
+            texture_id: egui::TextureId::User(1),
+            width: 1920,
+            height: 1080,
+        });
+        let view_ctx = ViewportCtx {
+            source: &live,
+            mirror_preview: true,
+            mirror_output: false,
+            compare_hold: false,
+            cadence: CadencePill::Idle,
+        };
+        let mut output = ViewportOutput::default();
+        let mut out = PanelOut::default();
+        let _ = testutil::headless(900.0, 520.0, 1.0, Vec::new(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                output = viewport(ui, &strings, &UiViewModel::default(), &view_ctx, &mut out);
+            });
+        });
+        let well = output.video_well.expect("fitted video well");
+        let strip_h = output.stage.max.y - well.max.y;
+        assert!(
+            strip_h >= CAPTION_HEIGHT_PX - 0.5,
+            "divergent caption strip must be >= {CAPTION_HEIGHT_PX}px below well, got {strip_h}px"
+        );
     }
 }

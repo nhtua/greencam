@@ -1274,3 +1274,169 @@ fn ux03_gizmo_handles_have_28px_hit_targets_and_names() {
     let nodes = labeled_nodes(&frame, "Resize");
     assert_eq!(nodes.len(), 4, "four corner handles, each named Resize");
 }
+
+/// Clicking the layer row's `⋯` menu button opens the row popup menu even when
+/// the row background click handler is active, and no `Unverified` badge is
+/// shown when `manifest.trusted` is `false`.
+#[test]
+fn layer_row_menu_button_opens_on_left_click_and_hides_unverified() {
+    let (mut ctrl, _tmp) = controller("row-menu");
+    let _id = ctrl.instantiate_layer("tint-color").expect("tint");
+    let vm = ctrl.build_view_model(1);
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out = Vec::new();
+    let folded = folded(1_000_000, &[]);
+    let manifests = vec![fixture_manifest("tint-color")];
+
+    let render_once = |input: RawInput, state: &mut LayerStackState, out: &mut Vec<UiCommand>| {
+        let mut local_actions = Vec::new();
+        ctx.run_ui(input, |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &folded,
+                state,
+                out,
+                &mut local_actions,
+            );
+        })
+    };
+
+    let base_input = || RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 600.0))),
+        ..Default::default()
+    };
+
+    // Frame 1: lay out row (populates `last_row_rects`) and locate the ⋯ button.
+    let frame1 = render_once(base_input(), &mut state, &mut out);
+    assert!(
+        labeled_nodes(&frame1, strings.get(StrKey::BadgeUnverified)).is_empty(),
+        "Unverified badge must be omitted without a verification mechanism"
+    );
+    let menu_nodes = labeled_nodes(&frame1, strings.get(StrKey::A11yLayerMenu));
+    assert_eq!(menu_nodes.len(), 1, "one row menu button");
+    let menu_bounds = menu_nodes[0].bounds().expect("menu button bounds");
+    let menu_center = pos2(
+        ((menu_bounds.x0 + menu_bounds.x1) * 0.5) as f32,
+        ((menu_bounds.y0 + menu_bounds.y1) * 0.5) as f32,
+    );
+
+    // Frame 2 + 3: left-click down then up on the ⋯ button.
+    let mut down = base_input();
+    down.events.push(egui::Event::PointerMoved(menu_center));
+    down.events.push(egui::Event::PointerButton {
+        pos: menu_center,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = render_once(down, &mut state, &mut out);
+
+    let mut up = base_input();
+    up.events.push(egui::Event::PointerMoved(menu_center));
+    up.events.push(egui::Event::PointerButton {
+        pos: menu_center,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let frame_open = render_once(up, &mut state, &mut out);
+    assert!(
+        !labeled_nodes(&frame_open, strings.get(StrKey::MenuDuplicate)).is_empty(),
+        "left-clicking the ⋯ button must open the row menu"
+    );
+}
+
+#[test]
+fn look_name_editor_shows_label_and_save_cancel_buttons() {
+    let (mut ctrl, _tmp) = controller("look-editor");
+    let vm = ctrl.build_view_model(1);
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState {
+        look_edit: Some(super::layer_stack::LookEdit::SaveAs {
+            buf: "My Look".to_owned(),
+        }),
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let folded = folded(0, &[]);
+    let manifests = vec![];
+
+    let render_once = |input: RawInput, state: &mut LayerStackState, out: &mut Vec<UiCommand>| {
+        let mut actions = Vec::new();
+        ctx.run_ui(input, |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &folded,
+                state,
+                out,
+                &mut actions,
+            );
+        })
+    };
+    let base_input = || RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(280.0, 600.0))),
+        ..Default::default()
+    };
+
+    let frame = render_once(base_input(), &mut state, &mut out);
+    let label_text = strings.get(StrKey::LookFileNameLabel);
+    let has_label = frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .expect("accesskit tree")
+        .nodes
+        .iter()
+        .any(|(_, node)| node.label() == Some(label_text) || node.value() == Some(label_text));
+    assert!(has_label, "File name: label must render");
+    let save_nodes = labeled_nodes(&frame, strings.get(StrKey::ActionSave));
+    assert_eq!(save_nodes.len(), 1, "Save button must render");
+    assert!(
+        !labeled_nodes(&frame, strings.get(StrKey::QuitCancel)).is_empty(),
+        "Cancel button must render"
+    );
+
+    let b = save_nodes[0].bounds().expect("save button bounds");
+    let pos = pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+    let mut down = base_input();
+    down.events.push(egui::Event::PointerMoved(pos));
+    down.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = render_once(down, &mut state, &mut out);
+    let mut up = base_input();
+    up.events.push(egui::Event::PointerMoved(pos));
+    up.events.push(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = render_once(up, &mut state, &mut out);
+    assert!(
+        out.iter().any(|cmd| matches!(
+            cmd,
+            UiCommand::Look(crate::app::command::LookAction::SaveAs { name }) if name == "My Look"
+        )),
+        "clicking Save must emit SaveAs, got {out:?}"
+    );
+    assert!(state.look_edit.is_none());
+}

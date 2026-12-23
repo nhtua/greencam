@@ -133,6 +133,7 @@ pub enum AppEvent {
         instance_id: u64,
         param_name: String,
         path: Option<PathBuf>,
+        dimensions: Option<(u32, u32)>,
     },
 }
 
@@ -1390,15 +1391,39 @@ impl Studio {
                 instance_id,
                 param_name,
                 path: Some(path),
+                dimensions,
             } => {
-                self.apply_commands(
-                    vec![UiCommand::SetLayerParam {
-                        instance_id,
-                        name: param_name,
-                        value: ParamValue::File(Some(path)),
-                    }],
-                    event_loop,
-                );
+                let mut commands = vec![UiCommand::SetLayerParam {
+                    instance_id,
+                    name: param_name,
+                    value: ParamValue::File(Some(path)),
+                }];
+                if let Some((img_w, img_h)) = dimensions {
+                    let rect_cmd = self.frontend.with_controller(|ctrl| {
+                        let (pos_param, size_param) = ctrl.rect_param_pair(instance_id)?;
+                        let (out_w, out_h) = match ctrl.prefs().output_resolution {
+                            360 => greencam_core::OutputPreset::P360,
+                            720 => greencam_core::OutputPreset::P720,
+                            _ => greencam_core::OutputPreset::P1080,
+                        }
+                        .dimensions();
+                        let [x, y, w, h] = crate::app::viewport_math::centered_rect_for_image(
+                            img_w, img_h, out_w, out_h,
+                        );
+                        Some(UiCommand::UpdateLayerRect {
+                            instance_id,
+                            pos_param,
+                            pos: [x, y],
+                            size_param,
+                            size: [w, h],
+                            dragging: false,
+                        })
+                    });
+                    if let Some(cmd) = rect_cmd {
+                        commands.push(cmd);
+                    }
+                }
+                self.apply_commands(commands, event_loop);
                 // F39: the applied param changed layer state — schedule the
                 // pass that shows it.
                 self.ctx.request_repaint();
@@ -1544,27 +1569,34 @@ impl Studio {
         // Finding F14: UI CPU delta = view-model build + egui pass +
         // tessellation (`05` §9), measured around the UI boundary.
         let ui_start = Instant::now();
-        let (vm, ui_scale, mirror_preview) = self.frontend.with_controller(|ctrl| {
+        let (vm, ui_scale, mirror_preview, mirror_output) = self.frontend.with_controller(|ctrl| {
             (
                 ctrl.build_view_model(now_ms),
                 ctrl.prefs().ui_scale,
                 ctrl.prefs().mirror_preview,
+                ctrl.mirror_output(),
             )
         });
         self.ctx.set_zoom_factor(ui_scale);
-        // Finding 35: Mirror Preview is wired into the renderer's per-draw
-        // UV mirror state for the slot the well shows — Compare holds the
-        // well on CameraBase, otherwise the engine-reported composite
-        // target. Pure CPU state: the draw picks the `vs_main_mirrored`
-        // pipeline variant; nothing GPU-side, no allocation.
+        // The compositor mirrors the source into TargetA/B whenever either
+        // mirror flag is enabled so plugins and future AI operate on the
+        // mirrored source. The renderer only adds a draw-time UV flip when
+        // Compare holds raw CameraBase (applying `mirror_preview`), or when
+        // only `mirror_output` is set (un-flipping the mirrored composite for
+        // the unmirrored self-view).
         let well_slot = if self.frontend.shell.compare_hold {
             PreviewSlot::CameraBase
         } else {
             self.preview_slot
         };
+        let preview_flip = if self.frontend.shell.compare_hold {
+            mirror_preview
+        } else {
+            mirror_output && !mirror_preview
+        };
         self.backend
             .renderer
-            .set_preview_mirror(well_slot, mirror_preview);
+            .set_preview_mirror(well_slot, preview_flip);
         self.frontend.set_tick_context(TickContext {
             sink_state,
             preview_slot: self.preview_slot,
@@ -1881,10 +1913,14 @@ impl Studio {
                 dialog = dialog.add_filter("Layer assets", &extensions);
             }
             let path = dialog.pick_file();
+            let dimensions = path
+                .as_deref()
+                .and_then(greencam_gpu::texture::probe_asset_dimensions);
             let _ = proxy.send_event(AppEvent::PluginFilePicked {
                 instance_id,
                 param_name,
                 path,
+                dimensions,
             });
         });
     }
