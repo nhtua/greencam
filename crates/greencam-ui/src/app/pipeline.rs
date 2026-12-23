@@ -56,9 +56,14 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use greencam_ai::catalog::DOWNLOADABLE_CATALOG;
+use greencam_ai::channel::{ai_channel_bus, capability_bit, AiChannelBus};
+use greencam_ai::engine::{InferenceEngine, ModelReloadKey};
+use greencam_ai::manager::{DownloadEvent, ModelManager};
 use greencam_core::{
-    Capture, CaptureReq, FrameContext, FrameLayout, HostError, LayerKind, ParamValue,
-    PermissionState, PipelineConfig, PipelineError, SinkKind, SinkState, YuvColorSpace,
+    triple_mailbox_with, CapabilityId, Capture, CaptureReq, FrameContext, FrameLayout, HostError,
+    LayerKind, ModelInputFrame, ModelInputPreset, ParamValue, PermissionState, PipelineConfig,
+    PipelineError, SinkKind, SinkState, StageHistogram, YuvColorSpace,
 };
 use greencam_gpu::compositor::{CompositorError, LayerFrameInput, OverlayInstanceInput};
 use greencam_gpu::limits::GpuLimits;
@@ -79,8 +84,8 @@ use greencam_plugin::manifest::PluginManifest;
 use greencam_plugin::uniform::{eval_overlay_layer, OverlayAssetRef, OverlayEval};
 
 use crate::app::port::{
-    ActiveSink, LayerAssetWarning, OutputCmd, PipelinePort, RenderError, RenderTickOutcome,
-    StatusSnapshot,
+    ActiveSink, AiTelemetryView, LayerAssetWarning, ModelDownloadState, ModelManagerAction,
+    OutputCmd, PipelinePort, RenderError, RenderTickOutcome, StatusSnapshot,
 };
 
 /// Stack-local layer stack capacity — [`GpuLimits::max_layers`] (spec §6.5).
@@ -221,9 +226,109 @@ enum PendingKind {
     Custom { instance_id: u64, path: PathBuf },
 }
 
-/// The live [`PipelinePort`]: Capture Thread, Output Thread, UI-thread render
-/// ticks, the off-hot-path overlay asset cache, and the Preview-only readback
-/// skip (M5 spec §6.5).
+/// Consumer-side AI telemetry + Model Manager state polled via `&self` in
+/// [`PipelinePort::poll_ai_telemetry`] without locking the render loop.
+struct AiUiState {
+    telemetry_rx: greencam_core::TripleConsumer<greencam_ai::channel::AiTelemetrySnapshot>,
+    stages: greencam_ai::channel::AiStageRings,
+    preprocess_hist: StageHistogram,
+    inference_hist: StageHistogram,
+    postprocess_hist: StageHistogram,
+    view: AiTelemetryView,
+    manager: ModelManager,
+    selected_model_id: String,
+    selected_user_path: Option<PathBuf>,
+}
+
+impl AiUiState {
+    fn refresh_installed(&mut self) {
+        if let Ok(lock) = self.manager.lockfile() {
+            let mut ids: Vec<String> = lock.models.iter().map(|m| m.id.clone()).collect();
+            ids.sort();
+            self.view.installed_models = ids;
+        }
+    }
+
+    fn poll(&mut self) -> AiTelemetryView {
+        self.telemetry_rx.try_read_with(|snap| {
+            self.view.active_ep = Some(snap.active_ep);
+            self.view.gpu_provider_available = snap.gpu_provider_available;
+            self.view.cpu_ep_clamped = snap.cpu_ep_clamped;
+            self.view.active_capabilities = snap.active_capabilities;
+            self.view.active_model_id = if snap.active_model_id.is_empty() {
+                None
+            } else {
+                Some(snap.active_model_id.clone())
+            };
+            self.view.warmup_ms = snap.warmup_ms;
+            self.view.mask_seq_lag = snap.mask_seq_lag;
+            self.view.decoupled_30hz = snap.decoupled_30hz;
+            self.view.last_error.clone_from(&snap.last_error);
+        });
+
+        self.stages.preprocess.drain_into(&mut self.preprocess_hist);
+        self.stages.inference.drain_into(&mut self.inference_hist);
+        self.stages
+            .postprocess
+            .drain_into(&mut self.postprocess_hist);
+        if let Some(s) = self.preprocess_hist.summary() {
+            self.view.preprocess_ns = s.median_ns;
+        }
+        if let Some(s) = self.inference_hist.summary() {
+            self.view.inference_ns = s.median_ns;
+        }
+        if let Some(s) = self.postprocess_hist.summary() {
+            self.view.postprocess_ns = s.median_ns;
+        }
+
+        let mut completed_any = false;
+        for event in self.manager.drain_events() {
+            match event {
+                DownloadEvent::Progress {
+                    id,
+                    downloaded_bytes,
+                    total_bytes,
+                } => {
+                    self.view.download_states.insert(
+                        id,
+                        ModelDownloadState::Downloading {
+                            downloaded_bytes,
+                            total_bytes,
+                        },
+                    );
+                }
+                DownloadEvent::Completed { id, sha256, .. } => {
+                    self.view
+                        .download_states
+                        .insert(id.clone(), ModelDownloadState::Installed);
+                    if self.view.active_model_id.as_deref() == Some(id.as_str()) {
+                        self.view.active_model_sha256_prefix =
+                            Some(sha256.chars().take(12).collect());
+                    }
+                    completed_any = true;
+                }
+                DownloadEvent::Cancelled { id } => {
+                    self.view
+                        .download_states
+                        .insert(id, ModelDownloadState::NotInstalled);
+                }
+                DownloadEvent::Failed { id, error } => {
+                    self.view
+                        .download_states
+                        .insert(id, ModelDownloadState::Failed(error));
+                }
+            }
+        }
+        if completed_any {
+            self.refresh_installed();
+        }
+        self.view.clone()
+    }
+}
+
+/// The live [`PipelinePort`]: Capture Thread, Output Thread, AI Inference
+/// Thread, UI-thread render ticks, the off-hot-path overlay/filter asset cache,
+/// and the Preview-only readback skip (M5 spec §6.5, M6 spec §6.6).
 pub struct PipelineSession {
     // --- UI-thread-owned render plane (single GPU submitter, AM-29) ---
     engine: RenderEngine,
@@ -231,6 +336,16 @@ pub struct PipelineSession {
     registry: PluginRegistry,
     /// Latest published config snapshot (AM-6). `tick_render` reads it by ref.
     config: Arc<PipelineConfig>,
+    /// Dedicated background AI inference engine (`0.0 ms` when idle).
+    ai_engine: Option<Arc<InferenceEngine>>,
+    /// AI telemetry consumer + Model Manager state.
+    ai_ui: std::sync::Mutex<AiUiState>,
+    /// Retained M7+ structured channel consumers (`hands`/`face`/`pose`).
+    _ai_extra_channels: (
+        greencam_core::TripleConsumer<greencam_core::TrackingFrame>,
+        greencam_core::TripleConsumer<greencam_core::FaceChannelFrame>,
+        greencam_core::TripleConsumer<greencam_core::PoseChannelFrame>,
+    ),
     /// Negotiated capture dimensions — `CompositorFrame` carries no size, so the
     /// outcome's `width`/`height` come from here (TDR rebuild preserves them).
     capture_dims: (u32, u32),
@@ -388,6 +503,51 @@ impl PipelineSession {
         let host = PluginHost::new(limits.max_layers);
         let capture_dims = (layout.width, layout.height);
 
+        // M6: spawn dedicated background AI InferenceEngine (0 ms when idle)
+        // and attach its mailbox channels to the single-submitter RenderEngine.
+        let models_dir = ModelManager::default_models_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("greencam-models"));
+        let (input_tx, input_rx) = triple_mailbox_with(|_| ModelInputFrame {
+            rgb8: Vec::with_capacity(ModelInputPreset::M512.rgb8_byte_len()),
+            ..ModelInputFrame::default()
+        });
+        let (ai_producers, ai_bus): (_, AiChannelBus) =
+            ai_channel_bus(ModelInputPreset::M512.rgb8_byte_len() * 4);
+        let ai_engine = Arc::new(InferenceEngine::spawn(
+            input_rx,
+            ai_producers,
+            models_dir.clone(),
+        ));
+        let wake_ai = Arc::downgrade(&ai_engine);
+        let reset_ai = Arc::downgrade(&ai_engine);
+        engine.attach_ai_channels(
+            input_tx,
+            ai_bus.matting,
+            ModelInputPreset::M256,
+            Box::new(move || {
+                if let Some(eng) = wake_ai.upgrade() {
+                    eng.notify_input_ready();
+                }
+            }),
+            Box::new(move || {
+                if let Some(eng) = reset_ai.upgrade() {
+                    eng.reset_state();
+                }
+            }),
+        );
+        let mut ai_ui = AiUiState {
+            telemetry_rx: ai_bus.telemetry,
+            stages: ai_bus.stages,
+            preprocess_hist: StageHistogram::new(),
+            inference_hist: StageHistogram::new(),
+            postprocess_hist: StageHistogram::new(),
+            view: AiTelemetryView::default(),
+            manager: ModelManager::new(models_dir),
+            selected_model_id: String::new(),
+            selected_user_path: None,
+        };
+        ai_ui.refresh_installed();
+
         let (capture_cmd_tx, capture_cmd_rx) = mpsc::channel();
         let (capture_status_tx, capture_status_rx) = mpsc::channel();
         let (output_cmd_tx, output_cmd_rx) = mpsc::channel();
@@ -433,6 +593,9 @@ impl PipelineSession {
             host,
             registry,
             config: Arc::new(PipelineConfig::default()),
+            ai_engine: Some(ai_engine),
+            ai_ui: std::sync::Mutex::new(ai_ui),
+            _ai_extra_channels: (ai_bus.hands, ai_bus.face, ai_bus.pose),
             capture_dims,
             negotiated_layout: layout,
             negotiated_wire_format: opened.wire_format,
@@ -726,6 +889,36 @@ fn sink_kind_of(sink_id: &str) -> SinkKind {
 impl PipelinePort for PipelineSession {
     fn publish_config(&mut self, cfg: Arc<PipelineConfig>) {
         self.config = Arc::clone(&cfg);
+        // M6: push demand-driven capability mask & input preset to AI plane.
+        // 0 enabled AI subscribers parks the Inference Thread at 0.0 ms.
+        let mut active_mask = 0u32;
+        for cap in [
+            CapabilityId::Matting,
+            CapabilityId::Hands,
+            CapabilityId::Face,
+            CapabilityId::Pose,
+        ] {
+            if cfg.effective_requires_capability(cap) {
+                active_mask |= capability_bit(cap);
+            }
+        }
+        self.engine.set_ai_input_preset(cfg.model_input);
+        if let Some(ai_engine) = self.ai_engine.as_ref() {
+            ai_engine.update_active_capabilities(active_mask);
+            if !cfg.model_id.is_empty() {
+                let (user_path, cpu_only) = self
+                    .ai_ui
+                    .lock()
+                    .map(|state| (state.selected_user_path.clone(), state.view.cpu_ep_clamped))
+                    .unwrap_or((None, false));
+                ai_engine.set_model(ModelReloadKey {
+                    model_id: cfg.model_id.clone(),
+                    user_path,
+                    input_preset: cfg.model_input,
+                    cpu_only,
+                });
+            }
+        }
         // Finding 19: invalidate stale warnings — the new config re-evaluates
         // every asset request below, so a warning about the previous selection
         // (removed layer, changed file) no longer applies. Clearing `warned`
@@ -737,27 +930,38 @@ impl PipelinePort for PipelineSession {
             self.warned.clear();
             self.warnings_revision = self.warnings_revision.wrapping_add(1);
         }
-        // Off-hot-path asset requests (spec §6.5): bundled + custom files are
+        // Off-hot-path asset requests (spec §6.5, M6 spec §6.6): bundled +
+        // custom files for both `Overlay` and asset-backed `Filter` layers are
         // requested here; async decode + registration happens in `refresh_assets`.
-        // Finding 20: the custom selection is rebuilt from scratch and stale
-        // cache/pending entries are invalidated below — a changed bundled asset
-        // or custom file must never resolve through (or be filled by) the OLD
-        // selection's entry.
         self.custom_selection.clear();
         let mut wanted_bundled: BTreeSet<(u64, usize)> = BTreeSet::new();
         for layer in cfg.layers.iter().filter(|layer| layer.enabled) {
-            if layer.kind != LayerKind::Overlay {
+            let (asset_index, bundled_path, needs_assets) = match layer.kind {
+                LayerKind::Overlay => self
+                    .registry
+                    .get(&layer.plugin_id)
+                    .map(|plugin| {
+                        let index = eval_overlay_layer(&plugin.manifest, layer)
+                            .map_or(0, |eval| eval.asset_index);
+                        (index, plugin.asset_paths.get(index).cloned(), true)
+                    })
+                    .unwrap_or((0, None, true)),
+                LayerKind::Filter => self
+                    .registry
+                    .get(&layer.plugin_id)
+                    .filter(|plugin| !plugin.manifest.assets.is_empty())
+                    .map(|plugin| {
+                        let index =
+                            greencam_plugin::uniform::eval_filter_asset(&plugin.manifest, layer)
+                                .map_or(0, |(idx, _)| idx);
+                        (index, plugin.asset_paths.get(index).cloned(), true)
+                    })
+                    .unwrap_or((0, None, false)),
+                _ => (0, None, false),
+            };
+            if !needs_assets {
                 continue;
             }
-            let (asset_index, bundled_path) = self
-                .registry
-                .get(&layer.plugin_id)
-                .map(|plugin| {
-                    let index = eval_overlay_layer(&plugin.manifest, layer)
-                        .map_or(0, |eval| eval.asset_index);
-                    (index, plugin.asset_paths.get(index).cloned())
-                })
-                .unwrap_or((0, None));
             wanted_bundled.insert((layer.instance_id, asset_index));
             self.request_bundled(layer.instance_id, asset_index, bundled_path.as_deref());
             for (_, value) in &layer.params {
@@ -849,6 +1053,79 @@ impl PipelinePort for PipelineSession {
     /// none (mock or a backend without codec visibility).
     fn negotiated_wire_format(&self) -> Option<RawCaptureFormat> {
         self.negotiated_wire_format
+    }
+
+    fn poll_ai_telemetry(&self) -> AiTelemetryView {
+        self.ai_ui
+            .lock()
+            .map(|mut state| state.poll())
+            .unwrap_or_default()
+    }
+
+    fn model_manager_action(&mut self, action: ModelManagerAction) {
+        let Ok(mut state) = self.ai_ui.lock() else {
+            return;
+        };
+        match action {
+            ModelManagerAction::Download(id) => {
+                if let Some(entry) = DOWNLOADABLE_CATALOG.iter().find(|e| e.id == id) {
+                    match state.manager.start_download(*entry) {
+                        Ok(_) => {
+                            state.view.download_states.insert(
+                                id,
+                                ModelDownloadState::Downloading {
+                                    downloaded_bytes: 0,
+                                    total_bytes: entry.expected_size_bytes,
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            state
+                                .view
+                                .download_states
+                                .insert(id, ModelDownloadState::Failed(err.to_string()));
+                        }
+                    }
+                }
+            }
+            ModelManagerAction::Cancel(id) => {
+                let _ = state.manager.cancel_download(&id);
+            }
+            ModelManagerAction::Delete(id) => {
+                let ai_engine = self.ai_engine.clone();
+                let res = state.manager.uninstall_model(&id, |model_id| {
+                    if let Some(eng) = ai_engine.as_ref() {
+                        eng.unload_model(model_id);
+                    }
+                    Ok(())
+                });
+                if let Err(err) = res {
+                    state.view.last_error = Some(err.to_string());
+                } else {
+                    state
+                        .view
+                        .download_states
+                        .insert(id, ModelDownloadState::NotInstalled);
+                    state.refresh_installed();
+                }
+            }
+            ModelManagerAction::Select {
+                model_id,
+                user_path,
+            } => {
+                state.selected_model_id.clone_from(&model_id);
+                state.selected_user_path.clone_from(&user_path);
+                let cpu_only = state.view.cpu_ep_clamped;
+                if let Some(eng) = self.ai_engine.as_ref() {
+                    eng.set_model(ModelReloadKey {
+                        model_id,
+                        user_path,
+                        input_preset: self.config.model_input,
+                        cpu_only,
+                    });
+                }
+            }
+        }
     }
 
     fn tick_render(&mut self) -> Result<RenderTickOutcome, RenderError> {
@@ -958,6 +1235,7 @@ impl PipelinePort for PipelineSession {
         // `&self.host` uniform borrows below — and before `inputs` holds
         // references into `self.host` from earlier iterations.
         let mut overlays: [Option<OverlayInstanceInput>; MAX_LAYERS] = [None; MAX_LAYERS];
+        let mut filter_assets: [Option<u32>; MAX_LAYERS] = [None; MAX_LAYERS];
         for (index, layer) in prepared.iter().enumerate().take(written) {
             if let Some(eval) = layer.overlay {
                 overlays[index] = self
@@ -970,6 +1248,19 @@ impl PipelinePort for PipelineSession {
                         opacity: eval.opacity,
                     });
             }
+            if let Some((asset_index, asset_source)) = layer.filter_asset {
+                let synth_eval = OverlayEval {
+                    asset_index,
+                    asset_source,
+                    rect: [0.0, 0.0, 1.0, 1.0],
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    opacity: 1.0,
+                    active: layer.active,
+                };
+                filter_assets[index] = self
+                    .resolve_overlay(layer.instance_id, synth_eval, elapsed_ms)
+                    .map(|(slot, _)| slot);
+            }
         }
 
         for (index, layer) in prepared.iter().enumerate().take(written) {
@@ -978,17 +1269,20 @@ impl PipelinePort for PipelineSession {
                 None => &[],
             };
             let overlay = overlays[index];
-            let active = match layer.overlay {
-                // An overlay whose asset is not decoded yet skips its GPU pass
-                // (AM-32) instead of trapping the layer.
-                Some(_) => layer.active && overlay.is_some(),
-                None => layer.active,
+            let filter_asset = filter_assets[index];
+            let active = match (layer.overlay, layer.filter_asset) {
+                // An overlay or asset-backed filter whose asset is not decoded
+                // yet skips its GPU pass (AM-32) instead of trapping the layer.
+                (Some(_), _) => layer.active && overlay.is_some(),
+                (None, Some(_)) => layer.active && filter_asset.is_some(),
+                (None, None) => layer.active,
             };
             inputs[index] = LayerFrameInput {
                 instance_id: layer.instance_id,
                 active,
                 uniform_bytes,
                 overlay,
+                filter_asset,
             };
         }
 
@@ -1409,6 +1703,16 @@ impl PipelineSession {
 
 impl Drop for PipelineSession {
     fn drop(&mut self) {
+        // Detach AI channels first so RenderEngine drops its Weak engine refs.
+        self.engine.detach_ai_channels();
+        if let Ok(mut state) = self.ai_ui.lock() {
+            state.manager.wait_for_idle();
+        }
+        if let Some(ai_engine) = self.ai_engine.take() {
+            if let Ok(engine) = Arc::try_unwrap(ai_engine) {
+                engine.shutdown();
+            }
+        }
         // Both workers poll their command channel within THREAD_POLL_INTERVAL,
         // so shutdown + join are bounded (acceptance: clean join on drop).
         let _ = self.output_cmd_tx.send(OutputThreadCmd::Shutdown);
@@ -1449,6 +1753,7 @@ fn register_filter_shader(
             wgsl: source.source(),
             vertex_entry: &entry.vertex_entry,
             fragment_entry: &entry.entry,
+            has_asset_binding: !plugin.manifest.assets.is_empty(),
         })
         .map_err(SessionError::Compositor)
 }
@@ -1473,6 +1778,7 @@ fn empty_inputs<'a>() -> [LayerFrameInput<'a>; MAX_LAYERS] {
         active: false,
         uniform_bytes: &[],
         overlay: None,
+        filter_asset: None,
     }; MAX_LAYERS]
 }
 
@@ -2334,5 +2640,55 @@ mod tests {
         );
         assert_eq!(session.poll_status().sink_state, SinkState::Ready);
         // Drop joins both threads cleanly (covered by the join test above).
+    }
+
+    #[test]
+    fn ai_engine_parks_on_passthrough_and_loads_matting_plugins() {
+        let mut session = mock_session();
+        let registry = registry();
+
+        // Passthrough keeps AI parked (0 active capabilities).
+        session.publish_config(Arc::new(PipelineConfig::default()));
+        tick_n(&mut session, 3);
+        let tel_idle = session.poll_ai_telemetry();
+        assert_eq!(tel_idle.active_capabilities, 0);
+
+        // Enabling green-backdrop + virtual-background wakes Matting demand and
+        // loads virtual-background's bundled asset asynchronously.
+        let mut green = registry
+            .instantiate_layer("green-backdrop", 10)
+            .expect("green-backdrop layer");
+        let mut vbg = registry
+            .instantiate_layer("virtual-background", 11)
+            .expect("virtual-background layer");
+        green.enabled = true;
+        vbg.enabled = true;
+        session.publish_config(Arc::new(PipelineConfig {
+            layers: vec![green, vbg],
+            ..PipelineConfig::default()
+        }));
+
+        for _ in 0..400 {
+            let outcome = session.tick_render().expect("tick_render");
+            assert!(!outcome.passthrough);
+            if session.overlay_cache_len() >= 1
+                && session.poll_ai_telemetry().active_capabilities
+                    == capability_bit(CapabilityId::Matting)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let tel_active = session.poll_ai_telemetry();
+        assert_eq!(
+            tel_active.active_capabilities,
+            capability_bit(CapabilityId::Matting)
+        );
+        assert!(
+            session.overlay_cache_len() >= 1,
+            "virtual-background bundled asset must decode into cache"
+        );
+        // Drop cleanly detaches AI channels and joins AI + capture + output threads.
     }
 }

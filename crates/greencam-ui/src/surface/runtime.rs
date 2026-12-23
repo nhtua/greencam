@@ -22,7 +22,8 @@ use crate::app::controller::AppController;
 use crate::app::effect::AppEffect;
 use crate::app::pipeline::PipelineSession;
 use crate::app::port::{
-    ActiveSink, OutputCmd, PipelinePort, RenderError, RenderTickOutcome, StatusSnapshot,
+    ActiveSink, AiTelemetryView, ModelManagerAction, OutputCmd, PipelinePort, RenderError,
+    RenderTickOutcome, StatusSnapshot,
 };
 use crate::app::UiCommand;
 use crate::surface::{
@@ -110,6 +111,14 @@ impl<P: PipelinePort> PipelinePort for PortHandle<P> {
 
     fn negotiated_wire_format(&self) -> Option<RawCaptureFormat> {
         self.with(|p| p.negotiated_wire_format())
+    }
+
+    fn poll_ai_telemetry(&self) -> AiTelemetryView {
+        self.with(|p| p.poll_ai_telemetry())
+    }
+
+    fn model_manager_action(&mut self, action: ModelManagerAction) {
+        self.with(|p| p.model_manager_action(action));
     }
 }
 

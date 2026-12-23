@@ -278,6 +278,7 @@ fn slider_drag_render_sync(c: &mut Criterion) {
             wgsl: plugin.shaders.first().expect("lint-passed WGSL").source(),
             vertex_entry: &shader_entry.vertex_entry,
             fragment_entry: &shader_entry.entry,
+            has_asset_binding: false,
         })
         .expect("tint-color filter shader");
 
