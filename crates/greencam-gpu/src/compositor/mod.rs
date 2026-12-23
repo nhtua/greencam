@@ -400,6 +400,13 @@ impl MatteSlot<'_> {
             Self::Owned(matte) => matte,
         }
     }
+
+    fn get_mut(&mut self) -> Option<&mut MattePipeline> {
+        match self {
+            Self::Borrowed(_) => None,
+            Self::Owned(matte) => Some(matte),
+        }
+    }
 }
 
 /// One resolution-scaled scratch pair (0.5× or 0.25× of the output preset) for
@@ -1268,6 +1275,12 @@ impl<'m> LayerCompositor<'m> {
     /// engine reaches it through here after `upload_matte_mask`-style calls).
     pub fn matte(&self) -> &MattePipeline {
         self.matte.get()
+    }
+
+    /// Mutable access to the owned matte pipeline (returns `None` when the
+    /// compositor borrows an external matte via [`Self::new`]).
+    pub fn matte_mut(&mut self) -> Option<&mut MattePipeline> {
+        self.matte.get_mut()
     }
 
     /// Off-hot-path reconciliation (spec §5.7, AM-30): recreate the ping-pong
