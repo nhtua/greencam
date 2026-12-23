@@ -241,6 +241,7 @@ fn register_tint_shader(engine: &mut RenderEngine, registry: &greencam_plugin::P
             wgsl: tint.shaders[0].source(),
             vertex_entry: &entry.vertex_entry,
             fragment_entry: &entry.entry,
+            has_asset_binding: false,
         })
         .expect("tint-color shader registration should succeed");
 }
@@ -329,6 +330,7 @@ fn empty_frame_inputs<'a>() -> [LayerFrameInput<'a>; MAX_LAYERS] {
         active: false,
         uniform_bytes: &[],
         overlay: None,
+        filter_asset: None,
     }; MAX_LAYERS]
 }
 
@@ -381,6 +383,7 @@ fn control_and_render<'a>(
                 uv_rect: eval.uv_rect,
                 opacity: eval.opacity,
             }),
+            filter_asset: None,
         };
     }
     let frame = engine

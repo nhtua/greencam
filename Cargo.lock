@@ -1615,6 +1615,7 @@ version = "2.0.0"
 dependencies = [
  "countme",
  "criterion",
+ "greencam-ai",
  "greencam-core",
  "greencam-gpu",
  "greencam-plugin",
@@ -1646,6 +1647,7 @@ dependencies = [
  "directories",
  "egui",
  "egui-winit",
+ "greencam-ai",
  "greencam-core",
  "greencam-gpu",
  "greencam-io",
