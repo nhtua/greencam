@@ -1,8 +1,8 @@
 ---
 type: spec
 summary: Lock the window height to the viewport aspect — window width and height resize together so the stage never letterboxes; 800 px floor, work-area ceiling
-status: drafting
-date: 2026-12-22
+status: approved
+date: 2026-12-23
 ---
 
 # Viewport window-lock design

@@ -1,8 +1,8 @@
 ---
 type: spec
 summary: Persist and restore the final physical window inner size across normal GreenCam exits
-status: drafting
-date: 2026-12-21
+status: approved
+date: 2026-12-23
 ---
 
 # Window-size persistence design

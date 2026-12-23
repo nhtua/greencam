@@ -1,8 +1,8 @@
 ---
 type: process
 summary: Screenshot-led M5 UX review with prioritized findings from six captures and the earlier code audit.
-status: drafting
-date: 2026-12-20
+status: approved
+date: 2026-12-23
 ---
 
 # M5 Desktop UI — screenshot-led UX review

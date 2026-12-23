@@ -1,8 +1,8 @@
 ---
 type: plan
 summary: Implement exact final window-size persistence using the existing settings store
-status: drafting
-date: 2026-12-22
+status: approved
+date: 2026-12-23
 ---
 
 # Remember Window Size Implementation Plan

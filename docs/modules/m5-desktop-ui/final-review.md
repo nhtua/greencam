@@ -1,8 +1,8 @@
 ---
 type: process
 summary: Aggressive pre-PR review of the M5 desktop-UI branch; every finding must be fixed before the PR opens.
-status: drafting
-date: 2026-12-20
+status: approved
+date: 2026-12-23
 ---
 
 # M5 desktop UI — final pre-PR review

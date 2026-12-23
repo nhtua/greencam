@@ -1,8 +1,8 @@
 ---
 type: plan
 summary: Dependency-ordered implementation plan for the viewport window-lock — window height continuously derived from width + rails + chrome + output aspect
-status: drafting
-date: 2026-12-22
+status: approved
+date: 2026-12-23
 ---
 
 # Viewport Window-Lock Implementation Plan

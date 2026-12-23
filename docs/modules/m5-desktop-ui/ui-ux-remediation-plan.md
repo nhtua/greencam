@@ -1,8 +1,8 @@
 ---
 type: plan
 summary: Dependency-ordered remediation plan for the 11 screenshot-led M5 UX findings (UX-01…UX-11) plus carryovers A1/I5, with frozen copy surface, per-task ui-ux.md amendments, and a runtime-matrix exit gate
-status: drafting
-date: 2026-12-20
+status: approved
+date: 2026-12-23
 ---
 
 # Implementation Plan: M5 UX Remediation — screenshot-confirmed findings (`greencam-ui`)
