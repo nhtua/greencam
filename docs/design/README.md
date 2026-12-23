@@ -2,7 +2,7 @@
 type: process
 summary: Index of the v2 design stack — reading order, decisions left to the human, review record, reported gaps
 status: approved
-date: 2026-12-22
+date: 2026-12-23
 ---
 
 # GreenCam v2 — design documents
@@ -55,7 +55,7 @@ place numbers live (AM-11).
   while `MFVirtualCameraAccess_CurrentUser` is our runtime default — installer shape is unresolved.
 * Feature-flag names (`00:177`) and the DirectShow fallback shape (`01:242`): proposals, not settled.
 * Milestone shape and every gate number: `06-roadmap.md` M0–M11 + M-C1 (framework-first order, AM-34).
-* Phased v2 scope decisions: v2.0.0 builds the framework + Linux output QA (M0–M3), declarative `.gcplug` (M4, 1–2 proof plugins), UI (M5), Plugin Manager (M5b), and demand-driven AI (M6); v2.1 (M7) ships opt-in `wasmi` Tier-2 plugins + `hands` ROI tracking (1–2 proof plugins such as Energy Orb), bridges behind feature flags, no GPL/AGPL dependency in the Apache-2.0 core, RVM weights out-of-tree (`03`, `04`, AGENTS.md boundaries).
+* Phased v2 scope decisions: v2.0.0 builds the framework + Linux output QA (M0–M3), declarative `.gcplug` (M4, 1–2 proof plugins), UI (M5), demand-driven AI + Model Manager + matting plugins (M6), and Plugin Manager (M5b, scheduled after M6); v2.1 (M7) ships opt-in `wasmi` Tier-2 plugins + `hands` ROI tracking (1–2 proof plugins such as Energy Orb), bridges behind feature flags, no GPL/AGPL dependency in the Apache-2.0 core, RVM weights out-of-tree (`03`, `04`, AGENTS.md boundaries).
 
 **Reported gaps, not hidden ones:** `cargo bench` has no criterion targets and no baseline (AGENTS.md:
 no baseline, no merge) — the first baseline is recorded at M1; capture and virtual-camera tests stay

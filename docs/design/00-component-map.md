@@ -2,7 +2,7 @@
 type: spec
 summary: Crates, frozen contract rows, dependency direction, slice assignments, conflicts C1–C27
 status: approved
-date: 2026-12-22
+date: 2026-12-23
 ---
 
 # 00 — Component map
@@ -390,8 +390,9 @@ render-loop-only zero-allocation testing.
 
 **RESOLVED by AM-34**: re-sequences milestones into framework-first order (**M0 core → M1 Linux
 capture → M2 render framework → M3 Linux virtual-camera output & visual QA → M4 Tier-1 `.gcplug`
-→ M5 UI → M5b Plugin Manager → M6 `greencam-ai` → M7 Tier-2 `wasmi` + `hands` → M8 cross-OS preview
-→ M9 Windows → M10 macOS → M11 deferred spikes**), scoping M4 and M7 to **1–2 minimal proof plugins** each.
+→ M5 UI → M6 `greencam-ai` + Model Manager → M5b Plugin Manager (label kept, deferred after M6)
+→ M7 Tier-2 `wasmi` + `hands` → M8 cross-OS preview → M9 Windows → M10 macOS → M11 deferred spikes**),
+scoping M4 and M7 to **1–2 minimal proof plugins** each.
 
 ### C26 — Auto-save conflicted with live experimentation; remote plugin install/uninstall unspecified
 

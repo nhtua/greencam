@@ -2,7 +2,7 @@
 type: ui-ux
 summary: Control surfaces, per-layer cost UX, diagnostics, host-state UX, per-OS onboarding for the virtual camera
 status: approved
-date: 2026-12-22
+date: 2026-12-23
 ---
 
 # 05 — UI and virtual camera (`greencam-ui`)
@@ -170,4 +170,4 @@ is a different vocabulary (AM-9). The UI's I/O bar is the only place these are s
 
 ## 12. Scope boundaries
 
-Text rendering in the compositor (out of scope for v2.0). Plugin signing and trust root (post-1.0; local trust flag + loop lint + post-TDR quarantine in v2.0). DirectShow consumer fallback (unspecified until spike 9.7-2). NDI/Syphon (`SinkKind::Bridge` feature flags). `P1440`/`P2160` presets and `DrawCommand`/`CommandBatch` (post-1.0). **Phased framework-first v2 rollout (AM-31, AM-32, AM-34, AM-35):** M0–M3 build and visually verify the Linux pipeline framework; M4 lands Tier-1 declarative `.gcplug` (1–2 proof plugins); M5 lands the desktop UI; M5b lands the Plugin Manager; M6 lands demand-driven AI matting; and M7 (v2.1) activates opt-in `wasmi` Tier-2 plugins + `hands` ROI tracking (1–2 interactive proof plugins such as Energy Orb).
+Text rendering in the compositor (out of scope for v2.0). Plugin signing and trust root (post-1.0; local trust flag + loop lint + post-TDR quarantine in v2.0). DirectShow consumer fallback (unspecified until spike 9.7-2). NDI/Syphon (`SinkKind::Bridge` feature flags). `P1440`/`P2160` presets and `DrawCommand`/`CommandBatch` (post-1.0). **Phased framework-first v2 rollout (AM-31, AM-32, AM-34, AM-35):** M0–M3 build and visually verify the Linux pipeline framework; M4 lands Tier-1 declarative `.gcplug` (1–2 proof plugins); M5 lands the desktop UI; M6 lands demand-driven AI matting, Model Manager, and bundled matting plugins (`green-backdrop`, `virtual-background`); M5b (label kept, scheduled after M6) lands the Plugin Manager; and M7 (v2.1) activates opt-in `wasmi` Tier-2 plugins + `hands` ROI tracking (1–2 interactive proof plugins such as Energy Orb).
