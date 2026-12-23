@@ -217,6 +217,33 @@ impl PipelineConfig {
             .iter()
             .any(|layer| layer.enabled && layer.requires.contains(&cap))
     }
+
+    /// Returns `true` if `cap` is explicitly required by an enabled layer OR implicitly
+    /// required (`CapabilityId::Matting` when an enabled layer has `kind == PersonCutout`
+    /// or `scope != LayerScope::All`).
+    pub fn effective_requires_capability(&self, cap: CapabilityId) -> bool {
+        if self.requires_capability(cap) {
+            return true;
+        }
+        cap == CapabilityId::Matting
+            && self.layers.iter().any(|layer| {
+                layer.enabled
+                    && (layer.kind == LayerKind::PersonCutout || layer.scope != LayerScope::All)
+            })
+    }
+
+    /// Returns `true` if any capability (`Matting`, `Hands`, `Face`, `Pose`) is effectively
+    /// required by the enabled layer stack.
+    pub fn effective_requires_any_capability(&self) -> bool {
+        [
+            CapabilityId::Matting,
+            CapabilityId::Hands,
+            CapabilityId::Face,
+            CapabilityId::Pose,
+        ]
+        .into_iter()
+        .any(|cap| self.effective_requires_capability(cap))
+    }
 }
 
 #[cfg(test)]
@@ -387,5 +414,58 @@ mod tests {
         assert_ne!(cfg.layers[0].instance_id, cfg.layers[1].instance_id);
         assert!(cfg.requires_capability(CapabilityId::Matting));
         assert!(!cfg.is_passthrough());
+    }
+
+    #[test]
+    fn effective_requires_capability_includes_person_cutout_and_scoped_layers() {
+        let empty = PipelineConfig::default();
+        assert!(!empty.effective_requires_capability(CapabilityId::Matting));
+        assert!(!empty.effective_requires_any_capability());
+
+        let mut disabled_cutout = sample_layer(1, "cutout", false, vec![]);
+        disabled_cutout.kind = LayerKind::PersonCutout;
+        let mut disabled_scoped = sample_layer(2, "blur", false, vec![]);
+        disabled_scoped.scope = LayerScope::BackgroundOnly;
+        let disabled_cfg = PipelineConfig {
+            layers: vec![disabled_cutout.clone(), disabled_scoped.clone()],
+            ..PipelineConfig::default()
+        };
+        assert!(!disabled_cfg.effective_requires_capability(CapabilityId::Matting));
+        assert!(!disabled_cfg.effective_requires_any_capability());
+
+        disabled_cutout.enabled = true;
+        let cutout_cfg = PipelineConfig {
+            layers: vec![disabled_cutout],
+            ..PipelineConfig::default()
+        };
+        assert!(!cutout_cfg.requires_capability(CapabilityId::Matting));
+        assert!(cutout_cfg.effective_requires_capability(CapabilityId::Matting));
+        assert!(!cutout_cfg.effective_requires_capability(CapabilityId::Hands));
+        assert!(cutout_cfg.effective_requires_any_capability());
+
+        disabled_scoped.enabled = true;
+        let bg_cfg = PipelineConfig {
+            layers: vec![disabled_scoped],
+            ..PipelineConfig::default()
+        };
+        assert!(bg_cfg.effective_requires_capability(CapabilityId::Matting));
+        assert!(bg_cfg.effective_requires_any_capability());
+
+        let mut fg_layer = sample_layer(3, "tint", true, vec![]);
+        fg_layer.scope = LayerScope::ForegroundOnly;
+        let fg_cfg = PipelineConfig {
+            layers: vec![fg_layer],
+            ..PipelineConfig::default()
+        };
+        assert!(fg_cfg.effective_requires_capability(CapabilityId::Matting));
+        assert!(fg_cfg.effective_requires_any_capability());
+
+        let hands_cfg = PipelineConfig {
+            layers: vec![sample_layer(4, "orb", true, vec![CapabilityId::Hands])],
+            ..PipelineConfig::default()
+        };
+        assert!(!hands_cfg.effective_requires_capability(CapabilityId::Matting));
+        assert!(hands_cfg.effective_requires_capability(CapabilityId::Hands));
+        assert!(hands_cfg.effective_requires_any_capability());
     }
 }

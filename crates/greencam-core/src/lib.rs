@@ -17,10 +17,13 @@ pub mod seam;
 pub use abi::{
     FrameContext, UpdateResult, HOST_API_VERSION, MAX_UNIFORM_BYTES, UPDATE_RESULT_MAGIC,
 };
-pub use frame::{FrameFormat, FrameLayout, FrameSeq, YuvColorSpace, YuvMatrix, YuvRange};
+pub use frame::{
+    FrameFormat, FrameLayout, FrameSeq, LetterboxUv, YuvColorSpace, YuvMatrix, YuvRange,
+};
 pub use inference::{
-    CapabilityId, DType, EpName, GestureFlags, HandLandmarks, Handedness, Landmark3D, ModelOutput,
-    PipelineError, TensorSpec, TrackingFrame, VisionModel,
+    CapabilityId, DType, EpName, FaceChannelFrame, GestureFlags, HandLandmarks, Handedness,
+    Landmark3D, MaskFormat, MatteChannelFrame, ModelInputFrame, ModelOutput, PipelineError,
+    PoseChannelFrame, TensorSpec, TrackingFrame, VisionModel,
 };
 pub use layer::{
     AspectMode, BlendMode, LayerInstance, LayerKind, LayerScope, MatteEdge, MatteEdgeBand,

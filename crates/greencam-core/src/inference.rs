@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 
-use crate::frame::FrameLayout;
+use crate::frame::{FrameLayout, FrameSeq, LetterboxUv};
 
 /// Vision capability identifier requested by active effects or host features.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -191,6 +191,103 @@ pub struct TrackingFrame {
     pub provider: EpName,
 }
 
+/// Pixel layout of a matting channel snapshot.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum MaskFormat {
+    /// 1 byte/px alpha matte (BiRefNet-lite, PP-MattingV2, PP-HumanSegV2-Lite).
+    #[default]
+    AlphaR8,
+    /// 4 bytes/px: RGB = RVM `fgr`, A = RVM `pha`.
+    FgrAlphaRgba8,
+}
+
+impl MaskFormat {
+    /// Bytes per pixel for this mask format.
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::AlphaR8 => 1,
+            Self::FgrAlphaRgba8 => 4,
+        }
+    }
+}
+
+/// Pre-allocated RGB8 model-input slot transferred via `TripleMailbox<ModelInputFrame>`.
+#[derive(Clone, Debug, Default)]
+pub struct ModelInputFrame {
+    pub rgb8: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub uv_rect: LetterboxUv,
+    pub seq: FrameSeq,
+    pub pts_ns: u64,
+}
+
+/// Pre-allocated matting channel snapshot transferred via `TripleMailbox<MatteChannelFrame>`.
+#[derive(Clone, Debug)]
+pub struct MatteChannelFrame {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub format: MaskFormat,
+    pub uv_rect: LetterboxUv,
+    pub seq: FrameSeq,
+    pub pts_ns: u64,
+    pub provider: EpName,
+}
+
+impl Default for MatteChannelFrame {
+    fn default() -> Self {
+        Self {
+            data: Vec::new(),
+            width: 0,
+            height: 0,
+            format: MaskFormat::default(),
+            uv_rect: LetterboxUv::IDENTITY,
+            seq: FrameSeq::default(),
+            pts_ns: 0,
+            provider: EpName::Cpu,
+        }
+    }
+}
+
+/// Extensible structured-data channel contract for face detection (M7+ / v2.2+).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceChannelFrame {
+    pub detected: bool,
+    pub bbox_uv: [f32; 4],
+    pub pts_ns: u64,
+    pub provider: EpName,
+}
+
+impl Default for FaceChannelFrame {
+    fn default() -> Self {
+        Self {
+            detected: false,
+            bbox_uv: [0.0; 4],
+            pts_ns: 0,
+            provider: EpName::Cpu,
+        }
+    }
+}
+
+/// Extensible structured-data channel contract for pose detection (M7+ / v2.2+).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoseChannelFrame {
+    pub detected: bool,
+    pub pts_ns: u64,
+    pub provider: EpName,
+}
+
+impl Default for PoseChannelFrame {
+    fn default() -> Self {
+        Self {
+            detected: false,
+            pts_ns: 0,
+            provider: EpName::Cpu,
+        }
+    }
+}
+
 /// Synchronous inference contract executed on the dedicated AI worker thread.
 pub trait VisionModel: Send {
     fn id(&self) -> &str;
@@ -202,6 +299,17 @@ pub trait VisionModel: Send {
         layout: FrameLayout,
         pts_ns: u64,
     ) -> Result<ModelOutput, PipelineError>;
+    /// Zero-allocation inference reusing caller-owned `out` buffers (default delegates to `infer`).
+    fn infer_into(
+        &mut self,
+        input: &[u8],
+        layout: FrameLayout,
+        pts_ns: u64,
+        out: &mut ModelOutput,
+    ) -> Result<(), PipelineError> {
+        *out = self.infer(input, layout, pts_ns)?;
+        Ok(())
+    }
     fn reset_state(&mut self);
 }
 
@@ -371,5 +479,71 @@ mod tests {
                 pts_ns: 42,
             }
         );
+    }
+
+    #[test]
+    fn infer_into_default_delegates_to_infer_and_propagates_errors() {
+        let mut model = MockVisionModel {
+            spec: TensorSpec {
+                width: 256,
+                height: 256,
+                channels: 3,
+                dtype: DType::Rgb8,
+            },
+            reset_count: 0,
+        };
+        let layout = FrameLayout {
+            width: 256,
+            height: 256,
+            stride_bytes: 256 * 4,
+            format: FrameFormat::Rgba8Unorm,
+        };
+        let mut out = ModelOutput::Mask {
+            data: Vec::new(),
+            layout,
+            pts_ns: 0,
+        };
+
+        model.infer_into(&[1, 2, 3], layout, 99, &mut out).unwrap();
+        assert_eq!(
+            out,
+            ModelOutput::Hands {
+                hands: [Some(HandLandmarks::default()), None],
+                gestures: GestureFlags::PALM_OPEN,
+                pts_ns: 99,
+            }
+        );
+
+        let err = model.infer_into(&[], layout, 100, &mut out).unwrap_err();
+        assert_eq!(err, PipelineError::ModelRunFailed(EpName::Cpu));
+    }
+
+    #[test]
+    fn channel_frame_defaults_and_mask_format_bpp() {
+        assert_eq!(MaskFormat::default(), MaskFormat::AlphaR8);
+        assert_eq!(MaskFormat::AlphaR8.bytes_per_pixel(), 1);
+        assert_eq!(MaskFormat::FgrAlphaRgba8.bytes_per_pixel(), 4);
+
+        let input = ModelInputFrame::default();
+        assert!(input.rgb8.is_empty());
+        assert_eq!(input.uv_rect, LetterboxUv::IDENTITY);
+        assert_eq!(input.seq, FrameSeq(0));
+        assert_eq!(input.pts_ns, 0);
+
+        let matte = MatteChannelFrame::default();
+        assert!(matte.data.is_empty());
+        assert_eq!(matte.format, MaskFormat::AlphaR8);
+        assert_eq!(matte.uv_rect, LetterboxUv::IDENTITY);
+        assert_eq!(matte.provider, EpName::Cpu);
+
+        let face = FaceChannelFrame::default();
+        assert!(!face.detected);
+        assert_eq!(face.bbox_uv, [0.0; 4]);
+        assert_eq!(face.provider, EpName::Cpu);
+
+        let pose = PoseChannelFrame::default();
+        assert!(!pose.detected);
+        assert_eq!(pose.pts_ns, 0);
+        assert_eq!(pose.provider, EpName::Cpu);
     }
 }
