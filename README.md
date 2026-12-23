@@ -65,20 +65,22 @@ The CPU fallback has its own stated target (256px input, ≥20 FPS) — 1080p60 
 
 ## Status
 
-| Crate | What it will own | Today |
-| :--- | :--- | :--- |
-| `greencam-core` | frame geometry, pixel formats, pipeline types | **exists** — `FrameFormat`, `FrameLayout`, 4 tests |
-| `greencam-io` | camera capture + virtual-camera sinks (the only place a platform framework links) | not started |
-| `greencam-ai` | `ort` wrapper, model adapters (MODNet / RVM) | not started |
-| `greencam-gpu` | wgpu device, ping-pong compositor, PNG/GIF texture manager | not started |
-| `greencam-plugin` | Wasmtime host, manifest parser, uniform ABI | not started |
-| `greencam-ui` | desktop app (egui) wiring the crates | not started |
+Milestones **M0, M1, M2, M3, M4, and M5** are complete per [`docs/design/06-roadmap.md`](docs/design/06-roadmap.md). Next up: **M5b** (Plugin Manager) and **M6** (demand-driven AI matting).
+
+| Crate | What it owns | Milestones | Today |
+| :--- | :--- | :--- | :--- |
+| `greencam-core` | frame geometry, pixel formats, budgets, mailboxes, pipeline types | M0 | **complete** |
+| `greencam-io` | camera capture + virtual-camera sinks (only crate linking platform frameworks) | M1, M3 | **complete** (Linux V4L2/MJPG capture, `v4l2loopback` + PipeWire sinks) |
+| `greencam-gpu` | wgpu ingest unpack, ping-pong compositor, matte-edge blur, texture manager, YUV pack + readback ring, TDR recovery | M1–M4 | **complete** |
+| `greencam-plugin` | `.gcplug` discovery, manifest validation, shader lint, uniform ABI | M4 | **complete** (Tier-1 declarative; Tier-2 `wasmi` in M7) |
+| `greencam-ui` | desktop studio app (`winit` + `egui` on `wgpu` 31), layer stack, inspector, Look persistence | M5 | **complete** |
+| `greencam-ai` | `ort` wrapper, model adapters (MODNet / RVM), `hands` ROI tracking | M6, M7 | not started |
 
 A crate directory appears only when its code lands.
 
 ## Working on it
 
-Rust **1.88 or newer**. Targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`,
+Rust **1.92+** (recommended / CI: **1.100.0**). Targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`,
 `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`. Gates:
 
 ```sh
