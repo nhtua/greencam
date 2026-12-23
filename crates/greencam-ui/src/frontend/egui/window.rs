@@ -66,7 +66,7 @@ use winit::{
     window::{Window, WindowAttributes, WindowId},
 };
 
-use crate::app::command::UiCommand;
+use crate::app::command::{ModelPickerTarget, UiCommand};
 use crate::app::controller::{AppController, WindowFitInput};
 use crate::app::diagnostics::{FrameTotals, GateEvaluation, LayerCostSample, TimingSourceKind};
 use crate::app::i18n::StringTable;
@@ -118,8 +118,9 @@ const REPROBE_INTERVAL: Duration = Duration::from_secs(2);
 // ---------------------------------------------------------------------------
 
 /// Events the winit loop reacts to: capture arrival, AccessKit activity, and
-/// the two native-picker results ([`AppEffect::OpenRvmDirPicker`] /
-/// [`AppEffect::OpenPluginFilePicker`] answered off the frame tick).
+/// the native-picker results ([`AppEffect::OpenRvmDirPicker`] /
+/// [`AppEffect::OpenPluginFilePicker`] / [`AppEffect::OpenModelFilePicker`]
+/// answered off the frame tick).
 #[derive(Debug)]
 pub enum AppEvent {
     /// A captured frame is ready (the Capture Thread woke this loop).
@@ -128,6 +129,11 @@ pub enum AppEvent {
     AccessKit(egui_winit::accesskit_winit::Event),
     /// The RVM weights directory picker closed (`None` = cancelled).
     RvmDirPicked(Option<PathBuf>),
+    /// The `.onnx` model file picker closed (`None` = cancelled).
+    ModelFilePicked {
+        target: ModelPickerTarget,
+        path: Option<PathBuf>,
+    },
     /// The layer `file` param picker closed (`None` = cancelled).
     PluginFilePicked {
         instance_id: u64,
@@ -1387,6 +1393,13 @@ impl Studio {
                 self.ctx.request_repaint();
             }
             AppEvent::RvmDirPicked(None) => {}
+            AppEvent::ModelFilePicked { target, path } => {
+                self.apply_commands(
+                    vec![UiCommand::SetCustomModelPath { target, path }],
+                    event_loop,
+                );
+                self.ctx.request_repaint();
+            }
             AppEvent::PluginFilePicked {
                 instance_id,
                 param_name,
@@ -1790,6 +1803,44 @@ impl Studio {
                     param_name,
                     extensions,
                 } => self.spawn_file_picker(instance_id, param_name, extensions),
+                AppEffect::OpenExternalUrl(url) => {
+                    self.ctx.open_url(egui::OpenUrl::new_tab(url));
+                }
+                AppEffect::OpenModelFilePicker { target } => {
+                    self.spawn_model_file_picker(target);
+                }
+                AppEffect::StartModelDownload(model_id) => {
+                    self.port.with(|p| {
+                        p.model_manager_action(crate::app::port::ModelManagerAction::Download(
+                            model_id,
+                        ));
+                    });
+                }
+                AppEffect::CancelModelDownload(model_id) => {
+                    self.port.with(|p| {
+                        p.model_manager_action(crate::app::port::ModelManagerAction::Cancel(
+                            model_id,
+                        ));
+                    });
+                }
+                AppEffect::DeleteModel(model_id) => {
+                    self.port.with(|p| {
+                        p.model_manager_action(crate::app::port::ModelManagerAction::Delete(
+                            model_id,
+                        ));
+                    });
+                }
+                AppEffect::SelectAiModel {
+                    model_id,
+                    user_path,
+                } => {
+                    self.port.with(|p| {
+                        p.model_manager_action(crate::app::port::ModelManagerAction::Select {
+                            model_id,
+                            user_path,
+                        });
+                    });
+                }
                 // Reserved (M5: `vcam_setup_helper_available() == false`).
                 AppEffect::LaunchVcamSetupHelper => {}
             }
@@ -1902,6 +1953,17 @@ impl Studio {
                 .set_title("Select RVM weights directory")
                 .pick_folder();
             let _ = proxy.send_event(AppEvent::RvmDirPicked(path));
+        });
+    }
+
+    fn spawn_model_file_picker(&self, target: ModelPickerTarget) {
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let path = rfd::FileDialog::new()
+                .set_title("Select ONNX model file")
+                .add_filter("ONNX model", &["onnx"])
+                .pick_file();
+            let _ = proxy.send_event(AppEvent::ModelFilePicked { target, path });
         });
     }
 

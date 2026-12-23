@@ -353,7 +353,7 @@ impl StringTable {
             StrKey::RvmRecommendedFiles => {
                 "Recommended: rvm_mobilenetv3_fp16.onnx / fp32.onnx"
             }
-            StrKey::RvmGoToDownload => "Go to download ↗",
+            StrKey::RvmGoToDownload => "Go to download",
             StrKey::RvmImportOnnx => "Import .onnx file…",
             StrKey::RvmChangeFile => "Change…",
             StrKey::RvmPthRejected => {

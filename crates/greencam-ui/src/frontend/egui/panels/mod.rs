@@ -174,6 +174,16 @@ pub(crate) mod testutil {
                 target_generation: 1,
             })
         }
+        fn poll_ai_telemetry(&self) -> crate::app::port::AiTelemetryView {
+            self.0.lock().expect("mock poisoned").ai_telemetry.clone()
+        }
+        fn model_manager_action(&mut self, action: crate::app::port::ModelManagerAction) {
+            self.0
+                .lock()
+                .expect("mock poisoned")
+                .model_actions
+                .push(action);
+        }
     }
 
     /// An [`AppController`] over a status-drivable [`SharedMock`] with the
@@ -579,9 +589,9 @@ const DRAWER_MIN_PANE_H: f32 = 120.0;
 // chrome ≈ 237 px with ≥ 1 layer, ≈ 55 px per row, +15 px cap notice at
 // MAX_LAYERS, 221 px empty. Drives the content-aware default split so a
 // 1-layer rail never claims half the column (UX-07 blank-area finding).
-const LAYERS_CHROME_H: f32 = 237.0;
+const LAYERS_CHROME_H: f32 = 241.0;
 const LAYER_ROW_H: f32 = 55.0;
-const LAYERS_EMPTY_H: f32 = 221.0;
+const LAYERS_EMPTY_H: f32 = 206.0;
 const LAYERS_CAP_NOTICE_H: f32 = 15.0;
 
 // UX-07: stable ScrollArea ids — the Layers/Inspector panes keep scroll
@@ -2114,6 +2124,12 @@ impl StudioShell {
                     self.add_failed_plugin = None;
                     self.notice_until = None;
                 }
+            }
+            layer_stack::LayerStackAction::AddBuiltinPersonCutout => {
+                let _ = ctrl.instantiate_builtin_person_cutout();
+            }
+            layer_stack::LayerStackAction::AddBuiltinBackgroundBlur => {
+                let _ = ctrl.instantiate_builtin_background_blur();
             }
             layer_stack::LayerStackAction::RemoveLayer { instance_id } => {
                 let _ = ctrl.remove_layer(instance_id);
