@@ -108,6 +108,7 @@ struct PluginState {
     vertex_entry: String,
     fragment_entry: String,
     kind: PluginShaderKind,
+    has_asset_binding: bool,
     health: ShaderHealth,
 }
 
@@ -541,6 +542,7 @@ impl RenderEngine {
             vertex_entry: desc.vertex_entry.to_owned(),
             fragment_entry: desc.fragment_entry.to_owned(),
             kind: PluginShaderKind::Interactive,
+            has_asset_binding: false,
             health: ShaderHealth::Active,
         });
         Ok(())
@@ -566,6 +568,7 @@ impl RenderEngine {
             vertex_entry: desc.vertex_entry.to_owned(),
             fragment_entry: desc.fragment_entry.to_owned(),
             kind: PluginShaderKind::Filter,
+            has_asset_binding: desc.has_asset_binding,
             health: ShaderHealth::Active,
         });
         self.need_sync = true;
@@ -607,6 +610,7 @@ impl RenderEngine {
                     wgsl: &plugin.wgsl,
                     vertex_entry: &plugin.vertex_entry,
                     fragment_entry: &plugin.fragment_entry,
+                    has_asset_binding: plugin.has_asset_binding,
                 })?;
             }
         }
@@ -919,6 +923,7 @@ impl RenderEngine {
                             wgsl: &plugin.wgsl,
                             vertex_entry: &plugin.vertex_entry,
                             fragment_entry: &plugin.fragment_entry,
+                            has_asset_binding: plugin.has_asset_binding,
                         });
                     }
                 }
@@ -1708,6 +1713,7 @@ mod tests {
                     active: true,
                     uniform_bytes: &[],
                     overlay: None,
+                    filter_asset: None,
                 });
                 LayerInstance {
                     instance_id: id,

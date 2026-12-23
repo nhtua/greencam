@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use greencam_core::{
     budget::MAX_UNIFORM_BYTES,
+    inference::CapabilityId,
     layer::{
         BlendMode, LayerInstance, LayerKind, LayerScope, MatteEdgeBand, ParamValue, PassScale,
         PipelineConfig,
@@ -195,10 +196,7 @@ impl<'m> LayerCompositor<'m> {
         // Step 3 — demand-driven matte (spec §5.7): the blur passes are
         // encoded by the matte pipeline itself and are never counted as
         // compositor passes; the pre-built mask bindings match its band.
-        let needs_matte = config.layers.iter().any(|layer| {
-            layer.enabled
-                && (layer.kind == LayerKind::PersonCutout || layer.scope != LayerScope::All)
-        });
+        let needs_matte = config.effective_requires_capability(CapabilityId::Matting);
         if needs_matte {
             self.matte.get().apply(encoder);
         }
@@ -928,6 +926,15 @@ impl<'m> LayerCompositor<'m> {
             // the pair (the engine marks `need_sync` on filter registration).
             None => return,
         };
+        let asset_slot = if plugin.has_asset_binding {
+            match input.filter_asset {
+                Some(slot) if (slot as usize) < self.overlay_assets.len() => Some(slot as usize),
+                // Asset still decoding or invalid slot: skip cleanly.
+                _ => return,
+            }
+        } else {
+            None
+        };
         self.queue.write_buffer(
             &plugin.uniform_ring,
             pos as u64 * MAX_UNIFORM_BYTES as u64,
@@ -1002,6 +1009,9 @@ impl<'m> LayerCompositor<'m> {
             });
             pass.set_pipeline(&plugin.pipeline);
             pass.set_bind_group(0, bind_group, &[offset]);
+            if let Some(slot) = asset_slot {
+                pass.set_bind_group(1, &self.overlay_assets[slot].bind_group, &[]);
+            }
             pass.draw(0..3, 0..1);
             drop(pass);
             state.passes += 1;
@@ -1051,6 +1061,9 @@ impl<'m> LayerCompositor<'m> {
         });
         pass.set_pipeline(&plugin.pipeline);
         pass.set_bind_group(0, bind_group, &[offset]);
+        if let Some(slot) = asset_slot {
+            pass.set_bind_group(1, &self.overlay_assets[slot].bind_group, &[]);
+        }
         pass.draw(0..3, 0..1);
         drop(pass);
         state.passes += 1;

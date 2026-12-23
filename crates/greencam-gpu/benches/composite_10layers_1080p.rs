@@ -143,6 +143,7 @@ fn rt(id: u64) -> LayerFrameInput<'static> {
         active: true,
         uniform_bytes: &[],
         overlay: None,
+        filter_asset: None,
     }
 }
 
@@ -158,6 +159,7 @@ fn rt_overlay(id: u64, asset: u32) -> LayerFrameInput<'static> {
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             opacity: 1.0,
         }),
+        filter_asset: None,
     }
 }
 
