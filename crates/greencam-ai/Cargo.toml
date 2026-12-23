@@ -33,3 +33,13 @@ directories = "6"
 
 [dev-dependencies]
 criterion = "0.7"
+
+[[bench]]
+name = "inference_matting"
+path = "benches/inference_matting.rs"
+harness = false
+
+[[bench]]
+name = "cpu_fallback_profile"
+path = "benches/cpu_fallback_profile.rs"
+harness = false
