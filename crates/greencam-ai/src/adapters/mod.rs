@@ -19,7 +19,7 @@ use ort::value::TensorRef;
 
 use crate::ema::TemporalMaskEma;
 use crate::ep::{build_session, EpChainConfig};
-use crate::preprocess::{normalize_rgb8_into, NormSpec, TensorLayout};
+use crate::preprocess::{normalize_rgb8_resized_into, NormSpec, TensorLayout};
 
 pub use birefnet::{BiRefNetAdapter, BIREFNET_MODEL_ID};
 pub use pp_humansegv2::{PpHumanSegV2Adapter, PP_HUMANSEGV2_MODEL_ID};
@@ -135,6 +135,16 @@ pub(crate) fn prepare_mask_output(
     }
 }
 
+/// Numerically stable logistic sigmoid mapping raw logits to `[0.0, 1.0]`.
+#[inline]
+pub(crate) fn sigmoid(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        1.0 / (1.0 + (-value.clamp(-88.0, 88.0)).exp())
+    }
+}
+
 /// Quantizes a float alpha sample in `[0.0, 1.0]` to `u8` (`0..=255`).
 #[inline]
 pub(crate) fn quantize_alpha(value: f32) -> u8 {
@@ -156,6 +166,7 @@ pub struct StatelessMattingAdapter {
     width: u32,
     height: u32,
     norm: NormSpec,
+    apply_sigmoid: bool,
     input_buf: Vec<f32>,
     ema: TemporalMaskEma,
 }
@@ -168,6 +179,7 @@ impl StatelessMattingAdapter {
         default_side: u32,
         detect_hw_from_model: bool,
         norm: NormSpec,
+        apply_sigmoid: bool,
     ) -> Result<Self, PipelineError> {
         validate_model_path(cfg)?;
         let (session, active_ep) = build_session(env, &cfg.model_path, &cfg.ep_config)?;
@@ -203,6 +215,7 @@ impl StatelessMattingAdapter {
             width,
             height,
             norm,
+            apply_sigmoid,
             input_buf: vec![0.0f32; pixels * 3],
             ema: TemporalMaskEma::new(pixels),
         })
@@ -232,12 +245,14 @@ impl StatelessMattingAdapter {
     pub(crate) fn infer_into_mask(
         &mut self,
         input: &[u8],
-        _layout: FrameLayout,
+        layout: FrameLayout,
         pts_ns: u64,
         out: &mut ModelOutput,
     ) -> Result<(), PipelineError> {
-        normalize_rgb8_into(
+        normalize_rgb8_resized_into(
             input,
+            layout.width,
+            layout.height,
             self.width,
             self.height,
             TensorLayout::Nchw,
@@ -294,8 +309,14 @@ impl StatelessMattingAdapter {
                 *dst = quantize_alpha(alpha);
             }
         } else if raw_data.len() >= pixels {
-            for (dst, &val) in mask_bytes.iter_mut().zip(raw_data.iter()) {
-                *dst = quantize_alpha(val);
+            if self.apply_sigmoid {
+                for (dst, &val) in mask_bytes.iter_mut().zip(raw_data.iter()) {
+                    *dst = quantize_alpha(sigmoid(val));
+                }
+            } else {
+                for (dst, &val) in mask_bytes.iter_mut().zip(raw_data.iter()) {
+                    *dst = quantize_alpha(val);
+                }
             }
         } else {
             return Err(PipelineError::ModelRunFailed(self.active_ep));
@@ -363,6 +384,7 @@ impl ModelAdapter for StatelessMattingAdapter {
             cfg.input_preset.side_px(),
             true,
             NormSpec::ZeroToOne,
+            false,
         )
     }
 
@@ -668,6 +690,19 @@ mod tests {
         let _ = std::fs::remove_file(&temp);
         assert!(matches!(err, PipelineError::ModelLoadFailed(_)));
         assert!(err.to_string().contains(".onnx"));
+    }
+
+    #[test]
+    fn sigmoid_maps_logits_and_clamps_extremes() {
+        assert_eq!(sigmoid(0.0), 0.5);
+        assert!(sigmoid(-10.0) < 1e-4);
+        assert!(sigmoid(10.0) > 1.0 - 1e-4);
+        assert_eq!(sigmoid(-1000.0), sigmoid(-88.0));
+        assert_eq!(sigmoid(1000.0), sigmoid(88.0));
+        assert_eq!(sigmoid(f32::NAN), 0.0);
+        assert_eq!(quantize_alpha(sigmoid(-20.0)), 0);
+        assert_eq!(quantize_alpha(sigmoid(0.0)), 128);
+        assert_eq!(quantize_alpha(sigmoid(20.0)), 255);
     }
 
     #[test]

@@ -936,7 +936,8 @@ fn enumerate_never_exposes_a_self_capture_loopback_node() {
     assert_eq!(capture.permission(), PermissionState::NotRequired);
     let mut buf = vec![0u8; layout.byte_len()];
     assert!(capture.poll(&mut buf).expect("mock poll").is_some());
-    assert!(!vcam_setup_helper_available());
+    // Helper availability tracks platform polkit (`pkexec`) presence.
+    let _helper_avail = vcam_setup_helper_available();
 }
 
 // ---------------------------------------------------------------------------

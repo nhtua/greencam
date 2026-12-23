@@ -20,7 +20,8 @@ pub struct BiRefNetAdapter(StatelessMattingAdapter);
 impl ModelAdapter for BiRefNetAdapter {
     fn load(env: &Environment, cfg: &ModelConfig) -> Result<Self, PipelineError> {
         let side = cfg.input_preset.side_px().max(BIREFNET_DEFAULT_SIDE);
-        StatelessMattingAdapter::load_with_spec(env, cfg, side, true, NormSpec::ImageNet).map(Self)
+        StatelessMattingAdapter::load_with_spec(env, cfg, side, true, NormSpec::ImageNet, true)
+            .map(Self)
     }
 
     fn active_ep(&self) -> EpName {

@@ -195,6 +195,8 @@ pub trait PipelinePort {
     }
     /// Forward a Model Manager action to the runtime.
     fn model_manager_action(&mut self, _action: ModelManagerAction) {}
+    /// Retry loading the active AI model (e.g. after installing `libonnxruntime.so`).
+    fn retry_ai_model(&mut self) {}
 }
 
 /// Deterministic headless [`PipelinePort`] (spec §6.3): records every call

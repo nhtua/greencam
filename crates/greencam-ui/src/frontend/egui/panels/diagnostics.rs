@@ -505,6 +505,12 @@ fn engine_tab(
             ),
         );
     }
+    if let Some(err) = vm.ai_telemetry.last_error.as_deref() {
+        ui.add(
+            egui::Label::new(egui::RichText::new(err).color(theme::STATE_ERROR_TEXT))
+                .wrap_mode(egui::TextWrapMode::Wrap),
+        );
+    }
     if let (Some(used), Some(total)) = (data.pipeline_cache_used, data.pipeline_cache_total) {
         engine_row(
             ui,

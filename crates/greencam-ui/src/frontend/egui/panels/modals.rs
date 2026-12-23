@@ -304,6 +304,318 @@ pub fn quit_modal(
     }
 }
 
+use greencam_io::{preview_install_command, SetupEvent, SetupResult, SystemDepsReport};
+
+/// Maximum log lines retained in [`SystemSetupModalState::logs`].
+const MAX_SETUP_LOG_LINES: usize = 400;
+
+/// UI state for the guided `System Dependencies Setup` modal.
+#[derive(Clone, Debug, Default)]
+pub struct SystemSetupModalState {
+    pub open: bool,
+    pub report: Option<SystemDepsReport>,
+    pub command_preview: Option<String>,
+    /// Transient password entered by the user; cleared immediately on submit or close.
+    pub password: String,
+    pub running: bool,
+    pub progress: f32,
+    pub stage: String,
+    pub logs: Vec<String>,
+    pub result: Option<SetupResult>,
+}
+
+impl SystemSetupModalState {
+    /// Opens the modal with a fresh diagnosis snapshot.
+    pub fn open_with_report(&mut self, report: SystemDepsReport) {
+        self.command_preview = preview_install_command(&report);
+        self.report = Some(report);
+        if !self.running {
+            self.result = None;
+            self.progress = 0.0;
+            self.stage.clear();
+        }
+        self.open = true;
+    }
+
+    /// Refreshes the diagnosis snapshot without discarding existing logs.
+    pub fn update_report(&mut self, report: SystemDepsReport) {
+        self.command_preview = preview_install_command(&report);
+        self.report = Some(report);
+    }
+
+    /// Marks an install run as started and clears the transient password buffer.
+    pub fn begin_run(&mut self) {
+        self.password.clear();
+        self.running = true;
+        self.progress = 0.05;
+        self.stage = "Starting installer…".to_owned();
+        self.logs.clear();
+        self.result = None;
+    }
+
+    /// Applies one streaming [`SetupEvent`] from the background installer thread.
+    pub fn apply_event(&mut self, event: SetupEvent) {
+        match event {
+            SetupEvent::Log(line) => {
+                if self.logs.len() >= MAX_SETUP_LOG_LINES {
+                    self.logs.remove(0);
+                }
+                self.logs.push(line);
+            }
+            SetupEvent::Progress { fraction, stage } => {
+                self.progress = fraction.clamp(0.0, 1.0);
+                self.stage = stage;
+            }
+            SetupEvent::Finished(res) => {
+                self.running = false;
+                if matches!(
+                    res,
+                    SetupResult::Installed { .. } | SetupResult::AlreadyReady
+                ) {
+                    self.progress = 1.0;
+                }
+                self.result = Some(res);
+            }
+        }
+    }
+
+    /// Closes the modal and clears any typed password.
+    pub fn close(&mut self) {
+        if !self.running {
+            self.open = false;
+            self.password.clear();
+        }
+    }
+}
+
+/// Stable modal id for the guided system dependencies window.
+#[must_use]
+pub fn system_setup_modal_id() -> egui::Id {
+    egui::Id::new("greencam.system_setup_modal")
+}
+
+/// Renders the guided `System Dependencies Setup` modal (diagnosis, optional
+/// password prompt for DEs without a polkit agent, live progress bar, and logs).
+pub fn system_setup_modal(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    state: &mut SystemSetupModalState,
+    out: &mut PanelOut,
+) {
+    if !state.open {
+        return;
+    }
+
+    let modal = egui::Modal::new(system_setup_modal_id())
+        .frame(
+            egui::Frame::popup(ui.style())
+                .fill(theme::BG_SURFACE)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .inner_margin(theme::spacing::LG),
+        )
+        .backdrop_color(BACKDROP)
+        .show(ui.ctx(), |ui| {
+            ui.set_min_width(500.0);
+            ui.set_max_width(600.0);
+
+            ui.heading(strings.get(StrKey::SetupModalTitle));
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(strings.get(StrKey::SetupModalIntro))
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+            ui.add_space(theme::spacing::SM);
+
+            let mut all_ready = false;
+            let mut unsupported = false;
+            if let Some(report) = &state.report {
+                all_ready = report.all_ready();
+                unsupported = matches!(
+                    report.distro,
+                    greencam_io::DistroFamily::DebianUbuntu
+                        | greencam_io::DistroFamily::FedoraRhel
+                        | greencam_io::DistroFamily::Unknown
+                );
+                egui::Grid::new("greencam.setup_diag_grid")
+                    .num_columns(2)
+                    .spacing([theme::spacing::LG, theme::spacing::XS])
+                    .show(ui, |ui| {
+                        ui.weak(strings.get(StrKey::SetupModalOsLabel));
+                        let os_text = if report.distro_id.is_empty() {
+                            report.distro.to_string()
+                        } else {
+                            format!("{} ({})", report.distro, report.distro_id)
+                        };
+                        ui.label(os_text);
+                        ui.end_row();
+
+                        ui.weak(strings.get(StrKey::SetupModalKernelLabel));
+                        ui.monospace(&report.kernel_release);
+                        ui.end_row();
+
+                        ui.weak(strings.get(StrKey::SetupModalGpuLabel));
+                        ui.label(report.gpu_vendor.to_string());
+                        ui.end_row();
+
+                        ui.weak(strings.get(StrKey::SetupModalVcamLabel));
+                        status_badge(ui, strings, report.v4l2loopback_ready);
+                        ui.end_row();
+
+                        ui.weak(strings.get(StrKey::SetupModalOrtLabel));
+                        status_badge(ui, strings, report.onnxruntime_ready);
+                        ui.end_row();
+                    });
+            }
+
+            if let Some(cmd) = state.command_preview.clone() {
+                ui.add_space(theme::spacing::SM);
+                ui.collapsing(strings.get(StrKey::SetupModalCommandLabel), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&cmd)
+                                .font(theme::mono_font())
+                                .color(theme::TEXT_SECONDARY),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                    if ui.small_button(strings.get(StrKey::ActionCopy)).clicked() {
+                        out.intent(crate::frontend::egui::panels::PanelIntent::CopyCommand(cmd));
+                    }
+                });
+            }
+
+            let mut submit_install = false;
+            if !all_ready && !unsupported && !state.running {
+                ui.add_space(theme::spacing::SM);
+                ui.separator();
+                ui.add_space(theme::spacing::XS);
+                ui.strong(strings.get(StrKey::SetupModalPasswordLabel));
+                let pw_resp = ui.add(
+                    egui::TextEdit::singleline(&mut state.password)
+                        .password(true)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(strings.get(StrKey::SetupModalPasswordHint)),
+                );
+                if pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit_install = true;
+                }
+            }
+
+            if state.running || !state.logs.is_empty() {
+                ui.add_space(theme::spacing::SM);
+                let bar = egui::ProgressBar::new(state.progress)
+                    .text(if state.stage.is_empty() && state.running {
+                        strings.get(StrKey::SetupModalInstalling)
+                    } else {
+                        state.stage.as_str()
+                    })
+                    .animate(state.running);
+                ui.add(bar);
+            }
+
+            if !state.logs.is_empty() {
+                ui.add_space(theme::spacing::XS);
+                ui.weak(strings.get(StrKey::SetupModalLogsLabel));
+                egui::Frame::default()
+                    .fill(theme::BG_CHROME)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                    .inner_margin(theme::spacing::SM)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("greencam.setup_logs")
+                            .max_height(180.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for line in &state.logs {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(line)
+                                                .font(theme::mono_font())
+                                                .color(theme::TEXT_SECONDARY),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Wrap),
+                                    );
+                                }
+                            });
+                    });
+            }
+
+            if let Some(result) = &state.result {
+                ui.add_space(theme::spacing::SM);
+                let (color, text) = match result {
+                    SetupResult::Installed { message } => {
+                        (theme::ACCENT_SIGNAL_TEXT, message.clone())
+                    }
+                    SetupResult::AlreadyReady => (theme::ACCENT_SIGNAL_TEXT, result.summary()),
+                    SetupResult::Cancelled | SetupResult::Unsupported { .. } => {
+                        (theme::STATE_WARN_TEXT, result.summary())
+                    }
+                    SetupResult::Failed { message } => (theme::STATE_ERROR_TEXT, message.clone()),
+                };
+                ui.add(
+                    egui::Label::new(egui::RichText::new(text).color(color))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            }
+
+            ui.add_space(theme::spacing::MD);
+            ui.horizontal(|ui| {
+                let can_install = !all_ready && !unsupported && !state.running;
+                if can_install {
+                    let btn_key = if state.result.is_some() {
+                        StrKey::ModelActionRetry
+                    } else {
+                        StrKey::SetupModalInstallNow
+                    };
+                    if ui.button(strings.get(btn_key)).clicked() {
+                        submit_install = true;
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !state.running,
+                        egui::Button::new(strings.get(StrKey::SetupModalReprobe)),
+                    )
+                    .clicked()
+                {
+                    out.intent(crate::frontend::egui::panels::PanelIntent::ReprobeSystemSetup);
+                }
+                if ui
+                    .add_enabled(
+                        !state.running,
+                        egui::Button::new(strings.get(StrKey::SetupModalClose)),
+                    )
+                    .clicked()
+                {
+                    out.intent(crate::frontend::egui::panels::PanelIntent::CloseSystemSetup);
+                }
+            });
+
+            if submit_install {
+                let password = std::mem::take(&mut state.password);
+                out.intent(
+                    crate::frontend::egui::panels::PanelIntent::StartSystemSetup { password },
+                );
+            }
+        });
+
+    if modal.should_close() && !state.running {
+        out.intent(crate::frontend::egui::panels::PanelIntent::CloseSystemSetup);
+    }
+}
+
+fn status_badge(ui: &mut egui::Ui, strings: &StringTable, ready: bool) {
+    let (color, key) = if ready {
+        (theme::ACCENT_SIGNAL_TEXT, StrKey::SetupModalReady)
+    } else {
+        (theme::STATE_WARN_TEXT, StrKey::SetupModalMissing)
+    };
+    ui.colored_label(color, strings.get(key));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

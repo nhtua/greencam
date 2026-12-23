@@ -89,6 +89,8 @@ pub enum UiCommand {
     SetModelInputPreset(ModelInputPreset),
     /// Open an external HTTPS documentation/release URL in the system browser.
     OpenExternalUrl(String),
+    /// Launch the user-initiated polkit system dependencies helper.
+    LaunchSystemSetup,
 }
 
 /// Look lifecycle action carried by [`UiCommand::Look`].

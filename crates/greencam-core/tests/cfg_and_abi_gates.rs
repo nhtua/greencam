@@ -231,15 +231,18 @@ fn frozen_enums_have_exact_variant_counts_and_coverage() {
         DeniedBy::Portal => 3,
     });
 
-    let ep_names: [EpName; 7] = EpName::PREFERENCE_CHAIN;
+    let ep_names: [EpName; 10] = EpName::PREFERENCE_CHAIN;
     assert_exhaustive_indices(ep_names, |ep| match ep {
         EpName::TensorRt => 0,
         EpName::Cuda => 1,
-        EpName::CoreMl => 2,
-        EpName::DirectMl => 3,
-        EpName::OpenVino => 4,
-        EpName::Xnnpack => 5,
-        EpName::Cpu => 6,
+        EpName::MiGraphX => 2,
+        EpName::Rocm => 3,
+        EpName::CoreMl => 4,
+        EpName::DirectMl => 5,
+        EpName::OpenVino => 6,
+        EpName::WebGpu => 7,
+        EpName::Xnnpack => 8,
+        EpName::Cpu => 9,
     });
 
     let pipeline_errors: [PipelineError; 6] = [

@@ -808,7 +808,12 @@ impl AppController {
             Some("matting.pp_humansegv2_lite.v1")
         } else if matches!(
             self.ai_telemetry.active_ep,
-            Some(greencam_core::EpName::TensorRt | greencam_core::EpName::Cuda)
+            Some(
+                greencam_core::EpName::TensorRt
+                    | greencam_core::EpName::Cuda
+                    | greencam_core::EpName::MiGraphX
+                    | greencam_core::EpName::Rocm
+            )
         ) {
             Some("matting.birefnet_lite.v1")
         } else {
@@ -978,6 +983,7 @@ impl AppController {
                 Vec::new()
             }
             UiCommand::OpenExternalUrl(url) => vec![AppEffect::OpenExternalUrl(url)],
+            UiCommand::LaunchSystemSetup => vec![AppEffect::LaunchVcamSetupHelper],
         }
     }
 

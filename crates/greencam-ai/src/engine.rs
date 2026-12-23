@@ -17,7 +17,7 @@ use greencam_core::{
 
 use crate::adapters::{create_matting_adapter, ModelConfig};
 use crate::channel::AiChannelProducers;
-use crate::ep::{is_cpu_ep, EpChainConfig};
+use crate::ep::{init_environment, is_cpu_ep, EpChainConfig};
 use crate::scheduler::{CapabilityRunner, CapabilityScheduler, MattingRunner};
 
 /// Complete reload identity for an AI model session.
@@ -35,6 +35,7 @@ pub struct ModelReloadKey {
 enum EngineCmd {
     UpdateActiveCapabilities(u32),
     SetModel(ModelReloadKey),
+    RetryModel,
     ResetState,
     UnloadModel {
         model_id: String,
@@ -124,6 +125,13 @@ impl InferenceEngine {
     /// on the worker thread and perform zero reloads.
     pub fn set_model(&self, key: ModelReloadKey) {
         let _ = self.cmd_tx.send(EngineCmd::SetModel(key));
+        self.bump_cmd_and_notify();
+    }
+
+    /// Clears the deduplicated reload key and retries loading the most recent model.
+    /// Useful after the user installs `libonnxruntime.so` or fixes a missing file at runtime.
+    pub fn retry_model(&self) {
+        let _ = self.cmd_tx.send(EngineCmd::RetryModel);
         self.bump_cmd_and_notify();
     }
 
@@ -262,9 +270,7 @@ fn try_load_matting(
             ),
         )));
     }
-    let env = ort::init()
-        .build()
-        .map_err(|err| PipelineError::ModelLoadFailed(std::borrow::Cow::Owned(err.to_string())))?;
+    let env = init_environment()?;
     let ep_config = if key.cpu_only {
         EpChainConfig::cpu_fallback()
     } else {
@@ -298,6 +304,23 @@ fn worker_loop(
     let mut seen_frame_seq = 0u64;
     let mut seen_cmd_seq = 0u64;
 
+    // Probe available execution providers on startup without panicking so the
+    // UI immediately sees GPU availability (or the missing ONNX Runtime error).
+    match init_environment() {
+        Ok(_) => {
+            let report = crate::ep::EpAvailabilityReport::probe();
+            let best = report.first_available(false);
+            telemetry.active_ep = best;
+            telemetry.gpu_provider_available = !is_cpu_ep(best);
+            telemetry.cpu_ep_clamped = is_cpu_ep(best);
+            telemetry.last_error = None;
+        }
+        Err(err) => {
+            telemetry.last_error = Some(err.to_string());
+        }
+    }
+    telemetry.publish(&mut producers);
+
     loop {
         let mut shutdown = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -325,6 +348,37 @@ fn worker_loop(
                             telemetry.last_error = Some(err.to_string());
                             current_key = Some(key);
                         }
+                    }
+                    telemetry.publish(&mut producers);
+                }
+                EngineCmd::RetryModel => {
+                    if init_environment().is_ok() {
+                        let report = crate::ep::EpAvailabilityReport::probe();
+                        let best = report.first_available(false);
+                        telemetry.active_ep = best;
+                        telemetry.gpu_provider_available = !is_cpu_ep(best);
+                        telemetry.cpu_ep_clamped = is_cpu_ep(best);
+                    }
+                    if let Some(key) = current_key.take() {
+                        let mut retry_key = key;
+                        if telemetry.gpu_provider_available {
+                            retry_key.cpu_only = false;
+                        }
+                        reload_count.fetch_add(1, Ordering::AcqRel);
+                        telemetry.active_model_id.clone_from(&retry_key.model_id);
+                        match try_load_matting(&models_dir, &retry_key) {
+                            Ok((runner, ep)) => {
+                                scheduler.install_runner(runner);
+                                telemetry.active_ep = ep;
+                                telemetry.gpu_provider_available = !is_cpu_ep(ep);
+                                telemetry.cpu_ep_clamped = is_cpu_ep(ep);
+                                telemetry.last_error = None;
+                            }
+                            Err(err) => {
+                                telemetry.last_error = Some(err.to_string());
+                            }
+                        }
+                        current_key = Some(retry_key);
                     }
                     telemetry.publish(&mut producers);
                 }

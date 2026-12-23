@@ -120,6 +120,10 @@ impl<P: PipelinePort> PipelinePort for PortHandle<P> {
     fn model_manager_action(&mut self, action: ModelManagerAction) {
         self.with(|p| p.model_manager_action(action));
     }
+
+    fn retry_ai_model(&mut self) {
+        self.with(|p| p.retry_ai_model());
+    }
 }
 
 /// Preview texture supply for TDR/resize rebinds (spec §6.6): the runtime

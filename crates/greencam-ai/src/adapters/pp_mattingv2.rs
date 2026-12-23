@@ -25,6 +25,7 @@ impl ModelAdapter for PpMattingV2Adapter {
             PP_MATTINGV2_DEFAULT_SIDE,
             true,
             NormSpec::MinusOneToOne,
+            false,
         )
         .map(Self)
     }

@@ -26,6 +26,7 @@ impl ModelAdapter for PpHumanSegV2Adapter {
             PP_HUMANSEGV2_DEFAULT_SIDE,
             true,
             NormSpec::MinusOneToOne,
+            false,
         )
         .map(Self)
     }

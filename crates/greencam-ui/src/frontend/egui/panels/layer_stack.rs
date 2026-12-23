@@ -793,7 +793,8 @@ fn layer_row(
 ) {
     let row_id = Id::new(("layer_row", row.instance_id));
     let selected = ctrl.selected_layer() == Some(row.instance_id);
-    let missing = ctrl.manifest(&row.plugin_id).is_none();
+    let is_builtin = matches!(row.plugin_id.as_str(), "person-cutout" | "background-blur");
+    let missing = !is_builtin && ctrl.manifest(&row.plugin_id).is_none();
     let traps = ctrl.gpu_trap_count(&row.plugin_id);
     // Finding 24: show the user's label when one exists, else the humanized
     // plugin id. The same name feeds the row label, its tooltip, and the

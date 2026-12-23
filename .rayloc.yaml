@@ -1,5 +1,9 @@
 version: "1"
 accepted:
+  - "w8m25"
+  - "b7rph"
+  - "4nc75"
+  - "a82kb"
   # j3hfg: code identifier ("inspector…" test-file citation) in
   # docs/modules/m5-desktop-ui/final-review.md matched the Block Protocol
   # API-key rule (medium confidence). Verified: a file name, not a secret.

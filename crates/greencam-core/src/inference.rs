@@ -16,26 +16,33 @@ pub enum CapabilityId {
     Pose = 3,
 }
 
-/// Exact seven ONNX Execution Provider names in preference-chain vocabulary (FROZEN, AM-18, AM-28).
+/// ONNX Execution Provider names in preference-chain order (`AM-28`, extended with
+/// AMD `MIGraphX`/`ROCm` and cross-vendor `WebGPU` EPs).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum EpName {
     TensorRt,
     Cuda,
+    MiGraphX,
+    Rocm,
     CoreMl,
     DirectMl,
     OpenVino,
+    WebGpu,
     Xnnpack,
     Cpu,
 }
 
 impl EpName {
-    /// Execution provider fallback chain in exact AM-28 preference order.
-    pub const PREFERENCE_CHAIN: [Self; 7] = [
+    /// Execution provider fallback chain in preference order.
+    pub const PREFERENCE_CHAIN: [Self; 10] = [
         Self::TensorRt,
         Self::Cuda,
+        Self::MiGraphX,
+        Self::Rocm,
         Self::CoreMl,
         Self::DirectMl,
         Self::OpenVino,
+        Self::WebGpu,
         Self::Xnnpack,
         Self::Cpu,
     ];
@@ -46,9 +53,12 @@ impl fmt::Display for EpName {
         let name = match self {
             Self::TensorRt => "TensorRT",
             Self::Cuda => "CUDA",
+            Self::MiGraphX => "MIGraphX",
+            Self::Rocm => "ROCm",
             Self::CoreMl => "CoreML",
             Self::DirectMl => "DirectML",
             Self::OpenVino => "OpenVINO",
+            Self::WebGpu => "WebGPU",
             Self::Xnnpack => "XNNPACK",
             Self::Cpu => "CPU",
         };
@@ -329,9 +339,12 @@ mod tests {
             [
                 EpName::TensorRt,
                 EpName::Cuda,
+                EpName::MiGraphX,
+                EpName::Rocm,
                 EpName::CoreMl,
                 EpName::DirectMl,
                 EpName::OpenVino,
+                EpName::WebGpu,
                 EpName::Xnnpack,
                 EpName::Cpu,
             ]

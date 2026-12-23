@@ -3,7 +3,7 @@
 //! # Verified `ort 2.0.0-rc.15` Spike Notes (Task 1, MSRV 1.92, `load-dynamic`)
 //!
 //! * **Feature flags (`crates/greencam-ai/Cargo.toml`):**
-//!   `ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-31",
+//!   `ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "api-29",
 //!   "load-dynamic", "tensorrt", "cuda", "coreml", "directml", "openvino", "xnnpack", "webgpu"] }`
 //!   * Default `ort` features pull in `tls-native` (`openssl-sys` / `native-tls`), `ndarray`,
 //!     `tracing`, and `download-binaries`. Disabling default features and enabling `load-dynamic`
@@ -54,6 +54,7 @@
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use greencam_core::{EpName, PipelineError};
 use ort::environment::Environment;
@@ -172,10 +173,10 @@ pub struct EpAvailabilityEntry {
     pub detail: Option<String>,
 }
 
-/// Runtime probe report across all seven frozen `AM-28` execution providers.
+/// Runtime probe report across all execution providers in `EpName::PREFERENCE_CHAIN`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EpAvailabilityReport {
-    pub entries: [EpAvailabilityEntry; 7],
+    pub entries: [EpAvailabilityEntry; 10],
 }
 
 impl EpAvailabilityReport {
@@ -223,14 +224,17 @@ pub const fn is_cpu_ep(ep: EpName) -> bool {
     matches!(ep, EpName::Xnnpack | EpName::Cpu)
 }
 
-/// Queries `ort::ep::*::is_available()` for a single frozen [`EpName`].
+/// Queries `ort::ep::*::is_available()` for a single [`EpName`].
 pub fn ep_is_available(ep: EpName) -> ort::Result<bool> {
     match ep {
         EpName::TensorRt => ep::TensorRT::is_available(),
         EpName::Cuda => ep::CUDA::is_available(),
+        EpName::MiGraphX => ep::MIGraphX::is_available(),
+        EpName::Rocm => ep::ROCm::is_available(),
         EpName::CoreMl => ep::CoreML::is_available(),
         EpName::DirectMl => ep::DirectML::is_available(),
         EpName::OpenVino => ep::OpenVINO::is_available(),
+        EpName::WebGpu => ep::WebGPU::is_available(),
         EpName::Xnnpack => ep::XNNPACK::is_available(),
         EpName::Cpu => ep::CPU::is_available(),
     }
@@ -250,6 +254,8 @@ fn dispatch_for_ep(ep: EpName, cfg: &EpChainConfig) -> ExecutionProviderDispatch
             trt.build()
         }
         EpName::Cuda => ep::CUDA::default().build(),
+        EpName::MiGraphX => ep::MIGraphX::default().build(),
+        EpName::Rocm => ep::ROCm::default().build(),
         EpName::CoreMl => ep::CoreML::default()
             .with_subgraphs(true)
             .with_model_format(ep::coreml::ModelFormat::MLProgram)
@@ -258,11 +264,52 @@ fn dispatch_for_ep(ep: EpName, cfg: &EpChainConfig) -> ExecutionProviderDispatch
             .build(),
         EpName::DirectMl => ep::DirectML::default().build(),
         EpName::OpenVino => ep::OpenVINO::default().build(),
+        EpName::WebGpu => ep::WebGPU::default().build(),
         EpName::Xnnpack => ep::XNNPACK::default()
             .with_intra_op_num_threads(cfg.xnnpack_threads)
             .build(),
         EpName::Cpu => ep::CPU::default().build(),
     }
+}
+
+/// Initializes the global ONNX Runtime environment without panicking when
+/// `ORT_DYLIB_PATH` is unset or `libonnxruntime` is missing under `load-dynamic`.
+///
+/// Always prefers `ORT_DYLIB_PATH` (if set and non-empty), otherwise tries the
+/// platform default library name (`libonnxruntime.so` / `.dylib` / `.dll`).
+pub fn init_environment() -> Result<Environment, PipelineError> {
+    let env_path = std::env::var_os("ORT_DYLIB_PATH").filter(|v| !v.is_empty());
+    let default_name = format!(
+        "{}onnxruntime{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    );
+    let path = env_path.map_or_else(|| PathBuf::from(&default_name), PathBuf::from);
+    init_environment_from(&path)
+}
+
+static ORT_ENV: OnceLock<Environment> = OnceLock::new();
+
+/// Initializes (or returns the cached) global ONNX Runtime environment from an explicit
+/// shared library `path`, returning [`PipelineError::ModelLoadFailed`] instead of panicking
+/// if loading fails.
+///
+/// ONNX Runtime permits only one `Environment` per process; caching prevents duplicate
+/// creation across the startup EP probe, model loads, and retries.
+pub fn init_environment_from(path: &Path) -> Result<Environment, PipelineError> {
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env.clone());
+    }
+    let env = ort::init_from(path)
+        .map_err(|err| {
+            PipelineError::ModelLoadFailed(Cow::Owned(format!(
+                "ONNX Runtime library ({}) could not be loaded: {err} — install onnxruntime or set ORT_DYLIB_PATH",
+                path.display()
+            )))
+        })?
+        .build()
+        .map_err(map_load_err)?;
+    Ok(ORT_ENV.get_or_init(|| env).clone())
 }
 
 /// Builds an `ort::session::Session` registering execution providers in exact `AM-28` order.
@@ -367,6 +414,14 @@ mod tests {
         assert!(!is_cpu_ep(EpName::Cuda));
         assert!(is_cpu_ep(EpName::Xnnpack));
         assert!(is_cpu_ep(EpName::Cpu));
+    }
+
+    #[test]
+    fn init_environment_from_missing_dylib_errors_without_panicking() {
+        let err = init_environment_from(Path::new("/nonexistent/libonnxruntime.so"))
+            .expect_err("missing dylib must return Err, not panic");
+        assert!(matches!(err, PipelineError::ModelLoadFailed(_)));
+        assert!(err.to_string().contains("ORT_DYLIB_PATH"));
     }
 
     #[test]

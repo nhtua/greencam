@@ -56,6 +56,12 @@ pub enum PanelIntent {
     CheckAgain,
     /// Reserved `"Set Up Virtual Camera…"` helper launch (hidden in M5).
     LaunchVcamSetupHelper,
+    /// Start the system dependencies installer with an optional typed password.
+    StartSystemSetup { password: String },
+    /// Re-run system dependency diagnostics inside the setup modal.
+    ReprobeSystemSetup,
+    /// Close the guided system dependencies setup modal.
+    CloseSystemSetup,
     /// Two-phase `GpuDeviceLost` banner `"Re-enable all"` (shell calls
     /// [`crate::app::controller::AppController::re_enable_all`]).
     ReEnableAll,
@@ -731,6 +737,14 @@ pub struct StudioShell {
     /// same pattern as [`Self::notice_until`]); rendered through the Task 11
     /// overlay via the notice slot — zero new chrome.
     fit_explained_until: Option<std::time::Instant>,
+    /// System dependencies setup helper result toast + expiry.
+    setup_notice: Option<String>,
+    setup_notice_until: Option<std::time::Instant>,
+    /// Guided system dependencies setup modal state.
+    pub setup_modal: modals::SystemSetupModalState,
+    /// Queued `(StartSystemSetup, ReprobeSystemSetup)` requests for the window shell.
+    pending_setup_password: Option<String>,
+    want_setup_reprobe: bool,
 }
 
 impl Default for StudioShell {
@@ -783,6 +797,11 @@ impl StudioShell {
             last_banner_height: 0.0,
             pending_window_lock: None,
             fit_explained_until: None,
+            setup_notice: None,
+            setup_notice_until: None,
+            setup_modal: modals::SystemSetupModalState::default(),
+            pending_setup_password: None,
+            want_setup_reprobe: false,
         }
     }
 
@@ -843,6 +862,43 @@ impl StudioShell {
     pub fn arm_window_fit_explained(&mut self) {
         self.fit_explained_until =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+    }
+
+    /// Show a non-blocking toast reporting the system dependencies helper status.
+    pub fn set_setup_notice(&mut self, message: String) {
+        self.setup_notice = Some(message);
+        self.setup_notice_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
+    }
+
+    /// Open the guided System Dependencies Setup modal with a fresh diagnosis snapshot.
+    pub fn open_system_setup(&mut self, report: greencam_io::SystemDepsReport) {
+        self.setup_modal.open_with_report(report);
+    }
+
+    /// Refresh diagnosis inside the setup modal.
+    pub fn update_system_setup_report(&mut self, report: greencam_io::SystemDepsReport) {
+        self.setup_modal.update_report(report);
+    }
+
+    /// Mark an install run as started.
+    pub fn begin_system_setup_run(&mut self) {
+        self.setup_modal.begin_run();
+    }
+
+    /// Apply one streaming [`greencam_io::SetupEvent`] to the modal.
+    pub fn apply_system_setup_event(&mut self, event: greencam_io::SetupEvent) {
+        self.setup_modal.apply_event(event);
+    }
+
+    /// Drain a queued `StartSystemSetup` password request from the modal.
+    pub fn take_setup_start(&mut self) -> Option<String> {
+        self.pending_setup_password.take()
+    }
+
+    /// Drain a queued `ReprobeSystemSetup` request from the modal.
+    pub fn take_setup_reprobe(&mut self) -> bool {
+        std::mem::take(&mut self.want_setup_reprobe)
     }
 
     /// Record one rendered frame's production diagnostics (finding F14).
@@ -995,6 +1051,16 @@ impl StudioShell {
                 None
             }
         });
+        let notice_text = notice_text.or_else(|| {
+            if self
+                .setup_notice_until
+                .is_some_and(|until| std::time::Instant::now() < until)
+            {
+                self.setup_notice.clone()
+            } else {
+                None
+            }
+        });
         // Finding 35: the browser-cache advisory fires on the first
         // transition INTO `Ready` with a live virtual camera while the
         // user has not dismissed it yet (ui-ux §4.2; Dismiss persists
@@ -1116,6 +1182,10 @@ impl StudioShell {
         // --- Quit modal (top-modal layer; renders nothing when clean) ---
         if *close_requested {
             modals::quit_modal(ui, ctrl, strings, &mut pass.out);
+        }
+        // --- Guided system dependencies setup modal ---
+        if self.setup_modal.open {
+            modals::system_setup_modal(ui, strings, &mut self.setup_modal, &mut pass.out);
         }
 
         // --- [6] Transient toast overlay (UX-10 / Task 11): bottom-right,
@@ -1878,6 +1948,8 @@ impl StudioShell {
         self.add_failed_plugin = None;
         self.notice_until = None;
         self.settings_notice_until = None;
+        self.setup_notice = None;
+        self.setup_notice_until = None;
     }
 
     // ------------------------------------------------------------------
@@ -2081,9 +2153,16 @@ impl StudioShell {
                 self.want_reprobe = true;
             }
             PanelIntent::LaunchVcamSetupHelper => {
-                // Reserved hook — hidden in M5 until packaging ships the
-                // polkit helper (`vcam_setup_helper_available() == false`).
                 effects.push(AppEffect::LaunchVcamSetupHelper);
+            }
+            PanelIntent::StartSystemSetup { password } => {
+                self.pending_setup_password = Some(password);
+            }
+            PanelIntent::ReprobeSystemSetup => {
+                self.want_setup_reprobe = true;
+            }
+            PanelIntent::CloseSystemSetup => {
+                self.setup_modal.close();
             }
             PanelIntent::ReEnableAll => {
                 effects.extend(ctrl.re_enable_all());

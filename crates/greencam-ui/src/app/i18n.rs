@@ -379,6 +379,26 @@ impl StringTable {
             StrKey::DiagNoGpuProvider => "GPU provider: none (CPU fallback)",
             StrKey::DiagDecoupled30Hz => "30 Hz decoupled",
             StrKey::ActionResetAllLayers => "Reset All Layers to Defaults",
+            StrKey::ActionInstallSystemDeps => "Install System Dependencies…",
+            StrKey::SetupModalTitle => "System Dependencies Setup",
+            StrKey::SetupModalIntro => {
+                "GreenCam checks your system and installs only the missing packages."
+            }
+            StrKey::SetupModalOsLabel => "System",
+            StrKey::SetupModalKernelLabel => "Kernel",
+            StrKey::SetupModalGpuLabel => "GPU",
+            StrKey::SetupModalVcamLabel => "Virtual Camera (v4l2loopback)",
+            StrKey::SetupModalOrtLabel => "AI Runtime (libonnxruntime.so)",
+            StrKey::SetupModalReady => "Ready",
+            StrKey::SetupModalMissing => "Missing",
+            StrKey::SetupModalPasswordLabel => "Admin password",
+            StrKey::SetupModalPasswordHint => "Leave blank to try system popup (pkexec)",
+            StrKey::SetupModalCommandLabel => "Planned commands",
+            StrKey::SetupModalInstallNow => "Install Now",
+            StrKey::SetupModalReprobe => "Re-check",
+            StrKey::SetupModalInstalling => "Installing…",
+            StrKey::SetupModalLogsLabel => "Installation log",
+            StrKey::SetupModalClose => "Close",
         }
     }
 
@@ -920,6 +940,24 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         DiagNoGpuProvider,
         DiagDecoupled30Hz,
         ActionResetAllLayers,
+        ActionInstallSystemDeps,
+        SetupModalTitle,
+        SetupModalIntro,
+        SetupModalOsLabel,
+        SetupModalKernelLabel,
+        SetupModalGpuLabel,
+        SetupModalVcamLabel,
+        SetupModalOrtLabel,
+        SetupModalReady,
+        SetupModalMissing,
+        SetupModalPasswordLabel,
+        SetupModalPasswordHint,
+        SetupModalCommandLabel,
+        SetupModalInstallNow,
+        SetupModalReprobe,
+        SetupModalInstalling,
+        SetupModalLogsLabel,
+        SetupModalClose,
     ]
 }
 

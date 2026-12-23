@@ -9,6 +9,7 @@ pub mod mjpg;
 pub mod negotiate;
 #[cfg(feature = "sink-pipewire")]
 pub mod pipewire_output;
+pub mod setup_helper;
 #[cfg(feature = "backend-linux")]
 pub mod v4l2_output;
 #[cfg(feature = "backend-linux")]

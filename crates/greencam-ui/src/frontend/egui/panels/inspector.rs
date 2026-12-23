@@ -994,6 +994,22 @@ fn ai_models_tab(
                 .wrap_mode(egui::TextWrapMode::Wrap),
         );
     }
+    if let Some(err) = vm.ai_telemetry.last_error.as_deref() {
+        if ctrl.model_error() != Some(err) {
+            ui.add(
+                egui::Label::new(egui::RichText::new(err).color(theme::STATE_ERROR_TEXT))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        }
+        let lower = err.to_ascii_lowercase();
+        if (lower.contains("onnx runtime") || lower.contains("onnxruntime"))
+            && ui
+                .small_button(strings.get(StrKey::ActionInstallSystemDeps))
+                .clicked()
+        {
+            out.push(UiCommand::LaunchSystemSetup);
+        }
+    }
 
     // --- Advanced custom .onnx picker ---
     ui.add_space(theme::spacing::XS);

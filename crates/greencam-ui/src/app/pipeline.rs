@@ -1128,6 +1128,12 @@ impl PipelinePort for PipelineSession {
         }
     }
 
+    fn retry_ai_model(&mut self) {
+        if let Some(eng) = self.ai_engine.as_ref() {
+            eng.retry_model();
+        }
+    }
+
     fn tick_render(&mut self) -> Result<RenderTickOutcome, RenderError> {
         // 1 — apply Output Thread attach/detach requests at the tick boundary
         // (the engine is UI-thread owned; single GPU submitter, AM-29).

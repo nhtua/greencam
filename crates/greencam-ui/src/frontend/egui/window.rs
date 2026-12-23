@@ -96,10 +96,10 @@ use greencam_gpu::compositor::{PreviewSlot, TimingSource};
 use greencam_gpu::ingest::GpuContext;
 use greencam_gpu::limits::GpuLimits;
 use greencam_io::host::{
-    current_platform, enumerate_capture_devices, enumerate_output_sinks,
-    vcam_setup_helper_available, MOCK_DEVICE_ID,
+    current_platform, diagnose_system_deps, enumerate_capture_devices, enumerate_output_sinks,
+    run_system_deps_setup_streaming, vcam_setup_helper_available, MOCK_DEVICE_ID,
 };
-use greencam_io::RawCaptureFormat;
+use greencam_io::{RawCaptureFormat, SetupEvent, SetupResult};
 use greencam_plugin::manifest::PluginManifest;
 
 /// Window title for a clean Look draft.
@@ -141,6 +141,8 @@ pub enum AppEvent {
         path: Option<PathBuf>,
         dimensions: Option<(u32, u32)>,
     },
+    /// Streaming event emitted by the guided system dependencies installer.
+    SystemSetupEvent(SetupEvent),
 }
 
 impl From<egui_winit::accesskit_winit::Event> for AppEvent {
@@ -508,6 +510,41 @@ impl EguiFrontend {
         self.shell.arm_window_fit_explained()
     }
 
+    /// Show a non-blocking toast reporting the system dependencies helper status.
+    pub fn set_setup_notice(&mut self, message: String) {
+        self.shell.set_setup_notice(message);
+    }
+
+    /// Open the guided System Dependencies Setup modal with a fresh diagnosis snapshot.
+    pub fn open_system_setup(&mut self, report: greencam_io::SystemDepsReport) {
+        self.shell.open_system_setup(report);
+    }
+
+    /// Refresh diagnosis inside the setup modal.
+    pub fn update_system_setup_report(&mut self, report: greencam_io::SystemDepsReport) {
+        self.shell.update_system_setup_report(report);
+    }
+
+    /// Mark an install run as started in the setup modal.
+    pub fn begin_system_setup_run(&mut self) {
+        self.shell.begin_system_setup_run();
+    }
+
+    /// Apply one streaming [`SetupEvent`] to the setup modal.
+    pub fn apply_system_setup_event(&mut self, event: SetupEvent) {
+        self.shell.apply_system_setup_event(event);
+    }
+
+    /// Drain a queued setup start request from the modal.
+    pub fn take_setup_start(&mut self) -> Option<String> {
+        self.shell.take_setup_start()
+    }
+
+    /// Drain a queued setup reprobe request from the modal.
+    pub fn take_setup_reprobe(&mut self) -> bool {
+        self.shell.take_setup_reprobe()
+    }
+
     /// Drain the effects the shell dispatch produced this tick.
     pub fn take_effects(&mut self) -> Vec<AppEffect> {
         std::mem::take(&mut self.pending_effects)
@@ -865,6 +902,7 @@ struct Studio {
     present_fps: f32,
     fps_window_start: Instant,
     tdr_reported: bool,
+    setup_in_flight: bool,
     /// Finding 11: the deadline of the pending egui repaint, as ns since
     /// [`Self::start`] (0 = none). Written by the repaint callback, read by
     /// [`Self::set_wait_until`] so a delayed repaint request is honored
@@ -1144,6 +1182,7 @@ impl Studio {
             present_fps: 0.0,
             fps_window_start: Instant::now(),
             tdr_reported: false,
+            setup_in_flight: false,
             repaint_deadline_ns,
         };
 
@@ -1400,6 +1439,29 @@ impl Studio {
                 );
                 self.ctx.request_repaint();
             }
+            AppEvent::SystemSetupEvent(event) => {
+                if let SetupEvent::Finished(ref result) = event {
+                    self.setup_in_flight = false;
+                    let summary = result.summary();
+                    if matches!(
+                        result,
+                        SetupResult::Installed { .. } | SetupResult::AlreadyReady
+                    ) {
+                        self.reprobe();
+                        self.port.with(|p| p.retry_ai_model());
+                        self.frontend.set_setup_notice(summary);
+                    } else if matches!(
+                        result,
+                        SetupResult::Failed { .. } | SetupResult::Unsupported { .. }
+                    ) {
+                        eprintln!("greencam: {summary}");
+                    }
+                    self.frontend
+                        .update_system_setup_report(diagnose_system_deps());
+                }
+                self.frontend.apply_system_setup_event(event);
+                self.ctx.request_repaint();
+            }
             AppEvent::PluginFilePicked {
                 instance_id,
                 param_name,
@@ -1652,6 +1714,27 @@ impl Studio {
         let effects = self.frontend.take_effects();
         self.dispatch_effects(effects, event_loop);
 
+        // 6a. Guided system setup modal intents (re-check / start streaming install).
+        if self.frontend.take_setup_reprobe() {
+            self.reprobe();
+            self.frontend
+                .update_system_setup_report(diagnose_system_deps());
+        }
+        if let Some(password) = self.frontend.take_setup_start() {
+            if !self.setup_in_flight {
+                self.setup_in_flight = true;
+                self.frontend.begin_system_setup_run();
+                let proxy = self.proxy.clone();
+                let pw = (!password.is_empty()).then_some(password);
+                thread::spawn(move || {
+                    run_system_deps_setup_streaming(pw, |ev| {
+                        let _ = proxy.send_event(AppEvent::SystemSetupEvent(ev));
+                    });
+                });
+                self.ctx.request_repaint();
+            }
+        }
+
         // 6b. VL (Task 2/3): drain the shell's re-lock request; skip presenting
         // a frame tessellated for the old size if the display backend applied
         // the resize synchronously (Wayland floating windows).
@@ -1841,8 +1924,10 @@ impl Studio {
                         });
                     });
                 }
-                // Reserved (M5: `vcam_setup_helper_available() == false`).
-                AppEffect::LaunchVcamSetupHelper => {}
+                AppEffect::LaunchVcamSetupHelper => {
+                    self.frontend.open_system_setup(diagnose_system_deps());
+                    self.ctx.request_repaint();
+                }
             }
         }
     }

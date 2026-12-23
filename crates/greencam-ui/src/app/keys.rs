@@ -626,4 +626,40 @@ pub enum StrKey {
     DiagDecoupled30Hz,
     /// Global reset button: `"Reset All Layers to Defaults"`.
     ActionResetAllLayers,
+    /// One-click polkit system dependency installer: `"Install System Dependencies…"`.
+    ActionInstallSystemDeps,
+    /// Guided system setup modal title.
+    SetupModalTitle,
+    /// Guided system setup modal intro sentence.
+    SetupModalIntro,
+    /// Setup modal row: `"System"`.
+    SetupModalOsLabel,
+    /// Setup modal row: `"Kernel"`.
+    SetupModalKernelLabel,
+    /// Setup modal row: `"GPU"`.
+    SetupModalGpuLabel,
+    /// Setup modal row: `"Virtual Camera (v4l2loopback)"`.
+    SetupModalVcamLabel,
+    /// Setup modal row: `"AI Runtime (libonnxruntime.so)"`.
+    SetupModalOrtLabel,
+    /// Setup modal status badge: `"Ready"`.
+    SetupModalReady,
+    /// Setup modal status badge: `"Missing"`.
+    SetupModalMissing,
+    /// Setup modal password label: `"Admin password"`.
+    SetupModalPasswordLabel,
+    /// Setup modal password hint.
+    SetupModalPasswordHint,
+    /// Setup modal planned commands header: `"Planned commands"`.
+    SetupModalCommandLabel,
+    /// Setup modal primary button: `"Install Now"`.
+    SetupModalInstallNow,
+    /// Setup modal re-check button: `"Re-check"`.
+    SetupModalReprobe,
+    /// Setup modal installing label: `"Installing…"`.
+    SetupModalInstalling,
+    /// Setup modal log header: `"Installation log"`.
+    SetupModalLogsLabel,
+    /// Setup modal close button: `"Close"`.
+    SetupModalClose,
 }
