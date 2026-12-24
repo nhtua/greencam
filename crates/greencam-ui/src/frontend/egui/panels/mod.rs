@@ -18,7 +18,7 @@ pub mod io_bar;
 pub mod modals;
 pub mod viewport;
 
-use crate::app::command::UiCommand;
+use crate::app::command::{PluginManagerTab, UiCommand};
 
 /// One user intent that the frozen [`UiCommand`] enum cannot express
 /// (Task 1 froze its variant set before the panels landed). The Task 11
@@ -66,6 +66,12 @@ pub enum PanelIntent {
     OpenModelManager(Option<String>),
     /// Close the guided AI Model Manager modal.
     CloseModelManager,
+    /// Open the 3-tab Plugin Manager modal, optionally selecting a specific tab.
+    OpenPluginManager(Option<PluginManagerTab>),
+    /// Close the 3-tab Plugin Manager modal (never cancels in-flight downloads).
+    ClosePluginManager,
+    /// Instantiate a newly installed or listed plugin as a layer from the Plugin Manager modal.
+    AddPluginLayer(String),
     /// Two-phase `GpuDeviceLost` banner `"Re-enable all"` (shell calls
     /// [`crate::app::controller::AppController::re_enable_all`]).
     ReEnableAll,
@@ -597,11 +603,12 @@ const DRAWER_MIN_PANE_H: f32 = 120.0;
 // rail width, scale 1.0, 2 discovered manifests. Re-measured after removing
 // the Person Cutout / Background Blur starter row from the always-open Plugin
 // Picker (n=0 reduced 206→178 px, chrome reduced 241→213 px, ≈ 55 px per row,
-// +15 px cap notice at MAX_LAYERS). Drives the content-aware default split so
-// a 1-layer rail never claims half the column (UX-07 blank-area finding).
-const LAYERS_CHROME_H: f32 = 213.0;
+// +15 px cap notice at MAX_LAYERS), then +20 px for the M5b `Manage Plugins`
+// header button row. Drives the content-aware default split so a 1-layer rail
+// never claims half the column (UX-07 blank-area finding).
+const LAYERS_CHROME_H: f32 = 233.0;
 const LAYER_ROW_H: f32 = 55.0;
-const LAYERS_EMPTY_H: f32 = 178.0;
+const LAYERS_EMPTY_H: f32 = 181.0;
 const LAYERS_CAP_NOTICE_H: f32 = 15.0;
 
 // UX-07: stable ScrollArea ids — the Layers/Inspector panes keep scroll
@@ -748,6 +755,8 @@ pub struct StudioShell {
     pub setup_modal: modals::SystemSetupModalState,
     /// Guided AI Model Manager modal state.
     pub model_manager_modal: modals::ModelManagerModalState,
+    /// 3-tab Plugin Manager modal state.
+    pub plugin_manager_modal: modals::PluginManagerModalState,
     /// Queued `(StartSystemSetup, ReprobeSystemSetup)` requests for the window shell.
     pending_setup_password: Option<String>,
     want_setup_reprobe: bool,
@@ -807,6 +816,7 @@ impl StudioShell {
             setup_notice_until: None,
             setup_modal: modals::SystemSetupModalState::default(),
             model_manager_modal: modals::ModelManagerModalState::default(),
+            plugin_manager_modal: modals::PluginManagerModalState::default(),
             pending_setup_password: None,
             want_setup_reprobe: false,
         }
@@ -1205,6 +1215,20 @@ impl StudioShell {
                 &mut pass.out,
             );
         }
+        // --- 3-tab Plugin Manager modal (always sync unread status & cache) ---
+        self.plugin_manager_modal
+            .sync_view(&ctx, &vm.plugin_manager, strings);
+        if self.plugin_manager_modal.open {
+            modals::plugin_manager_modal(
+                ui,
+                vm,
+                strings,
+                ctrl,
+                manifests,
+                &mut self.plugin_manager_modal,
+                &mut pass.out,
+            );
+        }
 
         // --- [6] Transient toast overlay (UX-10 / Task 11): bottom-right,
         // OUT of the banner flow — appearance and dismissal never resize
@@ -1245,6 +1269,9 @@ impl StudioShell {
         // bare Id is rebuilt every frame (the tree rebuilds from scratch), so
         // the node persists across frames without churning. ---
         if let Some(text) = layer_stack.last_announcement.take() {
+            self.status_text = Some(text);
+        }
+        if let Some((text, _assertive)) = self.plugin_manager_modal.take_announcement() {
             self.status_text = Some(text);
         }
         ctx.accesskit_node_builder(status_node_id(), |node| {
@@ -1837,7 +1864,7 @@ impl StudioShell {
         // UI-scale) are suppressed so none can make the draft clean behind
         // the modal. A clean draft self-resolves: quit_modal emits exactly
         // one Quit(Cancel) and the shell clears `close_requested`.
-        if self.close_requested && ctrl.is_dirty() {
+        if (self.close_requested && ctrl.is_dirty()) || self.plugin_manager_modal.open {
             return;
         }
         let events = ctx.input(|i| i.events.clone());
@@ -2188,6 +2215,19 @@ impl StudioShell {
             PanelIntent::CloseModelManager => {
                 self.model_manager_modal.close();
             }
+            PanelIntent::OpenPluginManager(tab) => {
+                self.plugin_manager_modal.open_on(tab);
+            }
+            PanelIntent::ClosePluginManager => {
+                self.plugin_manager_modal.close();
+            }
+            PanelIntent::AddPluginLayer(plugin_id) => {
+                self.dispatch_layer_action(
+                    ctrl,
+                    layer_stack::LayerStackAction::AddLayer { plugin_id },
+                    effects,
+                );
+            }
             PanelIntent::ReEnableAll => {
                 effects.extend(ctrl.re_enable_all());
             }
@@ -2274,6 +2314,10 @@ impl StudioShell {
             layer_stack::LayerStackAction::FocusInspector => {
                 self.region = StudioRegion::Inspector;
             }
+            layer_stack::LayerStackAction::OpenPluginManager => {
+                self.plugin_manager_modal
+                    .open_on(Some(PluginManagerTab::Marketplace));
+            }
         }
     }
 
@@ -2342,6 +2386,10 @@ impl StudioShell {
                 // geometry reads the NEW drawer state. No arm for the compact
                 // split: that splitter is vertical, never horizontal chrome.
                 self.pending_window_lock = self.current_window_fit(ctrl);
+            }
+            diagnostics::DiagnosticsAction::OpenPluginManager => {
+                self.plugin_manager_modal
+                    .open_on(Some(PluginManagerTab::Installed));
             }
         }
     }

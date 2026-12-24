@@ -16,14 +16,15 @@ use std::time::Instant;
 use greencam_core::{CaptureReq, PipelineConfig};
 use greencam_gpu::compositor::PreviewSlot;
 use greencam_io::RawCaptureFormat;
+use greencam_plugin::manifest::PluginManifest;
 use wgpu::{Device, Queue, TextureView};
 
 use crate::app::controller::AppController;
 use crate::app::effect::AppEffect;
 use crate::app::pipeline::PipelineSession;
 use crate::app::port::{
-    ActiveSink, AiTelemetryView, ModelManagerAction, OutputCmd, PipelinePort, RenderError,
-    RenderTickOutcome, StatusSnapshot,
+    ActiveSink, AiTelemetryView, ModelManagerAction, OutputCmd, PipelinePort, PluginManagerAction,
+    PluginManagerView, RenderError, RenderTickOutcome, StatusSnapshot,
 };
 use crate::app::UiCommand;
 use crate::surface::{
@@ -123,6 +124,18 @@ impl<P: PipelinePort> PipelinePort for PortHandle<P> {
 
     fn retry_ai_model(&mut self) {
         self.with(|p| p.retry_ai_model());
+    }
+
+    fn poll_plugin_manager_view(&mut self) -> PluginManagerView {
+        self.with(|p| p.poll_plugin_manager_view())
+    }
+
+    fn plugin_manager_action(&mut self, action: PluginManagerAction) {
+        self.with(|p| p.plugin_manager_action(action));
+    }
+
+    fn manifests(&self) -> Vec<PluginManifest> {
+        self.with(|p| p.manifests())
     }
 }
 
@@ -790,6 +803,36 @@ mod tests {
             Some(RawCaptureFormat::Nv12),
             "PortHandle must forward negotiated_wire_format() (finding 17)"
         );
+    }
+
+    #[test]
+    fn port_handle_forwards_plugin_manager_and_manifests() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/tint-color.gcplug");
+        let manifest = greencam_plugin::manifest::load_plugin_manifest(&manifest_dir)
+            .expect("fixture manifest");
+        let mut handle = PortHandle::new(MockPipeline {
+            plugin_manager_view: PluginManagerView {
+                revision: 7,
+                ..PluginManagerView::default()
+            },
+            manifests: vec![manifest],
+            ..MockPipeline::default()
+        });
+        assert_eq!(
+            PipelinePort::poll_plugin_manager_view(&mut handle).revision,
+            7
+        );
+        PipelinePort::plugin_manager_action(&mut handle, PluginManagerAction::CheckUpdates);
+        assert_eq!(
+            handle.with(|m| m.plugin_manager_actions.clone()),
+            vec![PluginManagerAction::CheckUpdates]
+        );
+        let ids: Vec<String> = PipelinePort::manifests(&handle)
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, vec!["tint-color"]);
     }
 
     // ------------------------------------------------------------------

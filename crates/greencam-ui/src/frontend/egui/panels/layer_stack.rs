@@ -59,6 +59,8 @@ pub enum LayerStackAction {
     ReEnableShader { plugin_id: String },
     /// `Enter` on a focused row moves keyboard focus into the Inspector.
     FocusInspector,
+    /// Open the Plugin Manager modal on the default `Marketplace` tab.
+    OpenPluginManager,
 }
 
 /// Inline Look-name editor modes (`ui-ux` §4.3 popover actions).
@@ -541,9 +543,17 @@ fn plugin_picker(
         .inner_margin(theme::spacing::SM)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            if show_empty_caption {
-                ui.weak(strings.empty_state_card(0.0));
-            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .small_button(strings.get(StrKey::PluginActionManage))
+                    .clicked()
+                {
+                    actions.push(LayerStackAction::OpenPluginManager);
+                }
+                if show_empty_caption {
+                    ui.weak(strings.empty_state_card(0.0));
+                }
+            });
             let caption_size = theme::caption_font().size;
             if at_cap {
                 ui.weak(RichText::new(strings.get(StrKey::MaxLayersReached)).size(caption_size));

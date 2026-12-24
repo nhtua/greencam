@@ -361,6 +361,10 @@ pub enum Icon {
     /// Check mark — copy-feedback confirmation (the `✓` glyph has no
     /// bundled-font coverage; painted instead, frozen value untouched).
     Check,
+    /// Diagonal arrow pointing up-right (`↗`) — open external URL/repository.
+    OpenExternal,
+    /// Chevron right (`▸`) — collapsed disclosure toggle.
+    ChevronRight,
 }
 
 /// Paint `icon` centered in `rect`, scaled to the rect's short edge. Pure
@@ -497,6 +501,18 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: 
                 ],
                 line,
             );
+        }
+        Icon::OpenExternal => {
+            let start = egui::pos2(c.x - g * 0.32, c.y + g * 0.32);
+            let tip = egui::pos2(c.x + g * 0.32, c.y - g * 0.32);
+            painter.line_segment([start, tip], line);
+            painter.line_segment([tip, egui::pos2(c.x - g * 0.04, tip.y)], line);
+            painter.line_segment([tip, egui::pos2(tip.x, c.y + g * 0.04)], line);
+        }
+        Icon::ChevronRight => {
+            let tip = egui::pos2(c.x + g * 0.25, c.y);
+            painter.line_segment([egui::pos2(c.x - g * 0.25, c.y - g * 0.35), tip], line);
+            painter.line_segment([tip, egui::pos2(c.x - g * 0.25, c.y + g * 0.35)], line);
         }
     }
 }
@@ -835,6 +851,47 @@ mod tests {
         }
     }
 
+    /// Every `BG_SURFACE` and `BG_SURFACE_ACTIVE` foreground pair used by the
+    /// Plugin Manager modal clears WCAG 2.1 AA (≥ 4.5:1 text, ≥ 3.0:1 UI).
+    #[test]
+    fn wcag_surface_pairs_meet_aa() {
+        let text_pairs = [
+            ("text.primary on bg.surface", TEXT_PRIMARY, BG_SURFACE),
+            ("text.secondary on bg.surface", TEXT_SECONDARY, BG_SURFACE),
+            ("text.muted on bg.surface", TEXT_MUTED, BG_SURFACE),
+            (
+                "accent.signal.text on bg.surface",
+                ACCENT_SIGNAL_TEXT,
+                BG_SURFACE,
+            ),
+            ("state.warn.text on bg.surface", STATE_WARN_TEXT, BG_SURFACE),
+            (
+                "state.error.text on bg.surface",
+                STATE_ERROR_TEXT,
+                BG_SURFACE,
+            ),
+            ("state.info.text on bg.surface", STATE_INFO_TEXT, BG_SURFACE),
+            (
+                "text.primary on bg.surface.active",
+                TEXT_PRIMARY,
+                BG_SURFACE_ACTIVE,
+            ),
+            (
+                "text.secondary on bg.surface.active",
+                TEXT_SECONDARY,
+                BG_SURFACE_ACTIVE,
+            ),
+        ];
+        for (name, fg, bg) in text_pairs {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= WCAG_AA_TEXT,
+                "{name}: {ratio:.3} < AA text {WCAG_AA_TEXT}"
+            );
+        }
+        assert!(contrast_ratio(BORDER_STRONG, BG_SURFACE) >= WCAG_AA_UI);
+    }
+
     /// UX-03: every [`Icon`] paints real geometry (a vector primitive lands
     /// in the shape list) — no icon can silently render as nothing, let alone
     /// a font fallback box.
@@ -855,6 +912,8 @@ mod tests {
             Icon::StopSquare,
             Icon::Cross,
             Icon::Check,
+            Icon::OpenExternal,
+            Icon::ChevronRight,
         ];
         let ctx = Context::default();
         apply(&ctx);

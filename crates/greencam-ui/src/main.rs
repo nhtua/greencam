@@ -137,11 +137,13 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<RunOptions>, 
     if plugins_dirs.is_empty() {
         let exe_path = env::current_exe().ok();
         let manifest_dir = env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
-        plugins_dirs.push(resolve_default_plugins_dir(
+        let user_plugins_dir = greencam_plugin::manager::PluginManager::default_plugins_dir().ok();
+        plugins_dirs = resolve_default_plugins_dirs(
             Path::new("plugins"),
             exe_path.as_deref(),
             manifest_dir.as_deref(),
-        ));
+            user_plugins_dir.as_deref(),
+        );
     }
     let store = match config_dir {
         Some(dir) => SettingsStore::with_root(dir),
@@ -186,6 +188,33 @@ fn resolve_default_plugins_dir(
         }
     }
     cwd_plugins.to_path_buf()
+}
+
+/// Resolve the ordered `.gcplug` scan directories when `--plugins-dir` is omitted:
+/// `[bundled_plugins_dir, user_plugins_dir]` (bundled first so bundled IDs take
+/// precedence; missing `user_plugins_dir` skipped cleanly; deduplicated by
+/// canonical path so bundled plugins never produce duplicate rejected rows).
+fn resolve_default_plugins_dirs(
+    cwd_plugins: &Path,
+    exe_path: Option<&Path>,
+    manifest_dir: Option<&Path>,
+    user_plugins_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let bundled = resolve_default_plugins_dir(cwd_plugins, exe_path, manifest_dir);
+    let mut dirs = vec![bundled.clone()];
+    if let Some(user_dir) = user_plugins_dir {
+        if user_dir.is_dir() && !same_canonical_dir(&bundled, user_dir) {
+            dirs.push(user_dir.to_path_buf());
+        }
+    }
+    dirs
+}
+
+fn same_canonical_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
 }
 
 #[cfg(test)]
@@ -280,5 +309,42 @@ mod tests {
         .expect("parse ok")
         .expect("not help");
         assert_eq!(opts.plugins_dirs, vec![custom]);
+    }
+
+    #[test]
+    fn resolve_default_plugins_dirs_appends_user_dir_and_deduplicates() {
+        let tmp = TempDir::new("dual-dirs");
+        let bundled = tmp.0.join("bundled");
+        let user_missing = tmp.0.join("missing-user");
+        let user_existing = tmp.0.join("user-plugins");
+        fs::create_dir_all(&bundled).expect("bundled dir");
+
+        // Missing user plugins dir is skipped cleanly.
+        assert_eq!(
+            resolve_default_plugins_dirs(&bundled, None, None, Some(&user_missing)),
+            vec![bundled.clone()]
+        );
+
+        // Existing distinct user plugins dir follows bundled dir.
+        fs::create_dir_all(&user_existing).expect("user dir");
+        assert_eq!(
+            resolve_default_plugins_dirs(&bundled, None, None, Some(&user_existing)),
+            vec![bundled.clone(), user_existing.clone()]
+        );
+
+        // Same path (or non-canonical equivalent) deduplicates to bundled only.
+        assert_eq!(
+            resolve_default_plugins_dirs(&bundled, None, None, Some(&bundled)),
+            vec![bundled.clone()]
+        );
+        #[cfg(unix)]
+        {
+            let link = tmp.0.join("bundled-link");
+            std::os::unix::fs::symlink(&bundled, &link).expect("symlink bundled");
+            assert_eq!(
+                resolve_default_plugins_dirs(&bundled, None, None, Some(&link)),
+                vec![bundled]
+            );
+        }
     }
 }

@@ -81,6 +81,8 @@ pub enum DiagnosticsAction {
     /// Expand chevron / `Cmd/Ctrl+5`: persist the drawer open state
     /// (`DeviceViewPrefs::diagnostics_open`).
     SetDrawerOpen { open: bool },
+    /// Open the Plugin Manager modal on the `Installed` tab.
+    OpenPluginManager,
 }
 
 /// Persistent UI state for the Diagnostics panel (owned by the Task 11
@@ -126,7 +128,9 @@ pub fn render(
         actions,
     );
     if drawer_open {
-        render_drawer(ui, vm, strings, ctrl, manifests, folded, data, state);
+        render_drawer(
+            ui, vm, strings, ctrl, manifests, folded, data, state, actions,
+        );
     }
 }
 
@@ -313,6 +317,7 @@ fn render_drawer(
     folded: &FoldedDiagnostics,
     data: &DiagnosticsBarData,
     state: &mut DiagnosticsPanelState,
+    actions: &mut Vec<DiagnosticsAction>,
 ) {
     let wide = ui.available_width() >= WIDE_BREAKPOINT;
     ScrollArea::vertical()
@@ -326,7 +331,7 @@ fn render_drawer(
                         ui.columns(3, |columns| {
                             timing_tab(&mut columns[0], vm, strings, folded, data);
                             engine_tab(&mut columns[1], vm, strings, ctrl, data);
-                            plugins_tab(&mut columns[2], strings, ctrl, manifests);
+                            plugins_tab(&mut columns[2], strings, ctrl, manifests, actions);
                         });
                     } else {
                         ui.horizontal(|ui| {
@@ -347,7 +352,7 @@ fn render_drawer(
                         match state.tab {
                             DiagTab::Timing => timing_tab(ui, vm, strings, folded, data),
                             DiagTab::Engine => engine_tab(ui, vm, strings, ctrl, data),
-                            DiagTab::Plugins => plugins_tab(ui, strings, ctrl, manifests),
+                            DiagTab::Plugins => plugins_tab(ui, strings, ctrl, manifests, actions),
                         }
                     }
                 });
@@ -557,7 +562,16 @@ fn plugins_tab(
     strings: &StringTable,
     ctrl: &AppController,
     manifests: &[PluginManifest],
+    actions: &mut Vec<DiagnosticsAction>,
 ) {
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .small_button(strings.get(StrKey::PluginActionManage))
+            .clicked()
+        {
+            actions.push(DiagnosticsAction::OpenPluginManager);
+        }
+    });
     for manifest in manifests {
         ui.horizontal(|ui| {
             ui.monospace(manifest.id.as_str());

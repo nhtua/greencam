@@ -470,6 +470,23 @@ impl EguiFrontend {
         f(&mut self.controller)
     }
 
+    /// Replace the cached manifest list and synchronize [`AppController`]'s
+    /// manifest map (unregistering removed plugins and registering new or
+    /// upgraded manifests).
+    pub fn sync_manifests(&mut self, manifests: Vec<PluginManifest>) {
+        let next_ids: std::collections::BTreeSet<&str> =
+            manifests.iter().map(|m| m.id.as_str()).collect();
+        for old in &self.manifests {
+            if !next_ids.contains(old.id.as_str()) {
+                self.controller.unregister_manifest(&old.id);
+            }
+        }
+        for manifest in &manifests {
+            self.controller.register_manifest(manifest.clone());
+        }
+        self.manifests = manifests;
+    }
+
     /// An AccessKit `ActionRequest` for this window.
     pub fn on_accesskit_action(&mut self, request: egui::accesskit::ActionRequest) {
         self.winit.on_accesskit_action_request(request);
@@ -903,6 +920,8 @@ struct Studio {
     fps_window_start: Instant,
     tdr_reported: bool,
     setup_in_flight: bool,
+    /// Last `PluginManagerView::revision` synchronized into `EguiFrontend.manifests`.
+    last_plugin_revision: u64,
     /// Finding 11: the deadline of the pending egui repaint, as ns since
     /// [`Self::start`] (0 = none). Written by the repaint callback, read by
     /// [`Self::set_wait_until`] so a delayed repaint request is honored
@@ -1183,6 +1202,7 @@ impl Studio {
             fps_window_start: Instant::now(),
             tdr_reported: false,
             setup_in_flight: false,
+            last_plugin_revision: 0,
             repaint_deadline_ns,
         };
 
@@ -1641,6 +1661,12 @@ impl Studio {
         let snapshot = self.port.with(|p| p.poll_status());
         self.last_sink_state = snapshot.sink_state.clone();
         let sink_state = snapshot.sink_state;
+        let pm_revision = self.port.with(|p| p.poll_plugin_manager_view().revision);
+        if pm_revision != self.last_plugin_revision {
+            self.last_plugin_revision = pm_revision;
+            let manifests = self.port.with(|p| p.manifests());
+            self.frontend.sync_manifests(manifests);
+        }
         // Finding F14: UI CPU delta = view-model build + egui pass +
         // tessellation (`05` §9), measured around the UI boundary.
         let ui_start = Instant::now();
@@ -1922,6 +1948,67 @@ impl Studio {
                             model_id,
                             user_path,
                         });
+                    });
+                }
+                AppEffect::StartPluginInstall {
+                    url,
+                    target_subpath,
+                } => {
+                    self.port.with(|p| {
+                        p.plugin_manager_action(
+                            crate::app::port::PluginManagerAction::StartInstall {
+                                url,
+                                target_subpath,
+                            },
+                        );
+                    });
+                }
+                AppEffect::ConfirmRepoPluginSelection {
+                    job_id,
+                    selected_ids,
+                } => {
+                    self.port.with(|p| {
+                        p.plugin_manager_action(
+                            crate::app::port::PluginManagerAction::ConfirmRepoSelection {
+                                job_id,
+                                selected_ids,
+                            },
+                        );
+                    });
+                }
+                AppEffect::DiscardRepoPluginSelection { job_id } => {
+                    self.port.with(|p| {
+                        p.plugin_manager_action(
+                            crate::app::port::PluginManagerAction::DiscardRepoSelection { job_id },
+                        );
+                    });
+                }
+                AppEffect::CancelPluginInstall { job_id } => {
+                    self.port.with(|p| {
+                        p.plugin_manager_action(
+                            crate::app::port::PluginManagerAction::CancelInstall { job_id },
+                        );
+                    });
+                }
+                AppEffect::UninstallPlugin { plugin_id } => {
+                    self.port.with(|p| {
+                        p.plugin_manager_action(crate::app::port::PluginManagerAction::Uninstall {
+                            plugin_id,
+                        });
+                    });
+                }
+                AppEffect::CheckPluginUpdates => {
+                    self.port.with(|p| {
+                        p.plugin_manager_action(
+                            crate::app::port::PluginManagerAction::CheckUpdates,
+                        );
+                    });
+                }
+                AppEffect::CancelPluginUpdateCheck => {
+                    self.port.with(|p| {
+                        p.plugin_manager_action(
+                            crate::app::port::PluginManagerAction::CancelUpdateCheck,
+                        );
                     });
                 }
                 AppEffect::LaunchVcamSetupHelper => {
