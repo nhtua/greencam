@@ -2,7 +2,7 @@
 type: process
 summary: How documents live in this repo — the metadata block, the status vocabulary, the layout, and the doc gate
 status: approved
-date: 2026-12-23
+date: 2026-12-24
 ---
 
 # GreenCam docs — process
@@ -67,6 +67,8 @@ do not build label-timestamp matching for it.
 | [`modules/m4-tier1-plugins/README.md`](modules/m4-tier1-plugins/README.md) | `process` / `spec` / `plan` — M4 (Tier-1 declarative `.gcplug` plugin framework: `greencam-plugin`, `greencam-gpu` Tier-1 filter & JPEG/PNG/GIF assets, `tint-color` & `image-sticker` proof plugins) module specification and agent implementation plan |
 | [`modules/m5-desktop-ui/README.md`](modules/m5-desktop-ui/README.md) | `process` / `ui-ux` / `spec` / `plan` — M5 (Desktop UI & Composable Layer Stack Editor: decoupled `greencam-ui` `app`/`surface`/`frontend/egui`, `wgpu 31` zero-copy preview, Dynamic Inspector, Diagnostics, explicit Save/Revert) UI/UX design, module specification, and parallel implementation plan |
 | [`modules/m6-ai-inference/README.md`](modules/m6-ai-inference/README.md) | `process` / `ui-ux` / `spec` / `plan` — M6 + M-C1 (General multi-capability AI Inference Plane `greencam-ai`, typed pipeline channels, 4-tier matting Model Manager, CPU-EP fallback, `green-backdrop` & `virtual-background` matting plugins, and UI integration) UI/UX design, module specification, and parallel implementation plan |
+| [`modules/m5b-plugin-manager/README.md`](modules/m5b-plugin-manager/README.md) | `process` / `ui-ux` / `spec` / `plan` — M5b (Plugin Manager popup modal with Marketplace / GitHub / Installed tabs, standalone & multi-plugin GitHub repo installer with checkbox selection, pre-download risk warning & `.staging/` validation, `[Check Updates]`, safe hot-uninstall, and extensible `PluginCatalogProvider` architecture) |
+| [`plugin-developer-guide.md`](plugin-developer-guide.md) | `spec` — first GreenCam plugin developer guide & repository specification: standalone and multi-plugin GitHub repo layouts, `manifest.toml` reference, Tier-1 WGSL shader & asset contracts, copy-paste templates, local testing, and publishing checklist |
 | `research/`, `decisions/` | reserved for `type: research` notes and `type: process` decision records when they land; same block, same gate |
 
 A subdirectory of `docs/` may carry its own `README.md` index; it is a document like any other and

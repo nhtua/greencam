@@ -26,3 +26,11 @@ accepted:
   - "vmbwp"
   - "rda4z"
   - "t6as9"
+  # jsj7n: code identifier ("unregister_plugin_shader") in
+  # docs/modules/m5b-plugin-manager/plan.md matched block-protocol-api-key.
+  # Verified: a Rust method name, not a secret.
+  - "jsj7n"
+  # 29q4n: Cargo CLI flag ("--no-default-features") in
+  # docs/modules/m5b-plugin-manager/spec.md matched block-protocol-api-key.
+  # Verified: a Cargo flag, not a secret.
+  - "29q4n"
