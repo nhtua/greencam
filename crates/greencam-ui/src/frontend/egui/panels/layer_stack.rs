@@ -8,15 +8,14 @@
 //! [`StrKey`]/[`StringTable`]); zero pipeline or `std::fs` calls.
 //!
 //! Layout: Look header (dropdown + `*` dirty + Save/SaveAs/Revert/Rename/
-//! Delete) → `"3 layers (2 on)"` count → always-open Plugin Picker card →
-//! compact 2-line rows (top = foreground) → `Σ layers` footer.
+//! Delete) → `"3 layers (2 on)"` count + `+ Add Layer` → unchanged-camera
+//! caption (0 enabled) → compact 2-line rows (top = foreground) → `Σ layers`
+//! footer.
 
 use egui::{
     pos2, vec2, Align, Button, ComboBox, Event, Frame, Id, Key, Label, Layout, Margin, Popup,
     PopupAnchor, PopupCloseBehavior, Rect, RichText, Sense, Stroke, TextEdit, Ui,
 };
-
-use greencam_plugin::manifest::PluginManifest;
 
 use crate::app::command::{LookAction, RightRailTab, UiCommand};
 use crate::app::controller::{AppController, MAX_LAYERS};
@@ -59,7 +58,7 @@ pub enum LayerStackAction {
     ReEnableShader { plugin_id: String },
     /// `Enter` on a focused row moves keyboard focus into the Inspector.
     FocusInspector,
-    /// Open the Plugin Manager modal on the default `Marketplace` tab.
+    /// Open the Plugin Manager modal on the `Installed` tab.
     OpenPluginManager,
 }
 
@@ -132,7 +131,6 @@ pub fn render(
     vm: &UiViewModel,
     strings: &StringTable,
     ctrl: &AppController,
-    manifests: &[PluginManifest],
     folded: &FoldedDiagnostics,
     state: &mut LayerStackState,
     out: &mut Vec<UiCommand>,
@@ -147,9 +145,11 @@ pub fn render(
         // UX-05: `border.subtle` hairline between the Look header and the
         // stack (the theme's noninteractive stroke IS `BORDER_SUBTLE`).
         ui.separator();
-        stack_controls(ui, vm, strings);
+        stack_controls(ui, vm, strings, actions);
         let enabled = vm.layers.iter().filter(|row| row.enabled).count();
-        plugin_picker(ui, vm, strings, enabled == 0, manifests, actions);
+        if enabled == 0 {
+            ui.weak(strings.empty_state_card(0.0));
+        }
         if !vm.layers.is_empty() {
             // UX-05: 4 px row/control gaps inside the stack block.
             ui.vertical(|ui| {
@@ -513,110 +513,28 @@ fn look_actions(
 }
 
 // ---------------------------------------------------------------------------
-// Stack controls & always-open Plugin Picker
+// Stack controls
 // ---------------------------------------------------------------------------
 
-fn stack_controls(ui: &mut Ui, vm: &UiViewModel, strings: &StringTable) {
+/// Count row: `"N layers (M on)"` left, `+ Add Layer` right — the single
+/// entry point to the Plugin Manager (`Installed` tab), where plugins are
+/// installed and added as layers.
+fn stack_controls(
+    ui: &mut Ui,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    actions: &mut Vec<LayerStackAction>,
+) {
     let total = vm.layers.len();
     let enabled = vm.layers.iter().filter(|row| row.enabled).count();
     ui.horizontal(|ui| {
         ui.strong(strings.layer_count(total, enabled));
-    });
-}
-
-/// Always-open Plugin Picker card (`ui-ux` §4.3): keeps discovered plugins,
-/// M6-disabled built-ins, `Bundled`/`Unverified` badges, `Details ▸`, and the
-/// `MAX_LAYERS` cap visible at all times. Shows the unchanged-camera caption
-/// only while zero layers are enabled.
-fn plugin_picker(
-    ui: &mut Ui,
-    vm: &UiViewModel,
-    strings: &StringTable,
-    show_empty_caption: bool,
-    manifests: &[PluginManifest],
-    actions: &mut Vec<LayerStackAction>,
-) {
-    let at_cap = vm.layers.len() >= MAX_LAYERS;
-    Frame::new()
-        .fill(theme::BG_SURFACE)
-        .corner_radius(theme::spacing::SM)
-        .inner_margin(theme::spacing::SM)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .small_button(strings.get(StrKey::PluginActionManage))
-                    .clicked()
-                {
-                    actions.push(LayerStackAction::OpenPluginManager);
-                }
-                if show_empty_caption {
-                    ui.weak(strings.empty_state_card(0.0));
-                }
-            });
-            let caption_size = theme::caption_font().size;
-            if at_cap {
-                ui.weak(RichText::new(strings.get(StrKey::MaxLayersReached)).size(caption_size));
-            }
-            for manifest in manifests {
-                plugin_picker_row(ui, strings, manifest, at_cap, actions);
-            }
-        });
-}
-
-fn plugin_picker_row(
-    ui: &mut Ui,
-    strings: &StringTable,
-    manifest: &PluginManifest,
-    at_cap: bool,
-    actions: &mut Vec<LayerStackAction>,
-) {
-    let name = humanize(&manifest.id);
-    let caption_size = theme::caption_font().size;
-    ui.push_id(&manifest.id, |ui| {
-        let details_id = ui.make_persistent_id("details");
-        let mut details = egui::collapsing_header::CollapsingState::load_with_default_open(
-            ui.ctx(),
-            details_id,
-            false,
-        );
-        ui.horizontal_wrapped(|ui| {
-            let mut add_btn = ui.add_enabled(!at_cap, Button::new(name.as_str()).small());
-            if at_cap {
-                add_btn = add_btn.on_hover_text(strings.get(StrKey::MaxLayersReached));
-            }
-            if add_btn.clicked() {
-                actions.push(LayerStackAction::AddLayer {
-                    plugin_id: manifest.id.clone(),
-                });
-            }
-            // Show `Bundled` only when verified by the host; omit `Unverified`
-            // until a plugin verification mechanism exists.
-            if manifest.trusted {
-                ui.colored_label(
-                    theme::ACCENT_SIGNAL_TEXT,
-                    RichText::new(strings.get(StrKey::BadgeBundled)).size(caption_size),
-                );
-            }
-            for req in &manifest.requires {
-                ui.colored_label(
-                    theme::STATE_INFO_TEXT,
-                    RichText::new(req.as_str()).size(caption_size),
-                );
-            }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
-                .small_button(
-                    RichText::new(strings.get(StrKey::DetailsDisclosure)).size(caption_size),
-                )
+                .small_button(strings.get(StrKey::PluginActionAddLayer))
                 .clicked()
             {
-                details.toggle(ui);
-            }
-        });
-        details.show_body_unindented(ui, |ui| {
-            ui.weak(RichText::new(strings.get(StrKey::Tier1Wgsl)).size(caption_size));
-            for requirement in &manifest.requires {
-                ui.monospace(requirement);
+                actions.push(LayerStackAction::OpenPluginManager);
             }
         });
     });

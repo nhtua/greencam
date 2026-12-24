@@ -667,11 +667,13 @@ impl StringTable {
         }
     }
 
-    /// Empty-state onboarding card (ui-ux §4.3: `"Showing your camera
-    /// unchanged (0.0 ms effects)"`).
+    /// Empty-state caption (ui-ux §4.3: `"Showing your camera unchanged.
+    /// Add plugins to layers below. (0.0 ms effects)"`).
     #[must_use]
     pub fn empty_state_card(&self, cost_ms: f32) -> String {
-        format!("Showing your camera unchanged ({cost_ms:.1} ms effects)")
+        format!(
+            "Showing your camera unchanged. Add plugins to layers below. ({cost_ms:.1} ms effects)"
+        )
     }
 
     /// Layer-count header (ui-ux §4.3: `"3 layers (2 on)"`).
@@ -1579,7 +1581,7 @@ mod tests {
         );
         assert_eq!(
             table.empty_state_card(0.0),
-            "Showing your camera unchanged (0.0 ms effects)"
+            "Showing your camera unchanged. Add plugins to layers below. (0.0 ms effects)"
         );
         assert_eq!(table.layer_count(3, 2), "3 layers (2 on)");
         // Every key must map to a non-empty label except the documented

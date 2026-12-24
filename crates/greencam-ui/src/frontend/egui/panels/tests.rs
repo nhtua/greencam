@@ -252,7 +252,7 @@ fn accesskit_labels(output: &egui::FullOutput) -> Vec<String> {
 }
 
 #[test]
-fn layer_stack_empty_state_renders_starters() {
+fn layer_stack_empty_state_renders_caption_and_add_button() {
     let (mut ctrl, _tmp) = controller("empty");
     let vm = ctrl.build_view_model(0);
     assert!(vm.layers.is_empty());
@@ -264,10 +264,6 @@ fn layer_stack_empty_state_renders_starters() {
     let mut out: Vec<UiCommand> = Vec::new();
     let mut actions: Vec<LayerStackAction> = Vec::new();
     let folded = folded(0, &[]);
-    let manifests = vec![
-        fixture_manifest("tint-color"),
-        fixture_manifest("image-sticker"),
-    ];
 
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0))),
@@ -279,7 +275,6 @@ fn layer_stack_empty_state_renders_starters() {
             &vm,
             &strings,
             &ctrl,
-            &manifests,
             &folded,
             &mut state,
             &mut out,
@@ -290,14 +285,22 @@ fn layer_stack_empty_state_renders_starters() {
     assert!(actions.is_empty());
     let empty_labels = accesskit_labels(&empty_frame);
     assert!(
-        !empty_labels.iter().any(|l| l == "+ Add Layer"),
-        "Add Layer button must be removed: {empty_labels:?}"
+        empty_labels.iter().any(|l| l == "+ Add Layer"),
+        "count row must carry the + Add Layer button: {empty_labels:?}"
     );
     assert!(empty_labels
         .iter()
         .any(|l| l == &strings.empty_state_card(0.0)));
-    assert!(empty_labels.iter().any(|l| l == "Tint Color"));
-    assert!(empty_labels.iter().any(|l| l == "Image Sticker"));
+    // The Plugin Picker card is gone: no plugin rows, no `Manage Plugins`,
+    // no per-row `Details`.
+    assert!(!empty_labels.iter().any(|l| l == "Tint Color"));
+    assert!(!empty_labels.iter().any(|l| l == "Image Sticker"));
+    assert!(!empty_labels
+        .iter()
+        .any(|l| l == strings.get(StrKey::PluginActionManage)));
+    assert!(!empty_labels
+        .iter()
+        .any(|l| l == strings.get(StrKey::DetailsDisclosure)));
     assert!(!empty_labels
         .iter()
         .any(|l| l == strings.get(StrKey::BuiltinPersonCutout)));
@@ -315,7 +318,6 @@ fn layer_stack_empty_state_renders_starters() {
             &vm_nonempty,
             &strings,
             &ctrl,
-            &manifests,
             &folded,
             &mut state,
             &mut out,
@@ -330,46 +332,8 @@ fn layer_stack_empty_state_renders_starters() {
         "empty caption hides once a layer is enabled"
     );
     assert!(
-        nonempty_labels.iter().any(|l| l == "Image Sticker"),
-        "Plugin Picker remains visible after adding a layer: {nonempty_labels:?}"
-    );
-
-    // At MAX_LAYERS, the picker surfaces the cap notice and keeps buttons disabled.
-    for _ in 1..crate::app::controller::MAX_LAYERS {
-        let _ = ctrl.instantiate_layer("tint-color").expect("fill cap");
-    }
-    let vm_cap = ctrl.build_view_model(2);
-    let cap_frame = ctx.run_ui(input, |ui| {
-        super::layer_stack::render(
-            ui,
-            &vm_cap,
-            &strings,
-            &ctrl,
-            &manifests,
-            &folded,
-            &mut state,
-            &mut out,
-            &mut actions,
-        );
-    });
-    let cap_labels = accesskit_labels(&cap_frame);
-    assert!(cap_labels
-        .iter()
-        .any(|l| l == strings.get(StrKey::MaxLayersReached)));
-    let tint_disabled = cap_frame
-        .platform_output
-        .accesskit_update
-        .as_ref()
-        .is_some_and(|update| {
-            update.nodes.iter().any(|(_, node)| {
-                node.role() == egui::accesskit::Role::Button
-                    && node.label() == Some("Tint Color")
-                    && node.is_disabled()
-            })
-        });
-    assert!(
-        tint_disabled,
-        "plugin add button must disable at MAX_LAYERS"
+        !nonempty_labels.iter().any(|l| l == "Image Sticker"),
+        "Plugin Picker card stays removed after adding a layer: {nonempty_labels:?}"
     );
 }
 
@@ -398,10 +362,6 @@ fn layer_stack_multi_instance_rows_and_trapped_pills() {
         6_000_000,
         &[(tint, 2_000_000), (tint2, 1_500_000), (sticker, 500_000)],
     );
-    let manifests = vec![
-        fixture_manifest("tint-color"),
-        fixture_manifest("image-sticker"),
-    ];
 
     run_frame(&ctx, 320.0, RawInput::default(), |ui| {
         super::layer_stack::render(
@@ -409,7 +369,6 @@ fn layer_stack_multi_instance_rows_and_trapped_pills() {
             &vm,
             &strings,
             &ctrl,
-            &manifests,
             &folded,
             &mut state,
             &mut out,
@@ -437,7 +396,6 @@ fn layer_stack_rename_editor_commits_and_cancels() {
     let id = ctrl.instantiate_layer("tint-color").expect("layer");
     let vm = ctrl.build_view_model(3);
     let folded = folded(0, &[]);
-    let manifests = vec![fixture_manifest("tint-color")];
     let ctx = Context::default();
     let strings = StringTable::new();
 
@@ -459,7 +417,6 @@ fn layer_stack_rename_editor_commits_and_cancels() {
                 &vm,
                 &strings,
                 &ctrl,
-                &manifests,
                 &folded,
                 &mut state,
                 &mut out,
@@ -496,7 +453,6 @@ fn layer_stack_rename_editor_commits_and_cancels() {
                 &vm,
                 &strings,
                 &ctrl,
-                &manifests,
                 &folded,
                 &mut state,
                 &mut out,
@@ -524,7 +480,6 @@ fn layer_stack_rename_editor_commits_and_cancels() {
                 &vm,
                 &strings,
                 &ctrl,
-                &manifests,
                 &folded,
                 &mut state,
                 &mut out,
@@ -571,7 +526,6 @@ fn layer_stack_keyboard_space_toggles_and_grabs() {
                 &vm,
                 &strings,
                 &ctrl,
-                &[],
                 &folded(0, &[]),
                 &mut state,
                 &mut out,
@@ -600,7 +554,6 @@ fn layer_stack_keyboard_space_toggles_and_grabs() {
                 &vm,
                 &strings,
                 &ctrl,
-                &[],
                 &folded(0, &[]),
                 &mut state,
                 &mut out,
@@ -623,7 +576,6 @@ fn layer_stack_keyboard_space_toggles_and_grabs() {
                 &vm,
                 &strings,
                 &ctrl,
-                &[],
                 &folded(0, &[]),
                 &mut state,
                 &mut out,
@@ -671,7 +623,6 @@ fn layer_stack_keyboard_alt_arrows_move_and_announce() {
                 &vm,
                 &strings,
                 &ctrl,
-                &[],
                 &folded(0, &[]),
                 &mut state,
                 &mut out,
@@ -707,7 +658,6 @@ fn layer_stack_keyboard_alt_arrows_move_and_announce() {
                 &vm,
                 &strings,
                 &ctrl,
-                &[],
                 &folded(0, &[]),
                 &mut state,
                 &mut out,
@@ -731,10 +681,6 @@ fn layer_stack_clicking_row_title_selects_layer() {
     let second = ctrl.instantiate_layer("image-sticker").expect("second");
     let vm = ctrl.build_view_model(1);
     let folded = folded(0, &[]);
-    let manifests = vec![
-        fixture_manifest("tint-color"),
-        fixture_manifest("image-sticker"),
-    ];
     let ctx = Context::default();
     ctx.enable_accesskit();
     let strings = StringTable::new();
@@ -749,9 +695,7 @@ fn layer_stack_clicking_row_title_selects_layer() {
         let mut input = input;
         input.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0)));
         ctx.run_ui(input, |ui| {
-            super::layer_stack::render(
-                ui, &vm, &strings, &ctrl, &manifests, &folded, state, out, actions,
-            );
+            super::layer_stack::render(ui, &vm, &strings, &ctrl, &folded, state, out, actions);
         })
     };
 
@@ -1056,7 +1000,6 @@ fn diagnostics_drawer_tabbed_below_and_columns_at_or_above_breakpoint() {
         asset_budget_exceeded: true,
         ..Default::default()
     };
-    let manifests = vec![fixture_manifest("tint-color")];
 
     // Tabbed layout at < 1440 px: every tab renders.
     let mut state = DiagnosticsPanelState::default();
@@ -1070,7 +1013,7 @@ fn diagnostics_drawer_tabbed_below_and_columns_at_or_above_breakpoint() {
                 &vm,
                 &strings,
                 &ctrl,
-                &manifests,
+                &[],
                 &folded,
                 &data,
                 &mut state,
@@ -1089,7 +1032,7 @@ fn diagnostics_drawer_tabbed_below_and_columns_at_or_above_breakpoint() {
             &vm,
             &strings,
             &ctrl,
-            &manifests,
+            &[],
             &folded,
             &data,
             &mut state,
@@ -1222,7 +1165,6 @@ fn ux03_layer_rail_icon_controls_are_named_and_28px() {
     ctrl.instantiate_layer("tint-color").expect("layer");
     let vm = ctrl.build_view_model(10);
     let strings = StringTable::new();
-    let manifests = vec![fixture_manifest("tint-color")];
     let folded = folded(0, &[]);
 
     let ctx = Context::default();
@@ -1241,7 +1183,6 @@ fn ux03_layer_rail_icon_controls_are_named_and_28px() {
             &vm,
             &strings,
             &ctrl,
-            &manifests,
             &folded,
             &mut state,
             &mut out,
@@ -1400,7 +1341,6 @@ fn layer_row_menu_button_opens_on_left_click_and_hides_unverified() {
     let mut state = LayerStackState::default();
     let mut out = Vec::new();
     let folded = folded(1_000_000, &[]);
-    let manifests = vec![fixture_manifest("tint-color")];
 
     let render_once = |input: RawInput, state: &mut LayerStackState, out: &mut Vec<UiCommand>| {
         let mut local_actions = Vec::new();
@@ -1410,7 +1350,6 @@ fn layer_row_menu_button_opens_on_left_click_and_hides_unverified() {
                 &vm,
                 &strings,
                 &ctrl,
-                &manifests,
                 &folded,
                 state,
                 out,
@@ -1480,22 +1419,11 @@ fn look_name_editor_shows_label_and_save_cancel_buttons() {
     };
     let mut out = Vec::new();
     let folded = folded(0, &[]);
-    let manifests = vec![];
 
     let render_once = |input: RawInput, state: &mut LayerStackState, out: &mut Vec<UiCommand>| {
         let mut actions = Vec::new();
         ctx.run_ui(input, |ui| {
-            super::layer_stack::render(
-                ui,
-                &vm,
-                &strings,
-                &ctrl,
-                &manifests,
-                &folded,
-                state,
-                out,
-                &mut actions,
-            );
+            super::layer_stack::render(ui, &vm, &strings, &ctrl, &folded, state, out, &mut actions);
         })
     };
     let base_input = || RawInput {

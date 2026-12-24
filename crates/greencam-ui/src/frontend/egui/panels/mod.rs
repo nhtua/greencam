@@ -600,16 +600,14 @@ const SPLIT_RATIO_MAX: f32 = 0.8;
 const DRAWER_MIN_PANE_H: f32 = 120.0;
 
 // UX-07: calibrated Layers-content model — headless measurement at 300 px
-// rail width, scale 1.0, 2 discovered manifests. Re-measured after removing
-// the Person Cutout / Background Blur starter row from the always-open Plugin
-// Picker (n=0 reduced 206→178 px, chrome reduced 241→213 px, ≈ 55 px per row,
-// +15 px cap notice at MAX_LAYERS), then +20 px for the M5b `Manage Plugins`
-// header button row. Drives the content-aware default split so a 1-layer rail
-// never claims half the column (UX-07 blank-area finding).
-const LAYERS_CHROME_H: f32 = 233.0;
+// rail width, scale 1.0. Re-measured after the M5b rail cleanup removed the
+// Plugin Picker card (the count row gained the `+ Add Layer` button; the
+// unchanged-camera caption is now a plain line): chrome 233→151 px, empty
+// 181→122 px, ≈ 55 px per layer row. Drives the content-aware default split
+// so a 1-layer rail never claims half the column (UX-07 blank-area finding).
+const LAYERS_CHROME_H: f32 = 151.0;
 const LAYER_ROW_H: f32 = 55.0;
-const LAYERS_EMPTY_H: f32 = 181.0;
-const LAYERS_CAP_NOTICE_H: f32 = 15.0;
+const LAYERS_EMPTY_H: f32 = 122.0;
 
 // UX-07: stable ScrollArea ids — the Layers/Inspector panes keep scroll
 // position across tiers and window resizes (same logical pane everywhere).
@@ -1164,7 +1162,6 @@ impl StudioShell {
             vm,
             strings,
             data,
-            manifests,
             folded,
             mid,
             layout,
@@ -1310,7 +1307,6 @@ impl StudioShell {
         vm: &UiViewModel,
         strings: &StringTable,
         data: &ShellData,
-        manifests: &[PluginManifest],
         folded: &FoldedDiagnostics,
         mid: Rect,
         layout: ShellLayout,
@@ -1340,7 +1336,7 @@ impl StudioShell {
                     Vec2::new((right.min.x - left.max.x).max(0.0), mid.height()),
                 );
                 pass.viewport_pane_rect = Some(center);
-                Self::render_layers(ui, ctrl, vm, strings, manifests, folded, left, stack, pass);
+                Self::render_layers(ui, ctrl, vm, strings, folded, left, stack, pass);
                 Self::render_viewport(
                     ui,
                     vm,
@@ -1390,17 +1386,7 @@ impl StudioShell {
                 let live_ratio = split_drag.unwrap_or(start_ratio);
                 let (layers_rect, band_rect, inspector_rect) =
                     Self::compact_split(right, live_ratio);
-                Self::render_layers(
-                    ui,
-                    ctrl,
-                    vm,
-                    strings,
-                    manifests,
-                    folded,
-                    layers_rect,
-                    stack,
-                    pass,
-                );
+                Self::render_layers(ui, ctrl, vm, strings, folded, layers_rect, stack, pass);
                 Self::render_split_band(
                     ui,
                     band_rect,
@@ -1515,9 +1501,7 @@ impl StudioShell {
                         .id_salt(LAYERS_SCROLL_SALT)
                         .auto_shrink([false, false])
                         .show(&mut layers_ui, |content| {
-                            Self::layers_content(
-                                content, ctrl, vm, strings, manifests, folded, stack, pass,
-                            );
+                            Self::layers_content(content, ctrl, vm, strings, folded, stack, pass);
                         });
                     pass.layers_scroll_offset = layers_out.state.offset.y;
                     let mut inspector_ui = ui.new_child(UiBuilder::new().max_rect(inspector_rect));
@@ -1546,7 +1530,6 @@ impl StudioShell {
         ctrl: &AppController,
         vm: &UiViewModel,
         strings: &StringTable,
-        manifests: &[PluginManifest],
         folded: &FoldedDiagnostics,
         rect: Rect,
         stack: &mut layer_stack::LayerStackState,
@@ -1561,7 +1544,7 @@ impl StudioShell {
             .id_salt(LAYERS_SCROLL_SALT)
             .auto_shrink([false, false])
             .show(&mut rail, |content| {
-                Self::layers_content(content, ctrl, vm, strings, manifests, folded, stack, pass);
+                Self::layers_content(content, ctrl, vm, strings, folded, stack, pass);
             });
         pass.layers_scroll_offset = out.state.offset.y;
     }
@@ -1572,7 +1555,6 @@ impl StudioShell {
         ctrl: &AppController,
         vm: &UiViewModel,
         strings: &StringTable,
-        manifests: &[PluginManifest],
         folded: &FoldedDiagnostics,
         stack: &mut layer_stack::LayerStackState,
         pass: &mut ShellPass,
@@ -1587,7 +1569,6 @@ impl StudioShell {
                     vm,
                     strings,
                     ctrl,
-                    manifests,
                     folded,
                     stack,
                     &mut pass.layer_commands,
@@ -1632,12 +1613,7 @@ impl StudioShell {
         if layer_count == 0 {
             LAYERS_EMPTY_H
         } else {
-            let cap_notice = if layer_count >= crate::app::controller::MAX_LAYERS {
-                LAYERS_CAP_NOTICE_H
-            } else {
-                0.0
-            };
-            LAYERS_CHROME_H + cap_notice + LAYER_ROW_H * layer_count as f32
+            LAYERS_CHROME_H + LAYER_ROW_H * layer_count as f32
         }
     }
 
@@ -2316,7 +2292,7 @@ impl StudioShell {
             }
             layer_stack::LayerStackAction::OpenPluginManager => {
                 self.plugin_manager_modal
-                    .open_on(Some(PluginManagerTab::Marketplace));
+                    .open_on(Some(PluginManagerTab::Installed));
             }
         }
     }
@@ -3375,10 +3351,6 @@ mod shell_tests {
     /// drifts and the default split goes stale).
     #[test]
     fn ux07_layers_content_estimate_matches_rendered_height() {
-        let manifests = [
-            fixture_manifest("tint-color"),
-            fixture_manifest("image-sticker"),
-        ];
         for n in [0usize, 1, 8, 32] {
             let (_dir, mut ctrl) = controller_with_manifests();
             for i in 0..n {
@@ -3410,7 +3382,6 @@ mod shell_tests {
                     &ctrl,
                     &vm,
                     ctrl.strings(),
-                    &manifests,
                     folded,
                     &mut shell.layer_stack,
                     &mut pass,
