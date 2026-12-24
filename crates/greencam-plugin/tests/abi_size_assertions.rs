@@ -77,6 +77,12 @@ fn manifest(params: Vec<ParamDescriptor>, limits: Option<PluginLimits>) -> Plugi
         assets: Vec::new(),
         wasm: None,
         limits,
+        name: None,
+        publisher: None,
+        description: None,
+        released_at: None,
+        icon: None,
+        homepage: None,
         trusted: false,
     }
 }
@@ -135,6 +141,12 @@ fn overlay_manifest(params: Vec<ParamDescriptor>, assets: Vec<AssetEntry>) -> Pl
         assets,
         wasm: None,
         limits: None,
+        name: None,
+        publisher: None,
+        description: None,
+        released_at: None,
+        icon: None,
+        homepage: None,
         trusted: false,
     }
 }

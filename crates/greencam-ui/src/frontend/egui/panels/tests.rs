@@ -94,6 +94,12 @@ fn person_cutout_manifest() -> PluginManifest {
         assets: Vec::new(),
         wasm: None,
         limits: None,
+        name: None,
+        publisher: None,
+        description: None,
+        released_at: None,
+        icon: None,
+        homepage: None,
         trusted: false,
     }
 }
@@ -149,6 +155,12 @@ fn every_param_kind_manifest() -> PluginManifest {
         assets: Vec::new(),
         wasm: None,
         limits: None,
+        name: None,
+        publisher: None,
+        description: None,
+        released_at: None,
+        icon: None,
+        homepage: None,
         trusted: false,
     }
 }

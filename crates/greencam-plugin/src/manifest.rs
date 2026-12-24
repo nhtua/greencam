@@ -15,6 +15,13 @@ use serde::Deserialize;
 
 use crate::state::{capability_from_name, RejectionReason};
 
+/// Maximum allowed file size for an optional manifest `icon` asset (`64 KiB`).
+pub const MAX_ICON_BYTES: u64 = 64 * 1024;
+/// Display metadata character caps (M5b spec.md §6.1).
+const MAX_DISPLAY_NAME_CHARS: usize = 64;
+const MAX_PUBLISHER_CHARS: usize = 64;
+const MAX_DESCRIPTION_CHARS: usize = 280;
+const MAX_HOMEPAGE_CHARS: usize = 256;
 /// Compressed asset size ceiling (spec.md §5.2 line 286): 32 MiB.
 pub const MAX_ASSET_BYTES: u64 = 32 * 1024 * 1024;
 /// Schema ceiling on `shaders[]` entries (spec.md §5.2 line 285).
@@ -59,6 +66,24 @@ pub struct PluginManifest {
     pub wasm: Option<String>,
     #[serde(default)]
     pub limits: Option<PluginLimits>,
+    /// Optional human-readable display name (`1..=64` visible UTF-8 chars, no control chars).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional publisher or developer name (`1..=64` visible UTF-8 chars, no control chars).
+    #[serde(default)]
+    pub publisher: Option<String>,
+    /// Optional short description (`1..=280` visible UTF-8 chars, no control chars).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional release date in exact ASCII `"YYYY-MM-DD"` (Gregorian calendar validated).
+    #[serde(default)]
+    pub released_at: Option<String>,
+    /// Optional package-relative icon path (lowercase `.png`/`.jpg`/`.jpeg`).
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Optional HTTPS homepage URL (`1..=256` chars, no whitespace/control chars).
+    #[serde(default)]
+    pub homepage: Option<String>,
     /// Host-derived, never trusted from TOML (`03` §6, AM-4): always `false` in v2.0.
     /// `deny_unknown_fields` rejects author-asserted `trusted = true` at parse time.
     #[serde(skip)]
@@ -313,6 +338,7 @@ pub fn validate_manifest(
     validate_shaders(manifest, package_root, kind)?;
     let asset_names = validate_assets(manifest)?;
     validate_params(manifest, kind, &asset_names)?;
+    validate_metadata(manifest, package_root)?;
     Ok(())
 }
 
@@ -875,6 +901,118 @@ fn validate_limits(manifest: &PluginManifest) -> Result<(), RejectionReason> {
     Ok(())
 }
 
+fn validate_metadata(
+    manifest: &PluginManifest,
+    package_root: &Path,
+) -> Result<(), RejectionReason> {
+    if let Some(name) = &manifest.name {
+        validate_display_text("name", name, MAX_DISPLAY_NAME_CHARS)?;
+    }
+    if let Some(publisher) = &manifest.publisher {
+        validate_display_text("publisher", publisher, MAX_PUBLISHER_CHARS)?;
+    }
+    if let Some(description) = &manifest.description {
+        validate_display_text("description", description, MAX_DESCRIPTION_CHARS)?;
+    }
+    if let Some(released_at) = &manifest.released_at {
+        validate_released_at(released_at)?;
+    }
+    if let Some(icon) = &manifest.icon {
+        validate_icon_path(icon, package_root)?;
+    }
+    if let Some(homepage) = &manifest.homepage {
+        validate_homepage(homepage)?;
+    }
+    Ok(())
+}
+
+fn validate_display_text(
+    field: &str,
+    value: &str,
+    max_chars: usize,
+) -> Result<(), RejectionReason> {
+    if value.trim().is_empty() {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "invalid {field}: must not be empty or whitespace-only"
+        )));
+    }
+    if value.chars().count() > max_chars {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "invalid {field}: exceeds {max_chars} chars"
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "invalid {field}: must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_released_at(value: &str) -> Result<(), RejectionReason> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "invalid released_at \"{value}\": expected exact ASCII YYYY-MM-DD"
+        )));
+    }
+    let year: u32 = value[0..4].parse().expect("verified ASCII digits");
+    let month: u32 = value[5..7].parse().expect("verified ASCII digits");
+    let day: u32 = value[8..10].parse().expect("verified ASCII digits");
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => {
+            return Err(RejectionReason::ManifestInvalid(format!(
+                "invalid released_at \"{value}\": month {month:02} out of range 01..=12"
+            )));
+        }
+    };
+    if year == 0 || day == 0 || day > max_day {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "invalid released_at \"{value}\": invalid Gregorian calendar date"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_icon_path(rel: &str, package_root: &Path) -> Result<(), RejectionReason> {
+    let has_valid_ext = Path::new(rel)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| matches!(ext, "png" | "jpg" | "jpeg"));
+    if !has_valid_ext {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "invalid icon \"{rel}\": must use lowercase .png, .jpg, or .jpeg extension"
+        )));
+    }
+    resolve_package_path(package_root, rel)?;
+    Ok(())
+}
+
+fn validate_homepage(url: &str) -> Result<(), RejectionReason> {
+    if !url.starts_with("https://")
+        || url.len() <= "https://".len()
+        || url.chars().count() > MAX_HOMEPAGE_CHARS
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "invalid homepage \"{url}\": must start with \"https://\", be 1..={MAX_HOMEPAGE_CHARS} chars, and contain no whitespace or control characters"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1306,6 +1444,12 @@ path = "assets/big.png"
             assets: vec![],
             wasm: None,
             limits: None,
+            name: None,
+            publisher: None,
+            description: None,
+            released_at: None,
+            icon: None,
+            homepage: None,
             trusted: false,
         };
         assert!(matches!(
@@ -1836,5 +1980,213 @@ extensions = ["png", "jpg"]
             validate_manifest(&manifest, pkg.path()).unwrap_err(),
             RejectionReason::AssetBudget(_)
         ));
+    }
+
+    #[test]
+    fn valid_display_metadata_fields_pass() {
+        let pkg = TempPackage::new("meta-ok");
+        pkg.write("shaders/tint.wgsl", b"// tint");
+        pkg.write("assets/icon.png", b"\x89PNG");
+        let raw = format!(
+            "{}\n",
+            filter_toml("meta-ok").replacen(
+                "api_version = 1",
+                "api_version = 1\nname = \"Meta OK\"\npublisher = \"GreenCam\"\ndescription = \"Applies a subtle tint filter.\"\nreleased_at = \"2024-02-29\"\nicon = \"assets/icon.png\"\nhomepage = \"https://github.com/acme/meta-ok\"",
+                1,
+            )
+        );
+        let manifest = parse_manifest_toml(&raw).unwrap();
+        assert_eq!(manifest.name.as_deref(), Some("Meta OK"));
+        assert_eq!(manifest.publisher.as_deref(), Some("GreenCam"));
+        assert_eq!(manifest.released_at.as_deref(), Some("2024-02-29"));
+        assert_eq!(manifest.icon.as_deref(), Some("assets/icon.png"));
+        assert_eq!(
+            manifest.homepage.as_deref(),
+            Some("https://github.com/acme/meta-ok")
+        );
+        assert!(!manifest.trusted);
+        validate_manifest(&manifest, pkg.path()).unwrap();
+    }
+
+    #[test]
+    fn invalid_display_text_fields_are_rejected() {
+        let pkg = TempPackage::new("meta-text");
+        pkg.write("shaders/tint.wgsl", b"// tint");
+        let too_long_65 = "a".repeat(65);
+        let too_long_281 = "a".repeat(281);
+        for (field, value) in [
+            ("name", ""),
+            ("name", "   "),
+            ("name", too_long_65.as_str()),
+            ("name", "bad\nname"),
+            ("publisher", ""),
+            ("publisher", "   \t"),
+            ("publisher", too_long_65.as_str()),
+            ("publisher", "bad\tpub"),
+            ("description", ""),
+            ("description", "  "),
+            ("description", too_long_281.as_str()),
+            ("description", "line1\nline2"),
+        ] {
+            let line = format!("{field} = {}", toml::Value::String(value.into()));
+            let raw = add_root_key(&filter_toml("meta-text"), &line);
+            let manifest = parse_manifest_toml(&raw).unwrap();
+            let err = validate_manifest(&manifest, pkg.path()).unwrap_err();
+            assert!(
+                matches!(err, RejectionReason::ManifestInvalid(_)),
+                "{field}={value:?} must reject: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn released_at_enforces_real_gregorian_calendar() {
+        let pkg = TempPackage::new("meta-date");
+        pkg.write("shaders/tint.wgsl", b"// tint");
+        for good in ["2024-02-29", "2026-12-24", "2000-02-29", "2026-01-31"] {
+            let raw = add_root_key(
+                &filter_toml("meta-date"),
+                &format!("released_at = \"{good}\""),
+            );
+            let manifest = parse_manifest_toml(&raw).unwrap();
+            validate_manifest(&manifest, pkg.path())
+                .unwrap_or_else(|e| panic!("date {good} must pass: {e}"));
+        }
+        for bad in [
+            "2026-02-31",
+            "2026-02-29",
+            "1900-02-29",
+            "2026-04-31",
+            "2026-00-10",
+            "2026-13-01",
+            "2026-01-00",
+            "0000-01-01",
+            "2026-2-01",
+            "2026/02/01",
+        ] {
+            let raw = add_root_key(
+                &filter_toml("meta-date"),
+                &format!("released_at = \"{bad}\""),
+            );
+            let manifest = parse_manifest_toml(&raw).unwrap();
+            let err = validate_manifest(&manifest, pkg.path()).unwrap_err();
+            assert!(
+                matches!(err, RejectionReason::ManifestInvalid(_)),
+                "date {bad:?} must reject: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn icon_extension_and_traversal_are_rejected() {
+        let pkg = TempPackage::new("meta-icon");
+        pkg.write("shaders/tint.wgsl", b"// tint");
+        pkg.write("assets/icon.PNG", b"\x89PNG");
+        pkg.write("assets/icon.gif", b"GIF89a");
+        for bad in [
+            "assets/icon.PNG",
+            "assets/icon.gif",
+            ".png",
+            "../outside.png",
+            "/abs/icon.png",
+            "assets\\icon.png",
+        ] {
+            let raw = add_root_key(
+                &filter_toml("meta-icon"),
+                &format!("icon = {}", toml::Value::String(bad.into())),
+            );
+            let manifest = parse_manifest_toml(&raw).unwrap();
+            let err = validate_manifest(&manifest, pkg.path()).unwrap_err();
+            assert!(
+                matches!(err, RejectionReason::ManifestInvalid(_)),
+                "icon {bad:?} must reject: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn homepage_requires_https_bounded_no_whitespace() {
+        let pkg = TempPackage::new("meta-home");
+        pkg.write("shaders/tint.wgsl", b"// tint");
+        let good = add_root_key(
+            &filter_toml("meta-home"),
+            "homepage = \"https://github.com/acme/meta-home\"",
+        );
+        validate_manifest(&parse_manifest_toml(&good).unwrap(), pkg.path()).unwrap();
+
+        let too_long = format!("https://example.com/{}", "a".repeat(240));
+        for bad in [
+            "http://example.com",
+            "https://",
+            "https://example.com/a b",
+            "https://example.com/a\nb",
+            too_long.as_str(),
+        ] {
+            let raw = add_root_key(
+                &filter_toml("meta-home"),
+                &format!("homepage = {}", toml::Value::String(bad.into())),
+            );
+            let manifest = parse_manifest_toml(&raw).unwrap();
+            let err = validate_manifest(&manifest, pkg.path()).unwrap_err();
+            assert!(
+                matches!(err, RejectionReason::ManifestInvalid(_)),
+                "homepage {bad:?} must reject: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_validation_runs_after_param_validation() {
+        let pkg = TempPackage::new("meta-order");
+        pkg.write("shaders/tint.wgsl", b"// tint");
+        // Bad param index AND bad released_at: param error message must surface first.
+        let raw = format!(
+            "{}\n[[params]]\nname = \"bad\"\nkind = \"toggle\"\nindex = 9\ndefault = true\n",
+            add_root_key(&filter_toml("meta-order"), "released_at = \"2026-02-31\""),
+        );
+        let manifest = parse_manifest_toml(&raw).unwrap();
+        let err = validate_manifest(&manifest, pkg.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("index 9"),
+            "expected param error before metadata error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn icon_size_caps_are_enforced_in_load_pipeline() {
+        let pkg = TempPackage::new("meta-icon-size");
+        pkg.write("shaders/tint.wgsl", b"// tint");
+        let valid_wgsl = br#"
+struct Tier1Params { strength: f32 }
+@group(0) @binding(0) var<uniform> params: Tier1Params;
+@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }
+@fragment fn fs_main() -> @location(0) vec4f { return vec4f(params.strength); }
+"#;
+        pkg.write("shaders/tint.wgsl", valid_wgsl);
+        let manifest_raw =
+            add_root_key(&filter_toml("meta-icon-size"), "icon = \"assets/icon.png\"");
+        pkg.write("manifest.toml", manifest_raw.as_bytes());
+
+        // Empty icon rejected.
+        pkg.write("assets/icon.png", b"");
+        let err = crate::host::PluginRegistry::load_package(pkg.path()).unwrap_err();
+        assert!(
+            matches!(err, PipelineError::AssetBudgetExceeded(_)),
+            "{err}"
+        );
+
+        // Oversized icon (> MAX_ICON_BYTES) rejected.
+        let oversized = vec![0u8; (MAX_ICON_BYTES + 1) as usize];
+        pkg.write("assets/icon.png", &oversized);
+        let err = crate::host::PluginRegistry::load_package(pkg.path()).unwrap_err();
+        assert!(
+            matches!(err, PipelineError::AssetBudgetExceeded(_)),
+            "{err}"
+        );
+
+        // Exact ceiling passes.
+        let exact = vec![1u8; MAX_ICON_BYTES as usize];
+        pkg.write("assets/icon.png", &exact);
+        crate::host::PluginRegistry::load_package(pkg.path()).unwrap();
     }
 }

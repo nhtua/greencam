@@ -3,6 +3,10 @@
 id = "image-sticker"
 version = "1.0.0"
 api_version = 1
+name = "Image Sticker"
+publisher = "GreenCam"
+description = "Overlays a positioned PNG, JPEG, or animated GIF sticker onto the frame."
+released_at = "2026-12-24"
 kind = "overlay"
 requires = []
 

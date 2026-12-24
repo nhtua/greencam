@@ -335,6 +335,19 @@ fn run_load_pipeline(pkg_dir: &Path) -> Result<LoadedPlugin, RejectionReason> {
         asset_paths.push(path);
     }
 
+    if let Some(icon_rel) = &manifest.icon {
+        let icon_path = manifest::resolve_package_path(pkg_dir, icon_rel)?;
+        let size = fs::metadata(&icon_path)
+            .map_err(|e| RejectionReason::AssetBudget(format!("icon \"{icon_rel}\": {e}")))?
+            .len();
+        if size == 0 || size > manifest::MAX_ICON_BYTES {
+            return Err(RejectionReason::AssetBudget(format!(
+                "icon \"{icon_rel}\" is {size} B, allowed range is 1..={} B",
+                manifest::MAX_ICON_BYTES
+            )));
+        }
+    }
+
     Ok(LoadedPlugin {
         manifest,
         kind,

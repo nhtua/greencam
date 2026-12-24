@@ -3754,6 +3754,12 @@ mod tests {
             assets: Vec::new(),
             wasm: None,
             limits: None,
+            name: None,
+            publisher: None,
+            description: None,
+            released_at: None,
+            icon: None,
+            homepage: None,
             trusted: true,
         });
         let id = c.instantiate_layer("test-backdrop").expect("layer");
@@ -3916,6 +3922,12 @@ mod tests {
             assets: Vec::new(),
             wasm: None,
             limits: None,
+            name: None,
+            publisher: None,
+            description: None,
+            released_at: None,
+            icon: None,
+            homepage: None,
             trusted: false,
         }
     }

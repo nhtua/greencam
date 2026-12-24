@@ -3,6 +3,10 @@
 id = "tint-color"
 version = "1.0.0"
 api_version = 1
+name = "Tint Color"
+publisher = "GreenCam"
+description = "Applies a controllable color tint filter across the video frame."
+released_at = "2026-12-24"
 kind = "filter"
 requires = []
 

@@ -3,6 +3,10 @@
 id = "virtual-background"
 version = "1.0.0"
 api_version = 1
+name = "Virtual Background"
+publisher = "GreenCam"
+description = "Replaces the camera background with a built-in or custom image or animated GIF."
+released_at = "2026-12-24"
 kind = "filter"
 requires = ["matting"]
 
