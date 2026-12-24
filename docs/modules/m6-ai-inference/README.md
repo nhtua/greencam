@@ -1,8 +1,8 @@
 ---
 type: process
 summary: Index and agent handoff guide for M6 + M-C1 (general multi-capability AI inference engine, 4-tier matting Model Manager, green-backdrop and virtual-background plugins, and UI integration)
-status: drafting
-date: 2026-12-23
+status: approved
+date: 2026-12-24
 ---
 
 # M6 — Demand-Driven AI Inference Plane, Model Manager & Matting Plugins (`greencam-ai`)

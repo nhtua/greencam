@@ -1,8 +1,8 @@
 ---
 type: ui-ux
 summary: Visual UI/UX design proposal for M6 — studio wireframes, Inspector/AI Models rail, 4-tier Model Manager cards, guided RVM import, Green Backdrop & Virtual Background controls, Diagnostics AI readouts, and WCAG 2.1 AA rules
-status: drafting
-date: 2026-12-23
+status: approved
+date: 2026-12-24
 ---
 
 # UI/UX Design Spec: M6 — AI Matting, Model Manager & Backdrop Plugins (`greencam-ui`)

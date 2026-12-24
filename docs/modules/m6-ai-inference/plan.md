@@ -1,8 +1,8 @@
 ---
 type: plan
 summary: Dependency-ordered TDD implementation plan, 14 atomic tasks across 4 parallel waves, checkpoints, and exit gates for M6 + M-C1 (greencam-ai, Model Manager, matting plugins, and UI wiring)
-status: drafting
-date: 2026-12-23
+status: approved
+date: 2026-12-24
 ---
 
 # Implementation Plan: M6 — Demand-Driven AI Inference Plane, Model Manager & Matting Plugins (`greencam-ai`)

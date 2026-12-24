@@ -1,8 +1,8 @@
 ---
 type: spec
 summary: Implementation specification for M6 + M-C1 (extensible multi-capability AI inference engine, typed pipeline channels, 4-tier matting Model Manager, CPU-EP fallback, asset-backed Tier-1 filters, green-backdrop & virtual-background plugins, and UI wiring)
-status: drafting
-date: 2026-12-23
+status: approved
+date: 2026-12-24
 ---
 
 # Spec: M6 — Demand-Driven AI Inference Plane, Model Manager & Matting Plugins (`greencam-ai`)
