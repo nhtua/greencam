@@ -15,6 +15,7 @@ use zip::ZipArchive;
 use crate::catalog::{AllowedHost, PluginManagerError};
 use crate::host::{LoadedPlugin, PluginRegistry};
 use crate::manager::lockfile::{ensure_safe_dir, reject_if_symlink};
+use crate::manifest::MAX_PLUGIN_ID_LEN;
 
 /// Maximum compressed archive size (`32 MiB`).
 pub const MAX_ARCHIVE_BYTES: u64 = 32 * 1024 * 1024;
@@ -663,7 +664,7 @@ fn read_manifest_id(manifest_path: &Path) -> Result<String, PluginManagerError> 
 
 fn is_safe_plugin_id(id: &str) -> bool {
     !id.is_empty()
-        && id.len() <= 64
+        && id.len() <= MAX_PLUGIN_ID_LEN
         && id.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
         })

@@ -17,6 +17,10 @@ use crate::state::{capability_from_name, RejectionReason};
 
 /// Maximum allowed file size for an optional manifest `icon` asset (`64 KiB`).
 pub const MAX_ICON_BYTES: u64 = 64 * 1024;
+
+/// Maximum length of a plugin `id`. Raised 64 → 128 by M5b so the GitHub
+/// namespaced composite `<owner>-<repo>-<internal_id>` fits (spec.md §6.3B).
+pub const MAX_PLUGIN_ID_LEN: usize = 128;
 /// Display metadata character caps (M5b spec.md §6.1).
 const MAX_DISPLAY_NAME_CHARS: usize = 64;
 const MAX_PUBLISHER_CHARS: usize = 64;
@@ -438,7 +442,7 @@ pub fn resolve_package_path(pkg_root: &Path, rel_path: &str) -> Result<PathBuf, 
 
 fn validate_id(id: &str) -> Result<(), RejectionReason> {
     let ok = !id.is_empty()
-        && id.len() <= 64
+        && id.len() <= MAX_PLUGIN_ID_LEN
         && id
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-'))
@@ -449,7 +453,7 @@ fn validate_id(id: &str) -> Result<(), RejectionReason> {
         Ok(())
     } else {
         Err(RejectionReason::ManifestInvalid(format!(
-            "invalid plugin id \"{id}\": 1..=64 chars in [a-z0-9_.-], no leading/trailing '.', no \"..\""
+            "invalid plugin id \"{id}\": 1..={MAX_PLUGIN_ID_LEN} chars in [a-z0-9_.-], no leading/trailing '.', no \"..\""
         )))
     }
 }
@@ -1213,7 +1217,7 @@ min = 0.0
 
     #[test]
     fn invalid_ids_are_rejected() {
-        let long = "a".repeat(65);
+        let long = "a".repeat(129);
         for bad in [
             "",
             "Tint",
@@ -1231,6 +1235,8 @@ min = 0.0
         }
         // A well-formed id passes, and a full manifest with a mismatching directory rejects.
         validate_id("tint-color").unwrap();
+        // 128 chars is the namespaced-composite ceiling (M5b spec.md §6.3B).
+        validate_id(&"a".repeat(128)).unwrap();
         let pkg = TempPackage::with_suffix("other", "");
         let manifest = parse_manifest_toml(&filter_toml("tint-color")).unwrap();
         assert!(matches!(
