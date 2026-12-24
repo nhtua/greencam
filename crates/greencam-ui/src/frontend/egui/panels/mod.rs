@@ -594,14 +594,14 @@ const SPLIT_RATIO_MAX: f32 = 0.8;
 const DRAWER_MIN_PANE_H: f32 = 120.0;
 
 // UX-07: calibrated Layers-content model — headless measurement at 300 px
-// rail width, scale 1.0, 2 discovered manifests. Re-measured with the
-// always-open Plugin Picker (n=0/1/8/32 measured 221/292/677/2012 px):
-// chrome ≈ 237 px with ≥ 1 layer, ≈ 55 px per row, +15 px cap notice at
-// MAX_LAYERS, 221 px empty. Drives the content-aware default split so a
-// 1-layer rail never claims half the column (UX-07 blank-area finding).
-const LAYERS_CHROME_H: f32 = 241.0;
+// rail width, scale 1.0, 2 discovered manifests. Re-measured after removing
+// the Person Cutout / Background Blur starter row from the always-open Plugin
+// Picker (n=0 reduced 206→178 px, chrome reduced 241→213 px, ≈ 55 px per row,
+// +15 px cap notice at MAX_LAYERS). Drives the content-aware default split so
+// a 1-layer rail never claims half the column (UX-07 blank-area finding).
+const LAYERS_CHROME_H: f32 = 213.0;
 const LAYER_ROW_H: f32 = 55.0;
-const LAYERS_EMPTY_H: f32 = 206.0;
+const LAYERS_EMPTY_H: f32 = 178.0;
 const LAYERS_CAP_NOTICE_H: f32 = 15.0;
 
 // UX-07: stable ScrollArea ids — the Layers/Inspector panes keep scroll

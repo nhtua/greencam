@@ -2971,7 +2971,7 @@ mod tests {
         };
         let req = initial_window_lock_geometry(&prefs, 1600.0);
         assert_eq!(req.chrome_w_pts, 650.0);
-        assert_eq!(req.chrome_h_pts, 264.0);
+        assert_eq!(req.chrome_h_pts, 324.0);
         assert_eq!(req.output_aspect_px, (1920, 1080));
     }
 

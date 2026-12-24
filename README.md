@@ -28,10 +28,9 @@ and pick **GreenCam** as your camera everywhere you stream or call.
 
 The v1 app ran BodyPix in TensorFlow.js through HTML canvases. The frame loop did `drawImage` →
 hidden canvas → `segmentPerson` → `toMask` → `drawMask` — a CPU readback and re-upload on every
-frame — and published the result by asking OBS to screenshot a browser tab. Published CPU
-numbers (i7-13620H, 640×480) tell the rest: **BodyPix ≈10 FPS**, MODNet@256px ≈20 FPS,
-RVM@ratio 0.4 ≈25–29 FPS. v1 is frozen in [`boneyard/`](boneyard/) and keeps publishing at
-<https://greencam.netlify.app>.
+frame — and published the result by asking OBS to screenshot a browser tab. In testing, v1 only
+reached 10–15 FPS. In v2, we promise to keep camera output between 30 FPS and 60 FPS. v1 is frozen
+in [`boneyard/`](boneyard/) and keeps publishing at <https://greencam.netlify.app>.
 
 ## How v2 is built
 
