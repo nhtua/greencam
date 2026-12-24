@@ -112,7 +112,7 @@ GreenCam enforces strict, deterministic discovery rules when extracting a GitHub
 | :--- | :--- | :--- |
 | Allowed `manifest.toml` locations | Root (`manifest.toml`), depth-1 folder (`<id>.gcplug/manifest.toml` or `<id>/manifest.toml`), or depth-2 under `plugins/` (`plugins/<id>.gcplug/manifest.toml` or `plugins/<id>/manifest.toml`). Do **not** mix a root `manifest.toml` with nested manifests. | Zero ambiguity; prevents hidden or accidental manifests in `docs/` or `examples/` from breaking install. |
 | Directory name match | Every non-root plugin folder must be named `<id>` or `<id>.gcplug` matching `manifest.id` verbatim. (Root-level standalone repos are re-rooted automatically to `<id>.gcplug/` at install time.) | Matches `PluginRegistry` discovery rules (`manifest.rs`). |
-| Unique IDs | Every plugin `id` in a multi-plugin repository must be unique, and must not collide with GreenCam's bundled first-party IDs (`tint-color`, `image-sticker`, `green-backdrop`, `virtual-background`). | Prevents shadowing bundled plugins or overwriting siblings. |
+| Unique IDs | Every plugin `id` in a multi-plugin repository must be unique, and must not collide with GreenCam's bundled first-party IDs (`tint-color`, `image-sticker`, `green-backdrop`, `virtual-background`). Cross-repository collisions are resolved automatically: at install time GreenCam namespaces every GitHub-direct id as `<owner>-<repo>-<internal_id>` (§3.1), so the same internal id from two different repositories installs side-by-side. | Prevents shadowing bundled plugins, overwriting siblings, or overwriting another developer's plugin. |
 | Plugins per repository | `1..=32` (`MAX_REPO_PLUGINS = 32`). | Keeps staging validation fast and checkbox lists scannable. |
 | Repository archive caps | Compressed `.zip` `<= 32 MiB`, total uncompressed `<= 64 MiB`, total archive entries `<= 512`. | Protects users from zip bombs and huge downloads. |
 | Forbidden archive contents | No symlinks, FIFOs, sockets, device files, SUID/SGID bits, `..` traversal, absolute paths, backslashes (`\`), colons (`:`), NUL bytes, Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), or case-colliding paths (`Icon.png` + `icon.png`). | Cross-OS safety (Linux, macOS, Windows). |
@@ -130,7 +130,7 @@ GreenCam parses `manifest.toml` with **strict schema validation (`deny_unknown_f
 
 | Field | Required | Type & Rules | Purpose |
 | :--- | :--- | :--- | :--- |
-| `id` | **Yes** | `1..=64` chars in `[a-z0-9_.-]`, no leading/trailing `.`, no `..` | Stable unique plugin slug (e.g., `"neon-glow"`). |
+| `id` | **Yes** | `1..=128` chars in `[a-z0-9_.-]`, no leading/trailing `.`, no `..` | Stable unique plugin slug within your repository (e.g., `"neon-glow"`). GitHub installs rewrite it host-side to `<owner>-<repo>-<id>` (lowercased, `<= 128` chars total) in the installed copy — keep the internal id short to leave room for the prefix, and set `name` for a friendly display title. |
 | `version` | **Yes** | Minimal SemVer `major.minor.patch` (optional `-prerelease` / `+build`), `1..=64` chars | Plugin display version (e.g., `"1.0.0"`). |
 | `api_version` | **Yes** | `u32`, must equal **`1`** (`HOST_API_VERSION`) | Host ABI compatibility check. |
 | `name` | Optional | `1..=64` UTF-8 chars, no control chars | Human-readable title in Plugin Manager & Layer Stack (defaults to humanized `id`). |
@@ -443,7 +443,7 @@ Open the **Diagnostics** drawer → **`Plugins`** tab to confirm your plugin sho
 
 * [ ] Repository is **public** on `github.com` and pushes to **`main`** or **`master`**.
 * [ ] Layout follows §2.1 (standalone) or §2.2 (multi-plugin pack, `<= 32` plugins, no mixed root + nested manifests).
-* [ ] Every `manifest.toml` sets `api_version = 1`, valid SemVer `version`, unique `[a-z0-9_.-]` `id` (no collision with bundled IDs), and no `trusted` field.
+* [ ] Every `manifest.toml` sets `api_version = 1`, valid SemVer `version`, unique short `[a-z0-9_.-]` `id` (no collision with bundled IDs; the `<owner>-<repo>-` prefix is added at install time and the composite must stay `<= 128` chars), and no `trusted` field.
 * [ ] Optional `icon` is PNG/JPEG `<= 64 KiB`; each asset `<= 32 MiB` (`<= 16` assets per plugin); entire repo archive `<= 32 MiB` compressed / `<= 64 MiB` uncompressed / `<= 512` files.
 * [ ] No symlinks, no `..`/backslash paths, no Windows reserved filenames, and no case-colliding filenames.
 * [ ] Tested live in GreenCam (`Enabled`, zero shader lint errors, smooth FPS) and includes a `README.md` + `LICENSE` so users inspecting your repository before accepting the Unverified warning can audit your code easily.
