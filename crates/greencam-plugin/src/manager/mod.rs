@@ -773,6 +773,7 @@ fn run_install_worker(args: InstallWorkerArgs) {
         &downloaded.path,
         &staging_dir,
         &args.bundled_ids,
+        Some(args.repo.as_str()),
         &args.cancel,
     );
     let _ = fs::remove_file(&downloaded.path);

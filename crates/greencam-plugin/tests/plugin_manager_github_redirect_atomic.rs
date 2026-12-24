@@ -459,7 +459,7 @@ fn standalone_redirect_master_fallback_and_backup_swap_upgrade() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(rec_beta.id, "beta");
+    assert_eq!(rec_beta.id, "acme-beta-beta");
     assert_eq!(rec_beta.resolved_ref(), Some("refs/heads/master"));
     assert_staging_clean(&plugins_dir);
 
@@ -488,14 +488,14 @@ fn standalone_redirect_master_fallback_and_backup_swap_upgrade() {
     assert_eq!(up.1.as_deref(), Some("1.0.0"));
     let lock = InstalledPluginsLockfile::load(&plugins_dir).unwrap();
     assert_eq!(lock.plugins.len(), 2);
-    assert_eq!(lock.get("alpha").unwrap().version, "2.0.0");
+    assert_eq!(lock.get("acme-alpha-alpha").unwrap().version, "2.0.0");
     assert_staging_clean(&plugins_dir);
 
     // 4. finalize_uninstall removes directory and lockfile record.
-    mgr.finalize_uninstall("beta").unwrap();
-    assert!(!plugins_dir.join("beta.gcplug").exists());
+    mgr.finalize_uninstall("acme-beta-beta").unwrap();
+    assert!(!plugins_dir.join("acme-beta-beta.gcplug").exists());
     let lock_after = InstalledPluginsLockfile::load(&plugins_dir).unwrap();
-    assert!(lock_after.get("beta").is_none());
+    assert!(lock_after.get("acme-beta-beta").is_none());
 }
 
 #[test]
@@ -599,19 +599,19 @@ fn multi_plugin_selection_targeted_update_and_discard() {
     assert_eq!(candidates.len(), 3);
     assert!(candidates
         .iter()
-        .find(|c| c.id == "a")
+        .find(|c| c.id == "acme-pack-a")
         .unwrap()
         .result
         .is_ok());
     assert!(candidates
         .iter()
-        .find(|c| c.id == "b")
+        .find(|c| c.id == "acme-pack-b")
         .unwrap()
         .result
         .is_ok());
     assert!(candidates
         .iter()
-        .find(|c| c.id == "bad")
+        .find(|c| c.id == "acme-pack-bad")
         .unwrap()
         .result
         .is_err());
@@ -619,11 +619,11 @@ fn multi_plugin_selection_targeted_update_and_discard() {
     // Selecting invalid or empty is rejected cleanly without losing pending state.
     assert!(mgr.confirm_repo_selection(j1, Vec::new()).is_err());
     assert!(mgr
-        .confirm_repo_selection(j1, vec!["bad".to_owned()])
+        .confirm_repo_selection(j1, vec!["acme-pack-bad".to_owned()])
         .is_err());
 
     // Select only `a` -> installs only `a` with subpath recorded and cleans .staging/.
-    mgr.confirm_repo_selection(j1, vec!["a".to_owned()])
+    mgr.confirm_repo_selection(j1, vec!["acme-pack-a".to_owned()])
         .unwrap();
     let installed = mgr.drain_events();
     let rec_a = installed
@@ -637,11 +637,11 @@ fn multi_plugin_selection_targeted_update_and_discard() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(rec_a.0.id, "a");
+    assert_eq!(rec_a.0.id, "acme-pack-a");
     assert_eq!(rec_a.0.subpath(), Some("plugins/a.gcplug"));
     assert_eq!(rec_a.1, 0);
-    assert!(plugins_dir.join("a.gcplug").is_dir());
-    assert!(!plugins_dir.join("b.gcplug").exists());
+    assert!(plugins_dir.join("acme-pack-a.gcplug").is_dir());
+    assert!(!plugins_dir.join("acme-pack-b.gcplug").exists());
     assert_staging_clean(&plugins_dir);
 
     // 2. Targeted single-plugin [Update] via target_subpath auto-completes.
@@ -689,7 +689,7 @@ fn multi_plugin_selection_targeted_update_and_discard() {
         .iter()
         .any(|e| matches!(e, PluginManagerEvent::Cancelled { job_id } if *job_id == j3)));
     assert_staging_clean(&plugins_dir);
-    assert!(!plugins_dir.join("b.gcplug").exists());
+    assert!(!plugins_dir.join("acme-pack-b.gcplug").exists());
 }
 
 #[test]
@@ -796,7 +796,7 @@ fn update_checks_deduplicate_by_repo_cap_concurrency_and_stop_on_429() {
             |x| matches!(x, PluginManagerEvent::SelectRepoPlugins { job_id, .. } if *job_id == jp),
         )
     });
-    mgr.confirm_repo_selection(jp, vec!["a".to_owned(), "b".to_owned()])
+    mgr.confirm_repo_selection(jp, vec!["acme-pack-a".to_owned(), "acme-pack-b".to_owned()])
         .unwrap();
     let batch = mgr.drain_events();
     let rem: Vec<usize> = batch
@@ -848,7 +848,7 @@ fn update_checks_deduplicate_by_repo_cap_concurrency_and_stop_on_429() {
         server.max_active(),
         MAX_UPDATE_CHECK_CONCURRENCY
     );
-    for id in ["a", "b"] {
+    for id in ["acme-pack-a", "acme-pack-b"] {
         assert!(evs.iter().any(|e| matches!(
             e,
             PluginManagerEvent::UpdateCheckItem {

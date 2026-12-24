@@ -322,8 +322,9 @@ fn rejects_size_entry_and_plugin_count_caps() {
         }
         zip.finish().unwrap();
     }
-    let err = extract_and_discover_archive(&many_path, &tmp.0.join("s-many"), &bundled, &cancel)
-        .unwrap_err();
+    let err =
+        extract_and_discover_archive(&many_path, &tmp.0.join("s-many"), &bundled, None, &cancel)
+            .unwrap_err();
     assert!(matches!(err, PluginManagerError::ArchiveLimit(_)));
 
     // > 32 plugins rejected.
@@ -425,7 +426,9 @@ fn rejects_bad_layouts_manifests_wgsl_tier2_api_version_and_bundled_collision() 
                 ("repo-main/manifest.toml", m_bundled.as_bytes(), None),
                 ("repo-main/assets/dot.png", b"\x89PNG\r\n\x1a\n", None),
             ],
-            vec!["tint-color".to_owned()],
+            // Install repo is acme/bad, so the internal id "tint-color" is
+            // namespaced to "acme-bad-tint-color" before the guard runs.
+            vec!["acme-bad-tint-color".to_owned()],
             "collides with a bundled plugin",
         ),
     ];
@@ -467,6 +470,7 @@ fn strips_suid_sgid_bits_during_extraction() {
         &zip_path,
         &staging,
         &HashSet::new(),
+        None,
         &std::sync::atomic::AtomicBool::new(false),
     )
     .unwrap();

@@ -302,12 +302,15 @@ pub fn download_archive(
 /// Safely extracts `archive_path` inside `staging_dir` (never calling `ZipArchive::extract()`),
 /// validates all entry paths/modes/collisions before writing any byte to disk, strips a single
 /// wrapper directory if present, discovers `1..=32` packages per `plugin-developer-guide.md` §2.3,
-/// re-roots standalone packages into `<staging_dir>/<id>.gcplug/`, and validates each package via
-/// `PluginRegistry::load_package()` plus the `bundled_ids` collision guard.
+/// namespaces each package id host-side as `<owner>-<repo>-<internal_id>` when `repo` is `Some`
+/// (M5b spec.md §6.3B — rewrites the staged manifest and renames the staged directory), re-roots
+/// standalone packages into `<staging_dir>/<namespaced_id>.gcplug/`, and validates each package
+/// via `PluginRegistry::load_package()` plus the `bundled_ids` collision guard.
 pub fn extract_and_discover_archive(
     archive_path: &Path,
     staging_dir: &Path,
     bundled_ids: &HashSet<String>,
+    repo: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<Vec<DiscoveredPackage>, PluginManagerError> {
     if cancel.load(Ordering::Acquire) {
@@ -325,7 +328,14 @@ pub fn extract_and_discover_archive(
         let _ = fs::remove_dir_all(&extract_dir);
     })?;
 
-    let result = discover_packages(&entries, &extract_dir, staging_dir, bundled_ids, cancel);
+    let result = discover_packages(
+        &entries,
+        &extract_dir,
+        staging_dir,
+        bundled_ids,
+        repo,
+        cancel,
+    );
     if result.is_err() {
         let _ = fs::remove_dir_all(&extract_dir);
     }
@@ -513,8 +523,10 @@ fn discover_packages(
     extract_dir: &Path,
     staging_dir: &Path,
     bundled_ids: &HashSet<String>,
+    repo: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<Vec<DiscoveredPackage>, PluginManagerError> {
+    let prefix = repo.map(namespace_prefix);
     let mut manifests: Vec<(Option<String>, String)> = Vec::new();
     let mut has_root_manifest = false;
 
@@ -562,7 +574,8 @@ fn discover_packages(
         )));
     }
 
-    // Root standalone repo: validate manifest id and re-root into `<staging_dir>/<id>.gcplug/`.
+    // Root standalone repo: validate manifest id, apply the GitHub namespace,
+    // and re-root into `<staging_dir>/<namespaced_id>.gcplug/`.
     if has_root_manifest {
         if cancel.load(Ordering::Acquire) {
             return Err(PluginManagerError::Cancelled);
@@ -574,7 +587,9 @@ fn discover_packages(
                 "invalid plugin id \"{id}\""
             )));
         }
-        let rerooted_dir = staging_dir.join(format!("{id}.gcplug"));
+        let namespaced = namespaced_id(prefix.as_deref(), &id);
+        reject_overlong_namespaced_id(&namespaced, repo)?;
+        let rerooted_dir = staging_dir.join(format!("{namespaced}.gcplug"));
         if rerooted_dir.exists() {
             let _ = fs::remove_dir_all(&rerooted_dir);
         }
@@ -584,16 +599,20 @@ fn discover_packages(
                 rerooted_dir.display()
             ))
         })?;
-        let loaded = validate_candidate_dir(&rerooted_dir, &id, bundled_ids);
+        if namespaced != id {
+            rewrite_manifest_id(&rerooted_dir.join("manifest.toml"), &namespaced)?;
+        }
+        let loaded = validate_candidate_dir(&rerooted_dir, &namespaced, bundled_ids);
         return Ok(vec![DiscoveredPackage {
-            id,
+            id: namespaced,
             subpath: None,
             package_dir: rerooted_dir,
             loaded,
         }]);
     }
 
-    // Folder or multi-plugin pack: reject duplicate IDs across the repo, then validate each sibling.
+    // Folder or multi-plugin pack: reject duplicate IDs across the repo, then
+    // namespace, rename, and validate each sibling.
     let mut seen_ids = HashSet::with_capacity(manifests.len());
     let mut discovered = Vec::with_capacity(manifests.len());
 
@@ -612,23 +631,33 @@ fn discover_packages(
             .unwrap_or_else(|| subpath.rsplit('/').next().unwrap_or(&subpath))
             .to_owned();
 
-        let (id, loaded) = match read_manifest_id(&manifest_path) {
+        let (id, staged_dir, loaded) = match read_manifest_id(&manifest_path) {
             Ok(parsed_id) => {
-                if !seen_ids.insert(parsed_id.clone()) {
+                let namespaced = namespaced_id(prefix.as_deref(), &parsed_id);
+                if !seen_ids.insert(namespaced.clone()) {
                     return Err(PluginManagerError::ArchiveInvalid(format!(
-                        "duplicate plugin id \"{parsed_id}\" in repository archive"
+                        "duplicate plugin id \"{namespaced}\" in repository archive"
                     )));
                 }
-                let res = validate_candidate_dir(&pkg_dir, &parsed_id, bundled_ids);
-                (parsed_id, res)
+                reject_overlong_namespaced_id(&namespaced, repo)?;
+                let namespaced_dir = rename_staged_dir(&pkg_dir, &namespaced)?;
+                if namespaced != parsed_id {
+                    rewrite_manifest_id(&namespaced_dir.join("manifest.toml"), &namespaced)?;
+                }
+                let res = validate_candidate_dir(&namespaced_dir, &namespaced, bundled_ids);
+                (namespaced, namespaced_dir, res)
             }
-            Err(err) => (fallback_id, Err(err)),
+            Err(err) => (
+                namespaced_id(prefix.as_deref(), &fallback_id),
+                pkg_dir,
+                Err(err),
+            ),
         };
 
         discovered.push(DiscoveredPackage {
             id,
             subpath: Some(subpath),
-            package_dir: pkg_dir,
+            package_dir: staged_dir,
             loaded,
         });
     }
@@ -647,6 +676,86 @@ fn validate_candidate_dir(
     }
     PluginRegistry::load_package(pkg_dir)
         .map_err(|err| PluginManagerError::ManifestInvalid(err.to_string()))
+}
+
+/// GitHub namespacing (M5b spec.md §6.3B): `<lowercase owner>-<lowercase repo>-`
+/// applied to every plugin id discovered from a GitHub-direct install.
+fn namespace_prefix(repo: &str) -> String {
+    format!("{}-", repo.to_lowercase().replace('/', "-"))
+}
+
+/// Applies `prefix` unless the id already carries it (double-prefix guard,
+/// M5b spec.md §6.3B). The guard is a prefix heuristic: a crafted internal id
+/// can impersonate another repo's namespace — accepted edge (see spec delta).
+fn namespaced_id(prefix: Option<&str>, id: &str) -> String {
+    match prefix {
+        Some(p) if !id.starts_with(p) => format!("{p}{id}"),
+        _ => id.to_owned(),
+    }
+}
+
+fn reject_overlong_namespaced_id(id: &str, repo: Option<&str>) -> Result<(), PluginManagerError> {
+    if id.len() > MAX_PLUGIN_ID_LEN {
+        return Err(PluginManagerError::ManifestInvalid(format!(
+            "namespaced plugin id \"{id}\" exceeds {MAX_PLUGIN_ID_LEN} chars; shorten the plugin id in the manifest{repo_note}",
+            repo_note = match repo {
+                Some(r) => format!(" for repo \"{r}\""),
+                None => String::new(),
+            }
+        )));
+    }
+    Ok(())
+}
+
+/// Rewrites only the top-level `id` line in a staged manifest copy (line-based,
+/// preserves comments and every other line); the source repo's manifest is never
+/// touched (host-applied rewrite, M5b spec.md §6.3B).
+fn rewrite_manifest_id(manifest_path: &Path, namespaced: &str) -> Result<(), PluginManagerError> {
+    let raw = fs::read_to_string(manifest_path).map_err(|err| {
+        PluginManagerError::Io(format!("failed to read {}: {err}", manifest_path.display()))
+    })?;
+    let mut out = String::with_capacity(raw.len() + namespaced.len());
+    let mut rewrote = false;
+    for line in raw.lines() {
+        if !rewrote && line.starts_with("id") {
+            out.push_str(&format!("id = \"{namespaced}\"\n"));
+            rewrote = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !rewrote {
+        return Err(PluginManagerError::ManifestInvalid(format!(
+            "manifest {} has no top-level id line to rewrite",
+            manifest_path.display()
+        )));
+    }
+    fs::write(manifest_path, out).map_err(|err| {
+        PluginManagerError::Io(format!(
+            "failed to rewrite {}: {err}",
+            manifest_path.display()
+        ))
+    })
+}
+
+/// Renames a staged package directory to `<namespaced>.gcplug` (basename must
+/// equal the manifest id — `validate_directory_name`, manifest.rs).
+fn rename_staged_dir(dir: &Path, namespaced: &str) -> Result<PathBuf, PluginManagerError> {
+    let new_dir = dir.with_file_name(format!("{namespaced}.gcplug"));
+    if new_dir == dir {
+        return Ok(new_dir);
+    }
+    if new_dir.exists() {
+        let _ = fs::remove_dir_all(&new_dir);
+    }
+    fs::rename(dir, &new_dir).map_err(|err| {
+        PluginManagerError::Io(format!(
+            "failed to rename staged package to {}: {err}",
+            new_dir.display()
+        ))
+    })?;
+    Ok(new_dir)
 }
 
 fn read_manifest_id(manifest_path: &Path) -> Result<String, PluginManagerError> {
@@ -1185,7 +1294,7 @@ mod tests {
             let zip_path = tmp.0.join(format!("{label}.zip"));
             let staging = tmp.0.join(format!("staging-{label}"));
             write_zip(&zip_path, entries);
-            let res = extract_and_discover_archive(&zip_path, &staging, &bundled, &cancel);
+            let res = extract_and_discover_archive(&zip_path, &staging, &bundled, None, &cancel);
             assert!(
                 matches!(res, Err(PluginManagerError::ArchiveInvalid(_))),
                 "case {label} should fail with ArchiveInvalid, got {res:?}"
@@ -1209,7 +1318,7 @@ mod tests {
         fs::write(&dup_zip, raw).unwrap();
         let staging_dup = tmp.0.join("staging-dup-exact");
         assert!(matches!(
-            extract_and_discover_archive(&dup_zip, &staging_dup, &bundled, &cancel),
+            extract_and_discover_archive(&dup_zip, &staging_dup, &bundled, None, &cancel),
             Err(PluginManagerError::ArchiveInvalid(_))
         ));
 
@@ -1225,7 +1334,7 @@ mod tests {
         zip.finish().unwrap();
         let staging_many = tmp.0.join("staging-many");
         assert!(matches!(
-            extract_and_discover_archive(&many_zip, &staging_many, &bundled, &cancel),
+            extract_and_discover_archive(&many_zip, &staging_many, &bundled, None, &cancel),
             Err(PluginManagerError::ArchiveLimit(_))
         ));
     }
@@ -1248,7 +1357,8 @@ mod tests {
                 ("alpha-main/README.md", b"hi", None),
             ],
         );
-        let found = extract_and_discover_archive(&z_root, &s_root, &bundled, &cancel).unwrap();
+        let found =
+            extract_and_discover_archive(&z_root, &s_root, &bundled, None, &cancel).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "alpha");
         assert_eq!(found[0].subpath, None);
@@ -1281,7 +1391,8 @@ mod tests {
                 ),
             ],
         );
-        let multi = extract_and_discover_archive(&z_multi, &s_multi, &bundled, &cancel).unwrap();
+        let multi =
+            extract_and_discover_archive(&z_multi, &s_multi, &bundled, None, &cancel).unwrap();
         assert_eq!(multi.len(), 2);
         assert_eq!(multi[0].id, "beta");
         assert_eq!(multi[0].subpath.as_deref(), Some("plugins/beta.gcplug"));
@@ -1303,7 +1414,7 @@ mod tests {
                 ("gamma.gcplug/assets/dot.png", b"\x89PNG\r\n\x1a\n", None),
             ],
         );
-        let flat = extract_and_discover_archive(&z_flat, &s_flat, &bundled, &cancel).unwrap();
+        let flat = extract_and_discover_archive(&z_flat, &s_flat, &bundled, None, &cancel).unwrap();
         assert_eq!(flat.len(), 1);
         assert_eq!(flat[0].subpath.as_deref(), Some("gamma.gcplug"));
         assert!(flat[0].loaded.is_ok());
@@ -1312,7 +1423,7 @@ mod tests {
         let z_empty = tmp.0.join("empty.zip");
         write_zip(&z_empty, &[("README.md", b"no plugin", None)]);
         assert!(matches!(
-            extract_and_discover_archive(&z_empty, &tmp.0.join("s-empty"), &bundled, &cancel),
+            extract_and_discover_archive(&z_empty, &tmp.0.join("s-empty"), &bundled, None, &cancel),
             Err(PluginManagerError::ArchiveInvalid(_))
         ));
 
@@ -1325,7 +1436,7 @@ mod tests {
             ],
         );
         assert!(matches!(
-            extract_and_discover_archive(&z_mixed, &tmp.0.join("s-mixed"), &bundled, &cancel),
+            extract_and_discover_archive(&z_mixed, &tmp.0.join("s-mixed"), &bundled, None, &cancel),
             Err(PluginManagerError::ArchiveInvalid(_))
         ));
 
@@ -1338,7 +1449,7 @@ mod tests {
             ],
         );
         assert!(matches!(
-            extract_and_discover_archive(&z_oob, &tmp.0.join("s-oob"), &bundled, &cancel),
+            extract_and_discover_archive(&z_oob, &tmp.0.join("s-oob"), &bundled, None, &cancel),
             Err(PluginManagerError::ArchiveInvalid(_))
         ));
 
@@ -1351,7 +1462,7 @@ mod tests {
             ],
         );
         assert!(matches!(
-            extract_and_discover_archive(&z_dupid, &tmp.0.join("s-dupid"), &bundled, &cancel),
+            extract_and_discover_archive(&z_dupid, &tmp.0.join("s-dupid"), &bundled, None, &cancel),
             Err(PluginManagerError::ArchiveInvalid(_))
         ));
 
@@ -1368,9 +1479,167 @@ mod tests {
         }
         zip.finish().unwrap();
         assert!(matches!(
-            extract_and_discover_archive(&z_33, &tmp.0.join("s-33"), &bundled, &cancel),
+            extract_and_discover_archive(&z_33, &tmp.0.join("s-33"), &bundled, None, &cancel),
             Err(PluginManagerError::ArchiveLimit(_))
         ));
+    }
+
+    #[test]
+    fn github_namespacing_rewrites_ids_dirs_and_skips_existing_prefix() {
+        let tmp = TempDir::new("namespace");
+        let cancel = AtomicBool::new(false);
+        let bundled: HashSet<String> = HashSet::new();
+
+        // 1. Root standalone: id namespaced, dir re-rooted to the namespaced
+        //    basename, manifest id rewritten, unrelated lines (comments) preserved.
+        let z_root = tmp.0.join("ns-root.zip");
+        let s_root = tmp.0.join("staging-ns-root");
+        let m_neon = format!("# kept comment\n{}", overlay_manifest("neon"));
+        write_zip(
+            &z_root,
+            &[
+                ("repo-main/manifest.toml", m_neon.as_bytes(), None),
+                ("repo-main/assets/dot.png", b"\x89PNG\r\n\x1a\n", None),
+            ],
+        );
+        let found =
+            extract_and_discover_archive(&z_root, &s_root, &bundled, Some("acme/repo"), &cancel)
+                .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "acme-repo-neon");
+        assert_eq!(found[0].subpath, None);
+        assert!(found[0].package_dir.ends_with("acme-repo-neon.gcplug"));
+        assert!(found[0].loaded.is_ok());
+        let staged_manifest =
+            fs::read_to_string(found[0].package_dir.join("manifest.toml")).unwrap();
+        assert!(
+            staged_manifest.contains("id = \"acme-repo-neon\""),
+            "{staged_manifest}"
+        );
+        assert!(
+            staged_manifest.starts_with("# kept comment"),
+            "{staged_manifest}"
+        );
+
+        // 2. Multi-plugin pack: staged dirs renamed to namespaced basenames,
+        //    recorded subpaths stay repo-relative, ids namespaced.
+        let z_multi = tmp.0.join("ns-multi.zip");
+        let s_multi = tmp.0.join("staging-ns-multi");
+        write_zip(
+            &z_multi,
+            &[
+                (
+                    "plugins/a.gcplug/manifest.toml",
+                    overlay_manifest("a").as_bytes(),
+                    None,
+                ),
+                (
+                    "plugins/a.gcplug/assets/dot.png",
+                    b"\x89PNG\r\n\x1a\n",
+                    None,
+                ),
+                (
+                    "plugins/b.gcplug/manifest.toml",
+                    overlay_manifest("b").as_bytes(),
+                    None,
+                ),
+                (
+                    "plugins/b.gcplug/assets/dot.png",
+                    b"\x89PNG\r\n\x1a\n",
+                    None,
+                ),
+            ],
+        );
+        let multi =
+            extract_and_discover_archive(&z_multi, &s_multi, &bundled, Some("acme/pack"), &cancel)
+                .unwrap();
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].id, "acme-pack-a");
+        assert_eq!(multi[0].subpath.as_deref(), Some("plugins/a.gcplug"));
+        assert!(multi[0].package_dir.ends_with("acme-pack-a.gcplug"));
+        assert!(multi[0].loaded.is_ok());
+        assert_eq!(multi[1].id, "acme-pack-b");
+        assert!(multi[1].loaded.is_ok());
+
+        // 3. Double-prefix guard: manifest id already starts with
+        //    `<owner>-<repo>-` -> no rewrite, no doubling.
+        let z_guard = tmp.0.join("ns-guard.zip");
+        let s_guard = tmp.0.join("staging-ns-guard");
+        write_zip(
+            &z_guard,
+            &[
+                (
+                    "manifest.toml",
+                    overlay_manifest("acme-repo-neon").as_bytes(),
+                    None,
+                ),
+                ("assets/dot.png", b"\x89PNG\r\n\x1a\n", None),
+            ],
+        );
+        let guard =
+            extract_and_discover_archive(&z_guard, &s_guard, &bundled, Some("acme/repo"), &cancel)
+                .unwrap();
+        assert_eq!(guard[0].id, "acme-repo-neon");
+        let guard_manifest =
+            fs::read_to_string(guard[0].package_dir.join("manifest.toml")).unwrap();
+        assert!(
+            guard_manifest.contains("id = \"acme-repo-neon\""),
+            "{guard_manifest}"
+        );
+        assert!(
+            !guard_manifest.contains("acme-repo-acme-repo"),
+            "{guard_manifest}"
+        );
+
+        // 4. Owner/repo case is normalized (GitHub is case-insensitive; ids are
+        //    lowercase-only).
+        let z_case = tmp.0.join("ns-case.zip");
+        let s_case = tmp.0.join("staging-ns-case");
+        write_zip(
+            &z_case,
+            &[
+                ("manifest.toml", overlay_manifest("neon").as_bytes(), None),
+                ("assets/dot.png", b"\x89PNG\r\n\x1a\n", None),
+            ],
+        );
+        let case =
+            extract_and_discover_archive(&z_case, &s_case, &bundled, Some("Acme/Repo"), &cancel)
+                .unwrap();
+        assert_eq!(case[0].id, "acme-repo-neon");
+
+        // 5. No repo context -> flat ids (offline layout tests).
+        let z_flat = tmp.0.join("ns-flat.zip");
+        let s_flat = tmp.0.join("staging-ns-flat");
+        write_zip(
+            &z_flat,
+            &[
+                ("manifest.toml", overlay_manifest("neon").as_bytes(), None),
+                ("assets/dot.png", b"\x89PNG\r\n\x1a\n", None),
+            ],
+        );
+        let flat = extract_and_discover_archive(&z_flat, &s_flat, &bundled, None, &cancel).unwrap();
+        assert_eq!(flat[0].id, "neon");
+
+        // 6. Namespaced composite over MAX_PLUGIN_ID_LEN is rejected with an
+        //    actionable error and staging is cleaned.
+        let z_long = tmp.0.join("ns-long.zip");
+        let s_long = tmp.0.join("staging-ns-long");
+        let long_id = "a".repeat(120);
+        write_zip(
+            &z_long,
+            &[
+                ("manifest.toml", overlay_manifest(&long_id).as_bytes(), None),
+                ("assets/dot.png", b"\x89PNG\r\n\x1a\n", None),
+            ],
+        );
+        let err =
+            extract_and_discover_archive(&z_long, &s_long, &bundled, Some("acme/repo"), &cancel)
+                .unwrap_err();
+        assert!(
+            matches!(err, PluginManagerError::ManifestInvalid(_)),
+            "expected ManifestInvalid, got {err:?}"
+        );
+        assert!(!s_long.join(EXTRACT_DIR_NAME).exists());
     }
 
     #[test]
@@ -1394,6 +1663,7 @@ mod tests {
             &zip_path,
             &staging,
             &HashSet::new(),
+            None,
             &AtomicBool::new(false),
         )
         .unwrap_err();
