@@ -544,33 +544,7 @@ fn plugin_picker(
             if show_empty_caption {
                 ui.weak(strings.empty_state_card(0.0));
             }
-            // Built-in matting starters (unblocked in M6; disabled only at MAX_LAYERS).
             let caption_size = theme::caption_font().size;
-            ui.horizontal_wrapped(|ui| {
-                let mut cutout_btn = ui.add_enabled(
-                    !at_cap,
-                    Button::new(strings.get(StrKey::BuiltinPersonCutout)).small(),
-                );
-                if at_cap {
-                    cutout_btn = cutout_btn.on_hover_text(strings.get(StrKey::MaxLayersReached));
-                }
-                if cutout_btn.clicked() {
-                    actions.push(LayerStackAction::AddBuiltinPersonCutout);
-                }
-                let mut blur_btn = ui.add_enabled(
-                    !at_cap,
-                    Button::new(strings.get(StrKey::BuiltinBackgroundBlur)).small(),
-                );
-                if at_cap {
-                    blur_btn = blur_btn.on_hover_text(strings.get(StrKey::MaxLayersReached));
-                }
-                if blur_btn.clicked() {
-                    actions.push(LayerStackAction::AddBuiltinBackgroundBlur);
-                }
-            });
-            if !manifests.is_empty() {
-                ui.separator();
-            }
             if at_cap {
                 ui.weak(RichText::new(strings.get(StrKey::MaxLayersReached)).size(caption_size));
             }
@@ -933,11 +907,19 @@ fn layer_row(
                 {
                     render_rename_editor(ui, state, out, actions, row.instance_id);
                 } else {
-                    ui.add(
-                        Label::new(RichText::new(format!("#{} {name}", row.instance_id)))
-                            .truncate(),
-                    )
-                    .on_hover_text(name.as_str());
+                    let title_resp = ui
+                        .add(
+                            Label::new(RichText::new(format!("#{} {name}", row.instance_id)))
+                                .truncate()
+                                .selectable(false)
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_text(name.as_str());
+                    if title_resp.clicked() {
+                        state.roving_index = Some(index);
+                        ui.ctx().memory_mut(|m| m.request_focus(row_id));
+                        out.push(UiCommand::SelectLayer(Some(row.instance_id)));
+                    }
                 }
 
                 // Right-aligned cost badge + menu button. UX-03: painted

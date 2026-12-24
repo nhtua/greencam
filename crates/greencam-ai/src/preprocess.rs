@@ -29,13 +29,24 @@ pub const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 /// Standard ImageNet per-channel RGB standard deviation.
 pub const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 
+/// Precomputes per-channel `(scale, bias)` such that `normalize(x) = x * scale[c] + bias[c]`.
 #[inline]
-fn normalize_channel(val: u8, channel: usize, norm: NormSpec) -> f32 {
-    let x = f32::from(val);
+const fn norm_affine(norm: NormSpec) -> ([f32; 3], [f32; 3]) {
     match norm {
-        NormSpec::ZeroToOne => x / 255.0,
-        NormSpec::MinusOneToOne => (x - 127.5) / 127.5,
-        NormSpec::ImageNet => (x / 255.0 - IMAGENET_MEAN[channel]) / IMAGENET_STD[channel],
+        NormSpec::ZeroToOne => ([1.0 / 255.0; 3], [0.0; 3]),
+        NormSpec::MinusOneToOne => ([1.0 / 127.5; 3], [-1.0; 3]),
+        NormSpec::ImageNet => (
+            [
+                1.0 / (255.0 * IMAGENET_STD[0]),
+                1.0 / (255.0 * IMAGENET_STD[1]),
+                1.0 / (255.0 * IMAGENET_STD[2]),
+            ],
+            [
+                -IMAGENET_MEAN[0] / IMAGENET_STD[0],
+                -IMAGENET_MEAN[1] / IMAGENET_STD[1],
+                -IMAGENET_MEAN[2] / IMAGENET_STD[2],
+            ],
+        ),
     }
 }
 
@@ -81,23 +92,24 @@ pub fn normalize_rgb8_into(
         ))));
     }
 
+    let (scale, bias) = norm_affine(norm);
     let (rgb_pixels, _) = rgb8.as_chunks::<3>();
     match layout {
         TensorLayout::Nchw => {
             let (r_plane, rest) = dst.split_at_mut(pixels);
             let (g_plane, b_plane) = rest.split_at_mut(pixels);
             for (idx, px) in rgb_pixels.iter().enumerate() {
-                r_plane[idx] = normalize_channel(px[0], 0, norm);
-                g_plane[idx] = normalize_channel(px[1], 1, norm);
-                b_plane[idx] = normalize_channel(px[2], 2, norm);
+                r_plane[idx] = f32::from(px[0]) * scale[0] + bias[0];
+                g_plane[idx] = f32::from(px[1]) * scale[1] + bias[1];
+                b_plane[idx] = f32::from(px[2]) * scale[2] + bias[2];
             }
         }
         TensorLayout::Nhwc => {
             let (dst_pixels, _) = dst.as_chunks_mut::<3>();
             for (src_px, dst_px) in rgb_pixels.iter().zip(dst_pixels.iter_mut()) {
-                dst_px[0] = normalize_channel(src_px[0], 0, norm);
-                dst_px[1] = normalize_channel(src_px[1], 1, norm);
-                dst_px[2] = normalize_channel(src_px[2], 2, norm);
+                dst_px[0] = f32::from(src_px[0]) * scale[0] + bias[0];
+                dst_px[1] = f32::from(src_px[1]) * scale[1] + bias[1];
+                dst_px[2] = f32::from(src_px[2]) * scale[2] + bias[2];
             }
         }
     }
@@ -172,61 +184,106 @@ pub fn normalize_rgb8_resized_into(
     let dh = dst_h as usize;
     let scale_x = sw as f32 / dw as f32;
     let scale_y = sh as f32 / dh as f32;
-
-    let sample_channel =
-        |x0: usize, y0: usize, x1: usize, y1: usize, fx: f32, fy: f32, c: usize| {
-            let p00 = f32::from(rgb8[(y0 * sw + x0) * 3 + c]);
-            let p10 = f32::from(rgb8[(y0 * sw + x1) * 3 + c]);
-            let p01 = f32::from(rgb8[(y1 * sw + x0) * 3 + c]);
-            let p11 = f32::from(rgb8[(y1 * sw + x1) * 3 + c]);
-            let top = p00 + (p10 - p00) * fx;
-            let bot = p01 + (p11 - p01) * fx;
-            let val = (top + (bot - top) * fy).clamp(0.0, 255.0);
-            match norm {
-                NormSpec::ZeroToOne => val / 255.0,
-                NormSpec::MinusOneToOne => (val - 127.5) / 127.5,
-                NormSpec::ImageNet => (val / 255.0 - IMAGENET_MEAN[c]) / IMAGENET_STD[c],
-            }
-        };
+    let max_x = (sw - 1) as f32;
+    let max_y = (sh - 1) as f32;
+    let (scale, bias) = norm_affine(norm);
 
     match layout {
         TensorLayout::Nchw => {
             let (r_plane, rest) = dst.split_at_mut(dst_pixels);
             let (g_plane, b_plane) = rest.split_at_mut(dst_pixels);
             for dy in 0..dh {
-                let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
+                let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_y);
                 let y0 = sy.floor() as usize;
                 let y1 = (y0 + 1).min(sh - 1);
                 let fy = sy - y0 as f32;
+                let inv_fy = 1.0 - fy;
+                let row0 = y0 * sw;
+                let row1 = y1 * sw;
                 let row = dy * dw;
                 for dx in 0..dw {
-                    let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
+                    let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_x);
                     let x0 = sx.floor() as usize;
                     let x1 = (x0 + 1).min(sw - 1);
                     let fx = sx - x0 as f32;
+                    let inv_fx = 1.0 - fx;
+                    let w00 = inv_fx * inv_fy;
+                    let w10 = fx * inv_fy;
+                    let w01 = inv_fx * fy;
+                    let w11 = fx * fy;
+                    let i00 = (row0 + x0) * 3;
+                    let i10 = (row0 + x1) * 3;
+                    let i01 = (row1 + x0) * 3;
+                    let i11 = (row1 + x1) * 3;
                     let idx = row + dx;
-                    r_plane[idx] = sample_channel(x0, y0, x1, y1, fx, fy, 0);
-                    g_plane[idx] = sample_channel(x0, y0, x1, y1, fx, fy, 1);
-                    b_plane[idx] = sample_channel(x0, y0, x1, y1, fx, fy, 2);
+
+                    let r = (f32::from(rgb8[i00]) * w00
+                        + f32::from(rgb8[i10]) * w10
+                        + f32::from(rgb8[i01]) * w01
+                        + f32::from(rgb8[i11]) * w11)
+                        .clamp(0.0, 255.0);
+                    let g = (f32::from(rgb8[i00 + 1]) * w00
+                        + f32::from(rgb8[i10 + 1]) * w10
+                        + f32::from(rgb8[i01 + 1]) * w01
+                        + f32::from(rgb8[i11 + 1]) * w11)
+                        .clamp(0.0, 255.0);
+                    let b = (f32::from(rgb8[i00 + 2]) * w00
+                        + f32::from(rgb8[i10 + 2]) * w10
+                        + f32::from(rgb8[i01 + 2]) * w01
+                        + f32::from(rgb8[i11 + 2]) * w11)
+                        .clamp(0.0, 255.0);
+
+                    r_plane[idx] = r * scale[0] + bias[0];
+                    g_plane[idx] = g * scale[1] + bias[1];
+                    b_plane[idx] = b * scale[2] + bias[2];
                 }
             }
         }
         TensorLayout::Nhwc => {
             for dy in 0..dh {
-                let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, (sh - 1) as f32);
+                let sy = ((dy as f32 + 0.5) * scale_y - 0.5).clamp(0.0, max_y);
                 let y0 = sy.floor() as usize;
                 let y1 = (y0 + 1).min(sh - 1);
                 let fy = sy - y0 as f32;
+                let inv_fy = 1.0 - fy;
+                let row0 = y0 * sw;
+                let row1 = y1 * sw;
                 let row = dy * dw;
                 for dx in 0..dw {
-                    let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, (sw - 1) as f32);
+                    let sx = ((dx as f32 + 0.5) * scale_x - 0.5).clamp(0.0, max_x);
                     let x0 = sx.floor() as usize;
                     let x1 = (x0 + 1).min(sw - 1);
                     let fx = sx - x0 as f32;
+                    let inv_fx = 1.0 - fx;
+                    let w00 = inv_fx * inv_fy;
+                    let w10 = fx * inv_fy;
+                    let w01 = inv_fx * fy;
+                    let w11 = fx * fy;
+                    let i00 = (row0 + x0) * 3;
+                    let i10 = (row0 + x1) * 3;
+                    let i01 = (row1 + x0) * 3;
+                    let i11 = (row1 + x1) * 3;
                     let base = (row + dx) * 3;
-                    dst[base] = sample_channel(x0, y0, x1, y1, fx, fy, 0);
-                    dst[base + 1] = sample_channel(x0, y0, x1, y1, fx, fy, 1);
-                    dst[base + 2] = sample_channel(x0, y0, x1, y1, fx, fy, 2);
+
+                    let r = (f32::from(rgb8[i00]) * w00
+                        + f32::from(rgb8[i10]) * w10
+                        + f32::from(rgb8[i01]) * w01
+                        + f32::from(rgb8[i11]) * w11)
+                        .clamp(0.0, 255.0);
+                    let g = (f32::from(rgb8[i00 + 1]) * w00
+                        + f32::from(rgb8[i10 + 1]) * w10
+                        + f32::from(rgb8[i01 + 1]) * w01
+                        + f32::from(rgb8[i11 + 1]) * w11)
+                        .clamp(0.0, 255.0);
+                    let b = (f32::from(rgb8[i00 + 2]) * w00
+                        + f32::from(rgb8[i10 + 2]) * w10
+                        + f32::from(rgb8[i01 + 2]) * w01
+                        + f32::from(rgb8[i11 + 2]) * w11)
+                        .clamp(0.0, 255.0);
+
+                    dst[base] = r * scale[0] + bias[0];
+                    dst[base + 1] = g * scale[1] + bias[1];
+                    dst[base + 2] = b * scale[2] + bias[2];
                 }
             }
         }

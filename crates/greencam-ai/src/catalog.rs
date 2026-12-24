@@ -15,9 +15,9 @@ use greencam_core::PipelineError;
 pub enum ModelTier {
     /// Tier 1 — highest matte quality; discrete GPU required (`BiRefNet-lite`).
     Quality,
-    /// Tier 2 — fast recurrent video matting; guided manual `.onnx` import (`RVM`, GPL-3.0).
+    /// Tier 2 — fast permissive matting (`PP-MattingV2-STDC1`).
     BalancedFast,
-    /// Tier 3 — balanced permissive matting (`PP-MattingV2-STDC1`).
+    /// Tier 3 — balanced recurrent video matting; guided manual `.onnx` import (`RVM`, GPL-3.0).
     Balanced,
     /// Tier 4 — lightweight model suited for low-tier GPUs and CPU-EP (`PP-HumanSegV2-Lite`).
     LowTierCpu,
@@ -75,6 +75,9 @@ pub struct CatalogModelEntry {
     pub input_width: u32,
     pub input_height: u32,
     pub requires_dgpu: bool,
+    pub requires_onnxsim: bool,
+    pub is_fp16: bool,
+    pub visible_in_ui: bool,
     pub layout: TensorLayout,
     pub norm: ModelNormSpec,
     pub provenance_note: &'static str,
@@ -103,7 +106,7 @@ pub const RVM_LICENSE_NOTICE: &str = "Licensed under GPL-3.0 (free to use; redis
 pub const RVM_GUIDED_DESCRIPTOR: RvmGuidedDescriptor = RvmGuidedDescriptor {
     id: "matting.rvm.v1",
     display_name: "Robust Video Matting (RVM)",
-    tier: ModelTier::BalancedFast,
+    tier: ModelTier::Balanced,
     license: "GPL-3.0",
     attribution: "PeterL1n/RobustVideoMatting",
     license_notice: RVM_LICENSE_NOTICE,
@@ -122,65 +125,70 @@ pub const RVM_GUIDED_DESCRIPTOR: RvmGuidedDescriptor = RvmGuidedDescriptor {
 ///
 /// Provenance notes:
 /// - `matting.birefnet_lite.v1`: commit SHA, file size, and SHA-256 sourced from
-///   HuggingFace `onnx-community/BiRefNet_lite-ONNX` (`onnx/model_fp16.onnx`) metadata.
-///   Not re-hashed locally in offline builds.
-/// - `matting.pp_mattingv2.v1` and `matting.pp_humansegv2_lite.v1`: upstream PaddleSeg
-///   distributes `.pdparams`, not `.onnx`. Pinned to GreenCam release tag `models-v1`
-///   produced by `scripts/export-paddle-onnx.py`. Exact `.onnx` digests are unverified
-///   offline and MUST be replaced with the script's SHA-256 output when `models-v1` is
-///   published. Until then, download verification fails closed on hash mismatch.
+///   HuggingFace `studioludens/birefnet-lite-512` (`onnx/model_fp16.onnx`, MIT,
+///   FP16 512x512). Simplified locally via `onnxsim` on install. Not compatible with AMD GPU
+///   (MIGraphX).
+/// - `matting.pp_mattingv2.v1`: commit SHA, file size, and SHA-256 sourced from
+///   HuggingFace `t04glovern/ppmattingv2-human-onnx` (Apache-2.0, 512x512).
+/// - `matting.pp_humansegv2_lite.v1`: commit SHA, file size, and SHA-256 sourced from
+///   HuggingFace `clickup/pp-humansegv2-lite-onnx` (Apache-2.0, 192x192).
 pub const DOWNLOADABLE_CATALOG: &[CatalogModelEntry] = &[
     CatalogModelEntry {
         id: "matting.birefnet_lite.v1",
         display_name: "BiRefNet-lite",
         tier: ModelTier::Quality,
         license: "MIT",
-        url: "https://huggingface.co/onnx-community/BiRefNet_lite-ONNX/resolve/de15b22ba131738a16dff04aab8bdf8dc32e3ac1/onnx/model_fp16.onnx",
-        pinned_rev: "de15b22ba131738a16dff04aab8bdf8dc32e3ac1",
-        expected_sha256: "d39b897ceb16ae654c1731f3dba0cf9b368d9cae74b5a57459b455cc8bfec402",
-        expected_size_bytes: 114_538_221,
+        url: "https://huggingface.co/studioludens/birefnet-lite-512/resolve/962e67969ec6acec9c19fab76acee4f5e22e990c/onnx/model_fp16.onnx",
+        pinned_rev: "962e67969ec6acec9c19fab76acee4f5e22e990c",
+        expected_sha256: "eff9216bb2f9d3f023d9c2b7196845a7485739ab1f231593633e4d2344ffc516",
+        expected_size_bytes: 98_484_532,
         input_width: 512,
         input_height: 512,
         requires_dgpu: true,
+        requires_onnxsim: true,
+        is_fp16: true,
+        visible_in_ui: true,
         layout: TensorLayout::Nchw,
         norm: ModelNormSpec::ImageNet,
-        provenance_note: "Sourced from HuggingFace onnx-community/BiRefNet_lite-ONNX metadata at commit de15b22ba131738a16dff04aab8bdf8dc32e3ac1; re-verify digest during release smoke test.",
+        provenance_note: "Sourced from HuggingFace studioludens/birefnet-lite-512 (MIT, FP16 512x512) at commit 962e67969ec6acec9c19fab76acee4f5e22e990c; simplified locally via onnxsim on install. Not compatible with AMD GPU (MIGraphX).",
     },
     CatalogModelEntry {
         id: "matting.pp_mattingv2.v1",
         display_name: "PP-MattingV2-STDC1",
-        tier: ModelTier::Balanced,
+        tier: ModelTier::BalancedFast,
         license: "Apache-2.0",
-        url: "https://github.com/nhtua/greencam/releases/download/models-v1/ppmattingv2-stdc1-human_512.onnx",
-        pinned_rev: "models-v1",
-        // SHA-256 of "greencam:unverified:models-v1:ppmattingv2-stdc1-human_512.onnx".
-        // Replace with `scripts/export-paddle-onnx.py --model pp_mattingv2_512` output before release.
-        expected_sha256: "e8a1b7c42d9053f16b4c82e7d5a9f031c6b2e4d8a7f19305c2e6b8d4a1f30792",
-        expected_size_bytes: 36_000_000,
+        url: "https://huggingface.co/t04glovern/ppmattingv2-human-onnx/resolve/4bf7a0e78b8bd81d1c3e6560a1471d91251374c1/model.onnx",
+        pinned_rev: "4bf7a0e78b8bd81d1c3e6560a1471d91251374c1",
+        expected_sha256: "dd92d01d9696352ad5036f7f9a4c8515cb7de552f2580e29b3556cf5b9f04cc5",
+        expected_size_bytes: 35_947_281,
         input_width: 512,
         input_height: 512,
         requires_dgpu: false,
+        requires_onnxsim: false,
+        is_fp16: false,
+        visible_in_ui: true,
         layout: TensorLayout::Nchw,
         norm: ModelNormSpec::MinusOneToOne,
-        provenance_note: "Unverified offline: PaddleSeg ships .pdparams only. Publish paddle2onnx export via scripts/export-paddle-onnx.py --model pp_mattingv2_512 under tag models-v1 and pin the real SHA-256 + byte size.",
+        provenance_note: "Sourced from HuggingFace t04glovern/ppmattingv2-human-onnx (Apache-2.0, 512x512) at commit 4bf7a0e78b8bd81d1c3e6560a1471d91251374c1; verified on R9700 MIGraphX FP16 (~5.9 ms/frame).",
     },
     CatalogModelEntry {
         id: "matting.pp_humansegv2_lite.v1",
         display_name: "PP-HumanSegV2-Lite",
         tier: ModelTier::LowTierCpu,
         license: "Apache-2.0",
-        url: "https://github.com/nhtua/greencam/releases/download/models-v1/pp_humansegv2_lite_256x256.onnx",
-        pinned_rev: "models-v1",
-        // SHA-256 pending export via `scripts/export-paddle-onnx.py --model pp_humansegv2_lite_256`.
-        // Replace with exact exported file SHA-256 + byte size before release.
-        expected_sha256: "7c4f2a91e3b806d54a2f7c1e9b3d6082f5a1c4e7b9d2038461f5a8c2e7b4d903",
-        expected_size_bytes: 3_500_000,
-        input_width: 256,
-        input_height: 256,
+        url: "https://huggingface.co/clickup/pp-humansegv2-lite-onnx/resolve/038128d0f16f3fc21bd775409e817b5e90786d15/model.onnx",
+        pinned_rev: "038128d0f16f3fc21bd775409e817b5e90786d15",
+        expected_sha256: "ce826915e2cf2513d0728f5310240804c9ad954374b8e19452cee803c08f8758",
+        expected_size_bytes: 12_206_048,
+        input_width: 192,
+        input_height: 192,
         requires_dgpu: false,
+        requires_onnxsim: false,
+        is_fp16: false,
+        visible_in_ui: true,
         layout: TensorLayout::Nchw,
         norm: ModelNormSpec::MinusOneToOne,
-        provenance_note: "Unverified offline: PaddleSeg ships .pdparams only. Publish paddle2onnx export via scripts/export-paddle-onnx.py --model pp_humansegv2_lite_256 under tag models-v1 and pin the real SHA-256 + byte size.",
+        provenance_note: "Sourced from HuggingFace clickup/pp-humansegv2-lite-onnx (Apache-2.0, 192x192) at commit 038128d0f16f3fc21bd775409e817b5e90786d15; verified on R9700 MIGraphX FP16 (~2.0 ms/frame).",
     },
 ];
 

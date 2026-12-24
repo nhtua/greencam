@@ -532,6 +532,12 @@ pub enum StrKey {
     AiModelsZeroBundledNote,
     /// AI Engine idle status line.
     AiStatusIdle,
+    /// AI Engine loading/compiling status line.
+    AiStatusLoading,
+    /// Inline compatibility notice shown on BiRefNet model card.
+    BiRefNetAmdWarning,
+    /// Inline Inspector notice when a matting plugin is selected without an active model.
+    LayerRequiresMattingModelNotice,
     /// AI Engine CPU fallback label.
     AiStatusCpuFallback,
     /// CPU-EP automatic clamp badge: `"M256 clamp (CPU-EP)"`.
@@ -558,8 +564,10 @@ pub enum StrKey {
     ModelActionDownload,
     /// Model card button: `"Cancel"`.
     ModelActionCancel,
-    /// Model card button: `"Use model"`.
+    /// Model card button: `"Activate"`.
     ModelActionUse,
+    /// Model card button: `"Disable"`.
+    ModelActionDisable,
     /// Model card button: `"Delete"`.
     ModelActionDelete,
     /// Model card inline confirm button: `"Confirm"`.
@@ -662,4 +670,50 @@ pub enum StrKey {
     SetupModalLogsLabel,
     /// Setup modal close button: `"Close"`.
     SetupModalClose,
+    /// Model Manager modal title: `"AI Model Manager"`.
+    ModelModalTitle,
+    /// Model Manager modal intro text.
+    ModelModalIntro,
+    /// Model Manager modal row: `"Tier"`.
+    ModelModalTierLabel,
+    /// Model Manager modal row: `"License"`.
+    ModelModalLicenseLabel,
+    /// Model Manager modal row: `"Input Resolution"`.
+    ModelModalInputLabel,
+    /// Model Manager modal row: `"Download Size"`.
+    ModelModalSizeLabel,
+    /// Model Manager modal row: `"Post-Download"`.
+    ModelModalOptimizeLabel,
+    /// Model Manager modal post-download value for onnxsim optimization.
+    ModelModalOptimizeOnnxsim,
+    /// Model Manager modal post-download value for direct ONNX.
+    ModelModalOptimizeNone,
+    /// Model Manager modal row: `"Status"`.
+    ModelModalStatusLabel,
+    /// Model Manager modal log header: `"Activity log"`.
+    ModelModalLogsLabel,
+    /// Model Manager modal primary button: `"Download & Optimize"`.
+    ModelModalDownloadAndOptimize,
+    /// Model Manager modal close button: `"Close"`.
+    ModelModalClose,
+    /// Action opening the Model Manager modal: `"Open Model Manager…"`.
+    ModelActionOpenManager,
+    /// Model card action: `"Setup…"`.
+    ModelActionSetup,
+    /// Model card action: `"Manage…"`.
+    ModelActionManage,
+    /// Model card action: `"View Progress…"`.
+    ModelActionViewProgress,
+    /// Model converting status: `"Optimizing (onnxsim)…"`.
+    ModelStateConverting,
+    /// Model Manager action: `"Convert"`.
+    ModelActionConvert,
+    /// Model Manager selector tab: `"Custom .onnx"`.
+    ModelModalCustomTitle,
+    /// Model Manager post-import value for local RVM/custom conversion.
+    ModelModalOptimizeAutoImport,
+    /// Model Manager license label for custom imported `.onnx` models: `"Custom"`.
+    ModelModalCustomLicense,
+    /// Model Manager RVM supported static presets label: `"256×256 · 512×512"`.
+    ModelModalRvmInputResolutions,
 }

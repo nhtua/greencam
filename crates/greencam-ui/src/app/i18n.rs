@@ -320,6 +320,11 @@ impl StringTable {
             StrKey::MattingModelsHeader => "Matting Models",
             StrKey::AiModelsZeroBundledNote => "Stored in user data (0 bundled)",
             StrKey::AiStatusIdle => "Idle · 0.0 ms — add a matting layer",
+            StrKey::AiStatusLoading => "Loading / compiling model…",
+            StrKey::BiRefNetAmdWarning => "not compatible with AMD GPU",
+            StrKey::LayerRequiresMattingModelNotice => {
+                "This plugin requires a matting model. Please go to the AI Models tab to activate one."
+            }
             StrKey::AiStatusCpuFallback => "CPU fallback",
             StrKey::M256ClampBadge => "M256 clamp (CPU-EP)",
             StrKey::AiMissingModelTitle => "AI Model Required",
@@ -335,7 +340,8 @@ impl StringTable {
             StrKey::ModelTierLowTier => "Low-Tier",
             StrKey::ModelActionDownload => "Download",
             StrKey::ModelActionCancel => "Cancel",
-            StrKey::ModelActionUse => "Use model",
+            StrKey::ModelActionUse => "Activate",
+            StrKey::ModelActionDisable => "Disable",
             StrKey::ModelActionDelete => "Delete",
             StrKey::ModelActionConfirm => "Confirm",
             StrKey::ModelActionRetry => "Retry",
@@ -399,6 +405,33 @@ impl StringTable {
             StrKey::SetupModalInstalling => "Installing…",
             StrKey::SetupModalLogsLabel => "Installation log",
             StrKey::SetupModalClose => "Close",
+            StrKey::ModelModalTitle => "AI Model Manager",
+            StrKey::ModelModalIntro => "Review model details, download weights, and run local ONNX optimization for GPU compatibility.",
+            StrKey::ModelModalTierLabel => "Tier",
+            StrKey::ModelModalLicenseLabel => "License",
+            StrKey::ModelModalInputLabel => "Input Resolution",
+            StrKey::ModelModalSizeLabel => "Download Size",
+            StrKey::ModelModalOptimizeLabel => "Post-Download",
+            StrKey::ModelModalOptimizeOnnxsim => {
+                "Local onnxsim graph optimization (required for AMD MIGraphX)"
+            }
+            StrKey::ModelModalOptimizeNone => "Direct ONNX (no conversion needed)",
+            StrKey::ModelModalStatusLabel => "Status",
+            StrKey::ModelModalLogsLabel => "Activity log",
+            StrKey::ModelModalDownloadAndOptimize => "Download & Optimize",
+            StrKey::ModelModalClose => "Close",
+            StrKey::ModelActionOpenManager => "Open Model Manager…",
+            StrKey::ModelActionSetup => "Setup…",
+            StrKey::ModelActionManage => "Manage…",
+            StrKey::ModelActionViewProgress => "View Progress…",
+            StrKey::ModelStateConverting => "Optimizing (onnxsim)…",
+            StrKey::ModelActionConvert => "Convert",
+            StrKey::ModelModalCustomTitle => "Custom .onnx",
+            StrKey::ModelModalOptimizeAutoImport => {
+                "Auto-runs local onnxsim optimization on import (static shapes for MIGraphX)"
+            }
+            StrKey::ModelModalCustomLicense => "Custom",
+            StrKey::ModelModalRvmInputResolutions => "256×256 · 512×512",
         }
     }
 
@@ -893,6 +926,9 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         MattingModelsHeader,
         AiModelsZeroBundledNote,
         AiStatusIdle,
+        AiStatusLoading,
+        BiRefNetAmdWarning,
+        LayerRequiresMattingModelNotice,
         AiStatusCpuFallback,
         M256ClampBadge,
         AiMissingModelTitle,
@@ -907,6 +943,7 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         ModelActionDownload,
         ModelActionCancel,
         ModelActionUse,
+        ModelActionDisable,
         ModelActionDelete,
         ModelActionConfirm,
         ModelActionRetry,
@@ -958,6 +995,24 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         SetupModalInstalling,
         SetupModalLogsLabel,
         SetupModalClose,
+        ModelModalTitle,
+        ModelModalIntro,
+        ModelModalTierLabel,
+        ModelModalLicenseLabel,
+        ModelModalInputLabel,
+        ModelModalSizeLabel,
+        ModelModalOptimizeLabel,
+        ModelModalOptimizeOnnxsim,
+        ModelModalOptimizeNone,
+        ModelModalStatusLabel,
+        ModelModalLogsLabel,
+        ModelModalDownloadAndOptimize,
+        ModelModalClose,
+        ModelActionOpenManager,
+        ModelActionSetup,
+        ModelActionManage,
+        ModelActionViewProgress,
+        ModelStateConverting,
     ]
 }
 

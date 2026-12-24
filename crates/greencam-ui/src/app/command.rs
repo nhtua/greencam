@@ -74,10 +74,12 @@ pub enum UiCommand {
     SelectModel(String),
     /// Start downloading a permissive catalog model on a background thread.
     DownloadModel(String),
-    /// Cancel an in-flight model download.
+    /// Cancel an in-flight model download or conversion.
     CancelModelDownload(String),
     /// Delete an installed model (drains active session first).
     DeleteModel(String),
+    /// Re-run local `onnxsim` conversion on an already-imported `.onnx` model.
+    ConvertModel(String),
     /// Open the native `.onnx` file picker for RVM or custom models.
     RequestModelFilePick(ModelPickerTarget),
     /// Store or clear a validated RVM or custom `.onnx` path (never dirty).

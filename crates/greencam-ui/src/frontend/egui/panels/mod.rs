@@ -62,6 +62,10 @@ pub enum PanelIntent {
     ReprobeSystemSetup,
     /// Close the guided system dependencies setup modal.
     CloseSystemSetup,
+    /// Open the guided AI Model Manager modal, optionally selecting a catalog model ID.
+    OpenModelManager(Option<String>),
+    /// Close the guided AI Model Manager modal.
+    CloseModelManager,
     /// Two-phase `GpuDeviceLost` banner `"Re-enable all"` (shell calls
     /// [`crate::app::controller::AppController::re_enable_all`]).
     ReEnableAll,
@@ -742,6 +746,8 @@ pub struct StudioShell {
     setup_notice_until: Option<std::time::Instant>,
     /// Guided system dependencies setup modal state.
     pub setup_modal: modals::SystemSetupModalState,
+    /// Guided AI Model Manager modal state.
+    pub model_manager_modal: modals::ModelManagerModalState,
     /// Queued `(StartSystemSetup, ReprobeSystemSetup)` requests for the window shell.
     pending_setup_password: Option<String>,
     want_setup_reprobe: bool,
@@ -800,6 +806,7 @@ impl StudioShell {
             setup_notice: None,
             setup_notice_until: None,
             setup_modal: modals::SystemSetupModalState::default(),
+            model_manager_modal: modals::ModelManagerModalState::default(),
             pending_setup_password: None,
             want_setup_reprobe: false,
         }
@@ -1186,6 +1193,17 @@ impl StudioShell {
         // --- Guided system dependencies setup modal ---
         if self.setup_modal.open {
             modals::system_setup_modal(ui, strings, &mut self.setup_modal, &mut pass.out);
+        }
+        // --- Guided AI Model Manager modal ---
+        if self.model_manager_modal.open {
+            modals::model_manager_modal(
+                ui,
+                vm,
+                strings,
+                ctrl,
+                &mut self.model_manager_modal,
+                &mut pass.out,
+            );
         }
 
         // --- [6] Transient toast overlay (UX-10 / Task 11): bottom-right,
@@ -2164,6 +2182,12 @@ impl StudioShell {
             PanelIntent::CloseSystemSetup => {
                 self.setup_modal.close();
             }
+            PanelIntent::OpenModelManager(id) => {
+                self.model_manager_modal.open_for(id);
+            }
+            PanelIntent::CloseModelManager => {
+                self.model_manager_modal.close();
+            }
             PanelIntent::ReEnableAll => {
                 effects.extend(ctrl.re_enable_all());
             }
@@ -2292,6 +2316,9 @@ impl StudioShell {
             }
             inspector::InspectorAction::ChooseRvmFolder => {
                 effects.push(AppEffect::OpenRvmDirPicker);
+            }
+            inspector::InspectorAction::OpenModelManager(id) => {
+                self.model_manager_modal.open_for(id);
             }
         }
     }

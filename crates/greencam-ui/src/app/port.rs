@@ -123,6 +123,10 @@ pub enum ModelDownloadState {
         downloaded_bytes: u64,
         total_bytes: u64,
     },
+    Converting {
+        percent: u8,
+        stage: String,
+    },
     Verifying,
     Installed,
     Failed(String),
@@ -137,15 +141,17 @@ pub struct AiTelemetryView {
     pub active_capabilities: u32,
     pub active_model_id: Option<String>,
     pub active_model_sha256_prefix: Option<String>,
+    pub model_loading: bool,
     pub warmup_ms: Option<f32>,
     pub mask_seq_lag: u64,
     pub decoupled_30hz: bool,
     pub last_error: Option<String>,
     pub installed_models: Vec<String>,
     pub download_states: BTreeMap<String, ModelDownloadState>,
-    pub preprocess_ns: u32,
-    pub inference_ns: u32,
-    pub postprocess_ns: u32,
+    pub download_logs: BTreeMap<String, Vec<String>>,
+    pub preprocess_ns: u64,
+    pub inference_ns: u64,
+    pub postprocess_ns: u64,
 }
 
 /// Actions sent to the Model Manager via [`PipelinePort::model_manager_action`].
@@ -154,6 +160,11 @@ pub enum ModelManagerAction {
     Download(String),
     Cancel(String),
     Delete(String),
+    ImportAndConvert {
+        model_id: String,
+        source_path: PathBuf,
+        input_side: u32,
+    },
     Select {
         model_id: String,
         user_path: Option<PathBuf>,

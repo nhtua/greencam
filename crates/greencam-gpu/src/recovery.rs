@@ -877,28 +877,33 @@ impl RenderEngine {
             .ingest
             .encode_latest_into(&self.ctx, &mut encoder)
             .map_err(RenderError::Ingest)?;
-        let frame =
-            compositor.encode_frame(&mut encoder, self.ingest.camera_base(), config, inputs);
-
-        // M6 Task 9: demand-driven model-input downscale from `TexA` inside
-        // the single CommandEncoder (0 GPU work when no capability is active
-        // or both ring slots are occupied).
-        if let (Some(ai), Some(meta)) = (self.ai.as_mut(), meta) {
-            if config.effective_requires_any_capability() {
-                if let Some(tex_a_view) = ai.tex_a_view.as_ref() {
-                    let output_dims = config.output_preset.dimensions();
-                    if ai.pipeline.encode_downscale(
-                        &mut encoder,
-                        tex_a_view,
-                        output_dims,
-                        meta.seq,
-                        meta.pts_ns,
-                    ) {
-                        ai.downscale_enqueued += 1;
+        // M6 Task 9: encode demand-driven model-input downscale from the clean
+        // pre-effects `TexA` view immediately after `encode_blit` inside the
+        // single CommandEncoder (0 GPU work when no capability is active or both
+        // ring slots are occupied).
+        let ai_opt = self.ai.as_mut();
+        let frame = compositor.encode_frame_with_base_hook(
+            &mut encoder,
+            self.ingest.camera_base(),
+            config,
+            inputs,
+            |enc, tex_a_view| {
+                if let (Some(ai), Some(meta)) = (ai_opt, meta) {
+                    if config.effective_requires_any_capability() {
+                        let output_dims = config.output_preset.dimensions();
+                        if ai.pipeline.encode_downscale(
+                            enc,
+                            tex_a_view,
+                            output_dims,
+                            meta.seq,
+                            meta.pts_ns,
+                        ) {
+                            ai.downscale_enqueued += 1;
+                        }
                     }
                 }
-            }
-        }
+            },
+        );
 
         // spec §5.2: pump the output readback ring (recycle/map/publish), then
         // encode the pack dispatch + slot copy into the SAME encoder — one

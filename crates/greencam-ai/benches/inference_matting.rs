@@ -1,6 +1,7 @@
 //! M6 Criterion benchmark suite for `greencam-ai` (`02-inference-plane.md` §7, `spec.md` §4–§5).
 //!
-//! Always executes `preprocess_256` and `postprocess_mask_write` offline. Real-model benches
+//! Always executes `preprocess_256`, `preprocess_512`, `preprocess_512_to_1024`, and
+//! `postprocess_mask_write` offline. Real-model benches
 //! (`infer_birefnet_lite`, `infer_rvm`, `infer_pp_mattingv2_512`, `infer_pp_humansegv2_lite`,
 //! `first_run_warmup`) skip gracefully with a setup hint when local `.onnx` weights or
 //! `ORT_DYLIB_PATH` are not present.
@@ -17,7 +18,9 @@ use greencam_ai::adapters::{
 use greencam_ai::channel::ai_channel_bus;
 use greencam_ai::ema::TemporalMaskEma;
 use greencam_ai::ep::EpChainConfig;
-use greencam_ai::preprocess::{normalize_rgb8_into, NormSpec, TensorLayout};
+use greencam_ai::preprocess::{
+    normalize_rgb8_into, normalize_rgb8_resized_into, NormSpec, TensorLayout,
+};
 use greencam_core::{FrameFormat, FrameLayout, FrameSeq, ModelInputPreset, ModelOutput};
 
 fn default_models_dir() -> PathBuf {
@@ -55,6 +58,51 @@ fn bench_preprocess_256(c: &mut Criterion) {
                 black_box(&mut dst),
             )
             .expect("preprocess_256 failed");
+        });
+    });
+}
+
+fn bench_preprocess_512(c: &mut Criterion) {
+    let side = 512u32;
+    let rgb8 = vec![128u8; (side * side * 3) as usize];
+    let mut dst = vec![0.0f32; (side * side * 3) as usize];
+
+    c.bench_function("preprocess_512", |b| {
+        b.iter(|| {
+            normalize_rgb8_resized_into(
+                black_box(&rgb8),
+                side,
+                side,
+                side,
+                side,
+                TensorLayout::Nchw,
+                NormSpec::ImageNet,
+                black_box(&mut dst),
+            )
+            .expect("preprocess_512 failed");
+        });
+    });
+}
+
+fn bench_preprocess_512_to_1024(c: &mut Criterion) {
+    let src_side = 512u32;
+    let dst_side = 1024u32;
+    let rgb8 = vec![128u8; (src_side * src_side * 3) as usize];
+    let mut dst = vec![0.0f32; (dst_side * dst_side * 3) as usize];
+
+    c.bench_function("preprocess_512_to_1024", |b| {
+        b.iter(|| {
+            normalize_rgb8_resized_into(
+                black_box(&rgb8),
+                src_side,
+                src_side,
+                dst_side,
+                dst_side,
+                TensorLayout::Nchw,
+                NormSpec::ImageNet,
+                black_box(&mut dst),
+            )
+            .expect("preprocess_512_to_1024 failed");
         });
     });
 }
@@ -206,6 +254,8 @@ fn bench_optional_models(c: &mut Criterion) {
 criterion_group!(
     inference_matting,
     bench_preprocess_256,
+    bench_preprocess_512,
+    bench_preprocess_512_to_1024,
     bench_postprocess_mask_write,
     bench_optional_models
 );

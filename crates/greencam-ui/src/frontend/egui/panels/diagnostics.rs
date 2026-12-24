@@ -10,7 +10,7 @@
 //!
 //! Layout: compact 28 px status strip (truncation priority: capture summary
 //! → VRAM → UI Δ → gate pill always kept; clickable `Over` pill reveals the
-//! heaviest-layer detail) + collapsible 188 px drawer (`Timing | Engine |
+//! heavier-layer detail) + collapsible 248 px drawer (`Timing | Engine |
 //! Plugins` tabs at `< 1440 px`, 3 columns at `≥ 1440 px`).
 
 use egui::{vec2, Align, Frame, Id, Label, Layout, Margin, ScrollArea, Sense, Ui};
@@ -31,8 +31,8 @@ use super::layer_stack::humanize;
 
 /// Compact status-strip height (`ui-ux` §4.6).
 pub const BAR_HEIGHT: f32 = 28.0;
-/// Expanded drawer height (`ui-ux` §4.6).
-pub const DRAWER_HEIGHT: f32 = 188.0;
+/// Expanded drawer height (`ui-ux` §4.6 + 3 extra rows of text).
+pub const DRAWER_HEIGHT: f32 = 248.0;
 /// Responsive breakpoint: tabbed drawer below, 3 columns at/above.
 pub const WIDE_BREAKPOINT: f32 = 1440.0;
 
@@ -474,12 +474,16 @@ fn engine_tab(
         strings.get(StrKey::EngineMirrorOutput),
         strings.get(StrKey::MirrorDivergentCaption),
     );
-    let ep_value = match vm.ai_telemetry.active_ep {
-        Some(ep) => ep.to_string(),
-        None if !vm.ai_telemetry.gpu_provider_available => {
-            strings.get(StrKey::DiagNoGpuProvider).to_owned()
+    let ep_value = if vm.ai_telemetry.model_loading {
+        strings.get(StrKey::AiStatusLoading).to_owned()
+    } else {
+        match vm.ai_telemetry.active_ep {
+            Some(ep) => ep.to_string(),
+            None if !vm.ai_telemetry.gpu_provider_available => {
+                strings.get(StrKey::DiagNoGpuProvider).to_owned()
+            }
+            None => strings.get(StrKey::EpNoneM5).to_owned(),
         }
-        None => strings.get(StrKey::EpNoneM5).to_owned(),
     };
     engine_row(ui, strings.get(StrKey::DiagActiveEp), &ep_value);
     let caps_value = if ctrl.effective_requires_matting() {

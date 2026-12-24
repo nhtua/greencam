@@ -62,6 +62,21 @@ use ort::ep::{self, ExecutionProvider, ExecutionProviderDispatch};
 use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 
+/// Returns the default OS app-cache directory for compiled MIGraphX models.
+pub fn default_migraphx_cache_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from("com", "greencam", "GreenCam")
+        .map(|d| d.cache_dir().join("migraphx-cache"))
+}
+
+/// Returns the default thread count for MIGraphX parallel GPU compilation
+/// (at least 50% of available logical CPUs, minimum 1).
+pub fn default_migraphx_compile_threads() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(1);
+    cpus.div_ceil(2)
+}
+
 /// Configuration for building an `ort::session::Session` along the frozen `AM-28` EP chain.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct EpChainConfig {
@@ -75,6 +90,12 @@ pub struct EpChainConfig {
     pub openvino_plugin_path: Option<PathBuf>,
     /// Optional user/test EP override hoisted to the front of the chain.
     pub preferred_ep_override: Option<EpName>,
+    /// Enable FP16 execution for MIGraphX EP.
+    pub migraphx_fp16: bool,
+    /// Device index for MIGraphX EP.
+    pub migraphx_device_id: i32,
+    /// Directory created for MIGraphX model cache before building a session.
+    pub migraphx_cache_dir: Option<PathBuf>,
 }
 
 impl Default for EpChainConfig {
@@ -86,11 +107,24 @@ impl Default for EpChainConfig {
             xnnpack_threads: cores,
             openvino_plugin_path: None,
             preferred_ep_override: None,
+            migraphx_fp16: true,
+            migraphx_device_id: 0,
+            migraphx_cache_dir: default_migraphx_cache_dir(),
         }
     }
 }
 
 impl EpChainConfig {
+    /// Returns the default EP chain configured for `model_id` (disables MIGraphX FP16
+    /// re-quantization on catalog entries already stored in FP16 to avoid double-quantization).
+    pub fn for_model_id(model_id: &str) -> Self {
+        let is_fp16 = crate::catalog::lookup_downloadable(model_id).is_some_and(|e| e.is_fp16);
+        Self {
+            migraphx_fp16: !is_fp16,
+            ..Self::default()
+        }
+    }
+
     /// Returns the CPU-only fallback profile (`Xnnpack -> Cpu`) used for `M-C1`.
     pub fn cpu_fallback() -> Self {
         Self {
@@ -104,9 +138,28 @@ impl EpChainConfig {
         1
     }
 
+    /// Returns `1` when XNNPACK is available so ORT's pool does not contend with it,
+    /// otherwise hands `self.xnnpack_threads` to ORT's intra-op pool.
+    pub fn effective_intra_threads_for(&self, xnnpack_available: bool) -> usize {
+        if xnnpack_available {
+            1
+        } else {
+            self.xnnpack_threads.get()
+        }
+    }
+
     /// Disables ORT intra-op busy-spinning when XNNPACK is present in the EP chain.
     pub const fn effective_allow_spinning(&self) -> &'static str {
         "0"
+    }
+
+    /// Disables ORT intra-op busy-spinning when XNNPACK is available, else enables it.
+    pub const fn effective_allow_spinning_for(&self, xnnpack_available: bool) -> &'static str {
+        if xnnpack_available {
+            "0"
+        } else {
+            "1"
+        }
     }
 
     /// Returns the ordered EP registration list matching `AM-28`.
@@ -240,7 +293,45 @@ pub fn ep_is_available(ep: EpName) -> ort::Result<bool> {
     }
 }
 
-fn dispatch_for_ep(ep: EpName, cfg: &EpChainConfig) -> ExecutionProviderDispatch {
+enum MiGraphXCacheMode<'a> {
+    Load(&'a Path),
+    Save(&'a Path),
+}
+
+/// Returns the deterministic compiled MIGraphX cache path (`.mxr`) for `model_path` and `cfg`.
+pub fn migraphx_compiled_cache_path(
+    cache_dir: &Path,
+    model_path: &Path,
+    cfg: &EpChainConfig,
+) -> PathBuf {
+    let stem = model_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let fp16 = u8::from(cfg.migraphx_fp16);
+    cache_dir.join(format!("{stem}.dev{}.fp{fp16}.mxr", cfg.migraphx_device_id))
+}
+
+fn is_fresh_cache_file(cache_path: &Path, model_path: &Path) -> bool {
+    let (Ok(cache_meta), Ok(model_meta)) =
+        (std::fs::metadata(cache_path), std::fs::metadata(model_path))
+    else {
+        return false;
+    };
+    if !cache_meta.is_file() || cache_meta.len() == 0 {
+        return false;
+    }
+    match (cache_meta.modified(), model_meta.modified()) {
+        (Ok(cache_mtime), Ok(model_mtime)) => cache_mtime >= model_mtime,
+        _ => false,
+    }
+}
+
+fn dispatch_for_ep(
+    ep: EpName,
+    cfg: &EpChainConfig,
+    mgx_cache: Option<MiGraphXCacheMode<'_>>,
+) -> ExecutionProviderDispatch {
     match ep {
         EpName::TensorRt => {
             let mut trt = ep::TensorRT::default();
@@ -254,7 +345,21 @@ fn dispatch_for_ep(ep: EpName, cfg: &EpChainConfig) -> ExecutionProviderDispatch
             trt.build()
         }
         EpName::Cuda => ep::CUDA::default().build(),
-        EpName::MiGraphX => ep::MIGraphX::default().build(),
+        EpName::MiGraphX => {
+            let mut mgx = ep::MIGraphX::default()
+                .with_device_id(cfg.migraphx_device_id)
+                .with_fp16(cfg.migraphx_fp16);
+            match mgx_cache {
+                Some(MiGraphXCacheMode::Load(path)) => {
+                    mgx = mgx.with_load_model(path.to_string_lossy());
+                }
+                Some(MiGraphXCacheMode::Save(path)) => {
+                    mgx = mgx.with_save_model(path.to_string_lossy());
+                }
+                None => {}
+            }
+            mgx.build()
+        }
         EpName::Rocm => ep::ROCm::default().build(),
         EpName::CoreMl => ep::CoreML::default()
             .with_subgraphs(true)
@@ -300,41 +405,85 @@ pub fn init_environment_from(path: &Path) -> Result<Environment, PipelineError> 
     if let Some(env) = ORT_ENV.get() {
         return Ok(env.clone());
     }
-    let env = ort::init_from(path)
-        .map_err(|err| {
-            PipelineError::ModelLoadFailed(Cow::Owned(format!(
-                "ONNX Runtime library ({}) could not be loaded: {err} — install onnxruntime or set ORT_DYLIB_PATH",
-                path.display()
-            )))
-        })?
-        .build()
-        .map_err(map_load_err)?;
+    let mut builder = ort::init_from(path).map_err(|err| {
+        PipelineError::ModelLoadFailed(Cow::Owned(format!(
+            "ONNX Runtime library ({}) could not be loaded: {err} — install onnxruntime or set ORT_DYLIB_PATH",
+            path.display()
+        )))
+    })?;
+    let log_level = ort_log_level_from_env();
+    if log_level.is_some() {
+        builder = builder.with_logger(std::sync::Arc::new(
+            |lvl: ort::logging::LogLevel, cat: &str, _id: &str, loc: &str, msg: &str| {
+                eprintln!("[ort:{lvl:?}:{cat}] {loc}: {msg}");
+            },
+        ));
+    }
+    let env = builder.build().map_err(map_load_err)?;
+    if let Some(level) = log_level {
+        env.set_log_level(level);
+    }
     Ok(ORT_ENV.get_or_init(|| env).clone())
 }
 
-/// Builds an `ort::session::Session` registering execution providers in exact `AM-28` order.
-///
-/// Returns the committed session and the highest-priority provider reported available by the
-/// loaded ONNX Runtime binary.
-pub fn build_session(
+fn ort_log_level_from_env() -> Option<ort::logging::LogLevel> {
+    let val = std::env::var("GREENCAM_ORT_LOG").ok()?;
+    match val.trim().to_ascii_lowercase().as_str() {
+        "verbose" | "debug" | "0" => Some(ort::logging::LogLevel::Verbose),
+        "info" | "1" => Some(ort::logging::LogLevel::Info),
+        "warning" | "warn" | "2" => Some(ort::logging::LogLevel::Warning),
+        "error" | "3" => Some(ort::logging::LogLevel::Error),
+        _ => None,
+    }
+}
+
+fn build_session_once(
     env: &Environment,
     model_path: &Path,
     cfg: &EpChainConfig,
+    xnnpack_available: bool,
+    thread_cfg: &SessionThreadConfig,
+    mgx_cache: Option<MiGraphXCacheMode<'_>>,
 ) -> Result<(Session, EpName), PipelineError> {
-    let thread_cfg = SessionThreadConfig::from_chain_config(cfg);
     let dispatches: Vec<ExecutionProviderDispatch> = thread_cfg
         .provider_order
         .iter()
-        .map(|&ep| dispatch_for_ep(ep, cfg))
+        .map(|&ep| {
+            dispatch_for_ep(
+                ep,
+                cfg,
+                mgx_cache.as_ref().map(|m| match *m {
+                    MiGraphXCacheMode::Load(p) => MiGraphXCacheMode::Load(p),
+                    MiGraphXCacheMode::Save(p) => MiGraphXCacheMode::Save(p),
+                }),
+            )
+        })
         .collect();
 
+    let mode_label = match mgx_cache {
+        Some(MiGraphXCacheMode::Load(p)) => format!("load-cache {}", p.display()),
+        Some(MiGraphXCacheMode::Save(p)) => format!("save-cache {}", p.display()),
+        None => "no-cache".to_owned(),
+    };
+    let compile_threads =
+        std::env::var("MIGRAPHX_GPU_COMPILE_PARALLEL").unwrap_or_else(|_| "unset".to_owned());
+    let t0 = std::time::Instant::now();
+    eprintln!(
+        "[greencam-ai] build_session: committing {} (cpu_only={}, migraphx_fp16={}, compile_threads={compile_threads}, {mode_label})",
+        model_path.display(),
+        cfg.cpu_only,
+        cfg.migraphx_fp16
+    );
     let session = Session::builder(env)
         .map_err(map_load_err)?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(map_load_err)?
-        .with_intra_threads(thread_cfg.intra_threads)
+        .with_intra_threads(cfg.effective_intra_threads_for(xnnpack_available))
         .map_err(map_load_err)?
-        .with_config_entry("session.intra_op.allow_spinning", thread_cfg.allow_spinning)
+        .with_config_entry(
+            "session.intra_op.allow_spinning",
+            cfg.effective_allow_spinning_for(xnnpack_available),
+        )
         .map_err(map_load_err)?
         .with_execution_providers(dispatches)
         .map_err(map_load_err)?
@@ -347,8 +496,104 @@ pub fn build_session(
         .copied()
         .find(|&ep| ep_is_available(ep).unwrap_or(false))
         .unwrap_or(EpName::Cpu);
+    eprintln!(
+        "[greencam-ai] build_session: committed in {:.1} ms on {selected_ep} ({mode_label})",
+        t0.elapsed().as_secs_f64() * 1000.0
+    );
 
     Ok((session, selected_ep))
+}
+
+/// Builds an `ort::session::Session` registering execution providers in exact `AM-28` order.
+///
+/// When MIGraphX is active and `cfg.migraphx_cache_dir` is set, loads a fresh compiled `.mxr`
+/// binary if present (retrying with a fresh compile if loading fails), otherwise compiles and
+/// atomically saves one for subsequent fast startups.
+pub fn build_session(
+    env: &Environment,
+    model_path: &Path,
+    cfg: &EpChainConfig,
+) -> Result<(Session, EpName), PipelineError> {
+    let thread_cfg = SessionThreadConfig::from_chain_config(cfg);
+    let xnnpack_available = ep_is_available(EpName::Xnnpack).unwrap_or(false);
+    let use_mgx_cache = !cfg.cpu_only && ep_is_available(EpName::MiGraphX).unwrap_or(false);
+    let cache_paths = if use_mgx_cache {
+        cfg.migraphx_cache_dir.as_ref().and_then(|dir| {
+            std::fs::create_dir_all(dir).ok()?;
+            let final_mxr = migraphx_compiled_cache_path(dir, model_path, cfg);
+            let tmp_mxr = dir.join(format!(
+                "{}.tmp",
+                final_mxr
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("model.mxr")
+            ));
+            Some((final_mxr, tmp_mxr))
+        })
+    } else {
+        None
+    };
+
+    if let Some((final_mxr, tmp_mxr)) = cache_paths {
+        if is_fresh_cache_file(&final_mxr, model_path) {
+            match build_session_once(
+                env,
+                model_path,
+                cfg,
+                xnnpack_available,
+                &thread_cfg,
+                Some(MiGraphXCacheMode::Load(&final_mxr)),
+            ) {
+                Ok(ok) => return Ok(ok),
+                Err(err) => {
+                    eprintln!(
+                        "[greencam-ai] MIGraphX cache {} failed to load ({err}); recompiling",
+                        final_mxr.display()
+                    );
+                    let _ = std::fs::remove_file(&final_mxr);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp_mxr);
+        let res = build_session_once(
+            env,
+            model_path,
+            cfg,
+            xnnpack_available,
+            &thread_cfg,
+            Some(MiGraphXCacheMode::Save(&tmp_mxr)),
+        );
+        match res {
+            Ok(ok) => {
+                if tmp_mxr.is_file() {
+                    let _ = std::fs::rename(&tmp_mxr, &final_mxr);
+                }
+                return Ok(ok);
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_mxr);
+                return Err(err);
+            }
+        }
+    }
+
+    build_session_once(env, model_path, cfg, xnnpack_available, &thread_cfg, None)
+}
+
+/// Precompiles the GPU execution provider cache (`.mxr` for MIGraphX) for `model_path` off the
+/// render/UI thread. Returns `Ok(true)` if compilation ran, or `Ok(false)` when no compilable
+/// GPU EP is available on this machine.
+pub fn precompile_model(model_path: &Path, cfg: &EpChainConfig) -> Result<bool, PipelineError> {
+    if cfg.cpu_only {
+        return Ok(false);
+    }
+    let env = init_environment()?;
+    if !ep_is_available(EpName::MiGraphX).unwrap_or(false) {
+        return Ok(false);
+    }
+    let (session, _ep) = build_session(&env, model_path, cfg)?;
+    drop(session);
+    Ok(true)
 }
 
 fn map_load_err<R>(err: ort::Error<R>) -> PipelineError {
@@ -431,6 +676,60 @@ mod tests {
             ..EpChainConfig::default()
         };
         assert!(cfg.openvino_plugin_probe().is_none());
+    }
+
+    #[test]
+    fn for_model_id_matches_catalog_fp16_flag() {
+        for entry in crate::catalog::DOWNLOADABLE_CATALOG {
+            assert_eq!(
+                EpChainConfig::for_model_id(entry.id).migraphx_fp16,
+                !entry.is_fp16,
+                "mismatch for {}",
+                entry.id
+            );
+        }
+    }
+
+    #[test]
+    fn migraphx_compile_threads_is_at_least_half_available_cpus() {
+        let cpus = std::thread::available_parallelism()
+            .map(NonZeroUsize::get)
+            .unwrap_or(1);
+        let threads = default_migraphx_compile_threads();
+        assert!(threads >= 1);
+        assert!(threads * 2 >= cpus);
+        assert!(threads <= cpus);
+    }
+
+    #[test]
+    fn migraphx_compiled_cache_path_includes_stem_device_and_precision() {
+        let dir = Path::new("/tmp/mgx-cache");
+        let cfg = EpChainConfig::default();
+        assert_eq!(
+            migraphx_compiled_cache_path(dir, Path::new("/models/matting.rvm.v1.m512.onnx"), &cfg),
+            PathBuf::from("/tmp/mgx-cache/matting.rvm.v1.m512.dev0.fp1.mxr")
+        );
+        let mut fp32 = cfg;
+        fp32.migraphx_fp16 = false;
+        fp32.migraphx_device_id = 1;
+        assert_eq!(
+            migraphx_compiled_cache_path(dir, Path::new("/models/custom.onnx"), &fp32),
+            PathBuf::from("/tmp/mgx-cache/custom.dev1.fp0.mxr")
+        );
+    }
+
+    #[test]
+    fn migraphx_defaults_and_thread_policy_for_xnnpack_availability() {
+        let cfg = EpChainConfig::default();
+        assert!(cfg.migraphx_fp16);
+        assert_eq!(cfg.migraphx_device_id, 0);
+        assert_eq!(cfg.effective_intra_threads_for(true), 1);
+        assert_eq!(
+            cfg.effective_intra_threads_for(false),
+            cfg.xnnpack_threads.get()
+        );
+        assert_eq!(cfg.effective_allow_spinning_for(true), "0");
+        assert_eq!(cfg.effective_allow_spinning_for(false), "1");
     }
 
     #[allow(dead_code)]

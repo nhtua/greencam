@@ -46,11 +46,13 @@ pub struct AiTelemetrySnapshot {
     pub cpu_ep_clamped: bool,
     pub active_capabilities: u32,
     pub active_model_id: String,
+    pub model_loading: bool,
     pub warmup_ms: Option<f32>,
     pub mask_seq_lag: u64,
     pub decoupled_30hz: bool,
     pub last_error: Option<String>,
     pub infer_count: u64,
+    pub last_inference_ns: u64,
 }
 
 impl Default for AiTelemetrySnapshot {
@@ -61,11 +63,13 @@ impl Default for AiTelemetrySnapshot {
             cpu_ep_clamped: false,
             active_capabilities: 0,
             active_model_id: String::new(),
+            model_loading: false,
             warmup_ms: None,
             mask_seq_lag: 0,
             decoupled_30hz: false,
             last_error: None,
             infer_count: 0,
+            last_inference_ns: 0,
         }
     }
 }

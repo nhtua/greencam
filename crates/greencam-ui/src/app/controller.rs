@@ -947,21 +947,51 @@ impl AppController {
             UiCommand::DownloadModel(model_id) => {
                 self.model_error = None;
                 self.pipeline
-                    .model_manager_action(ModelManagerAction::Download(model_id.clone()));
+                    .model_manager_action(ModelManagerAction::Download(model_id));
                 self.bump_revision();
-                vec![AppEffect::StartModelDownload(model_id)]
+                Vec::new()
             }
             UiCommand::CancelModelDownload(model_id) => {
                 self.pipeline
-                    .model_manager_action(ModelManagerAction::Cancel(model_id.clone()));
+                    .model_manager_action(ModelManagerAction::Cancel(model_id));
                 self.bump_revision();
-                vec![AppEffect::CancelModelDownload(model_id)]
+                Vec::new()
             }
             UiCommand::DeleteModel(model_id) => {
+                if model_id == RVM_GUIDED_DESCRIPTOR.id {
+                    self.prefs.rvm_onnx_path = None;
+                } else if model_id == "custom" {
+                    self.prefs.custom_onnx_path = None;
+                }
+                if self.prefs.model_id == model_id {
+                    self.prefs.model_id.clear();
+                }
+                let _ = self.store.save_settings(&self.prefs);
+                self.prefs_pending = true;
                 self.pipeline
-                    .model_manager_action(ModelManagerAction::Delete(model_id.clone()));
+                    .model_manager_action(ModelManagerAction::Delete(model_id));
                 self.bump_revision();
-                vec![AppEffect::DeleteModel(model_id)]
+                Vec::new()
+            }
+            UiCommand::ConvertModel(model_id) => {
+                let source = if model_id == RVM_GUIDED_DESCRIPTOR.id {
+                    self.prefs.rvm_onnx_path.clone()
+                } else if model_id == "custom" {
+                    self.prefs.custom_onnx_path.clone()
+                } else {
+                    None
+                };
+                if let Some(source_path) = source {
+                    self.model_error = None;
+                    self.pipeline
+                        .model_manager_action(ModelManagerAction::ImportAndConvert {
+                            model_id,
+                            source_path,
+                            input_side: self.prefs.model_input,
+                        });
+                    self.bump_revision();
+                }
+                Vec::new()
             }
             UiCommand::RequestModelFilePick(target) => {
                 vec![AppEffect::OpenModelFilePicker { target }]
@@ -1056,6 +1086,16 @@ impl AppController {
         };
         let _ = self.store.save_settings(&self.prefs);
         self.prefs_pending = true;
+
+        // Start local onnxsim conversion in the background when a new .onnx is imported.
+        if let Some(canonical) = validated_path.as_ref() {
+            self.pipeline
+                .model_manager_action(ModelManagerAction::ImportAndConvert {
+                    model_id: target_model_id.to_owned(),
+                    source_path: canonical.clone(),
+                    input_side: self.prefs.model_input,
+                });
+        }
 
         // First-model auto-activation (ui-ux.md §7): when a matting layer is waiting
         // and no model was previously ready, activate the newly imported model immediately.
@@ -1813,9 +1853,9 @@ impl AppController {
                 || ai_snap.cpu_ep_clamped != self.ai_telemetry.cpu_ep_clamped
             {
                 self.diagnostics_agg.record_ai_stages(AiStageSample {
-                    preprocess_ns: ai_snap.preprocess_ns,
-                    inference_ns: ai_snap.inference_ns,
-                    postprocess_ns: ai_snap.postprocess_ns,
+                    preprocess_ns: u32::try_from(ai_snap.preprocess_ns).unwrap_or(u32::MAX),
+                    inference_ns: u32::try_from(ai_snap.inference_ns).unwrap_or(u32::MAX),
+                    postprocess_ns: u32::try_from(ai_snap.postprocess_ns).unwrap_or(u32::MAX),
                     cpu_ep_fallback: ai_snap.cpu_ep_clamped,
                 });
             }
@@ -3794,6 +3834,14 @@ mod tests {
         assert!(!vm.diagnostics.gpu_gate_applicable);
         c.apply(UiCommand::SetModelInputPreset(ModelInputPreset::M512));
         assert_eq!(c.prefs().model_input, 256);
+
+        // Selecting an empty model_id disables the active model and clears prefs.model_id.
+        let disable_effects = c.apply(UiCommand::SelectModel(String::new()));
+        assert!(c.prefs().model_id.is_empty());
+        assert!(disable_effects.iter().any(|e| matches!(
+            e,
+            AppEffect::SelectAiModel { model_id, user_path: None } if model_id.is_empty()
+        )));
     }
 
     // ---- MockPipeline integration through PipelinePort (spec §6.3/§6.5) ----

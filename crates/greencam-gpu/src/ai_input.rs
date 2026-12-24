@@ -95,6 +95,7 @@ pub struct ModelInputPipeline {
     /// Cached source-view bind groups (bounded by [`SOURCE_CACHE_CAPACITY`],
     /// reserved once in [`Self::new`]).
     source_cache: Vec<(wgpu::TextureView, wgpu::BindGroup)>,
+    logged_map_error: bool,
 }
 
 impl ModelInputPipeline {
@@ -211,6 +212,7 @@ impl ModelInputPipeline {
             bind_group_layout,
             pipeline,
             source_cache: Vec::with_capacity(SOURCE_CACHE_CAPACITY),
+            logged_map_error: false,
         }
     }
 
@@ -287,6 +289,12 @@ impl ModelInputPipeline {
                 MAP_PENDING => {}
                 MAP_ERR => {
                     // Failed map was never mapped: recycle cleanly (no unmap).
+                    if !self.logged_map_error {
+                        self.logged_map_error = true;
+                        eprintln!(
+                            "[greencam-gpu] model-input staging slot {slot} map_async failed"
+                        );
+                    }
                     self.phases[slot] = SlotPhase::Free;
                 }
                 _ => {
@@ -313,6 +321,10 @@ impl ModelInputPipeline {
         };
 
         let Ok(view) = self.staging[slot].slice(..).get_mapped_range() else {
+            if !self.logged_map_error {
+                self.logged_map_error = true;
+                eprintln!("[greencam-gpu] model-input staging slot {slot} get_mapped_range failed");
+            }
             self.phases[slot] = SlotPhase::Free;
             return false;
         };

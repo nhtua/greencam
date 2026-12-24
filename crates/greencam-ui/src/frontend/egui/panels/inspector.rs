@@ -20,7 +20,7 @@ use egui::{
 };
 
 use greencam_ai::catalog::{
-    lookup_downloadable, CatalogModelEntry, ModelTier, DOWNLOADABLE_CATALOG, RVM_GUIDED_DESCRIPTOR,
+    lookup_downloadable, ModelTier, DOWNLOADABLE_CATALOG, RVM_GUIDED_DESCRIPTOR,
 };
 use greencam_core::{BlendMode, LayerKind, LayerScope, ModelInputPreset, ParamValue, PassScale};
 use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
@@ -28,7 +28,7 @@ use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
 use std::cell::Cell;
 use std::collections::HashMap;
 
-use crate::app::command::{ModelPickerTarget, RightRailTab, UiCommand};
+use crate::app::command::{RightRailTab, UiCommand};
 use crate::app::controller::AppController;
 use crate::app::i18n::StringTable;
 use crate::app::keys::StrKey;
@@ -59,6 +59,8 @@ pub enum InspectorAction {
     /// Open the native RVM weights folder picker (shell `rfd` handler for
     /// `AppEffect::OpenRvmDirPicker`).
     ChooseRvmFolder,
+    /// Open the guided AI Model Manager modal, optionally selecting a catalog model ID.
+    OpenModelManager(Option<String>),
 }
 
 /// Persistent UI state for the Inspector rail (owned by the Task 11 shell).
@@ -120,7 +122,7 @@ pub fn render(
                 }
             }
             RightRailTab::AiModels => {
-                ai_models_tab(ui, vm, strings, ctrl, state, out);
+                ai_models_tab(ui, vm, strings, ctrl, out, actions);
             }
         }
     });
@@ -191,7 +193,7 @@ fn missing_model_notice(
             );
             if let Some(rec_id) = vm.missing_model_recommendation.as_deref() {
                 if let Some(entry) = lookup_downloadable(rec_id) {
-                    let mb = entry.expected_size_bytes / (1024 * 1024);
+                    let mb = entry.expected_size_bytes / 1_000_000;
                     ui.add(
                         egui::Label::new(format!("{} (~{mb} MB)", entry.display_name))
                             .wrap_mode(egui::TextWrapMode::Wrap),
@@ -238,6 +240,27 @@ fn layer_section(
         }
     });
     ui.separator();
+
+    let model_not_loaded = ctrl.prefs().model_id.is_empty()
+        && vm.ai_telemetry.active_model_id.is_none()
+        && !vm.ai_telemetry.model_loading;
+    if ctrl.layer_shows_matte_edge(instance_id) && model_not_loaded {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (icon_rect, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+            theme::paint_icon(
+                ui.painter(),
+                icon_rect,
+                theme::Icon::TriangleUp,
+                theme::STATE_WARN_TEXT,
+            );
+            ui.colored_label(
+                theme::STATE_WARN_TEXT,
+                strings.get(StrKey::LayerRequiresMattingModelNotice),
+            );
+        });
+        ui.separator();
+    }
 
     // --- Section 1: Layer common controls ---
     ui.strong(strings.get(StrKey::SectionLayer));
@@ -631,22 +654,34 @@ fn render_spec(
             value,
         } => {
             let mut v = *value;
-            ui.horizontal(|ui| {
-                ui.label(super::layer_stack::humanize(param_name));
-                if options.len() <= 4 {
-                    // Segmented control; option names come from the manifest
-                    // (data, not copy). Asset thumbnails / GIF play-pause need
-                    // texture plumbing panels don't have — residual for T12.
+            let emit = |v: i32, out: &mut Vec<UiCommand>| {
+                out.push(UiCommand::SetLayerParam {
+                    instance_id: *instance_id,
+                    name: param_name.clone(),
+                    value: ParamValue::Choice(v),
+                });
+            };
+            if options.len() <= 2 {
+                ui.horizontal(|ui| {
+                    ui.label(super::layer_stack::humanize(param_name));
                     for (i, option) in options.iter().enumerate() {
                         if ui.radio_value(&mut v, i as i32, option.as_str()).changed() {
-                            out.push(UiCommand::SetLayerParam {
-                                instance_id: *instance_id,
-                                name: param_name.clone(),
-                                value: ParamValue::Choice(v),
-                            });
+                            emit(v, out);
                         }
                     }
-                } else {
+                });
+            } else if options.len() <= 4 {
+                ui.label(super::layer_stack::humanize(param_name));
+                ui.indent(("choice_list", param_name.as_str()), |ui| {
+                    for (i, option) in options.iter().enumerate() {
+                        if ui.radio_value(&mut v, i as i32, option.as_str()).changed() {
+                            emit(v, out);
+                        }
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(super::layer_stack::humanize(param_name));
                     // ComboBox with type-ahead for > 4 options.
                     let selected = options
                         .get(usize::try_from(v).unwrap_or(0))
@@ -661,16 +696,12 @@ fn render_spec(
                                     .clicked()
                                 {
                                     v = i as i32;
-                                    out.push(UiCommand::SetLayerParam {
-                                        instance_id: *instance_id,
-                                        name: param_name.clone(),
-                                        value: ParamValue::Choice(v),
-                                    });
+                                    emit(v, out);
                                 }
                             }
                         });
-                }
-            });
+                });
+            }
         }
 
         WidgetSpec::Color {
@@ -825,31 +856,36 @@ fn render_placement_or_file(
         } => {
             ui.horizontal(|ui| {
                 ui.label(super::layer_stack::humanize(param_name));
-                match value {
-                    Some(path) => {
-                        let name = path
-                            .file_name()
-                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                        ui.weak(name);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if value.is_some() && ui.small_button(strings.get(StrKey::FileClear)).clicked()
+                    {
+                        out.push(UiCommand::SetLayerParam {
+                            instance_id: *instance_id,
+                            name: param_name.clone(),
+                            value: ParamValue::File(None),
+                        });
                     }
-                    None => {
-                        ui.weak(strings.get(StrKey::FileBuiltinPlaceholder));
+                    if ui.small_button(strings.get(StrKey::FileChoose)).clicked() {
+                        out.push(UiCommand::RequestLayerFilePick {
+                            instance_id: *instance_id,
+                            param_name: param_name.clone(),
+                        });
                     }
-                }
-                if ui.small_button(strings.get(StrKey::FileChoose)).clicked() {
-                    out.push(UiCommand::RequestLayerFilePick {
-                        instance_id: *instance_id,
-                        param_name: param_name.clone(),
-                    });
-                }
-                if value.is_some() && ui.small_button(strings.get(StrKey::FileClear)).clicked() {
-                    out.push(UiCommand::SetLayerParam {
-                        instance_id: *instance_id,
-                        name: param_name.clone(),
-                        value: ParamValue::File(None),
-                    });
-                }
+                });
             });
+            match value {
+                Some(path) => {
+                    let name = path
+                        .file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    let full = path.display().to_string();
+                    ui.add(egui::Label::new(egui::RichText::new(name).weak()).truncate())
+                        .on_hover_text(full);
+                }
+                None => {
+                    ui.weak(strings.get(StrKey::FileBuiltinPlaceholder));
+                }
+            }
             if let Some(warning) = warning {
                 // Controller-provided inline warning (missing file / budget).
                 ui.colored_label(theme::STATE_WARN_TEXT, warning.as_str());
@@ -905,24 +941,26 @@ fn global_view(
 }
 
 /// `AI Models` tab (`ui-ux.md` §3.3): AI Engine header, Mask Quality control,
-/// 3 permissive direct-download model cards, RVM (GPL-3.0) guided manual import
-/// card (ZERO in-app download button), and advanced Custom `.onnx` disclosure.
+/// Right-rail AI Models tab: compact list of models where each row shows
+/// strictly one button: `[Activate | Disable | Setup]`.
+/// All other actions (download, import `.onnx`, convert, delete, logs & progress)
+/// live in the guided Model Manager modal.
 fn ai_models_tab(
     ui: &mut Ui,
     vm: &UiViewModel,
     strings: &StringTable,
     ctrl: &AppController,
-    state: &mut InspectorState,
     out: &mut Vec<UiCommand>,
+    actions: &mut Vec<InspectorAction>,
 ) {
-    // Cancel pending delete confirmation on Escape.
-    if state.pending_delete_model.is_some() && ui.ctx().input(|i| i.key_pressed(Key::Escape)) {
-        state.pending_delete_model = None;
-    }
-
     // --- AI Engine status ---
     ui.strong(strings.get(StrKey::AiEngineSection));
-    if !ctrl.effective_requires_matting() {
+    if vm.ai_telemetry.model_loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.colored_label(theme::STATE_INFO_TEXT, strings.get(StrKey::AiStatusLoading));
+        });
+    } else if !ctrl.effective_requires_matting() {
         ui.add(
             egui::Label::new(egui::RichText::new(strings.get(StrKey::AiStatusIdle)).weak())
                 .wrap_mode(egui::TextWrapMode::Wrap),
@@ -975,18 +1013,181 @@ fn ai_models_tab(
 
     ui.separator();
     ui.strong(strings.get(StrKey::MattingModelsHeader));
-    ui.add(
-        egui::Label::new(egui::RichText::new(strings.get(StrKey::AiModelsZeroBundledNote)).weak())
-            .wrap_mode(egui::TextWrapMode::Wrap),
-    );
-
-    // --- 3 permissive direct-download model cards ---
-    for entry in DOWNLOADABLE_CATALOG {
-        downloadable_model_card(ui, vm, strings, ctrl, state, entry, out);
+    if ui
+        .small_button(strings.get(StrKey::ModelActionOpenManager))
+        .clicked()
+    {
+        actions.push(InspectorAction::OpenModelManager(None));
     }
 
-    // --- RVM (GPL-3.0) guided manual .onnx import card (ZERO download button) ---
-    rvm_guided_card(ui, strings, ctrl, out);
+    // --- Models ordered: Best Quality > Balanced > Fast > Low-Tier > Custom .onnx ---
+    enum RightPaneModel<'a> {
+        Catalog(&'a greencam_ai::catalog::CatalogModelEntry),
+        Rvm,
+        Custom,
+    }
+    let tier_rank = |tier: ModelTier| match tier {
+        ModelTier::Quality => 0u8,
+        ModelTier::Balanced => 1,
+        ModelTier::BalancedFast => 2,
+        ModelTier::LowTierCpu => 3,
+    };
+    let mut ordered: Vec<(u8, RightPaneModel<'_>)> = DOWNLOADABLE_CATALOG
+        .iter()
+        .filter(|e| e.visible_in_ui)
+        .map(|entry| (tier_rank(entry.tier), RightPaneModel::Catalog(entry)))
+        .collect();
+    ordered.push((tier_rank(RVM_GUIDED_DESCRIPTOR.tier), RightPaneModel::Rvm));
+    ordered.push((4, RightPaneModel::Custom));
+    ordered.sort_by_key(|(rank, _)| *rank);
+
+    for (_, item) in ordered {
+        match item {
+            RightPaneModel::Catalog(entry) => {
+                let installed = vm
+                    .ai_telemetry
+                    .installed_models
+                    .iter()
+                    .any(|id| id == entry.id);
+                let active = ctrl.prefs().model_id == entry.id
+                    || vm.ai_telemetry.active_model_id.as_deref() == Some(entry.id);
+                let tier_key = match entry.tier {
+                    ModelTier::Quality => StrKey::ModelTierBestQuality,
+                    ModelTier::BalancedFast => StrKey::ModelTierFast,
+                    ModelTier::Balanced => StrKey::ModelTierBalanced,
+                    ModelTier::LowTierCpu => StrKey::ModelTierLowTier,
+                };
+                let subtitle = format!("{} - {}", entry.display_name, entry.license);
+                let notice = (entry.id == "matting.birefnet_lite.v1")
+                    .then(|| strings.get(StrKey::BiRefNetAmdWarning));
+                let dl_state = vm.ai_telemetry.download_states.get(entry.id);
+                let ready = installed
+                    && !matches!(
+                        dl_state,
+                        Some(
+                            ModelDownloadState::Downloading { .. }
+                                | ModelDownloadState::Verifying
+                                | ModelDownloadState::Converting { .. }
+                                | ModelDownloadState::Failed(_)
+                        )
+                    );
+                compact_model_row(
+                    ui,
+                    entry.id,
+                    strings.get(tier_key),
+                    &subtitle,
+                    notice,
+                    ready,
+                    active,
+                    vm.ai_telemetry.model_loading,
+                    dl_state,
+                    strings,
+                    out,
+                    actions,
+                );
+            }
+            RightPaneModel::Rvm => {
+                let rvm_id = RVM_GUIDED_DESCRIPTOR.id;
+                let dl_state = vm.ai_telemetry.download_states.get(rvm_id);
+                let file_present = vm
+                    .ai_telemetry
+                    .installed_models
+                    .iter()
+                    .any(|id| id == rvm_id)
+                    || ctrl
+                        .prefs()
+                        .rvm_onnx_path
+                        .as_ref()
+                        .is_some_and(|p| p.is_file());
+                let active = ctrl.prefs().model_id == rvm_id
+                    || vm.ai_telemetry.active_model_id.as_deref() == Some(rvm_id);
+                let ready = file_present
+                    && !matches!(
+                        dl_state,
+                        Some(
+                            ModelDownloadState::Downloading { .. }
+                                | ModelDownloadState::Verifying
+                                | ModelDownloadState::Converting { .. }
+                                | ModelDownloadState::Failed(_)
+                        )
+                    );
+                let subtitle = format!(
+                    "{} - {}",
+                    strings.get(StrKey::RvmCardTitle),
+                    RVM_GUIDED_DESCRIPTOR.license
+                );
+                let tier_key = match RVM_GUIDED_DESCRIPTOR.tier {
+                    ModelTier::Quality => StrKey::ModelTierBestQuality,
+                    ModelTier::Balanced => StrKey::ModelTierBalanced,
+                    ModelTier::BalancedFast => StrKey::ModelTierFast,
+                    ModelTier::LowTierCpu => StrKey::ModelTierLowTier,
+                };
+                compact_model_row(
+                    ui,
+                    rvm_id,
+                    strings.get(tier_key),
+                    &subtitle,
+                    None,
+                    ready,
+                    active,
+                    vm.ai_telemetry.model_loading,
+                    dl_state,
+                    strings,
+                    out,
+                    actions,
+                );
+            }
+            RightPaneModel::Custom => {
+                let custom_id = "custom";
+                let dl_state = vm.ai_telemetry.download_states.get(custom_id);
+                let file_present = vm
+                    .ai_telemetry
+                    .installed_models
+                    .iter()
+                    .any(|id| id == custom_id)
+                    || ctrl
+                        .prefs()
+                        .custom_onnx_path
+                        .as_ref()
+                        .is_some_and(|p| p.is_file());
+                let active = ctrl.prefs().model_id == custom_id
+                    || vm.ai_telemetry.active_model_id.as_deref() == Some(custom_id);
+                let ready = file_present
+                    && !matches!(
+                        dl_state,
+                        Some(
+                            ModelDownloadState::Downloading { .. }
+                                | ModelDownloadState::Verifying
+                                | ModelDownloadState::Converting { .. }
+                                | ModelDownloadState::Failed(_)
+                        )
+                    );
+                let subtitle = ctrl
+                    .prefs()
+                    .custom_onnx_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map_or_else(
+                        || strings.get(StrKey::CustomOnnxNone).to_owned(),
+                        |n| n.to_string_lossy().into_owned(),
+                    );
+                compact_model_row(
+                    ui,
+                    custom_id,
+                    strings.get(StrKey::ModelModalCustomTitle),
+                    &subtitle,
+                    None,
+                    ready,
+                    active,
+                    vm.ai_telemetry.model_loading,
+                    dl_state,
+                    strings,
+                    out,
+                    actions,
+                );
+            }
+        }
+    }
 
     if let Some(err) = ctrl.model_error() {
         ui.add(
@@ -1011,37 +1212,6 @@ fn ai_models_tab(
         }
     }
 
-    // --- Advanced custom .onnx picker ---
-    ui.add_space(theme::spacing::XS);
-    ui.collapsing(strings.get(StrKey::CustomOnnxDisclosure), |ui| {
-        if let Some(path) = &ctrl.prefs().custom_onnx_path {
-            let fname = path
-                .file_name()
-                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-            ui.add(egui::Label::new(fname).wrap_mode(egui::TextWrapMode::Wrap));
-        } else {
-            ui.weak(strings.get(StrKey::CustomOnnxNone));
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .small_button(strings.get(StrKey::CustomOnnxBrowse))
-                .clicked()
-            {
-                out.push(UiCommand::RequestModelFilePick(
-                    ModelPickerTarget::CustomOnnx,
-                ));
-            }
-            if ctrl.prefs().custom_onnx_path.is_some()
-                && ui.small_button(strings.get(StrKey::FileClear)).clicked()
-            {
-                out.push(UiCommand::SetCustomModelPath {
-                    target: ModelPickerTarget::CustomOnnx,
-                    path: None,
-                });
-            }
-        });
-    });
-
     ui.separator();
     if ui
         .small_button(strings.get(StrKey::ActionResetAllDefaults))
@@ -1051,52 +1221,33 @@ fn ai_models_tab(
     }
 }
 
-fn downloadable_model_card(
+#[allow(clippy::too_many_arguments)]
+fn compact_model_row(
     ui: &mut Ui,
-    vm: &UiViewModel,
+    model_id: &str,
+    condition: &str,
+    subtitle: &str,
+    notice: Option<&str>,
+    ready: bool,
+    active: bool,
+    model_loading: bool,
+    dl_state: Option<&ModelDownloadState>,
     strings: &StringTable,
-    ctrl: &AppController,
-    state: &mut InspectorState,
-    entry: &CatalogModelEntry,
     out: &mut Vec<UiCommand>,
+    actions: &mut Vec<InspectorAction>,
 ) {
-    let installed = vm
-        .ai_telemetry
-        .installed_models
-        .iter()
-        .any(|id| id == entry.id);
-    let active = ctrl.prefs().model_id == entry.id
-        || vm.ai_telemetry.active_model_id.as_deref() == Some(entry.id);
-    let dl_state = vm
-        .ai_telemetry
-        .download_states
-        .get(entry.id)
-        .cloned()
-        .unwrap_or(if installed {
-            ModelDownloadState::Installed
-        } else {
-            ModelDownloadState::NotInstalled
-        });
-
-    let border_color = if active {
+    let border_color = if active && ready {
         theme::ACCENT_SIGNAL
     } else {
         theme::BORDER_SUBTLE
     };
-    let fill = if active {
+    let fill = if active && ready {
         theme::BG_SURFACE_ACTIVE
     } else {
         theme::BG_SURFACE
     };
 
-    let tier_key = match entry.tier {
-        ModelTier::Quality => StrKey::ModelTierBestQuality,
-        ModelTier::BalancedFast => StrKey::ModelTierFast,
-        ModelTier::Balanced => StrKey::ModelTierBalanced,
-        ModelTier::LowTierCpu => StrKey::ModelTierLowTier,
-    };
-
-    ui.push_id(entry.id, |ui| {
+    ui.push_id(model_id, |ui| {
         egui::Frame::new()
             .fill(fill)
             .stroke(Stroke::new(1.0, border_color))
@@ -1104,235 +1255,104 @@ fn downloadable_model_card(
             .inner_margin(theme::spacing::SM)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(entry.display_name);
-                    ui.weak(strings.get(tier_key));
-                    ui.weak(entry.license);
-                });
-                let mb = entry.expected_size_bytes / (1024 * 1024);
                 ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!(
-                            "~{mb} MB · {}×{}",
-                            entry.input_width, entry.input_height
-                        ))
-                        .weak(),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Wrap),
+                    egui::Label::new(egui::RichText::new(condition).strong().size(15.0))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
                 );
-
-                // Hardware suitability warnings on CPU-EP / no GPU provider.
-                if entry.requires_dgpu
-                    && (vm.cpu_ep_clamped || !vm.ai_telemetry.gpu_provider_available)
-                {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(strings.get(StrKey::ModelSuitabilityDgpuWarning))
-                                .color(theme::STATE_WARN_TEXT),
-                        )
+                ui.add(
+                    egui::Label::new(egui::RichText::new(subtitle).weak())
                         .wrap_mode(egui::TextWrapMode::Wrap),
-                    );
-                } else if entry.tier == ModelTier::Balanced && vm.cpu_ep_clamped {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(
-                                strings.get(StrKey::ModelSuitabilityBalancedWarning),
-                            )
-                            .color(theme::STATE_WARN_TEXT),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                    );
-                }
-
-                match dl_state {
-                    ModelDownloadState::NotInstalled => {
-                        if ui
-                            .small_button(strings.get(StrKey::ModelActionDownload))
-                            .clicked()
-                        {
-                            out.push(UiCommand::DownloadModel(entry.id.to_owned()));
+                );
+                if let Some(state) = dl_state {
+                    match state {
+                        ModelDownloadState::Downloading {
+                            downloaded_bytes,
+                            total_bytes,
+                        } => {
+                            let status = if *total_bytes > 0 {
+                                let pct = ((*downloaded_bytes as f32 / *total_bytes as f32)
+                                    .clamp(0.0, 1.0)
+                                    * 100.0)
+                                    .round() as u32;
+                                format!("Downloading… {pct}%")
+                            } else {
+                                "Downloading…".to_owned()
+                            };
+                            ui.colored_label(theme::STATE_INFO_TEXT, status);
                         }
-                    }
-                    ModelDownloadState::Downloading {
-                        downloaded_bytes,
-                        total_bytes,
-                    } => {
-                        let frac = if total_bytes > 0 {
-                            (downloaded_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        ui.add(egui::ProgressBar::new(frac).show_percentage());
-                        if ui
-                            .small_button(strings.get(StrKey::ModelActionCancel))
-                            .clicked()
-                        {
-                            out.push(UiCommand::CancelModelDownload(entry.id.to_owned()));
-                        }
-                    }
-                    ModelDownloadState::Verifying => {
-                        ui.colored_label(
-                            theme::STATE_INFO_TEXT,
-                            strings.get(StrKey::ModelStateVerifying),
-                        );
-                    }
-                    ModelDownloadState::Installed => {
-                        if active {
+                        ModelDownloadState::Verifying => {
                             ui.colored_label(
-                                theme::ACCENT_SIGNAL_TEXT,
-                                strings.get(StrKey::ModelStateActive),
+                                theme::STATE_INFO_TEXT,
+                                strings.get(StrKey::ModelStateVerifying),
                             );
                         }
-                        let confirming = state.pending_delete_model.as_deref() == Some(entry.id);
-                        ui.horizontal_wrapped(|ui| {
-                            if !active
-                                && ui
-                                    .small_button(strings.get(StrKey::ModelActionUse))
-                                    .clicked()
-                            {
-                                out.push(UiCommand::SelectModel(entry.id.to_owned()));
-                            }
-                            if confirming {
-                                if ui
-                                    .small_button(strings.get(StrKey::ModelActionConfirm))
-                                    .clicked()
-                                {
-                                    out.push(UiCommand::DeleteModel(entry.id.to_owned()));
-                                    state.pending_delete_model = None;
-                                }
-                                if ui
-                                    .small_button(strings.get(StrKey::ModelActionCancel))
-                                    .clicked()
-                                {
-                                    state.pending_delete_model = None;
-                                }
-                            } else if ui
-                                .small_button(strings.get(StrKey::ModelActionDelete))
-                                .clicked()
-                            {
-                                state.pending_delete_model = Some(entry.id.to_owned());
-                            }
-                        });
-                    }
-                    ModelDownloadState::Failed(err) => {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(err).color(theme::STATE_ERROR_TEXT),
-                            )
-                            .wrap_mode(egui::TextWrapMode::Wrap),
-                        );
-                        if ui
-                            .small_button(strings.get(StrKey::ModelActionRetry))
-                            .clicked()
-                        {
-                            out.push(UiCommand::DownloadModel(entry.id.to_owned()));
+                        ModelDownloadState::Converting { stage, .. } => {
+                            let text = if stage.is_empty() {
+                                strings.get(StrKey::ModelStateConverting)
+                            } else {
+                                stage.as_str()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(text).color(theme::STATE_INFO_TEXT),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
                         }
+                        ModelDownloadState::Failed(err) => {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(err).color(theme::STATE_ERROR_TEXT),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        }
+                        ModelDownloadState::NotInstalled | ModelDownloadState::Installed => {}
                     }
                 }
-            });
-    });
-}
-
-/// RVM (GPL-3.0) guided manual `.onnx` import card — strictly ZERO in-app download button (`AM-36`).
-fn rvm_guided_card(
-    ui: &mut Ui,
-    strings: &StringTable,
-    ctrl: &AppController,
-    out: &mut Vec<UiCommand>,
-) {
-    let active = ctrl.prefs().model_id == RVM_GUIDED_DESCRIPTOR.id;
-    let border_color = if active {
-        theme::ACCENT_SIGNAL
-    } else {
-        theme::BORDER_SUBTLE
-    };
-    let fill = if active {
-        theme::BG_SURFACE_ACTIVE
-    } else {
-        theme::BG_SURFACE
-    };
-
-    ui.push_id(RVM_GUIDED_DESCRIPTOR.id, |ui| {
-        egui::Frame::new()
-            .fill(fill)
-            .stroke(Stroke::new(1.0, border_color))
-            .corner_radius(theme::spacing::XS)
-            .inner_margin(theme::spacing::SM)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(strings.get(StrKey::RvmCardTitle));
-                    ui.weak(strings.get(StrKey::ModelTierFast));
-                    ui.weak(RVM_GUIDED_DESCRIPTOR.license);
-                });
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(strings.get(StrKey::RvmAttribution)).weak(),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Wrap),
-                );
-                ui.add(
-                    egui::Label::new(strings.get(StrKey::RvmLicenseNotice))
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(strings.get(StrKey::RvmRecommendedFiles)).weak(),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Wrap),
-                );
-
-                if let Some(path) = &ctrl.prefs().rvm_onnx_path {
-                    let fname = path
-                        .file_name()
-                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                    ui.add(egui::Label::new(fname).wrap_mode(egui::TextWrapMode::Wrap));
-                    ui.weak(strings.get(StrKey::RvmRecurrentBadge));
-                    if active {
+                if active && model_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
                         ui.colored_label(
-                            theme::ACCENT_SIGNAL_TEXT,
-                            strings.get(StrKey::ModelStateActive),
+                            theme::STATE_INFO_TEXT,
+                            strings.get(StrKey::AiStatusLoading),
                         );
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if !active
-                            && ui
-                                .small_button(strings.get(StrKey::ModelActionUse))
-                                .clicked()
-                        {
-                            out.push(UiCommand::SelectModel(RVM_GUIDED_DESCRIPTOR.id.to_owned()));
-                        }
-                        if ui
-                            .small_button(strings.get(StrKey::RvmChangeFile))
-                            .clicked()
-                        {
-                            out.push(UiCommand::RequestModelFilePick(ModelPickerTarget::Rvm));
-                        }
-                        if ui.small_button(strings.get(StrKey::FileClear)).clicked() {
-                            out.push(UiCommand::SetCustomModelPath {
-                                target: ModelPickerTarget::Rvm,
-                                path: None,
-                            });
-                        }
-                    });
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .small_button(strings.get(StrKey::RvmGoToDownload))
-                            .clicked()
-                        {
-                            out.push(UiCommand::OpenExternalUrl(
-                                RVM_GUIDED_DESCRIPTOR.releases_url.to_owned(),
-                            ));
-                        }
-                        if ui
-                            .small_button(strings.get(StrKey::RvmImportOnnx))
-                            .clicked()
-                        {
-                            out.push(UiCommand::RequestModelFilePick(ModelPickerTarget::Rvm));
-                        }
                     });
                 }
+
+                // Strictly ONE of [Activate | Disable | Setup], with optional inline notice.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if !ready {
+                        if ui.small_button(strings.get(StrKey::ActionSetup)).clicked() {
+                            actions
+                                .push(InspectorAction::OpenModelManager(Some(model_id.to_owned())));
+                        }
+                    } else if active {
+                        if ui
+                            .small_button(strings.get(StrKey::ModelActionDisable))
+                            .clicked()
+                        {
+                            out.push(UiCommand::SelectModel(String::new()));
+                        }
+                    } else if ui
+                        .small_button(strings.get(StrKey::ModelActionUse))
+                        .clicked()
+                    {
+                        out.push(UiCommand::SelectModel(model_id.to_owned()));
+                    }
+                    if let Some(notice_text) = notice {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                        theme::paint_icon(
+                            ui.painter(),
+                            icon_rect,
+                            theme::Icon::TriangleUp,
+                            theme::STATE_WARN_TEXT,
+                        );
+                        ui.colored_label(theme::STATE_WARN_TEXT, notice_text);
+                    }
+                });
             });
     });
 }
@@ -1483,8 +1503,9 @@ mod tests {
     }
 
     /// M6 acceptance: the Right Rail shows `[ Inspector | AI Models ]` tabs;
-    /// `AI Models` renders all 3 permissive cards with Download buttons, plus
-    /// the RVM guided card with verbatim GPL-3.0 copy and ZERO Download button.
+    /// `AI Models` renders the Model Manager button, all 3 permissive cards
+    /// with Setup buttons, plus the RVM guided card with verbatim GPL-3.0 copy
+    /// and ZERO Download button.
     #[test]
     fn ux11_inspector_ai_controls_live_behind_collapsed_m6_disclosure() {
         let (_dir, mut ctrl, _shared) = ux11_controller();
@@ -1507,64 +1528,114 @@ mod tests {
             .iter()
             .any(|(l, _, _)| l == ctrl.strings().get(StrKey::ActionResetAllDefaults)));
 
-        // AI Models tab shows 3 permissive Download buttons + RVM guided card.
+        // AI Models tab shows compact rows for visible catalog models + RVM + Custom .onnx,
+        // each with strictly ONE [Activate | Disable | Setup] button (0 inline Download/Import/Go to download).
         let (out, pane) = rig.open_ai_models_tab(&mut ctrl, &vm, 1475.0, 1.0, &mut pass);
         let nodes = ux11_nodes_in(&out, pane);
-        for entry in greencam_ai::catalog::DOWNLOADABLE_CATALOG {
+        assert!(nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::ModelActionOpenManager)));
+        let visible_entries: Vec<_> = greencam_ai::catalog::DOWNLOADABLE_CATALOG
+            .iter()
+            .filter(|e| e.visible_in_ui)
+            .collect();
+        for entry in &visible_entries {
             assert!(
-                nodes.iter().any(|(l, _, _)| l == entry.display_name),
-                "missing catalog card {}",
+                nodes.iter().any(|(l, _, _)| l.contains(entry.display_name)),
+                "missing visible catalog card {}",
                 entry.display_name
             );
         }
-        let download_count = nodes
+        assert!(nodes
             .iter()
-            .filter(|(l, _, _)| l == ctrl.strings().get(StrKey::ModelActionDownload))
+            .any(|(l, _, _)| l.contains(ctrl.strings().get(StrKey::RvmCardTitle))));
+        assert!(nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::ModelModalCustomTitle)));
+        for entry in greencam_ai::catalog::DOWNLOADABLE_CATALOG
+            .iter()
+            .filter(|e| !e.visible_in_ui)
+        {
+            assert!(
+                !nodes.iter().any(|(l, _, _)| l == entry.display_name),
+                "hidden catalog card {} must not render",
+                entry.display_name
+            );
+        }
+        let setup_count = nodes
+            .iter()
+            .filter(|(l, _, _)| l == ctrl.strings().get(StrKey::ActionSetup))
             .count();
         assert_eq!(
-            download_count, 3,
-            "strictly 3 permissive Download buttons (0 for RVM GPL-3.0)"
+            setup_count,
+            visible_entries.len() + 2,
+            "expected Setup on each visible catalog model + RVM + Custom .onnx when missing"
         );
-        assert!(nodes
-            .iter()
-            .any(|(l, _, _)| l == greencam_ai::catalog::RVM_LICENSE_NOTICE));
-        assert!(nodes
-            .iter()
-            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::RvmGoToDownload)));
-        assert!(nodes
-            .iter()
-            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::RvmImportOnnx)));
+        for forbidden in [
+            StrKey::ModelActionDownload,
+            StrKey::RvmGoToDownload,
+            StrKey::RvmImportOnnx,
+            StrKey::RvmChangeFile,
+            StrKey::ModelActionUse,
+            StrKey::ModelActionDisable,
+        ] {
+            let label = ctrl.strings().get(forbidden);
+            assert!(
+                !nodes.iter().any(|(l, _, _)| l == label),
+                "sidebar AI Models tab must not render inline action {label:?}"
+            );
+        }
     }
 
-    /// M6 acceptance: RVM guided card shows `Import .onnx file…` before import
-    /// and shows `Change…` / `Clear` + recurrent badge after import.
+    /// M6 acceptance: RVM row shows `Setup` when missing, `Disable` when active and present,
+    /// and `Activate` when inactive and present — strictly one button per model row.
     #[test]
     fn ux11_inspector_weights_picker_renders_only_for_rvm() {
-        let (_dir, mut ctrl, _shared) = ux11_controller();
+        let (dir, mut ctrl, _shared) = ux11_controller();
         let vm = ctrl.build_view_model(0);
         let mut rig = Ux11Rig::new();
         let mut pass = ShellPass::default();
+
+        // Missing file -> Setup button only.
         let (out, pane) = rig.open_ai_models_tab(&mut ctrl, &vm, 1475.0, 1.0, &mut pass);
         let nodes = ux11_nodes_in(&out, pane);
         assert!(nodes
             .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::ActionSetup)));
+        assert!(!nodes
+            .iter()
             .any(|(l, _, _)| l == ctrl.strings().get(StrKey::RvmImportOnnx)));
 
+        // Present + active -> Disable button.
+        let fake_rvm = dir.path().join("rvm_mobilenetv3_fp16.onnx");
+        std::fs::write(&fake_rvm, b"onnx").expect("write fake rvm");
         let mut prefs = ctrl.prefs().clone();
         prefs.model_id = greencam_ai::catalog::RVM_GUIDED_DESCRIPTOR.id.to_owned();
-        prefs.rvm_onnx_path = Some(std::path::PathBuf::from("/tmp/rvm_mobilenetv3_fp16.onnx"));
+        prefs.rvm_onnx_path = Some(fake_rvm);
+        let _ = ctrl.apply_device_prefs(prefs.clone());
+        let (out, pane) = rig.open_ai_models_tab(&mut ctrl, &vm, 1475.0, 1.0, &mut pass);
+        let nodes = ux11_nodes_in(&out, pane);
+        assert!(nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::ModelActionDisable)));
+        assert!(!nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::RvmChangeFile)));
+        assert!(!nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::FileClear)));
+
+        // Present + inactive -> Activate button.
+        prefs.model_id.clear();
         let _ = ctrl.apply_device_prefs(prefs);
         let (out, pane) = rig.open_ai_models_tab(&mut ctrl, &vm, 1475.0, 1.0, &mut pass);
         let nodes = ux11_nodes_in(&out, pane);
         assert!(nodes
             .iter()
-            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::RvmRecurrentBadge)));
-        assert!(nodes
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::ModelActionUse)));
+        assert!(!nodes
             .iter()
-            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::RvmChangeFile)));
-        assert!(nodes
-            .iter()
-            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::FileClear)));
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::ModelActionDisable)));
     }
 
     /// M6 acceptance: at the minimum rails (240/260 px) and at 100% / 200% scale,

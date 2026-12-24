@@ -169,6 +169,7 @@ pub struct StatelessMattingAdapter {
     apply_sigmoid: bool,
     input_buf: Vec<f32>,
     ema: TemporalMaskEma,
+    logged_run_error: bool,
 }
 
 impl StatelessMattingAdapter {
@@ -183,7 +184,26 @@ impl StatelessMattingAdapter {
     ) -> Result<Self, PipelineError> {
         validate_model_path(cfg)?;
         let (session, active_ep) = build_session(env, &cfg.model_path, &cfg.ep_config)?;
+        Self::from_session(
+            session,
+            active_ep,
+            cfg,
+            default_side,
+            detect_hw_from_model,
+            norm,
+            apply_sigmoid,
+        )
+    }
 
+    pub(crate) fn from_session(
+        session: Session,
+        active_ep: EpName,
+        cfg: &ModelConfig,
+        default_side: u32,
+        detect_hw_from_model: bool,
+        norm: NormSpec,
+        apply_sigmoid: bool,
+    ) -> Result<Self, PipelineError> {
         let input_name = session
             .inputs()
             .first()
@@ -218,6 +238,7 @@ impl StatelessMattingAdapter {
             apply_sigmoid,
             input_buf: vec![0.0f32; pixels * 3],
             ema: TemporalMaskEma::new(pixels),
+            logged_run_error: false,
         })
     }
 
@@ -242,6 +263,17 @@ impl StatelessMattingAdapter {
         self.ema.reset();
     }
 
+    fn fail_run(&mut self, context: &str, detail: impl std::fmt::Display) -> PipelineError {
+        if !self.logged_run_error {
+            self.logged_run_error = true;
+            eprintln!(
+                "[greencam-ai] model '{}' {context} failed on provider {}: {detail}",
+                self.id, self.active_ep
+            );
+        }
+        PipelineError::ModelRunFailed(self.active_ep)
+    }
+
     pub(crate) fn infer_into_mask(
         &mut self,
         input: &[u8],
@@ -260,69 +292,99 @@ impl StatelessMattingAdapter {
             &mut self.input_buf,
         )?;
 
-        let input_tensor = TensorRef::from_array_view((
+        let input_tensor = match TensorRef::from_array_view((
             [1usize, 3, self.height as usize, self.width as usize],
             self.input_buf.as_slice(),
-        ))
-        .map_err(|_| PipelineError::ModelRunFailed(self.active_ep))?;
+        )) {
+            Ok(t) => t,
+            Err(err) => return Err(self.fail_run("create input tensor", err)),
+        };
 
-        let outputs = self
+        let active_ep = self.active_ep;
+        let width = self.width;
+        let height = self.height;
+        let output_name = &self.output_name;
+        let apply_sigmoid = self.apply_sigmoid;
+        let run_err: Option<(String, String)> = match self
             .session
             .run(ort::inputs![self.input_name.as_str() => input_tensor])
-            .map_err(|_| PipelineError::ModelRunFailed(self.active_ep))?;
+        {
+            Ok(outputs) => {
+                let res: Result<(), (String, String)> = (|| {
+                    let output_val = outputs.get(output_name.as_str()).ok_or_else(|| {
+                        (
+                            "get output".to_owned(),
+                            format!("missing output '{output_name}'"),
+                        )
+                    })?;
+                    let (shape, raw_data) = output_val
+                        .try_extract_tensor::<f32>()
+                        .map_err(|err| ("extract f32 output".to_owned(), err.to_string()))?;
 
-        let output_val = outputs
-            .get(self.output_name.as_str())
-            .ok_or(PipelineError::ModelRunFailed(self.active_ep))?;
-        let (shape, raw_data) = output_val
-            .try_extract_tensor::<f32>()
-            .map_err(|_| PipelineError::ModelRunFailed(self.active_ep))?;
+                    let pixels = width as usize * height as usize;
+                    let channels = if shape.len() == 4 {
+                        usize::try_from(shape[1]).unwrap_or(1)
+                    } else {
+                        1
+                    };
+                    let mask_bytes =
+                        prepare_mask_output(out, width, height, 1, FrameFormat::Rgba8Unorm, pts_ns);
 
-        let pixels = self.width as usize * self.height as usize;
-        let channels = if shape.len() == 4 {
-            usize::try_from(shape[1]).unwrap_or(1)
-        } else {
-            1
+                    if channels == 2 && raw_data.len() >= pixels * 2 {
+                        // Two-class softmax segmentation output `[1, 2, H, W]`: foreground is channel 1.
+                        let bg = &raw_data[..pixels];
+                        let fg = &raw_data[pixels..pixels * 2];
+                        for (dst, (&b, &f)) in mask_bytes[..pixels]
+                            .iter_mut()
+                            .zip(bg.iter().zip(fg.iter()))
+                        {
+                            let alpha = if (0.0..=1.0).contains(&f) && (0.0..=1.0).contains(&b) {
+                                f
+                            } else {
+                                let max_v = b.max(f);
+                                let ef = (f - max_v).exp();
+                                let eb = (b - max_v).exp();
+                                ef / (ef + eb)
+                            };
+                            *dst = quantize_alpha(alpha);
+                        }
+                    } else if raw_data.len() >= pixels {
+                        if apply_sigmoid {
+                            for (dst, &val) in
+                                mask_bytes[..pixels].iter_mut().zip(&raw_data[..pixels])
+                            {
+                                *dst = quantize_alpha(sigmoid(val));
+                            }
+                        } else {
+                            for (dst, &val) in
+                                mask_bytes[..pixels].iter_mut().zip(&raw_data[..pixels])
+                            {
+                                *dst = quantize_alpha(val);
+                            }
+                        }
+                    } else {
+                        return Err((
+                            "output shape".to_owned(),
+                            format!(
+                                "output len {} < {pixels} (channels={channels})",
+                                raw_data.len()
+                            ),
+                        ));
+                    }
+
+                    self.ema.apply_in_place(mask_bytes);
+                    Ok(())
+                })();
+                res.err()
+            }
+            Err(err) => Some(("session.run".to_owned(), err.to_string())),
         };
-        let mask_bytes = prepare_mask_output(
-            out,
-            self.width,
-            self.height,
-            1,
-            FrameFormat::Rgba8Unorm,
-            pts_ns,
-        );
 
-        if channels == 2 && raw_data.len() >= pixels * 2 {
-            // Two-class softmax segmentation output `[1, 2, H, W]`: foreground is channel 1.
-            let bg = &raw_data[..pixels];
-            let fg = &raw_data[pixels..pixels * 2];
-            for (dst, (&b, &f)) in mask_bytes.iter_mut().zip(bg.iter().zip(fg.iter())) {
-                let alpha = if (0.0..=1.0).contains(&f) && (0.0..=1.0).contains(&b) {
-                    f
-                } else {
-                    let max_v = b.max(f);
-                    let ef = (f - max_v).exp();
-                    let eb = (b - max_v).exp();
-                    ef / (ef + eb)
-                };
-                *dst = quantize_alpha(alpha);
-            }
-        } else if raw_data.len() >= pixels {
-            if self.apply_sigmoid {
-                for (dst, &val) in mask_bytes.iter_mut().zip(raw_data.iter()) {
-                    *dst = quantize_alpha(sigmoid(val));
-                }
-            } else {
-                for (dst, &val) in mask_bytes.iter_mut().zip(raw_data.iter()) {
-                    *dst = quantize_alpha(val);
-                }
-            }
-        } else {
-            return Err(PipelineError::ModelRunFailed(self.active_ep));
+        if let Some((ctx, detail)) = run_err {
+            return Err(self.fail_run(&ctx, detail));
         }
 
-        self.ema.apply_in_place(mask_bytes);
+        let _ = active_ep;
         Ok(())
     }
 }
@@ -405,13 +467,21 @@ pub fn create_matting_adapter(
         PP_MATTINGV2_MODEL_ID => Ok(Box::new(PpMattingV2Adapter::load(env, cfg)?)),
         PP_HUMANSEGV2_MODEL_ID => Ok(Box::new(PpHumanSegV2Adapter::load(env, cfg)?)),
         _ => {
-            let (probe_session, _) = build_session(env, &cfg.model_path, &cfg.ep_config)?;
-            let input_count = probe_session.inputs().len();
-            drop(probe_session);
-            if input_count == 6 {
-                Ok(Box::new(RvmAdapter::load(env, cfg)?))
+            let (session, active_ep) = build_session(env, &cfg.model_path, &cfg.ep_config)?;
+            let is_rvm =
+                session.inputs().len() == 6 || session.inputs().iter().any(|i| i.name() == "r1i");
+            if is_rvm {
+                Ok(Box::new(RvmAdapter::from_session(session, active_ep, cfg)?))
             } else {
-                Ok(Box::new(StatelessMattingAdapter::load(env, cfg)?))
+                Ok(Box::new(StatelessMattingAdapter::from_session(
+                    session,
+                    active_ep,
+                    cfg,
+                    cfg.input_preset.side_px(),
+                    true,
+                    NormSpec::ZeroToOne,
+                    false,
+                )?))
             }
         }
     }

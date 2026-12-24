@@ -238,9 +238,39 @@ struct AiUiState {
     manager: ModelManager,
     selected_model_id: String,
     selected_user_path: Option<PathBuf>,
+    pending_activate: Option<String>,
+    last_input_preset: greencam_core::ModelInputPreset,
 }
 
 impl AiUiState {
+    fn resolve_user_path(
+        &self,
+        model_id: &str,
+        raw: Option<PathBuf>,
+        preset: greencam_core::ModelInputPreset,
+    ) -> Option<PathBuf> {
+        if model_id == greencam_ai::catalog::RVM_GUIDED_DESCRIPTOR.id {
+            let preset_path = greencam_ai::manager::rvm_preset_model_path(
+                self.manager.models_dir(),
+                model_id,
+                preset.side_px(),
+            );
+            if preset_path.is_file() {
+                return Some(preset_path);
+            }
+            let legacy = self.manager.models_dir().join(format!("{model_id}.onnx"));
+            if legacy.is_file() {
+                return Some(legacy);
+            }
+        } else if model_id == "custom" {
+            let converted = self.manager.models_dir().join(format!("{model_id}.onnx"));
+            if converted.is_file() {
+                return Some(converted);
+            }
+        }
+        raw
+    }
+
     fn refresh_installed(&mut self) {
         if let Ok(lock) = self.manager.lockfile() {
             let mut ids: Vec<String> = lock.models.iter().map(|m| m.id.clone()).collect();
@@ -249,7 +279,8 @@ impl AiUiState {
         }
     }
 
-    fn poll(&mut self) -> AiTelemetryView {
+    fn poll(&mut self, ai_engine: Option<&InferenceEngine>) -> AiTelemetryView {
+        let mut latest_inference_ns = None;
         self.telemetry_rx.try_read_with(|snap| {
             self.view.active_ep = Some(snap.active_ep);
             self.view.gpu_provider_available = snap.gpu_provider_available;
@@ -260,10 +291,12 @@ impl AiUiState {
             } else {
                 Some(snap.active_model_id.clone())
             };
+            self.view.model_loading = snap.model_loading;
             self.view.warmup_ms = snap.warmup_ms;
             self.view.mask_seq_lag = snap.mask_seq_lag;
             self.view.decoupled_30hz = snap.decoupled_30hz;
             self.view.last_error.clone_from(&snap.last_error);
+            latest_inference_ns = Some(snap.last_inference_ns);
         });
 
         self.stages.preprocess.drain_into(&mut self.preprocess_hist);
@@ -272,13 +305,26 @@ impl AiUiState {
             .postprocess
             .drain_into(&mut self.postprocess_hist);
         if let Some(s) = self.preprocess_hist.summary() {
-            self.view.preprocess_ns = s.median_ns;
+            self.view.preprocess_ns = u64::from(s.median_ns);
         }
-        if let Some(s) = self.inference_hist.summary() {
-            self.view.inference_ns = s.median_ns;
+        let inf_summary = self.inference_hist.summary();
+        if let Some(last_ns) = latest_inference_ns {
+            if last_ns > u64::from(u32::MAX) {
+                self.view.inference_ns = last_ns;
+            } else if let Some(s) = inf_summary {
+                self.view.inference_ns = if s.median_ns == u32::MAX {
+                    last_ns
+                } else {
+                    u64::from(s.median_ns)
+                };
+            }
+        } else if let Some(s) = inf_summary {
+            if s.median_ns != u32::MAX {
+                self.view.inference_ns = u64::from(s.median_ns);
+            }
         }
         if let Some(s) = self.postprocess_hist.summary() {
-            self.view.postprocess_ns = s.median_ns;
+            self.view.postprocess_ns = u64::from(s.median_ns);
         }
 
         let mut completed_any = false;
@@ -297,22 +343,72 @@ impl AiUiState {
                         },
                     );
                 }
-                DownloadEvent::Completed { id, sha256, .. } => {
+                DownloadEvent::Converting {
+                    id,
+                    fraction,
+                    stage,
+                } => {
+                    let percent = (fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
+                    self.view
+                        .download_states
+                        .insert(id, ModelDownloadState::Converting { percent, stage });
+                }
+                DownloadEvent::Log { id, line } => {
+                    let logs = self.view.download_logs.entry(id).or_default();
+                    if logs.len() >= 400 {
+                        logs.remove(0);
+                    }
+                    logs.push(line);
+                }
+                DownloadEvent::Completed {
+                    id, path, sha256, ..
+                } => {
                     self.view
                         .download_states
                         .insert(id.clone(), ModelDownloadState::Installed);
-                    if self.view.active_model_id.as_deref() == Some(id.as_str()) {
+                    let is_local_import =
+                        id == greencam_ai::catalog::RVM_GUIDED_DESCRIPTOR.id || id == "custom";
+                    let should_activate = self.pending_activate.as_deref() == Some(id.as_str())
+                        || (is_local_import && self.selected_model_id == id);
+                    if self.pending_activate.as_deref() == Some(id.as_str()) {
+                        self.pending_activate = None;
+                    }
+                    if should_activate {
+                        let user_path = if is_local_import {
+                            self.resolve_user_path(&id, Some(path.clone()), self.last_input_preset)
+                        } else {
+                            None
+                        };
+                        self.selected_model_id.clone_from(&id);
+                        self.selected_user_path.clone_from(&user_path);
+                        self.view.active_model_sha256_prefix =
+                            Some(sha256.chars().take(12).collect());
+                        if let Some(eng) = ai_engine {
+                            eng.set_model(ModelReloadKey {
+                                model_id: id,
+                                user_path,
+                                input_preset: self.last_input_preset,
+                                cpu_only: self.view.cpu_ep_clamped,
+                            });
+                        }
+                    } else if self.view.active_model_id.as_deref() == Some(id.as_str()) {
                         self.view.active_model_sha256_prefix =
                             Some(sha256.chars().take(12).collect());
                     }
                     completed_any = true;
                 }
                 DownloadEvent::Cancelled { id } => {
+                    if self.pending_activate.as_deref() == Some(id.as_str()) {
+                        self.pending_activate = None;
+                    }
                     self.view
                         .download_states
                         .insert(id, ModelDownloadState::NotInstalled);
                 }
                 DownloadEvent::Failed { id, error } => {
+                    if self.pending_activate.as_deref() == Some(id.as_str()) {
+                        self.pending_activate = None;
+                    }
                     self.view
                         .download_states
                         .insert(id, ModelDownloadState::Failed(error));
@@ -545,6 +641,8 @@ impl PipelineSession {
             manager: ModelManager::new(models_dir),
             selected_model_id: String::new(),
             selected_user_path: None,
+            pending_activate: None,
+            last_input_preset: greencam_core::ModelInputPreset::M256,
         };
         ai_ui.refresh_installed();
 
@@ -906,17 +1004,31 @@ impl PipelinePort for PipelineSession {
         if let Some(ai_engine) = self.ai_engine.as_ref() {
             ai_engine.update_active_capabilities(active_mask);
             if !cfg.model_id.is_empty() {
-                let (user_path, cpu_only) = self
+                let (user_path, cpu_only, is_converting) = self
                     .ai_ui
                     .lock()
-                    .map(|state| (state.selected_user_path.clone(), state.view.cpu_ep_clamped))
-                    .unwrap_or((None, false));
-                ai_engine.set_model(ModelReloadKey {
-                    model_id: cfg.model_id.clone(),
-                    user_path,
-                    input_preset: cfg.model_input,
-                    cpu_only,
-                });
+                    .map(|mut state| {
+                        state.last_input_preset = cfg.model_input;
+                        let converting = matches!(
+                            state.view.download_states.get(&cfg.model_id),
+                            Some(ModelDownloadState::Converting { .. })
+                        );
+                        let resolved = state.resolve_user_path(
+                            &cfg.model_id,
+                            state.selected_user_path.clone(),
+                            cfg.model_input,
+                        );
+                        (resolved, state.view.cpu_ep_clamped, converting)
+                    })
+                    .unwrap_or((None, false, false));
+                if !is_converting {
+                    ai_engine.set_model(ModelReloadKey {
+                        model_id: cfg.model_id.clone(),
+                        user_path,
+                        input_preset: cfg.model_input,
+                        cpu_only,
+                    });
+                }
             }
         }
         // Finding 19: invalidate stale warnings — the new config re-evaluates
@@ -1058,7 +1170,7 @@ impl PipelinePort for PipelineSession {
     fn poll_ai_telemetry(&self) -> AiTelemetryView {
         self.ai_ui
             .lock()
-            .map(|mut state| state.poll())
+            .map(|mut state| state.poll(self.ai_engine.as_deref()))
             .unwrap_or_default()
     }
 
@@ -1068,6 +1180,7 @@ impl PipelinePort for PipelineSession {
         };
         match action {
             ModelManagerAction::Download(id) => {
+                state.view.download_logs.remove(&id);
                 if let Some(entry) = DOWNLOADABLE_CATALOG.iter().find(|e| e.id == id) {
                     match state.manager.start_download(*entry) {
                         Ok(_) => {
@@ -1109,17 +1222,74 @@ impl PipelinePort for PipelineSession {
                     state.refresh_installed();
                 }
             }
+            ModelManagerAction::ImportAndConvert {
+                model_id,
+                source_path,
+                input_side,
+            } => {
+                state.view.download_logs.remove(&model_id);
+                state.last_input_preset = self.config.model_input;
+                match state
+                    .manager
+                    .start_import_and_convert(&model_id, source_path, input_side)
+                {
+                    Ok(_) => {
+                        state.view.download_states.insert(
+                            model_id,
+                            ModelDownloadState::Converting {
+                                percent: 0,
+                                stage: "Starting onnxsim optimization…".to_owned(),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        state
+                            .view
+                            .download_states
+                            .insert(model_id, ModelDownloadState::Failed(err.to_string()));
+                    }
+                }
+            }
             ModelManagerAction::Select {
                 model_id,
                 user_path,
             } => {
+                state.last_input_preset = self.config.model_input;
+                if model_id.is_empty() {
+                    state.selected_model_id.clear();
+                    state.selected_user_path = None;
+                    state.pending_activate = None;
+                    state.view.active_model_id = None;
+                    state.view.active_model_sha256_prefix = None;
+                    state.view.last_error = None;
+                    let cpu_only = state.view.cpu_ep_clamped;
+                    if let Some(eng) = self.ai_engine.as_ref() {
+                        eng.set_model(ModelReloadKey {
+                            model_id,
+                            user_path: None,
+                            input_preset: self.config.model_input,
+                            cpu_only,
+                        });
+                    }
+                    return;
+                }
+                if matches!(
+                    state.view.download_states.get(&model_id),
+                    Some(ModelDownloadState::Converting { .. })
+                ) {
+                    state.selected_model_id.clone_from(&model_id);
+                    state.pending_activate = Some(model_id);
+                    return;
+                }
+                let resolved_user_path =
+                    state.resolve_user_path(&model_id, user_path, self.config.model_input);
                 state.selected_model_id.clone_from(&model_id);
-                state.selected_user_path.clone_from(&user_path);
+                state.selected_user_path.clone_from(&resolved_user_path);
                 let cpu_only = state.view.cpu_ep_clamped;
                 if let Some(eng) = self.ai_engine.as_ref() {
                     eng.set_model(ModelReloadKey {
                         model_id,
-                        user_path,
+                        user_path: resolved_user_path,
                         input_preset: self.config.model_input,
                         cpu_only,
                     });
@@ -2696,5 +2866,148 @@ mod tests {
             "virtual-background bundled asset must decode into cache"
         );
         // Drop cleanly detaches AI channels and joins AI + capture + output threads.
+    }
+
+    #[test]
+    fn ai_end_to_end_green_backdrop_produces_cutout_and_warmup() {
+        use greencam_ai::adapters::{MockMaskPattern, MockMattingModel};
+        use greencam_ai::scheduler::MattingRunner;
+        use greencam_core::EpName;
+
+        let mut session = mock_session();
+        let registry = registry();
+
+        let side = ModelInputPreset::M512.side_px();
+        let mock_model = MockMattingModel::new(side, side)
+            .with_ep(EpName::Cuda)
+            .with_pattern(MockMaskPattern::StepEdge { split_x: side / 2 });
+        let runner = MattingRunner::new(
+            Box::new(mock_model),
+            EpName::Cuda,
+            (side * side * 4) as usize,
+        );
+        session
+            .ai_engine
+            .as_ref()
+            .expect("ai_engine spawned")
+            .install_runner(Box::new(runner));
+
+        let mut green = registry
+            .instantiate_layer("green-backdrop", 1)
+            .expect("green-backdrop layer");
+        green.enabled = true;
+        session.publish_config(Arc::new(PipelineConfig {
+            layers: vec![green],
+            model_input: ModelInputPreset::M512,
+            ..PipelineConfig::default()
+        }));
+
+        let mut warmup_seen = false;
+        for _ in 0..400 {
+            let _ = session.tick_render().expect("tick_render");
+            if session.poll_ai_telemetry().warmup_ms.is_some() {
+                warmup_seen = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            warmup_seen,
+            "expected inference warmup_ms to populate after downscale -> AI -> matte"
+        );
+
+        // Render one more frame so the published mask is uploaded and composited.
+        let outcome = session.tick_render().expect("post-mask tick_render");
+        assert!(!outcome.passthrough);
+
+        let dev = session.engine().ctx().device().clone();
+        let queue = session.engine().ctx().queue().clone();
+        let (pw, ph) = session.config.output_preset.dimensions();
+        let slot = match outcome.preview_slot {
+            1 => greencam_gpu::compositor::PreviewSlot::TargetA,
+            _ => greencam_gpu::compositor::PreviewSlot::TargetB,
+        };
+        let _ = (slot, pw, ph);
+        // Copy left (x=100, background -> green) and right (x=pw-100, foreground -> camera)
+        // directly from the final composited texture via `render_frame`.
+        let mut prepared = [PreparedLayer::default(); MAX_LAYERS];
+        let written = session.host.prepare_frame(
+            &session.registry,
+            &session.frame_context(),
+            &session.config,
+            &mut prepared,
+        );
+        let mut inputs = empty_inputs();
+        for (i, layer) in prepared.iter().enumerate().take(written) {
+            let uniform_bytes = match layer.uniform_slot {
+                Some(s) => session.host.uniform_slice(s, layer.uniform_len),
+                None => &[],
+            };
+            inputs[i] = LayerFrameInput {
+                instance_id: layer.instance_id,
+                active: layer.active,
+                uniform_bytes,
+                overlay: None,
+                filter_asset: None,
+            };
+        }
+        let frame = session
+            .engine
+            .render_frame(&session.config, &inputs[..written])
+            .expect("readback frame");
+        let stride = 256u32;
+        let rb = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-green-cutout-rb"),
+            size: u64::from(stride * 2),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        for (x, off) in [(pw / 4, 0u64), (pw * 3 / 4, u64::from(stride))] {
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: frame.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y: ph / 2, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &rb,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: off,
+                        bytes_per_row: Some(stride),
+                        rows_per_image: Some(1),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        queue.submit([enc.finish()]);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_cb = Arc::clone(&done);
+        rb.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            assert!(r.is_ok());
+            done_cb.store(true, Ordering::Release);
+        });
+        while !done.load(Ordering::Acquire) {
+            let _ = dev.poll(wgpu::PollType::Poll);
+        }
+        let mapped = rb.slice(..).get_mapped_range().expect("mapped");
+        let left = [mapped[0], mapped[1], mapped[2]];
+        let right = [
+            mapped[stride as usize],
+            mapped[stride as usize + 1],
+            mapped[stride as usize + 2],
+        ];
+        drop(mapped);
+        rb.unmap();
+        assert_ne!(
+            left, right,
+            "green-backdrop cutout must differ between masked bg ({left:?}) and fg ({right:?})"
+        );
     }
 }

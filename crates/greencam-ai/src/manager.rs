@@ -14,8 +14,9 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
@@ -172,12 +173,21 @@ pub struct ImportedModel {
 }
 
 /// Events emitted by background [`ModelManager`] downloads.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum DownloadEvent {
     Progress {
         id: String,
         downloaded_bytes: u64,
         total_bytes: u64,
+    },
+    Log {
+        id: String,
+        line: String,
+    },
+    Converting {
+        id: String,
+        fraction: f32,
+        stage: String,
     },
     Completed {
         id: String,
@@ -194,6 +204,32 @@ pub enum DownloadEvent {
     },
 }
 
+/// Parses `[STEP 1/4]`..`[STEP 4/4]` progress markers emitted by `scripts/simplify-onnx-model.py`.
+pub fn parse_onnxsim_step(line: &str) -> Option<(f32, String)> {
+    let trimmed = line.trim();
+    let (fraction, default_stage, rest) = if let Some(r) = trimmed.strip_prefix("[STEP 1/4]") {
+        (0.15, "Checking Python environment...", r)
+    } else if let Some(r) = trimmed.strip_prefix("[STEP 2/4]") {
+        (0.35, "Preparing onnxsim virtual environment...", r)
+    } else if let Some(r) = trimmed.strip_prefix("[STEP 3/4]") {
+        (
+            0.65,
+            "Simplifying ONNX graph and folding static Pad nodes...",
+            r,
+        )
+    } else {
+        let r = trimmed.strip_prefix("[STEP 4/4]")?;
+        (0.90, "Writing and verifying simplified ONNX model...", r)
+    };
+    let stage = rest.trim();
+    let stage_text = if stage.is_empty() {
+        default_stage.to_owned()
+    } else {
+        stage.to_owned()
+    };
+    Some((fraction, stage_text))
+}
+
 /// Outcome of a synchronous download attempt.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DownloadOutcome {
@@ -208,6 +244,7 @@ pub enum DownloadOutcome {
 pub struct ModelManager {
     models_dir: PathBuf,
     allow_http_for_test: bool,
+    run_onnxsim: bool,
     active_cancels: HashMap<String, Arc<AtomicBool>>,
     event_tx: mpsc::Sender<DownloadEvent>,
     event_rx: mpsc::Receiver<DownloadEvent>,
@@ -221,6 +258,7 @@ impl ModelManager {
         Self {
             models_dir,
             allow_http_for_test: false,
+            run_onnxsim: true,
             active_cancels: HashMap::new(),
             event_tx,
             event_rx,
@@ -228,10 +266,12 @@ impl ModelManager {
         }
     }
 
-    /// Creates a test [`ModelManager`] that additionally permits plain HTTP on loopback hosts only.
+    /// Creates a test [`ModelManager`] that additionally permits plain HTTP on loopback hosts only
+    /// and disables invoking Python `onnxsim` during offline tests.
     pub fn new_for_test(models_dir: PathBuf) -> Self {
         let mut mgr = Self::new(models_dir);
         mgr.allow_http_for_test = true;
+        mgr.run_onnxsim = false;
         mgr
     }
 
@@ -266,6 +306,7 @@ impl ModelManager {
         let cancel_worker = Arc::clone(&cancel);
         let models_dir = self.models_dir.clone();
         let allow_http_for_test = self.allow_http_for_test;
+        let run_onnxsim = self.run_onnxsim;
         let tx = self.event_tx.clone();
         let id_str = entry.id.to_owned();
 
@@ -282,14 +323,32 @@ impl ModelManager {
                         total_bytes,
                     });
                 };
-                match download_model_sync(
+                emit_log(
+                    &tx,
+                    &id_str,
+                    format!("Downloading {} from {}", entry.display_name, entry.url),
+                );
+                let outcome = download_worker(
                     &models_dir,
                     &entry,
                     &cancel_worker,
                     allow_http_for_test,
+                    run_onnxsim,
+                    &tx,
                     &mut progress_cb,
-                ) {
+                );
+                match outcome {
                     Ok(DownloadOutcome::Completed { record, path }) => {
+                        emit_log(
+                            &tx,
+                            &id_str,
+                            format!(
+                                "Installed {} ({} bytes, sha256 {})",
+                                path.display(),
+                                record.size_bytes,
+                                record.sha256
+                            ),
+                        );
                         let _ = tx.send(DownloadEvent::Completed {
                             id: record.id,
                             path,
@@ -298,12 +357,15 @@ impl ModelManager {
                         });
                     }
                     Ok(DownloadOutcome::Cancelled) => {
+                        emit_log(&tx, &id_str, "Cancelled.".to_owned());
                         let _ = tx.send(DownloadEvent::Cancelled { id: id_str });
                     }
                     Err(err) => {
+                        let msg = err.to_string();
+                        emit_log(&tx, &id_str, format!("Error: {msg}"));
                         let _ = tx.send(DownloadEvent::Failed {
                             id: id_str,
-                            error: err.to_string(),
+                            error: msg,
                         });
                     }
                 }
@@ -312,6 +374,108 @@ impl ModelManager {
                 self.active_cancels.remove(entry.id);
                 PipelineError::ModelLoadFailed(Cow::Owned(format!(
                     "failed to spawn model download thread: {err}"
+                )))
+            })?;
+
+        self.workers.push(handle);
+        Ok(cancel)
+    }
+
+    /// Starts importing and locally optimizing (`onnxsim`) a user-selected `.onnx` file
+    /// on a background thread (`matting.rvm.v1` or `custom`).
+    ///
+    /// Emits [`DownloadEvent::Log`], [`DownloadEvent::Converting`], and finally
+    /// [`DownloadEvent::Completed`] / [`DownloadEvent::Cancelled`] / [`DownloadEvent::Failed`].
+    pub fn start_import_and_convert(
+        &mut self,
+        id: &str,
+        source_path: PathBuf,
+        input_side: u32,
+    ) -> Result<Arc<AtomicBool>, PipelineError> {
+        validate_model_id(id)?;
+        ensure_safe_dir(&self.models_dir)?;
+
+        let label = if id == crate::catalog::RVM_GUIDED_DESCRIPTOR.id {
+            "RVM"
+        } else {
+            "custom model"
+        };
+        let validated = validate_and_hash_onnx_import(&source_path, label)?;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        let models_dir = self.models_dir.clone();
+        let run_onnxsim = self.run_onnxsim;
+        let tx = self.event_tx.clone();
+        let id_str = id.to_owned();
+        let is_rvm = id == crate::catalog::RVM_GUIDED_DESCRIPTOR.id;
+        let license = if is_rvm { "GPL-3.0" } else { "Custom" };
+        let side = if input_side >= 512 { 512 } else { 256 };
+
+        self.active_cancels
+            .insert(id_str.clone(), Arc::clone(&cancel));
+
+        let handle = thread::Builder::new()
+            .name(format!("gc-imp-{id_str}"))
+            .spawn(move || {
+                emit_log(
+                    &tx,
+                    &id_str,
+                    format!(
+                        "Importing {} ({} bytes, sha256 {})",
+                        validated.canonical_path.display(),
+                        validated.size_bytes,
+                        validated.sha256
+                    ),
+                );
+                let outcome = import_and_convert_worker(
+                    &models_dir,
+                    &id_str,
+                    license,
+                    is_rvm,
+                    side,
+                    &validated,
+                    &cancel_worker,
+                    run_onnxsim,
+                    &tx,
+                );
+                match outcome {
+                    Ok(DownloadOutcome::Completed { record, path }) => {
+                        emit_log(
+                            &tx,
+                            &id_str,
+                            format!(
+                                "Installed {} ({} bytes, sha256 {})",
+                                path.display(),
+                                record.size_bytes,
+                                record.sha256
+                            ),
+                        );
+                        let _ = tx.send(DownloadEvent::Completed {
+                            id: record.id,
+                            path,
+                            sha256: record.sha256,
+                            size_bytes: record.size_bytes,
+                        });
+                    }
+                    Ok(DownloadOutcome::Cancelled) => {
+                        emit_log(&tx, &id_str, "Cancelled.".to_owned());
+                        let _ = tx.send(DownloadEvent::Cancelled { id: id_str });
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        emit_log(&tx, &id_str, format!("Error: {msg}"));
+                        let _ = tx.send(DownloadEvent::Failed {
+                            id: id_str,
+                            error: msg,
+                        });
+                    }
+                }
+            })
+            .map_err(|err| {
+                self.active_cancels.remove(id);
+                PipelineError::ModelLoadFailed(Cow::Owned(format!(
+                    "failed to spawn model import thread: {err}"
                 )))
             })?;
 
@@ -380,6 +544,23 @@ impl ModelManager {
             }
         }
         let _ = fs::remove_file(&staging_path);
+        let sim_staging_path = self
+            .models_dir
+            .join(STAGING_DIR_NAME)
+            .join(format!("{id}.sim.onnx"));
+        let _ = fs::remove_file(&sim_staging_path);
+        for side in [256u32, 512u32] {
+            let preset_path = rvm_preset_model_path(&self.models_dir, id, side);
+            if reject_if_symlink(&preset_path).is_ok() {
+                let _ = fs::remove_file(&preset_path);
+            }
+            let preset_staging = self
+                .models_dir
+                .join(STAGING_DIR_NAME)
+                .join(format!("{id}.m{side}.sim.onnx"));
+            let _ = fs::remove_file(&preset_staging);
+        }
+        cleanup_migraphx_cache_for_model(id);
 
         let mut lockfile = InstalledModelsLockfile::load(&self.models_dir)?;
         if lockfile.remove(id).is_some() {
@@ -397,6 +578,12 @@ impl Drop for ModelManager {
         }
         self.wait_for_idle();
     }
+}
+
+/// Returns the preset-specific converted RVM model path (`<models_dir>/<model_id>.m<side>.onnx`).
+pub fn rvm_preset_model_path(models_dir: &Path, model_id: &str, side_px: u32) -> PathBuf {
+    let bucket = if side_px >= 512 { 512 } else { 256 };
+    models_dir.join(format!("{model_id}.m{bucket}.onnx"))
 }
 
 /// Validates and hashes a manually imported RVM `.onnx` file.
@@ -495,10 +682,20 @@ fn validate_and_hash_onnx_import(path: &Path, label: &str) -> Result<ImportedMod
         ))));
     }
 
-    let mut file = File::open(&canonical_path).map_err(|err| {
+    let (sha256, size_bytes) = hash_regular_file(&canonical_path, label)?;
+
+    Ok(ImportedModel {
+        canonical_path,
+        sha256,
+        size_bytes,
+    })
+}
+
+fn hash_regular_file(path: &Path, label: &str) -> Result<(String, u64), PipelineError> {
+    let mut file = File::open(path).map_err(|err| {
         PipelineError::ModelLoadFailed(Cow::Owned(format!(
             "cannot open {label} file {}: {err}",
-            canonical_path.display()
+            path.display()
         )))
     })?;
     let mut hasher = Sha256::new();
@@ -508,7 +705,7 @@ fn validate_and_hash_onnx_import(path: &Path, label: &str) -> Result<ImportedMod
         let read = file.read(&mut buf).map_err(|err| {
             PipelineError::ModelLoadFailed(Cow::Owned(format!(
                 "failed reading {label} file {}: {err}",
-                canonical_path.display()
+                path.display()
             )))
         })?;
         if read == 0 {
@@ -524,11 +721,136 @@ fn validate_and_hash_onnx_import(path: &Path, label: &str) -> Result<ImportedMod
         hasher.update(&buf[..read]);
     }
 
-    Ok(ImportedModel {
-        canonical_path,
-        sha256: hex_lower(&hasher.finalize()),
-        size_bytes: hashed_bytes,
-    })
+    Ok((hex_lower(&hasher.finalize()), hashed_bytes))
+}
+
+fn emit_log(tx: &mpsc::Sender<DownloadEvent>, id: &str, line: String) {
+    let _ = tx.send(DownloadEvent::Log {
+        id: id.to_owned(),
+        line,
+    });
+}
+
+fn cleanup_migraphx_cache_for_model(id: &str) {
+    let Some(cache_dir) = crate::ep::default_migraphx_cache_dir() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(&cache_dir) else {
+        return;
+    };
+    let prefixes = [
+        format!("{id}.dev"),
+        format!("{id}.m256.dev"),
+        format!("{id}.m512.dev"),
+    ];
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if (name_str.ends_with(".mxr") || name_str.ends_with(".mxr.tmp"))
+            && prefixes.iter().any(|p| name_str.starts_with(p))
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn precompile_model_cache_step(
+    model_path: &Path,
+    id: &str,
+    fraction: f32,
+    stage_prefix: Option<&str>,
+    cancel: &AtomicBool,
+    tx: &mpsc::Sender<DownloadEvent>,
+) {
+    if cancel.load(Ordering::Acquire) {
+        emit_log(tx, id, "Skipped GPU cache compile (cancelled).".to_owned());
+        return;
+    }
+    let prefix = stage_prefix.unwrap_or("");
+    let _ = tx.send(DownloadEvent::Converting {
+        id: id.to_owned(),
+        fraction,
+        stage: format!("{prefix}Compiling GPU cache…"),
+    });
+    emit_log(
+        tx,
+        id,
+        format!("{prefix}Compiling GPU cache for {}…", model_path.display()),
+    );
+    let t0 = std::time::Instant::now();
+    // Run precompilation in a subprocess when invoked from the desktop binary so a native
+    // C++ SIGABRT inside MIGraphX cannot crash the UI process.
+    let exe_opt = std::env::current_exe().ok().filter(|p| {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s == "greencam")
+    });
+    let outcome: Result<bool, PipelineError> = if let Some(exe) = exe_opt {
+        let output = Command::new(exe)
+            .arg("--precompile-model")
+            .arg(model_path)
+            .arg("--model-id")
+            .arg(id)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output();
+        match output {
+            Ok(out) if out.status.success() => Ok(true),
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                for line in stderr
+                    .lines()
+                    .rev()
+                    .take(8)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                {
+                    if !line.trim().is_empty() {
+                        emit_log(tx, id, format!("{prefix}{line}"));
+                    }
+                }
+                Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
+                    "precompile subprocess exited with status {}",
+                    out.status
+                ))))
+            }
+            Err(err) => Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
+                "failed to spawn precompile subprocess: {err}"
+            )))),
+        }
+    } else {
+        let cfg = crate::ep::EpChainConfig::for_model_id(id);
+        crate::ep::precompile_model(model_path, &cfg)
+    };
+    match outcome {
+        Ok(true) => {
+            emit_log(
+                tx,
+                id,
+                format!(
+                    "{prefix}Compiled GPU cache in {:.1} s.",
+                    t0.elapsed().as_secs_f64()
+                ),
+            );
+        }
+        Ok(false) => {
+            emit_log(
+                tx,
+                id,
+                format!("{prefix}Skipped GPU cache compile (no compilable GPU EP detected)."),
+            );
+        }
+        Err(err) => {
+            emit_log(
+                tx,
+                id,
+                format!("{prefix}Warning: GPU cache compile failed ({err}); model will compile on activation."),
+            );
+        }
+    }
 }
 
 /// Synchronously downloads, verifies, and atomically installs a catalog model entry.
@@ -539,6 +861,148 @@ pub fn download_model_sync(
     allow_http_for_test: bool,
     on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<DownloadOutcome, PipelineError> {
+    let (staging_path, final_path) = validate_and_prepare_paths(models_dir, entry)?;
+    let (sha256, size_bytes) = match download_to_staging(
+        entry,
+        &staging_path,
+        cancel,
+        allow_http_for_test,
+        on_progress,
+    )? {
+        StreamResult::Completed { sha256, size_bytes } => (sha256, size_bytes),
+        StreamResult::Cancelled => {
+            let _ = fs::remove_file(&staging_path);
+            return Ok(DownloadOutcome::Cancelled);
+        }
+    };
+    finalize_install(
+        models_dir,
+        entry,
+        &staging_path,
+        &final_path,
+        sha256,
+        size_bytes,
+    )
+}
+
+fn download_worker(
+    models_dir: &Path,
+    entry: &CatalogModelEntry,
+    cancel: &AtomicBool,
+    allow_http_for_test: bool,
+    run_onnxsim: bool,
+    tx: &mpsc::Sender<DownloadEvent>,
+    on_progress: &mut impl FnMut(u64, u64),
+) -> Result<DownloadOutcome, PipelineError> {
+    let (staging_path, final_path) = validate_and_prepare_paths(models_dir, entry)?;
+    let (sha256, size_bytes) = match download_to_staging(
+        entry,
+        &staging_path,
+        cancel,
+        allow_http_for_test,
+        on_progress,
+    )? {
+        StreamResult::Completed { sha256, size_bytes } => (sha256, size_bytes),
+        StreamResult::Cancelled => {
+            let _ = fs::remove_file(&staging_path);
+            return Ok(DownloadOutcome::Cancelled);
+        }
+    };
+
+    emit_log(
+        tx,
+        entry.id,
+        format!("Verified SHA-256 ({size_bytes} bytes): {sha256}"),
+    );
+
+    if entry.requires_onnxsim && run_onnxsim {
+        let sim_path = models_dir
+            .join(STAGING_DIR_NAME)
+            .join(format!("{}.sim.onnx", entry.id));
+        if let Err(err) = reject_if_symlink(&sim_path) {
+            let _ = fs::remove_file(&staging_path);
+            return Err(err);
+        }
+
+        let script_path = match locate_simplify_script() {
+            Ok(path) => path,
+            Err(err) => {
+                let _ = fs::remove_file(&staging_path);
+                return Err(err);
+            }
+        };
+
+        let _ = tx.send(DownloadEvent::Converting {
+            id: entry.id.to_owned(),
+            fraction: 0.05,
+            stage: "Starting onnxsim optimization…".to_owned(),
+        });
+
+        let outcome = run_onnxsim_process(
+            &script_path,
+            &staging_path,
+            &sim_path,
+            entry,
+            (0.05, 0.75),
+            cancel,
+            tx,
+        );
+        match outcome {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = fs::remove_file(&staging_path);
+                let _ = fs::remove_file(&sim_path);
+                return Ok(DownloadOutcome::Cancelled);
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&staging_path);
+                let _ = fs::remove_file(&sim_path);
+                return Err(err);
+            }
+        }
+
+        let (sim_sha256, sim_size_bytes) = match hash_regular_file(&sim_path, "simplified model") {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = fs::remove_file(&staging_path);
+                let _ = fs::remove_file(&sim_path);
+                return Err(err);
+            }
+        };
+
+        let installed = finalize_install(
+            models_dir,
+            entry,
+            &sim_path,
+            &final_path,
+            sim_sha256,
+            sim_size_bytes,
+        );
+        let _ = fs::remove_file(&staging_path);
+        if installed.is_ok() {
+            precompile_model_cache_step(&final_path, entry.id, 0.78, None, cancel, tx);
+        }
+        installed
+    } else {
+        let installed = finalize_install(
+            models_dir,
+            entry,
+            &staging_path,
+            &final_path,
+            sha256,
+            size_bytes,
+        );
+        if installed.is_ok() && run_onnxsim {
+            precompile_model_cache_step(&final_path, entry.id, 0.78, None, cancel, tx);
+        }
+        installed
+    }
+}
+
+fn validate_and_prepare_paths(
+    models_dir: &Path,
+    entry: &CatalogModelEntry,
+) -> Result<(PathBuf, PathBuf), PipelineError> {
     validate_model_id(entry.id)?;
     if !is_valid_sha256_hex(entry.expected_sha256) {
         return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
@@ -580,6 +1044,16 @@ pub fn download_model_sync(
     reject_if_symlink(&staging_path)?;
     reject_if_symlink(&final_path)?;
 
+    Ok((staging_path, final_path))
+}
+
+fn download_to_staging(
+    entry: &CatalogModelEntry,
+    staging_path: &Path,
+    cancel: &AtomicBool,
+    allow_http_for_test: bool,
+    on_progress: &mut impl FnMut(u64, u64),
+) -> Result<StreamResult, PipelineError> {
     let agent = ureq::Agent::config_builder()
         .max_redirects(0)
         .max_redirects_will_error(false)
@@ -594,7 +1068,7 @@ pub fn download_model_sync(
         let mut hop = 0usize;
         loop {
             if cancel.load(Ordering::Acquire) {
-                return Ok(DownloadOutcome::Cancelled);
+                return Ok(StreamResult::Cancelled);
             }
             let validated = validate_download_url(&current_url, allow_http_for_test)?;
             let resp = agent.get(&validated.full_url).call().map_err(|err| {
@@ -658,22 +1132,26 @@ pub fn download_model_sync(
         }
     }
 
-    let result = stream_and_verify(&mut response, &staging_path, entry, cancel, on_progress);
-    let (sha256, size_bytes) = match result {
-        Ok(StreamResult::Completed { sha256, size_bytes }) => (sha256, size_bytes),
-        Ok(StreamResult::Cancelled) => {
-            let _ = fs::remove_file(&staging_path);
-            return Ok(DownloadOutcome::Cancelled);
-        }
+    match stream_and_verify(&mut response, staging_path, entry, cancel, on_progress) {
+        Ok(res) => Ok(res),
         Err(err) => {
-            let _ = fs::remove_file(&staging_path);
-            return Err(err);
+            let _ = fs::remove_file(staging_path);
+            Err(err)
         }
-    };
+    }
+}
 
-    reject_if_symlink(&final_path)?;
-    if let Err(err) = fs::rename(&staging_path, &final_path) {
-        let _ = fs::remove_file(&staging_path);
+fn finalize_install(
+    models_dir: &Path,
+    entry: &CatalogModelEntry,
+    source_path: &Path,
+    final_path: &Path,
+    sha256: String,
+    size_bytes: u64,
+) -> Result<DownloadOutcome, PipelineError> {
+    reject_if_symlink(final_path)?;
+    if let Err(err) = fs::rename(source_path, final_path) {
+        let _ = fs::remove_file(source_path);
         return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
             "failed to install model to {}: {err}",
             final_path.display()
@@ -694,8 +1172,412 @@ pub fn download_model_sync(
 
     Ok(DownloadOutcome::Completed {
         record,
+        path: final_path.to_path_buf(),
+    })
+}
+
+fn locate_simplify_script() -> Result<PathBuf, PipelineError> {
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(env_path) = std::env::var_os("GREENCAM_SIMPLIFY_SCRIPT").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(env_path));
+    }
+    candidates.push(PathBuf::from("scripts/simplify-onnx-model.py"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join("../../scripts/simplify-onnx-model.py"));
+        }
+    }
+
+    for candidate in &candidates {
+        if candidate.is_file() {
+            return Ok(candidate.clone());
+        }
+    }
+
+    let checked: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
+    Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
+        "could not locate scripts/simplify-onnx-model.py (checked: {})",
+        checked.join(", ")
+    ))))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_and_convert_worker(
+    models_dir: &Path,
+    id: &str,
+    license: &str,
+    is_rvm: bool,
+    side: u32,
+    imported: &ImportedModel,
+    cancel: &AtomicBool,
+    run_onnxsim: bool,
+    tx: &mpsc::Sender<DownloadEvent>,
+) -> Result<DownloadOutcome, PipelineError> {
+    let staging_dir = models_dir.join(STAGING_DIR_NAME);
+    ensure_safe_dir(&staging_dir)?;
+
+    if is_rvm {
+        let script_path = if run_onnxsim {
+            Some(locate_simplify_script()?)
+        } else {
+            None
+        };
+        let presets: [(u32, (f32, f32), &str); 2] = [
+            (256, (0.05, 0.40), "256×256: "),
+            (512, (0.40, 0.75), "512×512: "),
+        ];
+        let mut installed_records: Vec<(u32, PathBuf, String, u64)> = Vec::new();
+        for (preset_side, range, prefix) in presets {
+            if cancel.load(Ordering::Acquire) {
+                return Ok(DownloadOutcome::Cancelled);
+            }
+            let sim_path = staging_dir.join(format!("{id}.m{preset_side}.sim.onnx"));
+            let final_path = rvm_preset_model_path(models_dir, id, preset_side);
+            reject_if_symlink(&sim_path)?;
+            reject_if_symlink(&final_path)?;
+
+            if let Some(script) = script_path.as_deref() {
+                let _ = tx.send(DownloadEvent::Converting {
+                    id: id.to_owned(),
+                    fraction: range.0,
+                    stage: format!("{prefix}Starting onnxsim optimization…"),
+                });
+                let extra_args = vec!["--rvm-side".to_owned(), preset_side.to_string()];
+                let outcome = run_onnxsim_script(
+                    script,
+                    &imported.canonical_path,
+                    &sim_path,
+                    id,
+                    &extra_args,
+                    range,
+                    Some(prefix),
+                    cancel,
+                    tx,
+                );
+                match outcome {
+                    Ok(true) => {
+                        let (sha, size) = match hash_regular_file(&sim_path, "simplified model") {
+                            Ok(res) => res,
+                            Err(err) => {
+                                let _ = fs::remove_file(&sim_path);
+                                return Err(err);
+                            }
+                        };
+                        if let Err(err) = fs::rename(&sim_path, &final_path) {
+                            let _ = fs::remove_file(&sim_path);
+                            return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
+                                "failed to install model to {}: {err}",
+                                final_path.display()
+                            ))));
+                        }
+                        installed_records.push((preset_side, final_path, sha, size));
+                    }
+                    Ok(false) => {
+                        let _ = fs::remove_file(&sim_path);
+                        return Ok(DownloadOutcome::Cancelled);
+                    }
+                    Err(err) => {
+                        let _ = fs::remove_file(&sim_path);
+                        if installed_records.is_empty() {
+                            return Err(err);
+                        }
+                        emit_log(
+                            tx,
+                            id,
+                            format!("Warning: skipped {preset_side}×{preset_side} variant ({err})"),
+                        );
+                    }
+                }
+            } else {
+                fs::copy(&imported.canonical_path, &sim_path).map_err(|err| {
+                    let _ = fs::remove_file(&sim_path);
+                    PipelineError::ModelLoadFailed(Cow::Owned(format!(
+                        "failed to stage imported model {}: {err}",
+                        imported.canonical_path.display()
+                    )))
+                })?;
+                if let Err(err) = fs::rename(&sim_path, &final_path) {
+                    let _ = fs::remove_file(&sim_path);
+                    return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
+                        "failed to install model to {}: {err}",
+                        final_path.display()
+                    ))));
+                }
+                installed_records.push((
+                    preset_side,
+                    final_path,
+                    imported.sha256.clone(),
+                    imported.size_bytes,
+                ));
+            }
+        }
+
+        if run_onnxsim {
+            let total = installed_records.len().max(1);
+            for (idx, (preset_side, model_path, _, _)) in installed_records.iter().enumerate() {
+                let frac = 0.75 + (idx as f32 / total as f32) * 0.23;
+                let prefix = format!("{preset_side}×{preset_side}: ");
+                precompile_model_cache_step(model_path, id, frac, Some(&prefix), cancel, tx);
+            }
+        }
+
+        let target_side = if side >= 512 { 512 } else { 256 };
+        let (_, chosen_path, chosen_sha, chosen_size) = installed_records
+            .iter()
+            .find(|(s, _, _, _)| *s == target_side)
+            .or_else(|| installed_records.first())
+            .cloned()
+            .ok_or(PipelineError::ModelLoadFailed(Cow::Borrowed(
+                "failed to build any static RVM variant",
+            )))?;
+        let record = InstalledModelRecord {
+            id: id.to_owned(),
+            pinned_rev: "local-import".to_owned(),
+            url: format!("file://{}", imported.canonical_path.display()),
+            sha256: chosen_sha,
+            license: license.to_owned(),
+            size_bytes: chosen_size,
+        };
+        let mut lockfile = InstalledModelsLockfile::load(models_dir)?;
+        lockfile.upsert(record.clone());
+        lockfile.save_atomic(models_dir)?;
+        return Ok(DownloadOutcome::Completed {
+            record,
+            path: chosen_path,
+        });
+    }
+
+    let sim_path = staging_dir.join(format!("{id}.sim.onnx"));
+    let final_path = models_dir.join(format!("{id}.onnx"));
+    reject_if_symlink(&sim_path)?;
+    reject_if_symlink(&final_path)?;
+
+    let (install_src, install_sha256, install_size) = if run_onnxsim {
+        let script_path = locate_simplify_script()?;
+        let _ = tx.send(DownloadEvent::Converting {
+            id: id.to_owned(),
+            fraction: 0.05,
+            stage: "Starting onnxsim optimization…".to_owned(),
+        });
+
+        let extra_args: Vec<String> = Vec::new();
+        let outcome = run_onnxsim_script(
+            &script_path,
+            &imported.canonical_path,
+            &sim_path,
+            id,
+            &extra_args,
+            (0.05, 0.75),
+            None,
+            cancel,
+            tx,
+        );
+        match outcome {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = fs::remove_file(&sim_path);
+                return Ok(DownloadOutcome::Cancelled);
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&sim_path);
+                return Err(err);
+            }
+        }
+        let (sha, size) = match hash_regular_file(&sim_path, "simplified model") {
+            Ok(res) => res,
+            Err(err) => {
+                let _ = fs::remove_file(&sim_path);
+                return Err(err);
+            }
+        };
+        (sim_path, sha, size)
+    } else {
+        fs::copy(&imported.canonical_path, &sim_path).map_err(|err| {
+            let _ = fs::remove_file(&sim_path);
+            PipelineError::ModelLoadFailed(Cow::Owned(format!(
+                "failed to stage imported model {}: {err}",
+                imported.canonical_path.display()
+            )))
+        })?;
+        (sim_path, imported.sha256.clone(), imported.size_bytes)
+    };
+
+    if let Err(err) = fs::rename(&install_src, &final_path) {
+        let _ = fs::remove_file(&install_src);
+        return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
+            "failed to install model to {}: {err}",
+            final_path.display()
+        ))));
+    }
+
+    if run_onnxsim {
+        precompile_model_cache_step(&final_path, id, 0.78, None, cancel, tx);
+    }
+
+    let record = InstalledModelRecord {
+        id: id.to_owned(),
+        pinned_rev: "local-import".to_owned(),
+        url: format!("file://{}", imported.canonical_path.display()),
+        sha256: install_sha256,
+        license: license.to_owned(),
+        size_bytes: install_size,
+    };
+    let mut lockfile = InstalledModelsLockfile::load(models_dir)?;
+    lockfile.upsert(record.clone());
+    lockfile.save_atomic(models_dir)?;
+
+    Ok(DownloadOutcome::Completed {
+        record,
         path: final_path,
     })
+}
+
+/// Runs `python3 <script>` and streams stdout/stderr lines into `tx`.
+///
+/// Returns `Ok(true)` on exit code 0, `Ok(false)` when cancelled, and `Err` on failure.
+fn run_onnxsim_process(
+    script_path: &Path,
+    input_path: &Path,
+    output_path: &Path,
+    entry: &CatalogModelEntry,
+    progress_range: (f32, f32),
+    cancel: &AtomicBool,
+    tx: &mpsc::Sender<DownloadEvent>,
+) -> Result<bool, PipelineError> {
+    let extra_args = vec![
+        "--shape".to_owned(),
+        format!("1,3,{},{}", entry.input_height, entry.input_width),
+    ];
+    run_onnxsim_script(
+        script_path,
+        input_path,
+        output_path,
+        entry.id,
+        &extra_args,
+        progress_range,
+        None,
+        cancel,
+        tx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_onnxsim_script(
+    script_path: &Path,
+    input_path: &Path,
+    output_path: &Path,
+    id: &str,
+    extra_args: &[String],
+    progress_range: (f32, f32),
+    stage_prefix: Option<&str>,
+    cancel: &AtomicBool,
+    tx: &mpsc::Sender<DownloadEvent>,
+) -> Result<bool, PipelineError> {
+    let mut cmd = Command::new("python3");
+    cmd.arg(script_path)
+        .arg("--input")
+        .arg(input_path)
+        .arg("--output")
+        .arg(output_path);
+    for arg in extra_args {
+        cmd.arg(arg);
+    }
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            PipelineError::ModelLoadFailed(Cow::Owned(format!(
+                "failed to spawn python3 {}: {err}",
+                script_path.display()
+            )))
+        })?;
+
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    let mut readers = Vec::with_capacity(2);
+    if let Some(stdout) = child.stdout.take() {
+        let tx_out = line_tx.clone();
+        readers.push(thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let _ = tx_out.send(line);
+            }
+        }));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let tx_err = line_tx.clone();
+        readers.push(thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                let _ = tx_err.send(line);
+            }
+        }));
+    }
+    drop(line_tx);
+
+    let mut cancelled = false;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            cancelled = true;
+            let _ = child.kill();
+            break;
+        }
+        match line_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(line) => {
+                if let Some((fraction, stage)) = parse_onnxsim_step(&line) {
+                    let scaled =
+                        progress_range.0 + (progress_range.1 - progress_range.0) * fraction;
+                    let stage_text = match stage_prefix {
+                        Some(p) => format!("{p}{stage}"),
+                        None => stage,
+                    };
+                    let _ = tx.send(DownloadEvent::Converting {
+                        id: id.to_owned(),
+                        fraction: scaled,
+                        stage: stage_text,
+                    });
+                }
+                emit_log(tx, id, line);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let status = child.wait().map_err(|err| {
+        for handle in readers.drain(..) {
+            let _ = handle.join();
+        }
+        PipelineError::ModelLoadFailed(Cow::Owned(format!(
+            "failed waiting for onnxsim process: {err}"
+        )))
+    })?;
+    for handle in readers {
+        let _ = handle.join();
+    }
+    while let Ok(line) = line_rx.try_recv() {
+        if let Some((fraction, stage)) = parse_onnxsim_step(&line) {
+            let scaled = progress_range.0 + (progress_range.1 - progress_range.0) * fraction;
+            let stage_text = match stage_prefix {
+                Some(p) => format!("{p}{stage}"),
+                None => stage,
+            };
+            let _ = tx.send(DownloadEvent::Converting {
+                id: id.to_owned(),
+                fraction: scaled,
+                stage: stage_text,
+            });
+        }
+        emit_log(tx, id, line);
+    }
+
+    if cancelled {
+        return Ok(false);
+    }
+    if !status.success() {
+        return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
+            "onnxsim optimization exited with status {status}"
+        ))));
+    }
+    Ok(true)
 }
 
 enum StreamResult {
@@ -888,4 +1770,107 @@ fn hex_lower(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_onnxsim_step_maps_all_four_markers_and_rejects_other_lines() {
+        assert_eq!(
+            parse_onnxsim_step("[STEP 1/4] Checking Python environment..."),
+            Some((0.15, "Checking Python environment...".to_owned()))
+        );
+        assert_eq!(
+            parse_onnxsim_step("  [STEP 2/4] Preparing onnxsim virtual environment...  "),
+            Some((0.35, "Preparing onnxsim virtual environment...".to_owned()))
+        );
+        assert_eq!(
+            parse_onnxsim_step("[STEP 3/4] Simplifying ONNX graph..."),
+            Some((0.65, "Simplifying ONNX graph...".to_owned()))
+        );
+        assert_eq!(
+            parse_onnxsim_step("[STEP 4/4] Writing and verifying simplified ONNX model..."),
+            Some((
+                0.90,
+                "Writing and verifying simplified ONNX model...".to_owned()
+            ))
+        );
+        assert_eq!(
+            parse_onnxsim_step("[STEP 1/4]"),
+            Some((0.15, "Checking Python environment...".to_owned()))
+        );
+        assert_eq!(parse_onnxsim_step("random pip output"), None);
+        assert_eq!(parse_onnxsim_step("[STEP 5/4] unknown"), None);
+    }
+
+    #[test]
+    fn download_event_log_and_converting_variants_and_manager_defaults() {
+        let log_evt = DownloadEvent::Log {
+            id: "matting.birefnet_lite.v1".to_owned(),
+            line: "Verified SHA-256".to_owned(),
+        };
+        let conv_evt = DownloadEvent::Converting {
+            id: "matting.birefnet_lite.v1".to_owned(),
+            fraction: 0.65,
+            stage: "Simplifying".to_owned(),
+        };
+        assert_eq!(
+            log_evt,
+            DownloadEvent::Log {
+                id: "matting.birefnet_lite.v1".to_owned(),
+                line: "Verified SHA-256".to_owned(),
+            }
+        );
+        assert_eq!(
+            conv_evt,
+            DownloadEvent::Converting {
+                id: "matting.birefnet_lite.v1".to_owned(),
+                fraction: 0.65,
+                stage: "Simplifying".to_owned(),
+            }
+        );
+
+        let prod_mgr = ModelManager::new(PathBuf::from("/tmp/greencam_unit_prod"));
+        assert!(prod_mgr.run_onnxsim);
+        assert!(!prod_mgr.allow_http_for_test);
+
+        let test_mgr = ModelManager::new_for_test(PathBuf::from("/tmp/greencam_unit_test"));
+        assert!(!test_mgr.run_onnxsim);
+        assert!(test_mgr.allow_http_for_test);
+    }
+
+    #[test]
+    fn start_import_and_convert_stages_and_records_local_model() {
+        let root =
+            std::env::temp_dir().join(format!("greencam_import_convert_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let models_dir = root.join("models");
+        let src_path = root.join("rvm_mobilenetv3_fp16.onnx");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&src_path, b"fake-onnx-payload").unwrap();
+
+        let mut mgr = ModelManager::new_for_test(models_dir.clone());
+        mgr.start_import_and_convert("matting.rvm.v1", src_path, 256)
+            .unwrap();
+        mgr.wait_for_idle();
+        let events = mgr.drain_events();
+        let p256 = rvm_preset_model_path(&models_dir, "matting.rvm.v1", 256);
+        let p512 = rvm_preset_model_path(&models_dir, "matting.rvm.v1", 512);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DownloadEvent::Completed { id, path, .. }
+                if id == "matting.rvm.v1" && path == &p256
+        )));
+        let lock = mgr.lockfile().unwrap();
+        let rec = lock.get("matting.rvm.v1").expect("installed record");
+        assert_eq!(rec.license, "GPL-3.0");
+        assert!(p256.is_file());
+        assert!(p512.is_file());
+        mgr.uninstall_model("matting.rvm.v1", |_| Ok(())).unwrap();
+        assert!(!p256.exists());
+        assert!(!p512.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

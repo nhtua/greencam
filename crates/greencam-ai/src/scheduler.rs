@@ -22,9 +22,9 @@ pub const CPU_TARGET_INTERVAL: Duration = Duration::from_nanos(50_000_000);
 pub struct InferenceSample {
     pub capability: CapabilityId,
     pub ep: EpName,
-    pub preprocess_ns: u32,
-    pub inference_ns: u32,
-    pub postprocess_ns: u32,
+    pub preprocess_ns: u64,
+    pub inference_ns: u64,
+    pub postprocess_ns: u64,
     pub is_warmup: bool,
     pub mask_seq: u64,
 }
@@ -139,8 +139,12 @@ impl CapabilityRunner for MattingRunner {
         self.warmup_done = true;
 
         if !is_warmup {
-            out.stages.inference.push(inference_ns);
-            out.stages.postprocess.push(postprocess_ns);
+            out.stages
+                .inference
+                .push(u32::try_from(inference_ns).unwrap_or(u32::MAX));
+            out.stages
+                .postprocess
+                .push(u32::try_from(postprocess_ns).unwrap_or(u32::MAX));
         }
 
         Ok(InferenceSample {
@@ -160,8 +164,8 @@ impl CapabilityRunner for MattingRunner {
 }
 
 #[inline]
-fn saturating_duration_ns(d: Duration) -> u32 {
-    u32::try_from(d.as_nanos()).unwrap_or(u32::MAX)
+fn saturating_duration_ns(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
 const CAPABILITY_ORDER: [CapabilityId; 4] = [
@@ -294,8 +298,7 @@ impl CapabilityScheduler {
                 let on_cpu = is_cpu_ep(sample.ep);
                 self.cpu_clamped[idx] = on_cpu;
                 if !sample.is_warmup && !on_cpu {
-                    self.decoupled_30hz[idx] =
-                        u64::from(sample.inference_ns) > GPU_DECOUPLE_THRESHOLD_NS;
+                    self.decoupled_30hz[idx] = sample.inference_ns > GPU_DECOUPLE_THRESHOLD_NS;
                 }
             }
             on_result(cap, result);
@@ -358,5 +361,13 @@ mod tests {
             },
         );
         assert_eq!(ran, 1);
+    }
+
+    #[test]
+    fn saturating_duration_ns_does_not_clip_at_u32_max() {
+        assert_eq!(
+            saturating_duration_ns(Duration::from_secs(10)),
+            10_000_000_000u64
+        );
     }
 }

@@ -286,10 +286,10 @@ fn layer_stack_empty_state_renders_starters() {
         .any(|l| l == &strings.empty_state_card(0.0)));
     assert!(empty_labels.iter().any(|l| l == "Tint Color"));
     assert!(empty_labels.iter().any(|l| l == "Image Sticker"));
-    assert!(empty_labels
+    assert!(!empty_labels
         .iter()
         .any(|l| l == strings.get(StrKey::BuiltinPersonCutout)));
-    assert!(empty_labels
+    assert!(!empty_labels
         .iter()
         .any(|l| l == strings.get(StrKey::BuiltinBackgroundBlur)));
 
@@ -712,6 +712,104 @@ fn layer_stack_humanize_has_no_copy_literals() {
     assert_eq!(humanize("image-sticker"), "Image Sticker");
 }
 
+#[test]
+fn layer_stack_clicking_row_title_selects_layer() {
+    let (mut ctrl, _tmp) = controller("click-title");
+    let first = ctrl.instantiate_layer("tint-color").expect("first");
+    let second = ctrl.instantiate_layer("image-sticker").expect("second");
+    let vm = ctrl.build_view_model(1);
+    let folded = folded(0, &[]);
+    let manifests = vec![
+        fixture_manifest("tint-color"),
+        fixture_manifest("image-sticker"),
+    ];
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+
+    let render_once = |input: RawInput,
+                       state: &mut LayerStackState,
+                       out: &mut Vec<UiCommand>,
+                       actions: &mut Vec<LayerStackAction>| {
+        let mut input = input;
+        input.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0)));
+        ctx.run_ui(input, |ui| {
+            super::layer_stack::render(
+                ui, &vm, &strings, &ctrl, &manifests, &folded, state, out, actions,
+            );
+        })
+    };
+
+    // Frame 1: populate row rects and locate the AccessKit bounds for `#<first> Tint Color`.
+    let frame1 = render_once(RawInput::default(), &mut state, &mut out, &mut actions);
+    let target_label = format!("#{first} Tint Color");
+    let title_center = frame1
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .and_then(|update| {
+            update.nodes.iter().find_map(|(_, node)| {
+                let text = node.label().or(node.value());
+                if text == Some(target_label.as_str()) {
+                    node.bounds()
+                        .map(|b| pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_else(|| {
+            let labels = accesskit_labels(&frame1);
+            panic!("missing title label bounds for {target_label:?}; saw {labels:?}");
+        });
+    assert_ne!(first, second);
+
+    // Frame 2: pointer down on title center.
+    out.clear();
+    let _ = render_once(
+        RawInput {
+            events: vec![
+                Event::PointerMoved(title_center),
+                Event::PointerButton {
+                    pos: title_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::default(),
+                },
+            ],
+            ..RawInput::default()
+        },
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+
+    // Frame 3: pointer up on title center emits SelectLayer(Some(first)).
+    let _ = render_once(
+        RawInput {
+            events: vec![Event::PointerButton {
+                pos: title_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::default(),
+            }],
+            ..RawInput::default()
+        },
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+
+    assert!(
+        matches!(out.as_slice(), [UiCommand::SelectLayer(Some(s))] if *s == first),
+        "clicking row title should emit SelectLayer(Some({first})), got {out:?}"
+    );
+    assert_eq!(state.roving_index, Some(1));
+}
+
 // ---------------------------------------------------------------------------
 // Inspector (§4.5)
 // ---------------------------------------------------------------------------
@@ -869,7 +967,7 @@ fn inspector_matte_edge_section_is_person_cutout_only() {
 #[test]
 fn diagnostics_bar_dimensions_are_frozen() {
     assert_eq!(BAR_HEIGHT, 28.0);
-    assert_eq!(DRAWER_HEIGHT, 188.0);
+    assert_eq!(DRAWER_HEIGHT, 248.0);
     assert_eq!(WIDE_BREAKPOINT, 1440.0);
 }
 

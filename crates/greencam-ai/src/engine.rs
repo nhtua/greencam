@@ -16,7 +16,7 @@ use greencam_core::{
 };
 
 use crate::adapters::{create_matting_adapter, ModelConfig};
-use crate::channel::AiChannelProducers;
+use crate::channel::{capability_mask_contains, AiChannelProducers};
 use crate::ep::{init_environment, is_cpu_ep, EpChainConfig};
 use crate::scheduler::{CapabilityRunner, CapabilityScheduler, MattingRunner};
 
@@ -207,11 +207,13 @@ struct WorkerTelemetry {
     cpu_ep_clamped: bool,
     active_capabilities: u32,
     active_model_id: String,
+    model_loading: bool,
     warmup_ms: Option<f32>,
     mask_seq_lag: u64,
     decoupled_30hz: bool,
     last_error: Option<String>,
     infer_count: u64,
+    last_inference_ns: u64,
 }
 
 impl Default for WorkerTelemetry {
@@ -222,11 +224,13 @@ impl Default for WorkerTelemetry {
             cpu_ep_clamped: false,
             active_capabilities: 0,
             active_model_id: String::new(),
+            model_loading: false,
             warmup_ms: None,
             mask_seq_lag: 0,
             decoupled_30hz: false,
             last_error: None,
             infer_count: 0,
+            last_inference_ns: 0,
         }
     }
 }
@@ -239,11 +243,13 @@ impl WorkerTelemetry {
             snap.cpu_ep_clamped = self.cpu_ep_clamped;
             snap.active_capabilities = self.active_capabilities;
             snap.active_model_id.clone_from(&self.active_model_id);
+            snap.model_loading = self.model_loading;
             snap.warmup_ms = self.warmup_ms;
             snap.mask_seq_lag = self.mask_seq_lag;
             snap.decoupled_30hz = self.decoupled_30hz;
             snap.last_error.clone_from(&self.last_error);
             snap.infer_count = self.infer_count;
+            snap.last_inference_ns = self.last_inference_ns;
         });
         producers.telemetry.publish();
     }
@@ -274,7 +280,7 @@ fn try_load_matting(
     let ep_config = if key.cpu_only {
         EpChainConfig::cpu_fallback()
     } else {
-        EpChainConfig::default()
+        EpChainConfig::for_model_id(&key.model_id)
     };
     let model_cfg = ModelConfig {
         model_id: key.model_id.clone(),
@@ -303,6 +309,9 @@ fn worker_loop(
     let mut telemetry = WorkerTelemetry::default();
     let mut seen_frame_seq = 0u64;
     let mut seen_cmd_seq = 0u64;
+    let mut logged_first_frame = false;
+    let mut logged_missing_runner = false;
+    let mut logged_first_ok = false;
 
     // Probe available execution providers on startup without panicking so the
     // UI immediately sees GPU availability (or the missing ONNX Runtime error).
@@ -310,12 +319,14 @@ fn worker_loop(
         Ok(_) => {
             let report = crate::ep::EpAvailabilityReport::probe();
             let best = report.first_available(false);
+            eprintln!("[greencam-ai] worker started, best EP: {best}");
             telemetry.active_ep = best;
             telemetry.gpu_provider_available = !is_cpu_ep(best);
             telemetry.cpu_ep_clamped = is_cpu_ep(best);
             telemetry.last_error = None;
         }
         Err(err) => {
+            eprintln!("[greencam-ai] worker started, ORT init failed: {err}");
             telemetry.last_error = Some(err.to_string());
         }
     }
@@ -326,25 +337,59 @@ fn worker_loop(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 EngineCmd::UpdateActiveCapabilities(mask) => {
+                    if telemetry.active_capabilities != mask {
+                        eprintln!("[greencam-ai] active_capabilities=0x{mask:x}");
+                    }
                     telemetry.active_capabilities = mask;
                     telemetry.publish(&mut producers);
                 }
                 EngineCmd::SetModel(key) => {
+                    if key.model_id.is_empty() {
+                        let _ = scheduler.remove_runner(CapabilityId::Matting);
+                        current_key = None;
+                        telemetry.active_model_id.clear();
+                        telemetry.model_loading = false;
+                        telemetry.last_error = None;
+                        telemetry.publish(&mut producers);
+                        continue;
+                    }
                     if current_key.as_ref() == Some(&key) {
                         continue;
                     }
                     reload_count.fetch_add(1, Ordering::AcqRel);
                     telemetry.active_model_id.clone_from(&key.model_id);
-                    match try_load_matting(&models_dir, &key) {
+                    telemetry.model_loading = true;
+                    telemetry.last_error = None;
+                    telemetry.publish(&mut producers);
+                    eprintln!(
+                        "[greencam-ai] loading model '{}' ({:?}, cpu_only={}) from {:?}",
+                        key.model_id,
+                        key.input_preset,
+                        key.cpu_only,
+                        resolve_model_path(&models_dir, &key)
+                    );
+                    let load_res = try_load_matting(&models_dir, &key);
+                    telemetry.model_loading = false;
+                    match load_res {
                         Ok((runner, ep)) => {
+                            eprintln!(
+                                "[greencam-ai] loaded model '{}' ({:?}) on {}",
+                                key.model_id, key.input_preset, ep
+                            );
                             scheduler.install_runner(runner);
                             telemetry.active_ep = ep;
                             telemetry.gpu_provider_available = !is_cpu_ep(ep);
                             telemetry.cpu_ep_clamped = is_cpu_ep(ep);
                             telemetry.last_error = None;
                             current_key = Some(key);
+                            logged_missing_runner = false;
+                            logged_first_ok = false;
                         }
                         Err(err) => {
+                            eprintln!(
+                                "[greencam-ai] failed to load model '{}' ({:?}): {err}",
+                                key.model_id, key.input_preset
+                            );
                             telemetry.last_error = Some(err.to_string());
                             current_key = Some(key);
                         }
@@ -366,7 +411,12 @@ fn worker_loop(
                         }
                         reload_count.fetch_add(1, Ordering::AcqRel);
                         telemetry.active_model_id.clone_from(&retry_key.model_id);
-                        match try_load_matting(&models_dir, &retry_key) {
+                        telemetry.model_loading = true;
+                        telemetry.last_error = None;
+                        telemetry.publish(&mut producers);
+                        let load_res = try_load_matting(&models_dir, &retry_key);
+                        telemetry.model_loading = false;
+                        match load_res {
                             Ok((runner, ep)) => {
                                 scheduler.install_runner(runner);
                                 telemetry.active_ep = ep;
@@ -394,6 +444,7 @@ fn worker_loop(
                         let _ = scheduler.remove_runner(CapabilityId::Matting);
                         current_key = None;
                         telemetry.active_model_id.clear();
+                        telemetry.model_loading = false;
                         telemetry.publish(&mut producers);
                     }
                     let _ = ack.send(());
@@ -427,23 +478,66 @@ fn worker_loop(
             let mut failed_ep: Option<EpName> = None;
             let mut last_ok_cap: Option<CapabilityId> = None;
             let processed = input_rx.try_read_with(|frame| {
+                if !logged_first_frame {
+                    logged_first_frame = true;
+                    eprintln!(
+                        "[greencam-ai] first input frame received: {}x{} seq={} ({} bytes)",
+                        frame.width,
+                        frame.height,
+                        frame.seq.raw(),
+                        frame.rgb8.len()
+                    );
+                }
+                if capability_mask_contains(mask, CapabilityId::Matting)
+                    && scheduler.runner(CapabilityId::Matting).is_none()
+                    && !logged_missing_runner
+                {
+                    logged_missing_runner = true;
+                    eprintln!(
+                        "[greencam-ai] matting active (0x{mask:x}) and frame arrived, but no matting runner is installed (model='{}')",
+                        telemetry.active_model_id
+                    );
+                }
                 scheduler.run_active_with(mask, frame, &mut producers, now, |cap, res| match res {
                     Ok(sample) => {
                         if sample.is_warmup {
                             telemetry.warmup_ms = Some(sample.inference_ns as f32 / 1_000_000.0);
                         }
+                        if !logged_first_ok {
+                            logged_first_ok = true;
+                            eprintln!(
+                                "[greencam-ai] first inference ok ({cap:?}) on {}: {:.1} ms (warmup={})",
+                                sample.ep,
+                                sample.inference_ns as f64 / 1_000_000.0,
+                                sample.is_warmup
+                            );
+                        }
                         telemetry.active_ep = sample.ep;
                         telemetry.gpu_provider_available = !is_cpu_ep(sample.ep);
                         telemetry.cpu_ep_clamped = is_cpu_ep(sample.ep);
                         telemetry.mask_seq_lag = frame.seq.raw().saturating_sub(sample.mask_seq);
-                        telemetry.last_error = None;
+                        telemetry.last_inference_ns = sample.inference_ns;
+                        if !sample.is_warmup
+                            && !is_cpu_ep(sample.ep)
+                            && sample.inference_ns >= 500_000_000
+                        {
+                            telemetry.last_error = Some(format!(
+                                "{} took {:.0} ms — model ops may have fallen back to CPU",
+                                sample.ep,
+                                sample.inference_ns as f64 / 1_000_000.0
+                            ));
+                        } else {
+                            telemetry.last_error = None;
+                        }
                         telemetry.infer_count = telemetry.infer_count.saturating_add(1);
                         last_ok_cap = Some(cap);
                     }
                     Err(PipelineError::ModelRunFailed(ep)) => {
+                        eprintln!("[greencam-ai] {cap:?} run failed on provider {ep}");
                         failed_ep = Some(ep);
                     }
                     Err(err) => {
+                        eprintln!("[greencam-ai] {cap:?} error: {err}");
                         telemetry.last_error = Some(err.to_string());
                     }
                 });

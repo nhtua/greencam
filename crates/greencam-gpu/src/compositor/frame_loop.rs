@@ -136,6 +136,20 @@ impl<'m> LayerCompositor<'m> {
         config: &'a PipelineConfig,
         inputs: &[LayerFrameInput<'_>],
     ) -> CompositorFrame<'a> {
+        self.encode_frame_with_base_hook(encoder, camera_base, config, inputs, |_, _| {})
+    }
+
+    /// Variant of [`Self::encode_frame`] that invokes `on_base_ready` with the
+    /// clean aspect-corrected, mirrored `TexA` view immediately after the base
+    /// blit and before any layer pass overwrites `TexA`.
+    pub fn encode_frame_with_base_hook<'a>(
+        &'a mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        camera_base: &'a wgpu::Texture,
+        config: &'a PipelineConfig,
+        inputs: &[LayerFrameInput<'_>],
+        on_base_ready: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView),
+    ) -> CompositorFrame<'a> {
         // spec §5.7 step 5 fallback: when the adapter lacks `TIMESTAMP_QUERY`,
         // record a CPU wall-clock span of this encode into the compositor's
         // `StageTimingRing` (`StageId::Composite`). Stack-only — `Instant` is
@@ -192,6 +206,9 @@ impl<'m> LayerCompositor<'m> {
 
         // Step 2 — base fill: `camera_base` -> TexA (AM-28).
         self.encode_blit(encoder, camera_base, config, 0, &mut state);
+        // Let demand-driven AI downscale read the clean pre-effects `TexA`
+        // before any layer pass can overwrite ping-pong target A.
+        on_base_ready(encoder, &self.targets[0].view);
 
         // Step 3 — demand-driven matte (spec §5.7): the blur passes are
         // encoded by the matte pipeline itself and are never counted as
