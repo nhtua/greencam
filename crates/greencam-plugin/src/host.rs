@@ -76,6 +76,7 @@ struct RegistryEntry {
     plugin_id: String,
     state: PluginState,
     loaded: Option<LoadedPlugin>,
+    package_dir: Option<PathBuf>,
 }
 
 /// Discovery, load, and diagnostics provider for Tier-1 `.gcplug` packages
@@ -135,6 +136,75 @@ impl PluginRegistry {
             .iter()
             .find(|entry| entry.plugin_id == plugin_id && entry.loaded.is_some())
             .and_then(|entry| entry.loaded.as_ref())
+    }
+
+    /// Canonical package directory of the loaded plugin for `plugin_id`, or
+    /// `None` when absent or rejected.
+    pub fn package_dir(&self, plugin_id: &str) -> Option<&Path> {
+        self.entries
+            .iter()
+            .find(|entry| entry.plugin_id == plugin_id && entry.loaded.is_some())
+            .and_then(|entry| entry.package_dir.as_deref())
+    }
+
+    /// Loads `pkg_dir` off the hot path and inserts it into the registry. On
+    /// upgrade (existing loaded entry with the same `plugin_id`), replaces
+    /// both the [`RegistryEntry`] and its [`PluginDiagnostics`] row in place
+    /// without pushing duplicate diagnostics rows.
+    pub fn insert_package(&mut self, pkg_dir: &Path) -> Result<&LoadedPlugin, RejectionReason> {
+        let plugin = run_load_pipeline(pkg_dir)?;
+        let canonical_dir = fs::canonicalize(pkg_dir).map_err(|e| {
+            RejectionReason::ManifestInvalid(format!("canonicalize package dir: {e}"))
+        })?;
+        let plugin_id = plugin.manifest.id.clone();
+        let new_entry = RegistryEntry {
+            plugin_id: plugin_id.clone(),
+            state: PluginState::Enabled,
+            loaded: Some(plugin),
+            package_dir: Some(canonical_dir),
+        };
+        let new_diag = PluginDiagnostics {
+            plugin_id: plugin_id.clone(),
+            state: PluginState::Enabled,
+            tier: PluginTier::Tier1Declarative,
+            trusted: false,
+            trapped_count: 0,
+            uniform_overrun_count: 0,
+        };
+        let idx = if let Some(idx) = self
+            .entries
+            .iter()
+            .position(|entry| entry.plugin_id == plugin_id && entry.loaded.is_some())
+        {
+            self.entries[idx] = new_entry;
+            if let Some(diag) = self.diagnostics.get_mut(idx).filter(|diag| {
+                diag.plugin_id == plugin_id && !matches!(diag.state, PluginState::Rejected(_))
+            }) {
+                *diag = new_diag;
+            } else if let Some(diag) = self.diagnostics.iter_mut().find(|diag| {
+                diag.plugin_id == plugin_id && !matches!(diag.state, PluginState::Rejected(_))
+            }) {
+                *diag = new_diag;
+            } else {
+                self.diagnostics.push(new_diag);
+            }
+            idx
+        } else {
+            let idx = self.entries.len();
+            self.entries.push(new_entry);
+            self.diagnostics.push(new_diag);
+            idx
+        };
+        Ok(self.entries[idx].loaded.as_ref().expect("just inserted"))
+    }
+
+    /// Removes the entry and diagnostics row(s) for `plugin_id`. Returns
+    /// `false` when no entry matched.
+    pub fn remove(&mut self, plugin_id: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.plugin_id != plugin_id);
+        self.diagnostics.retain(|diag| diag.plugin_id != plugin_id);
+        self.entries.len() != before
     }
 
     /// Constructs a [`LayerInstance`] carrying the manifest defaults: `kind`,
@@ -203,10 +273,12 @@ impl PluginRegistry {
                     self.push_rejected(plugin_id, reason);
                     return;
                 }
+                let canonical_dir = fs::canonicalize(pkg_dir).ok();
                 self.entries.push(RegistryEntry {
                     plugin_id: plugin_id.clone(),
                     state: PluginState::Enabled,
                     loaded: Some(plugin),
+                    package_dir: canonical_dir,
                 });
                 self.diagnostics.push(PluginDiagnostics {
                     plugin_id,
@@ -231,6 +303,7 @@ impl PluginRegistry {
             plugin_id: plugin_id.clone(),
             state: state.clone(),
             loaded: None,
+            package_dir: None,
         });
         self.diagnostics.push(PluginDiagnostics {
             plugin_id,
@@ -1412,5 +1485,96 @@ fn fs_main() -> @location(0) vec4f {
             out[0].filter_asset,
             Some((0, OverlayAssetRef::CustomFileParam(1)))
         );
+    }
+
+    #[test]
+    fn insert_package_upserts_in_place_and_remove_clears_entry_and_dir() {
+        let env = TestEnv::new("hot-load");
+        let dir_v1 = write_filter_package(&env, "v1/cool-fx", "cool-fx");
+        let dir_v2 = env.package("v2/cool-fx");
+        env.write(
+            &dir_v2,
+            "manifest.toml",
+            filter_toml("cool-fx")
+                .replace("version = \"1.0.0\"", "version = \"2.0.0\"")
+                .as_bytes(),
+        );
+        env.write(&dir_v2, "shaders/tint.wgsl", VALID_FILTER_WGSL.as_bytes());
+        let bad_dir = env.package("bad/broken-fx");
+        env.write(
+            &bad_dir,
+            "manifest.toml",
+            filter_toml("broken-fx").as_bytes(),
+        );
+        env.write(&bad_dir, "shaders/tint.wgsl", b"while (true) {}\n");
+
+        let mut registry = PluginRegistry::default();
+        assert!(registry.package_dir("cool-fx").is_none());
+        assert!(!registry.remove("cool-fx"));
+
+        // Invalid package is rejected without mutating registry state.
+        let err = registry.insert_package(&bad_dir).unwrap_err();
+        assert!(matches!(err, RejectionReason::ShaderLint(_)), "{err:?}");
+        assert!(registry.plugins().is_empty());
+
+        // New package inserts cleanly with canonical package_dir.
+        let loaded = registry.insert_package(&dir_v1).expect("insert v1");
+        assert_eq!(loaded.manifest.version, "1.0.0");
+        assert_eq!(registry.plugins().len(), 1);
+        assert_eq!(
+            registry.package_dir("cool-fx"),
+            Some(fs::canonicalize(&dir_v1).unwrap().as_path())
+        );
+
+        // Upgrade replaces both entry and diagnostics row in-place.
+        registry.set_state("cool-fx", PluginState::Disabled);
+        let upgraded = registry.insert_package(&dir_v2).expect("upgrade v2");
+        assert_eq!(upgraded.manifest.version, "2.0.0");
+        assert_eq!(registry.plugins().len(), 1, "no duplicate diagnostic rows");
+        assert_eq!(registry.plugins()[0].state, PluginState::Enabled);
+        assert_eq!(
+            registry.package_dir("cool-fx"),
+            Some(fs::canonicalize(&dir_v2).unwrap().as_path())
+        );
+
+        // Remove drops entry, diagnostics, and package_dir; second remove is false.
+        assert!(registry.remove("cool-fx"));
+        assert!(registry.get("cool-fx").is_none());
+        assert!(registry.package_dir("cool-fx").is_none());
+        assert!(registry.plugins().is_empty());
+        assert!(!registry.remove("cool-fx"));
+    }
+
+    #[test]
+    fn insert_package_upgrade_preserves_same_id_rejected_duplicate() {
+        let env = TestEnv::new("hot-load-dup-rejected");
+        let scan_a = env.dir("scan-a");
+        let scan_b = env.dir("scan-b");
+        let broken = env.package("scan-a/fx");
+        env.write(&broken, "manifest.toml", filter_toml("fx").as_bytes());
+        env.write(&broken, "shaders/tint.wgsl", b"while (true) {}\n");
+        write_filter_package(&env, "scan-b/fx", "fx");
+
+        let mut registry = PluginRegistry::discover_from_dirs(&[&scan_a, &scan_b]);
+        assert_eq!(registry.plugins().len(), 2);
+
+        let v2 = env.package("v2/fx");
+        env.write(
+            &v2,
+            "manifest.toml",
+            filter_toml("fx")
+                .replace("version = \"1.0.0\"", "version = \"2.0.0\"")
+                .as_bytes(),
+        );
+        env.write(&v2, "shaders/tint.wgsl", VALID_FILTER_WGSL.as_bytes());
+
+        registry.insert_package(&v2).expect("upgrade succeeds");
+        assert_eq!(registry.plugins().len(), 2);
+        assert!(matches!(
+            registry.plugins()[0].state,
+            PluginState::Rejected(RejectionReason::ShaderLint(_))
+        ));
+        assert_eq!(registry.plugins()[1].state, PluginState::Enabled);
+        assert_eq!(registry.get("fx").unwrap().manifest.version, "2.0.0");
     }
 }

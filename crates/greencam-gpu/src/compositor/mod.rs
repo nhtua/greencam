@@ -550,7 +550,7 @@ pub struct LayerCompositor<'m> {
     /// overlay passes never clobber each other before submit.
     instance_buffers: Vec<wgpu::Buffer>,
 
-    overlay_assets: Vec<OverlayAsset>,
+    overlay_assets: Vec<Option<OverlayAsset>>,
     plugins: Vec<PluginEntry>,
     timestamps: Option<TimestampState>,
 }
@@ -1771,11 +1771,43 @@ impl<'m> LayerCompositor<'m> {
 
 impl<'m> LayerCompositor<'m> {
     /// Register one overlay asset (PNG / GIF slice array) and return its slot.
+    /// Reuses tombstoned slots first so eviction never shifts live indices.
     /// The `D2Array` view + `linear_sampler` bind group is built once here;
     /// every batch drawing the asset reuses it (AM-28). Single-layer PNGs must
     /// be viewed as `D2Array` per `overlay_batch.wgsl`.
     pub fn register_overlay_asset(&mut self, view: &wgpu::TextureView) -> u32 {
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = self.create_overlay_bind_group(view);
+        if let Some(slot) = self.overlay_assets.iter().position(Option::is_none) {
+            self.overlay_assets[slot] = Some(OverlayAsset { bind_group });
+            return slot as u32;
+        }
+        self.overlay_assets.push(Some(OverlayAsset { bind_group }));
+        (self.overlay_assets.len() - 1) as u32
+    }
+
+    /// Re-registers an overlay asset at an exact slot index (extending with
+    /// `None` tombstones if needed) so surviving slot indices remain stable
+    /// across TDR rebuilds.
+    pub(crate) fn register_overlay_asset_at(&mut self, slot: usize, view: &wgpu::TextureView) {
+        let bind_group = self.create_overlay_bind_group(view);
+        if slot >= self.overlay_assets.len() {
+            self.overlay_assets.resize_with(slot + 1, || None);
+        }
+        self.overlay_assets[slot] = Some(OverlayAsset { bind_group });
+    }
+
+    /// Clears the overlay asset at `slot` (leaving a tombstone so surviving
+    /// `u32` slot indices never shift). Returns `true` if a live asset was
+    /// removed.
+    pub fn evict_overlay_asset_slot(&mut self, slot: u32) -> bool {
+        let Some(entry) = self.overlay_assets.get_mut(slot as usize) else {
+            return false;
+        };
+        entry.take().is_some()
+    }
+
+    fn create_overlay_bind_group(&self, view: &wgpu::TextureView) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("greencam-compositor-overlay-bg"),
             layout: &self.overlay_bgl,
             entries: &[
@@ -1788,9 +1820,16 @@ impl<'m> LayerCompositor<'m> {
                     resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
                 },
             ],
-        });
-        self.overlay_assets.push(OverlayAsset { bind_group });
-        (self.overlay_assets.len() - 1) as u32
+        })
+    }
+
+    /// Removes a registered third-party plugin shader off the hot path
+    /// (dropping its pipeline, uniform ring, and bind groups). Returns `true`
+    /// if an entry matched `plugin_id`.
+    pub fn unregister_plugin_shader(&mut self, plugin_id: &str) -> bool {
+        let before = self.plugins.len();
+        self.plugins.retain(|entry| entry.plugin_id != plugin_id);
+        self.plugins.len() != before
     }
 
     /// Register one third-party plugin shader (spec §5.2, §5.8): the WGSL must
@@ -2826,5 +2865,132 @@ mod tests {
             mapped[0], 255,
             "matte.apply must run when enabled filter declares requires=[Matting]"
         );
+    }
+
+    #[test]
+    fn unregister_plugin_shader_and_tombstone_overlay_eviction_are_safe() {
+        const SIMPLE_PLUGIN_WGSL: &str = r#"
+            struct Uniforms { header: vec4<f32>, }
+            @group(0) @binding(0) var<uniform> u: Uniforms;
+            @group(0) @binding(1) var src_tex: texture_2d<f32>;
+            @group(0) @binding(2) var cam_tex: texture_2d<f32>;
+            @group(0) @binding(3) var mask_tex: texture_2d<f32>;
+            @group(0) @binding(4) var linear_sampler: sampler;
+            struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, }
+            @vertex
+            fn vs_main(@builtin(vertex_index) idx: u32) -> VOut {
+                let xy = array<vec2<f32>, 3>(vec2(0.0, 0.0), vec2(2.0, 0.0), vec2(0.0, 2.0))[idx];
+                return VOut(vec4(xy * 2.0 - 1.0, 0.0, 1.0), xy);
+            }
+            @fragment
+            fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+                let _s = textureSample(src_tex, linear_sampler, in.uv);
+                let _m = textureSample(mask_tex, linear_sampler, in.uv);
+                return vec4(1.0, 0.0, 0.0, 1.0);
+            }
+        "#;
+
+        let ctx = headless();
+        let matte = MattePipeline::new(ctx.device(), ctx.queue());
+        let mut comp = LayerCompositor::new(&ctx, &matte).expect("compositor");
+
+        assert!(!comp.unregister_plugin_shader("missing"));
+        comp.register_filter_plugin_shader(FilterPluginShaderDesc {
+            plugin_id: "test.hot_fx",
+            wgsl: SIMPLE_PLUGIN_WGSL,
+            vertex_entry: "vs_main",
+            fragment_entry: "fs_main",
+            has_asset_binding: false,
+        })
+        .expect("register filter");
+
+        let make_view = || {
+            let tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+                label: Some("test-tombstone-tex"),
+                size: wgpu::Extent3d {
+                    width: 2,
+                    height: 2,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            });
+            tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            })
+        };
+
+        let slot0 = comp.register_overlay_asset(&make_view());
+        let slot1 = comp.register_overlay_asset(&make_view());
+        assert_eq!((slot0, slot1), (0, 1));
+        assert!(comp.evict_overlay_asset_slot(slot0));
+        assert!(!comp.evict_overlay_asset_slot(slot0));
+        assert!(comp.unregister_plugin_shader("test.hot_fx"));
+        assert!(!comp.unregister_plugin_shader("test.hot_fx"));
+
+        let camera = camera_base(&ctx);
+        let mut f = layer(1, LayerKind::Filter);
+        f.plugin_id = "test.hot_fx".to_owned();
+        let o0 = layer(2, LayerKind::Overlay);
+        let o1 = layer(3, LayerKind::Overlay);
+        let cfg = config(vec![f, o0, o1]);
+        comp.sync_pipelines(&camera, &cfg);
+
+        // Encoding with the unregistered shader and evicted slot0 skips cleanly,
+        // while surviving slot1 still draws at index 1.
+        let inputs = [
+            LayerFrameInput {
+                instance_id: 1,
+                active: true,
+                uniform_bytes: &[0u8; 16],
+                overlay: None,
+                filter_asset: None,
+            },
+            LayerFrameInput {
+                instance_id: 2,
+                active: true,
+                uniform_bytes: &[],
+                overlay: Some(OverlayInstanceInput {
+                    asset: slot0,
+                    array_slice: 0,
+                    rect: [0.0, 0.0, 1.0, 1.0],
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    opacity: 1.0,
+                }),
+                filter_asset: None,
+            },
+            LayerFrameInput {
+                instance_id: 3,
+                active: true,
+                uniform_bytes: &[],
+                overlay: Some(OverlayInstanceInput {
+                    asset: slot1,
+                    array_slice: 0,
+                    rect: [0.0, 0.0, 1.0, 1.0],
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    opacity: 1.0,
+                }),
+                filter_asset: None,
+            },
+        ];
+        let mut enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-after-evict"),
+            });
+        let frame = comp.encode_frame(&mut enc, &camera, &cfg, &inputs);
+        ctx.queue().submit([enc.finish()]);
+        let _ = ctx.device().poll(wgpu::PollType::Poll);
+        assert_eq!(frame.render_passes_executed, 2, "blit + surviving slot1");
+
+        // Re-registering reuses the tombstone at slot 0 without shifting slot 1.
+        let reused = comp.register_overlay_asset(&make_view());
+        assert_eq!(reused, 0);
     }
 }

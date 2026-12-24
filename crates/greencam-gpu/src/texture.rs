@@ -801,6 +801,30 @@ impl TextureManager {
         })
     }
 
+    /// Off the hot path: evicts the slot matching both `handle.index` and
+    /// `handle.generation`, dropping its cached texture/view and compressed
+    /// source and decrementing live VRAM accounting. Returns `true` if a live
+    /// slot matched.
+    pub fn evict(&mut self, handle: &TextureHandle) -> bool {
+        let Some(slot) = self.slots.get_mut(handle.index as usize) else {
+            return false;
+        };
+        if slot.state == SlotState::Empty || slot.generation != handle.generation {
+            return false;
+        }
+        slot.release();
+        true
+    }
+
+    /// Handle of a slot awaiting post-device-loss reload, if any.
+    pub(crate) fn pending_reload_handle(&self, index: u32) -> Option<TextureHandle> {
+        let slot = self.slots.get(index as usize)?;
+        (slot.state == SlotState::PendingReload).then_some(TextureHandle {
+            index,
+            generation: slot.generation,
+        })
+    }
+
     /// The handle currently valid for a slot index, or `None` while the slot is not
     /// Ready (decoding, pending reload, failed, empty).
     pub fn current_handle(&self, index: u32) -> Option<TextureHandle> {
@@ -2079,5 +2103,38 @@ mod tests {
         std::fs::remove_file(&png_path).ok();
         std::fs::remove_file(&jpg_path).ok();
         std::fs::remove_file(&gif_path).ok();
+    }
+
+    #[test]
+    fn evict_checks_index_and_generation_and_decrements_vram() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let mut mgr = TextureManager::new(ctx.device(), ctx.queue(), GpuLimits::default());
+        let png = png_bytes(2, 2, &[[10, 20, 30, 255]; 4]);
+
+        let h1 = mgr.request_asset(1, AssetSource::EncodedPngBytes(Arc::from(png.as_slice())));
+        let h2 = mgr.request_asset(1, AssetSource::EncodedPngBytes(Arc::from(png)));
+        wait_ready(&mut mgr, h1.index);
+        wait_ready(&mut mgr, h2.index);
+        assert_eq!(mgr.total_vram_bytes(), 32);
+
+        let stale = TextureHandle {
+            index: h1.index,
+            generation: h1.generation + 1,
+        };
+        assert!(!mgr.evict(&stale), "stale generation must not evict");
+        assert!(
+            !mgr.evict(&TextureHandle {
+                index: 99,
+                generation: 1
+            }),
+            "out-of-bounds handle must not evict"
+        );
+        assert_eq!(mgr.total_vram_bytes(), 32);
+
+        assert!(mgr.evict(&h1), "matching index + generation evicts");
+        assert!(!mgr.evict(&h1), "double evict is a no-op");
+        assert!(mgr.resolve(&h1).is_none());
+        assert!(mgr.resolve(&h2).is_some());
+        assert_eq!(mgr.total_vram_bytes(), 16);
     }
 }
