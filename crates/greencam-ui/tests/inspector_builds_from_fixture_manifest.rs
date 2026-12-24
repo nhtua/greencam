@@ -497,35 +497,31 @@ fn matte_edge_clamps_to_core_bounds() {
 }
 
 /// M6 mask gating (ui-ux §4.3): only `LayerScope::All` is live at M5;
-/// BG/FG scopes are rejected by the controller and carry the M6 copy keys
-/// the frontend renders the disabled controls with.
+/// M6 unblocks BG/FG scopes alongside All; unknown instances are still rejected.
 #[test]
 fn mask_scope_is_m6_gated_at_m5() {
     let (_tmp, mut controller, tint_id, _sticker_id) = two_layer_controller("scope-gate");
 
     assert!(
         controller.mask_scope_supported(LayerScope::All),
-        "All is live at M5"
+        "All is live"
     );
     assert!(
-        !controller.mask_scope_supported(LayerScope::BackgroundOnly),
-        "BG needs Person Cutout (M6)"
+        controller.mask_scope_supported(LayerScope::BackgroundOnly),
+        "BG is unblocked in M6"
     );
     assert!(
-        !controller.mask_scope_supported(LayerScope::ForegroundOnly),
-        "FG needs Person Cutout (M6)"
+        controller.mask_scope_supported(LayerScope::ForegroundOnly),
+        "FG is unblocked in M6"
     );
 
-    // Gated scopes never change state...
-    assert!(!controller.set_mask_scope(tint_id, LayerScope::BackgroundOnly));
-    assert!(!controller.set_mask_scope(tint_id, LayerScope::ForegroundOnly));
-    // ...All is live (a no-op re-set of the default stays true)...
+    assert!(controller.set_mask_scope(tint_id, LayerScope::BackgroundOnly));
+    assert!(controller.set_mask_scope(tint_id, LayerScope::ForegroundOnly));
     assert!(controller.set_mask_scope(tint_id, LayerScope::All));
-    // ...and an unknown instance is rejected even for the live scope.
+    // An unknown instance is still rejected even for live scopes.
     assert!(!controller.set_mask_scope(u64::MAX, LayerScope::All));
 
-    // The disabled controls carry M6 copy (frontend renders them disabled
-    // from `mask_scope_supported`; the keys must resolve to real copy).
+    // Legacy M6 copy keys remain defined and non-empty.
     let strings = StringTable::new();
     for key in [
         StrKey::RequiresAiMattingM6,

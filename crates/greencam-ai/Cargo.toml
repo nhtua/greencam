@@ -1,0 +1,49 @@
+[package]
+name = "greencam-ai"
+description = "GreenCam v2 demand-driven AI inference plane, 4-tier matting registry, and Model Manager"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+greencam-core = { path = "../greencam-core" }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = [
+    "std",
+    "api-29",
+    "load-dynamic",
+    "tensorrt",
+    "cuda",
+    "migraphx",
+    "rocm",
+    "coreml",
+    "directml",
+    "openvino",
+    "xnnpack",
+    "webgpu",
+    "half",
+] }
+half = { version = "2.1", default-features = false }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+directories = "6"
+
+[dev-dependencies]
+criterion = "0.7"
+
+[[bench]]
+name = "inference_matting"
+path = "benches/inference_matting.rs"
+harness = false
+
+[[bench]]
+name = "cpu_fallback_profile"
+path = "benches/cpu_fallback_profile.rs"
+harness = false

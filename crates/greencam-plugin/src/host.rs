@@ -25,7 +25,7 @@ use crate::manifest::{self, ParamDescriptor, PluginManifest};
 use crate::state::{
     capability_from_name, PluginDiagnostics, PluginState, PluginTier, RejectionReason,
 };
-use crate::uniform::{self, OverlayEval, ParamLayout};
+use crate::uniform::{self, OverlayAssetRef, OverlayEval, ParamLayout};
 
 /// One successfully loaded Tier-1 plugin package: the validated manifest,
 /// lint-passed shader sources, canonicalized asset paths, and the pre-compiled
@@ -60,6 +60,9 @@ pub struct PreparedLayer {
     pub uniform_len: usize,
     /// Evaluated overlay quad geometry/opacity for Tier-1 `Overlay` plugins.
     pub overlay: Option<OverlayEval>,
+    /// Resolved asset index and source for asset-backed Tier-1 `Filter`
+    /// plugins (`None` for non-asset filters, overlays, and built-in layers).
+    pub filter_asset: Option<(usize, OverlayAssetRef)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -289,7 +292,7 @@ fn run_load_pipeline(pkg_dir: &Path) -> Result<LoadedPlugin, RejectionReason> {
         let source = fs::read_to_string(&shader_path).map_err(|e| {
             RejectionReason::ManifestInvalid(format!("read shader \"{}\": {e}", entry.path))
         })?;
-        let linted = lint::validate_tier1_filter_wgsl(
+        let linted = lint::validate_tier1_filter_wgsl_with_assets(
             &source,
             &entry.vertex_entry,
             &entry.entry,
@@ -297,6 +300,7 @@ fn run_load_pipeline(pkg_dir: &Path) -> Result<LoadedPlugin, RejectionReason> {
                 .total_bytes
                 .min(uniform::effective_max_uniform_bytes(&manifest)),
             &LintLimits::default(),
+            !manifest.assets.is_empty(),
         )
         .map_err(lint_error_to_rejection)?;
         shaders.push(linted);
@@ -513,6 +517,7 @@ impl PluginHost {
             prepared.uniform_slot = None;
             prepared.uniform_len = 0;
             prepared.overlay = None;
+            prepared.filter_asset = None;
 
             if layer.plugin_id.is_empty() {
                 // Built-in layer: pass through untouched.
@@ -545,6 +550,11 @@ impl PluginHost {
                                 prepared.active = true;
                                 prepared.uniform_slot = Some(slot);
                                 prepared.uniform_len = len;
+                                prepared.filter_asset = if !plugin.manifest.assets.is_empty() {
+                                    uniform::eval_filter_asset(&plugin.manifest, layer)
+                                } else {
+                                    None
+                                };
                                 slot += 1;
                             }
                             // Trap path only (layout/ceiling violation): may
@@ -589,7 +599,6 @@ impl PluginHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::uniform::OverlayAssetRef;
     use greencam_core::{CapabilityId, HOST_API_VERSION};
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1283,6 +1292,112 @@ max = 1.0
             layer.requires,
             vec![CapabilityId::Matting],
             "duplicate \"matting\" entries deduplicate to exactly one CapabilityId::Matting"
+        );
+    }
+
+    #[test]
+    fn asset_backed_filter_loads_and_populates_filter_asset() {
+        let env = TestEnv::new("asset-filter");
+        let scan = env.dir("scan");
+        let pkg = env.package("scan/vbg");
+        env.write(
+            &pkg,
+            "manifest.toml",
+            br#"
+id = "vbg"
+version = "1.0.0"
+api_version = 1
+kind = "filter"
+requires = ["matting"]
+
+[[shaders]]
+name = "vbg"
+path = "shaders/vbg.wgsl"
+entry = "fs_main"
+
+[[assets]]
+name = "studio"
+kind = "png"
+path = "assets/studio.png"
+
+[[params]]
+name = "asset"
+kind = "choice"
+index = 0
+default = 0
+options = ["studio"]
+
+[[params]]
+name = "custom_bg"
+kind = "file"
+index = 1
+extensions = ["png"]
+"#,
+        );
+        env.write(
+            &pkg,
+            "shaders/vbg.wgsl",
+            br#"
+struct Tier1Params {
+    dt_sec: f32,
+    time_sec: f32,
+    width: f32,
+    height: f32,
+    opacity: f32,
+    scope: u32,
+    matte_threshold: f32,
+    asset_slice: u32,
+    asset: i32,
+}
+
+@group(0) @binding(0) var<uniform> params: Tier1Params;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var cam_tex: texture_2d<f32>;
+@group(0) @binding(3) var mask_tex: texture_2d<f32>;
+@group(0) @binding(4) var linear_sampler: sampler;
+@group(1) @binding(0) var asset_tex: texture_2d_array<f32>;
+@group(1) @binding(1) var asset_sampler: sampler;
+
+@vertex
+fn vs_main() -> @builtin(position) vec4f {
+    return vec4f(-1.0, -1.0, 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4f {
+    let s = textureSample(src_tex, linear_sampler, vec2f(0.5, 0.5));
+    let c = textureSample(cam_tex, linear_sampler, vec2f(0.5, 0.5));
+    let m = textureSample(mask_tex, linear_sampler, vec2f(0.5, 0.5));
+    let a = textureSample(asset_tex, asset_sampler, vec2f(0.5, 0.5), i32(params.asset_slice));
+    return a + s * 0.0 + c * 0.0 + m * 0.0;
+}
+"#,
+        );
+        env.write(&pkg, "assets/studio.png", b"\x89PNG\r\n\x1a\n");
+
+        let registry = PluginRegistry::discover_from_dirs(&[&scan]);
+        assert!(registry.get("vbg").is_some(), "{:?}", registry.plugins());
+
+        let mut layer = registry.instantiate_layer("vbg", 1).unwrap();
+        let config = PipelineConfig {
+            layers: vec![layer.clone()],
+            ..Default::default()
+        };
+        let mut host = PluginHost::new(2);
+        let mut out = [PreparedLayer::default(); 1];
+        host.prepare_frame(&registry, &FrameContext::default(), &config, &mut out);
+        assert!(out[0].active);
+        assert_eq!(out[0].filter_asset, Some((0, OverlayAssetRef::Bundled(0))));
+
+        layer.params[1].1 = ParamValue::File(Some("/tmp/custom.png".into()));
+        let config = PipelineConfig {
+            layers: vec![layer],
+            ..Default::default()
+        };
+        host.prepare_frame(&registry, &FrameContext::default(), &config, &mut out);
+        assert_eq!(
+            out[0].filter_asset,
+            Some((0, OverlayAssetRef::CustomFileParam(1)))
         );
     }
 }

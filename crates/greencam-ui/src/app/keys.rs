@@ -517,4 +517,203 @@ pub enum StrKey {
     WindowFitLimited,
     /// Inline Look-name editor label: `"File name:"`.
     LookFileNameLabel,
+
+    // ---- M6 Task 10 (additive; Model Manager, Right Rail tabs, RVM guided
+    // ---- import, Cutout Edge & AI Diagnostics). Never reorder. ----
+    /// Right rail tab: `"Inspector"`.
+    RightRailInspector,
+    /// Right rail tab: `"AI Models"`.
+    RightRailAiModels,
+    /// AI Models section header: `"AI Engine"`.
+    AiEngineSection,
+    /// AI Models list header: `"Matting Models"`.
+    MattingModelsHeader,
+    /// AI Models zero-bundled note: `"Stored in user data (0 bundled)"`.
+    AiModelsZeroBundledNote,
+    /// AI Engine idle status line.
+    AiStatusIdle,
+    /// AI Engine loading/compiling status line.
+    AiStatusLoading,
+    /// Inline compatibility notice shown on BiRefNet model card.
+    BiRefNetAmdWarning,
+    /// Inline Inspector notice when a matting plugin is selected without an active model.
+    LayerRequiresMattingModelNotice,
+    /// AI Engine CPU fallback label.
+    AiStatusCpuFallback,
+    /// CPU-EP automatic clamp badge: `"M256 clamp (CPU-EP)"`.
+    M256ClampBadge,
+    /// Missing-model notice title: `"AI Model Required"`.
+    AiMissingModelTitle,
+    /// Missing-model notice body.
+    AiMissingModelBody,
+    /// CTA switching right rail to AI Models: `"Open AI Models"`.
+    ActionOpenAiModels,
+    /// Compact setup button: `"Setup"`.
+    ActionSetup,
+    /// Layer rail footer idle label: `"AI idle (0.0 ms)"`.
+    AiSharedFooterIdle,
+    /// Tier badge: `"Best Quality"`.
+    ModelTierBestQuality,
+    /// Tier badge: `"Fast"`.
+    ModelTierFast,
+    /// Tier badge: `"Balanced"`.
+    ModelTierBalanced,
+    /// Tier badge: `"Low-Tier"`.
+    ModelTierLowTier,
+    /// Model card button: `"Download"`.
+    ModelActionDownload,
+    /// Model card button: `"Cancel"`.
+    ModelActionCancel,
+    /// Model card button: `"Activate"`.
+    ModelActionUse,
+    /// Model card button: `"Disable"`.
+    ModelActionDisable,
+    /// Model card button: `"Delete"`.
+    ModelActionDelete,
+    /// Model card inline confirm button: `"Confirm"`.
+    ModelActionConfirm,
+    /// Model card error retry button: `"Retry"`.
+    ModelActionRetry,
+    /// Model card active label: `"Active"`.
+    ModelStateActive,
+    /// Model card verifying status: `"Verifying SHA-256…"`.
+    ModelStateVerifying,
+    /// Suitability warning for dGPU model on CPU-EP.
+    ModelSuitabilityDgpuWarning,
+    /// Suitability warning for balanced model on CPU-EP.
+    ModelSuitabilityBalancedWarning,
+    /// RVM guided card title.
+    RvmCardTitle,
+    /// RVM attribution line.
+    RvmAttribution,
+    /// Verbatim GPL-3.0 notice from `docs/design/02-inference-plane.md` §3.2.
+    RvmLicenseNotice,
+    /// RVM recommended filenames hint.
+    RvmRecommendedFiles,
+    /// RVM external link button: `"Go to download ↗"`.
+    RvmGoToDownload,
+    /// RVM import button: `"Import .onnx file…"`.
+    RvmImportOnnx,
+    /// RVM replace file button: `"Change…"`.
+    RvmChangeFile,
+    /// `.pth` import rejection message.
+    RvmPthRejected,
+    /// RVM recurrent state badge: `"Recurrent (EMA off)"`.
+    RvmRecurrentBadge,
+    /// Custom `.onnx` disclosure header.
+    CustomOnnxDisclosure,
+    /// Custom `.onnx` browse button: `"Browse .onnx…"`.
+    CustomOnnxBrowse,
+    /// Custom `.onnx` empty path label.
+    CustomOnnxNone,
+    /// Inspector cutout edge section header: `"Cutout Edge"`.
+    CutoutEdgeSection,
+    /// Inspector cutout edge no-reload caption.
+    CutoutEdgeNoReloadCaption,
+    /// Diagnostics timing row: `"Postprocess"`.
+    StagePostprocess,
+    /// Diagnostics engine row: `"Active EP"`.
+    DiagActiveEp,
+    /// Diagnostics engine row: `"Capabilities"`.
+    DiagCapabilities,
+    /// Diagnostics engine row: `"Active Model"`.
+    DiagActiveModel,
+    /// Diagnostics engine row: `"Digest"`.
+    DiagDigest,
+    /// Diagnostics engine row: `"Mask Pipeline"`.
+    DiagMaskPipeline,
+    /// Diagnostics engine row: `"Mask Clamp"`.
+    DiagMaskClamp,
+    /// Diagnostics engine row: `"Last Warmup"`.
+    DiagLastWarmup,
+    /// Warmup suffix: `"excluded"`.
+    DiagWarmupExcluded,
+    /// No-GPU-provider fallback label.
+    DiagNoGpuProvider,
+    /// Decoupled inference badge: `"30 Hz decoupled"`.
+    DiagDecoupled30Hz,
+    /// Global reset button: `"Reset All Layers to Defaults"`.
+    ActionResetAllLayers,
+    /// One-click polkit system dependency installer: `"Install System Dependencies…"`.
+    ActionInstallSystemDeps,
+    /// Guided system setup modal title.
+    SetupModalTitle,
+    /// Guided system setup modal intro sentence.
+    SetupModalIntro,
+    /// Setup modal row: `"System"`.
+    SetupModalOsLabel,
+    /// Setup modal row: `"Kernel"`.
+    SetupModalKernelLabel,
+    /// Setup modal row: `"GPU"`.
+    SetupModalGpuLabel,
+    /// Setup modal row: `"Virtual Camera (v4l2loopback)"`.
+    SetupModalVcamLabel,
+    /// Setup modal row: `"AI Runtime (libonnxruntime.so)"`.
+    SetupModalOrtLabel,
+    /// Setup modal status badge: `"Ready"`.
+    SetupModalReady,
+    /// Setup modal status badge: `"Missing"`.
+    SetupModalMissing,
+    /// Setup modal password label: `"Admin password"`.
+    SetupModalPasswordLabel,
+    /// Setup modal password hint.
+    SetupModalPasswordHint,
+    /// Setup modal planned commands header: `"Planned commands"`.
+    SetupModalCommandLabel,
+    /// Setup modal primary button: `"Install Now"`.
+    SetupModalInstallNow,
+    /// Setup modal re-check button: `"Re-check"`.
+    SetupModalReprobe,
+    /// Setup modal installing label: `"Installing…"`.
+    SetupModalInstalling,
+    /// Setup modal log header: `"Installation log"`.
+    SetupModalLogsLabel,
+    /// Setup modal close button: `"Close"`.
+    SetupModalClose,
+    /// Model Manager modal title: `"AI Model Manager"`.
+    ModelModalTitle,
+    /// Model Manager modal intro text.
+    ModelModalIntro,
+    /// Model Manager modal row: `"Tier"`.
+    ModelModalTierLabel,
+    /// Model Manager modal row: `"License"`.
+    ModelModalLicenseLabel,
+    /// Model Manager modal row: `"Input Resolution"`.
+    ModelModalInputLabel,
+    /// Model Manager modal row: `"Download Size"`.
+    ModelModalSizeLabel,
+    /// Model Manager modal row: `"Post-Download"`.
+    ModelModalOptimizeLabel,
+    /// Model Manager modal post-download value for onnxsim optimization.
+    ModelModalOptimizeOnnxsim,
+    /// Model Manager modal post-download value for direct ONNX.
+    ModelModalOptimizeNone,
+    /// Model Manager modal row: `"Status"`.
+    ModelModalStatusLabel,
+    /// Model Manager modal log header: `"Activity log"`.
+    ModelModalLogsLabel,
+    /// Model Manager modal primary button: `"Download & Optimize"`.
+    ModelModalDownloadAndOptimize,
+    /// Model Manager modal close button: `"Close"`.
+    ModelModalClose,
+    /// Action opening the Model Manager modal: `"Open Model Manager…"`.
+    ModelActionOpenManager,
+    /// Model card action: `"Setup…"`.
+    ModelActionSetup,
+    /// Model card action: `"Manage…"`.
+    ModelActionManage,
+    /// Model card action: `"View Progress…"`.
+    ModelActionViewProgress,
+    /// Model converting status: `"Optimizing (onnxsim)…"`.
+    ModelStateConverting,
+    /// Model Manager action: `"Convert"`.
+    ModelActionConvert,
+    /// Model Manager selector tab: `"Custom .onnx"`.
+    ModelModalCustomTitle,
+    /// Model Manager post-import value for local RVM/custom conversion.
+    ModelModalOptimizeAutoImport,
+    /// Model Manager license label for custom imported `.onnx` models: `"Custom"`.
+    ModelModalCustomLicense,
+    /// Model Manager RVM supported static presets label: `"256×256 · 512×512"`.
+    ModelModalRvmInputResolutions,
 }

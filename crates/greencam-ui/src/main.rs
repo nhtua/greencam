@@ -27,8 +27,32 @@ OPTIONS:
     -h, --help            Print this help and exit
 ";
 
+fn ensure_migraphx_cache_env() {
+    if env::var_os("ORT_MIGRAPHX_MODEL_CACHE_PATH")
+        .filter(|v| !v.is_empty())
+        .is_none()
+    {
+        if let Some(dir) = greencam_ai::ep::default_migraphx_cache_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            env::set_var("ORT_MIGRAPHX_MODEL_CACHE_PATH", &dir);
+        }
+    }
+    if env::var_os("MIGRAPHX_GPU_COMPILE_PARALLEL")
+        .filter(|v| !v.is_empty())
+        .is_none()
+    {
+        let threads = greencam_ai::ep::default_migraphx_compile_threads();
+        env::set_var("MIGRAPHX_GPU_COMPILE_PARALLEL", threads.to_string());
+    }
+}
+
 fn main() -> ExitCode {
-    match parse_args(env::args().skip(1)) {
+    ensure_migraphx_cache_env();
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    if let Some(exit) = maybe_run_precompile_cli(&raw_args) {
+        return exit;
+    }
+    match parse_args(raw_args.into_iter()) {
         Ok(Some(options)) => match EguiAppRunner::run(options) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -43,6 +67,45 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("greencam: {message}\n\n{USAGE}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Internal subprocess entrypoint used by `ModelManager` so native MIGraphX compiler
+/// aborts (`SIGABRT`) never terminate the studio UI process.
+fn maybe_run_precompile_cli(args: &[String]) -> Option<ExitCode> {
+    let mut model_path: Option<PathBuf> = None;
+    let mut model_id: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--precompile-model" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("greencam: --precompile-model requires a path");
+                    return Some(ExitCode::FAILURE);
+                };
+                model_path = Some(PathBuf::from(val));
+                i += 2;
+            }
+            "--model-id" => {
+                let Some(val) = args.get(i + 1) else {
+                    eprintln!("greencam: --model-id requires an id");
+                    return Some(ExitCode::FAILURE);
+                };
+                model_id = Some(val.clone());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    let path = model_path?;
+    let id = model_id.unwrap_or_default();
+    let cfg = greencam_ai::ep::EpChainConfig::for_model_id(&id);
+    match greencam_ai::ep::precompile_model(&path, &cfg) {
+        Ok(_) => Some(ExitCode::SUCCESS),
+        Err(err) => {
+            eprintln!("[greencam-ai] precompile failed: {err}");
+            Some(ExitCode::FAILURE)
         }
     }
 }

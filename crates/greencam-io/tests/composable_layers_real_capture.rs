@@ -200,6 +200,7 @@ fn rt(id: u64) -> LayerFrameInput<'static> {
         active: true,
         uniform_bytes: &[],
         overlay: None,
+        filter_asset: None,
     }
 }
 
@@ -215,6 +216,7 @@ fn rt_overlay(id: u64, asset: u32) -> LayerFrameInput<'static> {
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             opacity: 1.0,
         }),
+        filter_asset: None,
     }
 }
 
@@ -567,18 +569,21 @@ mod linux_real_capture {
                 active: true,
                 uniform_bytes: &[],
                 overlay: None,
+                filter_asset: None,
             },
             LayerFrameInput {
                 instance_id: 2,
                 active: true,
                 uniform_bytes: &[],
                 overlay: None,
+                filter_asset: None,
             },
             LayerFrameInput {
                 instance_id: 3,
                 active: true,
                 uniform_bytes: &[],
                 overlay: None,
+                filter_asset: None,
             },
             LayerFrameInput {
                 instance_id: 4,
@@ -591,6 +596,7 @@ mod linux_real_capture {
                     uv_rect: [0.0, 0.0, 1.0, 1.0],
                     opacity: 1.0,
                 }),
+                filter_asset: None,
             },
             LayerFrameInput {
                 instance_id: 5,
@@ -603,6 +609,7 @@ mod linux_real_capture {
                     uv_rect: [0.0, 0.0, 1.0, 1.0],
                     opacity: 1.0,
                 }),
+                filter_asset: None,
             },
         ];
 

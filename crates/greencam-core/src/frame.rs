@@ -24,6 +24,66 @@ pub enum FrameFormat {
     PlanarYuv444,
 }
 
+/// Normalized active-image sub-rectangle `[u0, v0, du, dv]` inside a letterboxed
+/// square model-input or model-output frame (`02` §4, §11 #16).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct LetterboxUv {
+    pub u0: f32,
+    pub v0: f32,
+    pub du: f32,
+    pub dv: f32,
+}
+
+const _: () = assert!(core::mem::size_of::<LetterboxUv>() == 16);
+const _: () = assert!(core::mem::align_of::<LetterboxUv>() == 4);
+
+impl Default for LetterboxUv {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl LetterboxUv {
+    /// Full-frame identity rectangle with no letterbox padding.
+    pub const IDENTITY: Self = Self {
+        u0: 0.0,
+        v0: 0.0,
+        du: 1.0,
+        dv: 1.0,
+    };
+
+    /// Computes aspect-preserving letterbox UVs fitting `(src_w, src_h)` into `(dst_w, dst_h)`.
+    /// Returns [`Self::IDENTITY`] if any dimension is zero or aspects already match.
+    pub fn fit(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Self {
+        if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+            return Self::IDENTITY;
+        }
+        let src_aspect = f64::from(src_w) / f64::from(src_h);
+        let dst_aspect = f64::from(dst_w) / f64::from(dst_h);
+        if (src_aspect - dst_aspect).abs() <= f64::EPSILON {
+            return Self::IDENTITY;
+        }
+        if src_aspect > dst_aspect {
+            let dv = (dst_aspect / src_aspect) as f32;
+            Self {
+                u0: 0.0,
+                v0: 0.5 * (1.0 - dv),
+                du: 1.0,
+                dv,
+            }
+        } else {
+            let du = (src_aspect / dst_aspect) as f32;
+            Self {
+                u0: 0.5 * (1.0 - du),
+                v0: 0.0,
+                du,
+                dv: 1.0,
+            }
+        }
+    }
+}
+
 /// Geometry of one image in memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameLayout {
@@ -301,5 +361,33 @@ mod tests {
                 matrix: YuvMatrix::Bt601,
             }
         );
+    }
+
+    #[test]
+    fn letterbox_uv_fit_preserves_aspect_and_handles_edges() {
+        assert_eq!(LetterboxUv::default(), LetterboxUv::IDENTITY);
+        assert_eq!(
+            LetterboxUv::fit(1920, 1080, 1280, 720),
+            LetterboxUv::IDENTITY
+        );
+        assert_eq!(LetterboxUv::fit(256, 256, 512, 512), LetterboxUv::IDENTITY);
+        assert_eq!(LetterboxUv::fit(0, 1080, 256, 256), LetterboxUv::IDENTITY);
+        assert_eq!(LetterboxUv::fit(1920, 0, 256, 256), LetterboxUv::IDENTITY);
+        assert_eq!(LetterboxUv::fit(1920, 1080, 0, 256), LetterboxUv::IDENTITY);
+        assert_eq!(LetterboxUv::fit(1920, 1080, 256, 0), LetterboxUv::IDENTITY);
+
+        let landscape = LetterboxUv::fit(1920, 1080, 256, 256);
+        assert_eq!(landscape.u0, 0.0);
+        assert_eq!(landscape.du, 1.0);
+        assert!((landscape.dv - 0.5625).abs() < 1e-6);
+        assert!((landscape.v0 - 0.21875).abs() < 1e-6);
+        assert!((landscape.v0 + landscape.dv + landscape.v0 - 1.0).abs() < 1e-6);
+
+        let portrait = LetterboxUv::fit(1080, 1920, 256, 256);
+        assert_eq!(portrait.v0, 0.0);
+        assert_eq!(portrait.dv, 1.0);
+        assert!((portrait.du - 0.5625).abs() < 1e-6);
+        assert!((portrait.u0 - 0.21875).abs() < 1e-6);
+        assert!((portrait.u0 + portrait.du + portrait.u0 - 1.0).abs() < 1e-6);
     }
 }

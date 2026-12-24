@@ -2,6 +2,7 @@
 
 // M2 render-framework modules (plan Task 1). Stubs are declared now so later parallel
 // waves fill them without touching this file; each lands with its own task's commit.
+pub mod ai_input;
 pub mod cache;
 pub mod compositor;
 pub mod ingest;
@@ -12,6 +13,8 @@ pub mod output;
 pub mod recovery;
 pub mod targets;
 pub mod texture;
+
+pub use ai_input::{ModelInputPipeline, MODEL_INPUT_RING_SLOTS};
 
 pub use compositor::{FilterPluginShaderDesc, PluginShaderDesc};
 pub use ingest::{

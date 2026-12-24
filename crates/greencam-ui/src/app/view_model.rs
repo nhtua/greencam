@@ -5,9 +5,11 @@
 
 use std::path::PathBuf;
 
-use greencam_core::{BlendMode, LayerScope, PassScale};
+use greencam_core::{BlendMode, LayerScope, PassScale, StageSummary};
 
+use crate::app::command::RightRailTab;
 use crate::app::persistence::LoadIssue;
+use crate::app::port::AiTelemetryView;
 
 /// Immutable view-model snapshot; rebuilds gated by `vm_revision` (spec §6.3).
 #[derive(Clone, Debug, Default)]
@@ -31,6 +33,16 @@ pub struct UiViewModel {
     /// the draft with the empty placeholder. `None` when there is no pending
     /// issue.
     pub load_issue: Option<(String, LoadIssue)>,
+    /// M6: active Right Rail tab (`Inspector` | `AI Models`).
+    pub right_rail_tab: RightRailTab,
+    /// M6: amber dot indicator on `AI Models` tab when matting is required and no model is ready.
+    pub ai_models_attention: bool,
+    /// M6: recommended catalog model ID when matting lacks a ready model.
+    pub missing_model_recommendation: Option<String>,
+    /// M6: `true` when CPU-EP forces `ModelInputPreset::M256`.
+    pub cpu_ep_clamped: bool,
+    /// M6: latest AI engine & Model Manager telemetry snapshot.
+    pub ai_telemetry: AiTelemetryView,
 }
 
 /// One row of the Layers & Look rail (built by Task 6, rendered by Task 10).
@@ -127,11 +139,17 @@ pub enum WidgetSpec {
     },
 }
 
-/// Diagnostics drawer state (spec §6.2/§6.7). Task 5's `DiagnosticsAggregator`
-/// fills this in; Task 10 renders it. Placeholder shape — Task 1 freezes the
-/// type only.
+/// Diagnostics drawer state (spec §6.2/§6.7). Populated with M6 AI stage
+/// timings and CPU-EP gate separation (`AM-28`).
 #[derive(Clone, Debug, Default)]
-pub struct DiagnosticsView {}
+pub struct DiagnosticsView {
+    pub ai_preprocess: Option<StageSummary>,
+    pub ai_inference: Option<StageSummary>,
+    pub ai_postprocess: Option<StageSummary>,
+    pub ai_decoupled_30hz: bool,
+    pub ai_cpu_ep_fallback: bool,
+    pub gpu_gate_applicable: bool,
+}
 
 /// Host remediation banner state (spec §6.4, `01` §6). Task 6 fills this in
 /// from `StatusSnapshot` + `HostPlatform`; Task 9 renders it. Placeholder

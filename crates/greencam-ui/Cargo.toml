@@ -31,6 +31,7 @@ frontend-egui = ["dep:egui", "dep:egui-winit", "dep:winit", "dep:rfd"]
 
 [dependencies]
 greencam-core = { path = "../greencam-core" }
+greencam-ai = { path = "../greencam-ai" }
 greencam-gpu = { path = "../greencam-gpu" }
 greencam-plugin = { path = "../greencam-plugin" }
 # Forwarding `desktop` feature: OS capture/output backends stay strictly inside

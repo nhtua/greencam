@@ -425,10 +425,73 @@ fn create_pipewire_sink() -> Result<Box<dyn Output>, HostError> {
     })
 }
 
-/// Whether the external "Set Up Virtual Camera…" helper is available.
-/// M5 ships without the helper (plan Task 2): always `false` until it lands.
+/// Whether the user-initiated system dependencies setup helper is available.
+/// Returns `true` on Linux when `sudo` or `pkexec` is installed.
 pub fn vcam_setup_helper_available() -> bool {
-    false
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::setup_helper::sudo_available()
+            || crate::linux::setup_helper::pkexec_available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Diagnoses OS/distro, kernel, GPU vendor, `v4l2loopback`, `libonnxruntime.so`, `pkexec`, and `sudo`.
+pub fn diagnose_system_deps() -> crate::setup_helper::SystemDepsReport {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::setup_helper::diagnose_system_deps()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::setup_helper::SystemDepsReport {
+            distro: crate::setup_helper::DistroFamily::Unknown,
+            distro_id: String::new(),
+            kernel_release: String::new(),
+            gpu_vendor: crate::setup_helper::GpuVendor::Unknown,
+            v4l2loopback_ready: false,
+            onnxruntime_ready: false,
+            pkexec_available: false,
+            sudo_available: false,
+        }
+    }
+}
+
+/// Runs the user-initiated system dependency installer, streaming progress & log lines.
+pub fn run_system_deps_setup_streaming(
+    password: Option<String>,
+    on_event: impl FnMut(crate::setup_helper::SetupEvent),
+) {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::setup_helper::run_system_deps_setup_streaming(password, on_event);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = password;
+        on_event(crate::setup_helper::SetupEvent::Finished(
+            crate::setup_helper::SetupResult::Unsupported {
+                message: "Automated system dependency setup is currently Linux-only.".to_owned(),
+            },
+        ));
+    }
+}
+
+/// Runs the user-initiated polkit-gated system dependency installer.
+pub fn run_system_deps_setup() -> crate::setup_helper::SetupResult {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::setup_helper::run_system_deps_setup()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        crate::setup_helper::SetupResult::Unsupported {
+            message: "Automated system dependency setup is currently Linux-only.".to_owned(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -723,7 +786,14 @@ mod tests {
     }
 
     #[test]
-    fn vcam_setup_helper_is_unavailable_in_m5() {
+    fn vcam_setup_helper_matches_platform_polkit_availability() {
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            vcam_setup_helper_available(),
+            crate::linux::setup_helper::sudo_available()
+                || crate::linux::setup_helper::pkexec_available()
+        );
+        #[cfg(not(target_os = "linux"))]
         assert!(!vcam_setup_helper_available());
     }
 

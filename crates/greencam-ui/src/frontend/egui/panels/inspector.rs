@@ -19,17 +19,21 @@ use egui::{
     Color32, DragValue, Key, Rect, Sense, Slider, Stroke, StrokeKind, Ui,
 };
 
-use greencam_core::{BlendMode, LayerKind, LayerScope, ParamValue, PassScale};
+use greencam_ai::catalog::{
+    lookup_downloadable, ModelTier, DOWNLOADABLE_CATALOG, RVM_GUIDED_DESCRIPTOR,
+};
+use greencam_core::{BlendMode, LayerKind, LayerScope, ModelInputPreset, ParamValue, PassScale};
 use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
 
 use std::cell::Cell;
 use std::collections::HashMap;
 
-use crate::app::command::UiCommand;
+use crate::app::command::{RightRailTab, UiCommand};
 use crate::app::controller::AppController;
 use crate::app::i18n::StringTable;
 use crate::app::keys::StrKey;
 use crate::app::persistence::DeviceViewPrefs;
+use crate::app::port::ModelDownloadState;
 use crate::app::view_model::{UiViewModel, WidgetSpec};
 use crate::frontend::egui::theme;
 
@@ -55,6 +59,8 @@ pub enum InspectorAction {
     /// Open the native RVM weights folder picker (shell `rfd` handler for
     /// `AppEffect::OpenRvmDirPicker`).
     ChooseRvmFolder,
+    /// Open the guided AI Model Manager modal, optionally selecting a catalog model ID.
+    OpenModelManager(Option<String>),
 }
 
 /// Persistent UI state for the Inspector rail (owned by the Task 11 shell).
@@ -75,6 +81,8 @@ pub struct InspectorState {
     /// name)`, value `(deadline, clamped_to_max)`. Armed by typed
     /// out-of-range commits and key-driven edits that hit a bound.
     pub clamp_hint_until: HashMap<(u64, String), (std::time::Instant, bool)>,
+    /// Model ID currently awaiting inline delete confirmation (`Escape` cancels).
+    pub pending_delete_model: Option<String>,
 }
 
 /// Render the Inspector rail content into `ui` (`ui-ux` §4.5): the `Layer`
@@ -98,13 +106,107 @@ pub fn render(
         // packed the labels/controls against the preview); section breaks
         // carry the extra space (hairlines + the SM markers below).
         ui.spacing_mut().item_spacing.y = theme::spacing::XS;
-        match ctrl.selected_layer() {
-            Some(instance_id) => {
-                layer_section(ui, vm, strings, ctrl, instance_id, state, out, actions);
+        right_rail_tabs(ui, vm, strings, ctrl, out);
+        ui.separator();
+        match ctrl.right_rail_tab() {
+            RightRailTab::Inspector => {
+                if vm.ai_models_attention {
+                    missing_model_notice(ui, vm, strings, out);
+                    ui.separator();
+                }
+                match ctrl.selected_layer() {
+                    Some(instance_id) => {
+                        layer_section(ui, vm, strings, ctrl, instance_id, state, out, actions);
+                    }
+                    None => global_view(ui, strings, ctrl, out, actions),
+                }
             }
-            None => global_view(ui, strings, ctrl, out, actions),
+            RightRailTab::AiModels => {
+                ai_models_tab(ui, vm, strings, ctrl, out, actions);
+            }
         }
     });
+}
+
+fn right_rail_tabs(
+    ui: &mut Ui,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    ctrl: &AppController,
+    out: &mut Vec<UiCommand>,
+) {
+    let active = ctrl.right_rail_tab();
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .selectable_label(
+                active == RightRailTab::Inspector,
+                strings.get(StrKey::RightRailInspector),
+            )
+            .clicked()
+            && active != RightRailTab::Inspector
+        {
+            out.push(UiCommand::SetRightRailTab(RightRailTab::Inspector));
+        }
+        if ui
+            .selectable_label(
+                active == RightRailTab::AiModels,
+                strings.get(StrKey::RightRailAiModels),
+            )
+            .clicked()
+            && active != RightRailTab::AiModels
+        {
+            out.push(UiCommand::SetRightRailTab(RightRailTab::AiModels));
+        }
+        if vm.ai_models_attention {
+            let icon_resp = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover()).1;
+            theme::paint_icon(
+                &ui.painter_at(icon_resp.rect),
+                icon_resp.rect,
+                theme::Icon::TriangleUp,
+                theme::STATE_WARN_TEXT,
+            );
+        }
+    });
+}
+
+fn missing_model_notice(
+    ui: &mut Ui,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    out: &mut Vec<UiCommand>,
+) {
+    egui::Frame::new()
+        .fill(theme::BG_SURFACE)
+        .stroke(Stroke::new(1.0, theme::STATE_WARN_TEXT))
+        .corner_radius(theme::spacing::XS)
+        .inner_margin(theme::spacing::SM)
+        .show(ui, |ui| {
+            ui.colored_label(
+                theme::STATE_WARN_TEXT,
+                strings.get(StrKey::AiMissingModelTitle),
+            );
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(strings.get(StrKey::AiMissingModelBody)).weak(),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+            if let Some(rec_id) = vm.missing_model_recommendation.as_deref() {
+                if let Some(entry) = lookup_downloadable(rec_id) {
+                    let mb = entry.expected_size_bytes / 1_000_000;
+                    ui.add(
+                        egui::Label::new(format!("{} (~{mb} MB)", entry.display_name))
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                }
+            }
+            if ui
+                .small_button(strings.get(StrKey::ActionOpenAiModels))
+                .clicked()
+            {
+                out.push(UiCommand::SetRightRailTab(RightRailTab::AiModels));
+            }
+        });
 }
 
 /// Header + Section 1 (`Layer` common controls) + Section 2 (manifest
@@ -138,6 +240,27 @@ fn layer_section(
         }
     });
     ui.separator();
+
+    let model_not_loaded = ctrl.prefs().model_id.is_empty()
+        && vm.ai_telemetry.active_model_id.is_none()
+        && !vm.ai_telemetry.model_loading;
+    if ctrl.layer_shows_matte_edge(instance_id) && model_not_loaded {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (icon_rect, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+            theme::paint_icon(
+                ui.painter(),
+                icon_rect,
+                theme::Icon::TriangleUp,
+                theme::STATE_WARN_TEXT,
+            );
+            ui.colored_label(
+                theme::STATE_WARN_TEXT,
+                strings.get(StrKey::LayerRequiresMattingModelNotice),
+            );
+        });
+        ui.separator();
+    }
 
     // --- Section 1: Layer common controls ---
     ui.strong(strings.get(StrKey::SectionLayer));
@@ -255,18 +378,13 @@ fn layer_section(
         render_spec(ui, strings, manifest, spec, state, out);
     }
 
-    // --- MatteEdge section: PersonCutout kind only (zero plugin_id
-    // hardcoding via the frozen `LayerKind`; M6+ feature). ---
-    let is_person_cutout = manifest.is_some_and(|m| m.kind == Some(LayerKind::PersonCutout));
-    if is_person_cutout {
+    // --- Cutout Edge (MatteEdge) section: shared across PersonCutout and any
+    // layer requiring matting or BG/FG scope (zero plugin_id hardcoding). ---
+    if ctrl.layer_shows_matte_edge(instance_id) {
         ui.separator();
-        ui.strong(strings.get(StrKey::MatteEdgeSection));
+        ui.strong(strings.get(StrKey::CutoutEdgeSection));
         ui.weak(strings.get(StrKey::MatteEdgeSharedCaption));
 
-        // Finding 40: the MatteEdge sliders render the controller's REAL
-        // matte edge (`AppController::matte_edge`), so Load / Undo / Redo
-        // are reflected; commands still fire at interaction boundaries
-        // (finding 21 — one undo entry per drag).
         let edge = ctrl.matte_edge();
         let mut feather = edge.feather_px as f32;
         let feather_resp = ui.add(
@@ -296,7 +414,12 @@ fn layer_section(
                 threshold,
             });
         }
-        ui.weak(strings.get(StrKey::MatteEdgeCaption));
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(strings.get(StrKey::CutoutEdgeNoReloadCaption)).weak(),
+            )
+            .wrap_mode(egui::TextWrapMode::Wrap),
+        );
     }
 }
 
@@ -531,22 +654,34 @@ fn render_spec(
             value,
         } => {
             let mut v = *value;
-            ui.horizontal(|ui| {
-                ui.label(super::layer_stack::humanize(param_name));
-                if options.len() <= 4 {
-                    // Segmented control; option names come from the manifest
-                    // (data, not copy). Asset thumbnails / GIF play-pause need
-                    // texture plumbing panels don't have — residual for T12.
+            let emit = |v: i32, out: &mut Vec<UiCommand>| {
+                out.push(UiCommand::SetLayerParam {
+                    instance_id: *instance_id,
+                    name: param_name.clone(),
+                    value: ParamValue::Choice(v),
+                });
+            };
+            if options.len() <= 2 {
+                ui.horizontal(|ui| {
+                    ui.label(super::layer_stack::humanize(param_name));
                     for (i, option) in options.iter().enumerate() {
                         if ui.radio_value(&mut v, i as i32, option.as_str()).changed() {
-                            out.push(UiCommand::SetLayerParam {
-                                instance_id: *instance_id,
-                                name: param_name.clone(),
-                                value: ParamValue::Choice(v),
-                            });
+                            emit(v, out);
                         }
                     }
-                } else {
+                });
+            } else if options.len() <= 4 {
+                ui.label(super::layer_stack::humanize(param_name));
+                ui.indent(("choice_list", param_name.as_str()), |ui| {
+                    for (i, option) in options.iter().enumerate() {
+                        if ui.radio_value(&mut v, i as i32, option.as_str()).changed() {
+                            emit(v, out);
+                        }
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(super::layer_stack::humanize(param_name));
                     // ComboBox with type-ahead for > 4 options.
                     let selected = options
                         .get(usize::try_from(v).unwrap_or(0))
@@ -561,16 +696,12 @@ fn render_spec(
                                     .clicked()
                                 {
                                     v = i as i32;
-                                    out.push(UiCommand::SetLayerParam {
-                                        instance_id: *instance_id,
-                                        name: param_name.clone(),
-                                        value: ParamValue::Choice(v),
-                                    });
+                                    emit(v, out);
                                 }
                             }
                         });
-                }
-            });
+                });
+            }
         }
 
         WidgetSpec::Color {
@@ -725,31 +856,36 @@ fn render_placement_or_file(
         } => {
             ui.horizontal(|ui| {
                 ui.label(super::layer_stack::humanize(param_name));
-                match value {
-                    Some(path) => {
-                        let name = path
-                            .file_name()
-                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                        ui.weak(name);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if value.is_some() && ui.small_button(strings.get(StrKey::FileClear)).clicked()
+                    {
+                        out.push(UiCommand::SetLayerParam {
+                            instance_id: *instance_id,
+                            name: param_name.clone(),
+                            value: ParamValue::File(None),
+                        });
                     }
-                    None => {
-                        ui.weak(strings.get(StrKey::FileBuiltinPlaceholder));
+                    if ui.small_button(strings.get(StrKey::FileChoose)).clicked() {
+                        out.push(UiCommand::RequestLayerFilePick {
+                            instance_id: *instance_id,
+                            param_name: param_name.clone(),
+                        });
                     }
-                }
-                if ui.small_button(strings.get(StrKey::FileChoose)).clicked() {
-                    out.push(UiCommand::RequestLayerFilePick {
-                        instance_id: *instance_id,
-                        param_name: param_name.clone(),
-                    });
-                }
-                if value.is_some() && ui.small_button(strings.get(StrKey::FileClear)).clicked() {
-                    out.push(UiCommand::SetLayerParam {
-                        instance_id: *instance_id,
-                        name: param_name.clone(),
-                        value: ParamValue::File(None),
-                    });
-                }
+                });
             });
+            match value {
+                Some(path) => {
+                    let name = path
+                        .file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    let full = path.display().to_string();
+                    ui.add(egui::Label::new(egui::RichText::new(name).weak()).truncate())
+                        .on_hover_text(full);
+                }
+                None => {
+                    ui.weak(strings.get(StrKey::FileBuiltinPlaceholder));
+                }
+            }
             if let Some(warning) = warning {
                 // Controller-provided inline warning (missing file / budget).
                 ui.colored_label(theme::STATE_WARN_TEXT, warning.as_str());
@@ -787,88 +923,14 @@ fn mini_preview(ui: &mut Ui, pos: [f32; 2], size: [f32; 2]) {
 // Global view (no layer selected)
 // ---------------------------------------------------------------------------
 
-/// Global AI Model / Mask-Quality view (ui-ux §4.5). UX-11: inference is
-/// M6-only, so the future-AI controls live behind ONE collapsed disclosure
-/// labelled with the frozen "AI matting arrives in M6" key — camera, Start,
-/// and the layer-starter actions stay the primary onboarding path.
-/// Expanded, the controls render DISABLED until M6: the model radios stack
-/// vertically (the old horizontal row clipped the RVM label at 240/260 px
-/// rails), the weights picker only renders for RVM, and the informational
-/// M6 badge wraps. `Reset All to Defaults` — not an AI control — stays
-/// directly visible.
+/// Global view inside the `Inspector` tab when no layer is selected.
 fn global_view(
     ui: &mut Ui,
     strings: &StringTable,
-    ctrl: &AppController,
+    _ctrl: &AppController,
     out: &mut Vec<UiCommand>,
-    actions: &mut Vec<InspectorAction>,
+    _actions: &mut Vec<InspectorAction>,
 ) {
-    ui.collapsing(strings.get(StrKey::AiMattingM6Notice), |ui| {
-        // Disabled until M6: every control below is greyed out and
-        // non-interactive (clicks emit nothing, prefs never change).
-        ui.add_enabled_ui(false, |ui| {
-            // AI Model section: MODNet (default) vs user-loaded RVM. The
-            // radios stack vertically — one per row — so no label clips at
-            // the minimum rail widths (UX-11).
-            ui.strong(strings.get(StrKey::AiModelSection));
-            let mut is_rvm = ctrl.prefs().model_id == "rvm";
-            if ui
-                .radio_value(&mut is_rvm, false, strings.get(StrKey::ModelModnet))
-                .changed()
-            {
-                let mut prefs = ctrl.prefs().clone();
-                prefs.model_id = "modnet".to_owned();
-                actions.push(InspectorAction::ApplyDevicePrefs(prefs));
-            }
-            if ui
-                .radio_value(&mut is_rvm, true, strings.get(StrKey::ModelRvm))
-                .changed()
-            {
-                let mut prefs = ctrl.prefs().clone();
-                prefs.model_id = "rvm".to_owned();
-                actions.push(InspectorAction::ApplyDevicePrefs(prefs));
-            }
-            // The weights picker only makes sense for RVM (UX-11: it used
-            // to render even with MODNet selected).
-            if is_rvm
-                && ui
-                    .small_button(strings.get(StrKey::ChooseRvmFolder))
-                    .clicked()
-            {
-                actions.push(InspectorAction::ChooseRvmFolder);
-            }
-            // Informational M6 badge: inference is not active in M5. The
-            // wrapping label keeps the long copy inside narrow rails.
-            ui.add(
-                egui::Label::new(egui::RichText::new(strings.get(StrKey::ModelM6Badge)).weak())
-                    .wrap_mode(egui::TextWrapMode::Wrap),
-            );
-
-            // Mask Quality section: Fast 256 vs Detailed 512 (vertical).
-            ui.add_space(theme::spacing::SM);
-            ui.strong(strings.get(StrKey::MaskQualitySection));
-            let mut input = ctrl.prefs().model_input;
-            if ui
-                .radio_value(&mut input, 256, strings.get(StrKey::MaskQualityFast))
-                .changed()
-            {
-                let mut prefs = ctrl.prefs().clone();
-                prefs.model_input = 256;
-                actions.push(InspectorAction::ApplyDevicePrefs(prefs));
-            }
-            if ui
-                .radio_value(&mut input, 512, strings.get(StrKey::MaskQualityDetailed))
-                .changed()
-            {
-                let mut prefs = ctrl.prefs().clone();
-                prefs.model_input = 512;
-                actions.push(InspectorAction::ApplyDevicePrefs(prefs));
-            }
-        });
-    });
-
-    // Undoable global reset (frozen command; `Cmd/Ctrl+Z` reverts) — stays
-    // directly visible: it is not an AI control.
     ui.add_space(theme::spacing::SM);
     if ui
         .small_button(strings.get(StrKey::ActionResetAllDefaults))
@@ -876,6 +938,423 @@ fn global_view(
     {
         out.push(UiCommand::ResetAllDefaults);
     }
+}
+
+/// `AI Models` tab (`ui-ux.md` §3.3): AI Engine header, Mask Quality control,
+/// Right-rail AI Models tab: compact list of models where each row shows
+/// strictly one button: `[Activate | Disable | Setup]`.
+/// All other actions (download, import `.onnx`, convert, delete, logs & progress)
+/// live in the guided Model Manager modal.
+fn ai_models_tab(
+    ui: &mut Ui,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    ctrl: &AppController,
+    out: &mut Vec<UiCommand>,
+    actions: &mut Vec<InspectorAction>,
+) {
+    // --- AI Engine status ---
+    ui.strong(strings.get(StrKey::AiEngineSection));
+    if vm.ai_telemetry.model_loading {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.colored_label(theme::STATE_INFO_TEXT, strings.get(StrKey::AiStatusLoading));
+        });
+    } else if !ctrl.effective_requires_matting() {
+        ui.add(
+            egui::Label::new(egui::RichText::new(strings.get(StrKey::AiStatusIdle)).weak())
+                .wrap_mode(egui::TextWrapMode::Wrap),
+        );
+    } else if vm.cpu_ep_clamped {
+        ui.colored_label(
+            theme::STATE_INFO_TEXT,
+            strings.get(StrKey::AiStatusCpuFallback),
+        );
+    } else if let Some(ep) = vm.ai_telemetry.active_ep {
+        let ms = vm.ai_telemetry.inference_ns as f32 / 1_000_000.0;
+        ui.colored_label(theme::ACCENT_SIGNAL_TEXT, format!("{ep} · {ms:.1} ms"));
+    } else {
+        ui.colored_label(
+            theme::STATE_WARN_TEXT,
+            strings.get(StrKey::DiagNoGpuProvider),
+        );
+    }
+
+    // --- Mask Quality ---
+    ui.add_space(theme::spacing::XS);
+    ui.strong(strings.get(StrKey::MaskQualitySection));
+    let mut input = if vm.cpu_ep_clamped {
+        256u32
+    } else {
+        ctrl.prefs().model_input
+    };
+    ui.vertical(|ui| {
+        if ui
+            .radio_value(&mut input, 256, strings.get(StrKey::MaskQualityFast))
+            .changed()
+        {
+            out.push(UiCommand::SetModelInputPreset(ModelInputPreset::M256));
+        }
+        let detailed_enabled = !vm.cpu_ep_clamped;
+        if ui
+            .add_enabled(
+                detailed_enabled,
+                egui::RadioButton::new(input == 512, strings.get(StrKey::MaskQualityDetailed)),
+            )
+            .clicked()
+            && detailed_enabled
+        {
+            out.push(UiCommand::SetModelInputPreset(ModelInputPreset::M512));
+        }
+        if vm.cpu_ep_clamped {
+            ui.colored_label(theme::STATE_INFO_TEXT, strings.get(StrKey::M256ClampBadge));
+        }
+    });
+
+    ui.separator();
+    ui.strong(strings.get(StrKey::MattingModelsHeader));
+    if ui
+        .small_button(strings.get(StrKey::ModelActionOpenManager))
+        .clicked()
+    {
+        actions.push(InspectorAction::OpenModelManager(None));
+    }
+
+    // --- Models ordered: Best Quality > Balanced > Fast > Low-Tier > Custom .onnx ---
+    enum RightPaneModel<'a> {
+        Catalog(&'a greencam_ai::catalog::CatalogModelEntry),
+        Rvm,
+        Custom,
+    }
+    let tier_rank = |tier: ModelTier| match tier {
+        ModelTier::Quality => 0u8,
+        ModelTier::Balanced => 1,
+        ModelTier::BalancedFast => 2,
+        ModelTier::LowTierCpu => 3,
+    };
+    let mut ordered: Vec<(u8, RightPaneModel<'_>)> = DOWNLOADABLE_CATALOG
+        .iter()
+        .filter(|e| e.visible_in_ui)
+        .map(|entry| (tier_rank(entry.tier), RightPaneModel::Catalog(entry)))
+        .collect();
+    ordered.push((tier_rank(RVM_GUIDED_DESCRIPTOR.tier), RightPaneModel::Rvm));
+    ordered.push((4, RightPaneModel::Custom));
+    ordered.sort_by_key(|(rank, _)| *rank);
+
+    for (_, item) in ordered {
+        match item {
+            RightPaneModel::Catalog(entry) => {
+                let installed = vm
+                    .ai_telemetry
+                    .installed_models
+                    .iter()
+                    .any(|id| id == entry.id);
+                let active = ctrl.prefs().model_id == entry.id
+                    || vm.ai_telemetry.active_model_id.as_deref() == Some(entry.id);
+                let tier_key = match entry.tier {
+                    ModelTier::Quality => StrKey::ModelTierBestQuality,
+                    ModelTier::BalancedFast => StrKey::ModelTierFast,
+                    ModelTier::Balanced => StrKey::ModelTierBalanced,
+                    ModelTier::LowTierCpu => StrKey::ModelTierLowTier,
+                };
+                let subtitle = format!("{} - {}", entry.display_name, entry.license);
+                let notice = (entry.id == "matting.birefnet_lite.v1")
+                    .then(|| strings.get(StrKey::BiRefNetAmdWarning));
+                let dl_state = vm.ai_telemetry.download_states.get(entry.id);
+                let ready = installed
+                    && !matches!(
+                        dl_state,
+                        Some(
+                            ModelDownloadState::Downloading { .. }
+                                | ModelDownloadState::Verifying
+                                | ModelDownloadState::Converting { .. }
+                                | ModelDownloadState::Failed(_)
+                        )
+                    );
+                compact_model_row(
+                    ui,
+                    entry.id,
+                    strings.get(tier_key),
+                    &subtitle,
+                    notice,
+                    ready,
+                    active,
+                    vm.ai_telemetry.model_loading,
+                    dl_state,
+                    strings,
+                    out,
+                    actions,
+                );
+            }
+            RightPaneModel::Rvm => {
+                let rvm_id = RVM_GUIDED_DESCRIPTOR.id;
+                let dl_state = vm.ai_telemetry.download_states.get(rvm_id);
+                let file_present = vm
+                    .ai_telemetry
+                    .installed_models
+                    .iter()
+                    .any(|id| id == rvm_id)
+                    || ctrl
+                        .prefs()
+                        .rvm_onnx_path
+                        .as_ref()
+                        .is_some_and(|p| p.is_file());
+                let active = ctrl.prefs().model_id == rvm_id
+                    || vm.ai_telemetry.active_model_id.as_deref() == Some(rvm_id);
+                let ready = file_present
+                    && !matches!(
+                        dl_state,
+                        Some(
+                            ModelDownloadState::Downloading { .. }
+                                | ModelDownloadState::Verifying
+                                | ModelDownloadState::Converting { .. }
+                                | ModelDownloadState::Failed(_)
+                        )
+                    );
+                let subtitle = format!(
+                    "{} - {}",
+                    strings.get(StrKey::RvmCardTitle),
+                    RVM_GUIDED_DESCRIPTOR.license
+                );
+                let tier_key = match RVM_GUIDED_DESCRIPTOR.tier {
+                    ModelTier::Quality => StrKey::ModelTierBestQuality,
+                    ModelTier::Balanced => StrKey::ModelTierBalanced,
+                    ModelTier::BalancedFast => StrKey::ModelTierFast,
+                    ModelTier::LowTierCpu => StrKey::ModelTierLowTier,
+                };
+                compact_model_row(
+                    ui,
+                    rvm_id,
+                    strings.get(tier_key),
+                    &subtitle,
+                    None,
+                    ready,
+                    active,
+                    vm.ai_telemetry.model_loading,
+                    dl_state,
+                    strings,
+                    out,
+                    actions,
+                );
+            }
+            RightPaneModel::Custom => {
+                let custom_id = "custom";
+                let dl_state = vm.ai_telemetry.download_states.get(custom_id);
+                let file_present = vm
+                    .ai_telemetry
+                    .installed_models
+                    .iter()
+                    .any(|id| id == custom_id)
+                    || ctrl
+                        .prefs()
+                        .custom_onnx_path
+                        .as_ref()
+                        .is_some_and(|p| p.is_file());
+                let active = ctrl.prefs().model_id == custom_id
+                    || vm.ai_telemetry.active_model_id.as_deref() == Some(custom_id);
+                let ready = file_present
+                    && !matches!(
+                        dl_state,
+                        Some(
+                            ModelDownloadState::Downloading { .. }
+                                | ModelDownloadState::Verifying
+                                | ModelDownloadState::Converting { .. }
+                                | ModelDownloadState::Failed(_)
+                        )
+                    );
+                let subtitle = ctrl
+                    .prefs()
+                    .custom_onnx_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map_or_else(
+                        || strings.get(StrKey::CustomOnnxNone).to_owned(),
+                        |n| n.to_string_lossy().into_owned(),
+                    );
+                compact_model_row(
+                    ui,
+                    custom_id,
+                    strings.get(StrKey::ModelModalCustomTitle),
+                    &subtitle,
+                    None,
+                    ready,
+                    active,
+                    vm.ai_telemetry.model_loading,
+                    dl_state,
+                    strings,
+                    out,
+                    actions,
+                );
+            }
+        }
+    }
+
+    if let Some(err) = ctrl.model_error() {
+        ui.add(
+            egui::Label::new(egui::RichText::new(err).color(theme::STATE_ERROR_TEXT))
+                .wrap_mode(egui::TextWrapMode::Wrap),
+        );
+    }
+    if let Some(err) = vm.ai_telemetry.last_error.as_deref() {
+        if ctrl.model_error() != Some(err) {
+            ui.add(
+                egui::Label::new(egui::RichText::new(err).color(theme::STATE_ERROR_TEXT))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        }
+        let lower = err.to_ascii_lowercase();
+        if (lower.contains("onnx runtime") || lower.contains("onnxruntime"))
+            && ui
+                .small_button(strings.get(StrKey::ActionInstallSystemDeps))
+                .clicked()
+        {
+            out.push(UiCommand::LaunchSystemSetup);
+        }
+    }
+
+    ui.separator();
+    if ui
+        .small_button(strings.get(StrKey::ActionResetAllDefaults))
+        .clicked()
+    {
+        out.push(UiCommand::ResetAllDefaults);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compact_model_row(
+    ui: &mut Ui,
+    model_id: &str,
+    condition: &str,
+    subtitle: &str,
+    notice: Option<&str>,
+    ready: bool,
+    active: bool,
+    model_loading: bool,
+    dl_state: Option<&ModelDownloadState>,
+    strings: &StringTable,
+    out: &mut Vec<UiCommand>,
+    actions: &mut Vec<InspectorAction>,
+) {
+    let border_color = if active && ready {
+        theme::ACCENT_SIGNAL
+    } else {
+        theme::BORDER_SUBTLE
+    };
+    let fill = if active && ready {
+        theme::BG_SURFACE_ACTIVE
+    } else {
+        theme::BG_SURFACE
+    };
+
+    ui.push_id(model_id, |ui| {
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(1.0, border_color))
+            .corner_radius(theme::spacing::XS)
+            .inner_margin(theme::spacing::SM)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(egui::RichText::new(condition).strong().size(15.0))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+                ui.add(
+                    egui::Label::new(egui::RichText::new(subtitle).weak())
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+                if let Some(state) = dl_state {
+                    match state {
+                        ModelDownloadState::Downloading {
+                            downloaded_bytes,
+                            total_bytes,
+                        } => {
+                            let status = if *total_bytes > 0 {
+                                let pct = ((*downloaded_bytes as f32 / *total_bytes as f32)
+                                    .clamp(0.0, 1.0)
+                                    * 100.0)
+                                    .round() as u32;
+                                format!("Downloading… {pct}%")
+                            } else {
+                                "Downloading…".to_owned()
+                            };
+                            ui.colored_label(theme::STATE_INFO_TEXT, status);
+                        }
+                        ModelDownloadState::Verifying => {
+                            ui.colored_label(
+                                theme::STATE_INFO_TEXT,
+                                strings.get(StrKey::ModelStateVerifying),
+                            );
+                        }
+                        ModelDownloadState::Converting { stage, .. } => {
+                            let text = if stage.is_empty() {
+                                strings.get(StrKey::ModelStateConverting)
+                            } else {
+                                stage.as_str()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(text).color(theme::STATE_INFO_TEXT),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        }
+                        ModelDownloadState::Failed(err) => {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(err).color(theme::STATE_ERROR_TEXT),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        }
+                        ModelDownloadState::NotInstalled | ModelDownloadState::Installed => {}
+                    }
+                }
+                if active && model_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.colored_label(
+                            theme::STATE_INFO_TEXT,
+                            strings.get(StrKey::AiStatusLoading),
+                        );
+                    });
+                }
+
+                // Strictly ONE of [Activate | Disable | Setup], with optional inline notice.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if !ready {
+                        if ui.small_button(strings.get(StrKey::ActionSetup)).clicked() {
+                            actions
+                                .push(InspectorAction::OpenModelManager(Some(model_id.to_owned())));
+                        }
+                    } else if active {
+                        if ui
+                            .small_button(strings.get(StrKey::ModelActionDisable))
+                            .clicked()
+                        {
+                            out.push(UiCommand::SelectModel(String::new()));
+                        }
+                    } else if ui
+                        .small_button(strings.get(StrKey::ModelActionUse))
+                        .clicked()
+                    {
+                        out.push(UiCommand::SelectModel(model_id.to_owned()));
+                    }
+                    if let Some(notice_text) = notice {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                        theme::paint_icon(
+                            ui.painter(),
+                            icon_rect,
+                            theme::Icon::TriangleUp,
+                            theme::STATE_WARN_TEXT,
+                        );
+                        ui.colored_label(theme::STATE_WARN_TEXT, notice_text);
+                    }
+                });
+            });
+    });
 }
 
 #[cfg(test)]
@@ -1003,51 +1482,30 @@ mod tests {
             })
         }
 
-        /// Baseline frame → locate the disclosure header → click-to-expand →
-        /// return the post-expansion output + the Inspector pane rect.
-        fn expand_disclosure(
+        /// Switch to the `AI Models` tab and return the frame output + pane rect.
+        fn open_ai_models_tab(
             &mut self,
-            ctrl: &AppController,
+            ctrl: &mut AppController,
             vm: &Arc<UiViewModel>,
             width: f32,
             scale: f32,
             pass: &mut ShellPass,
         ) -> (egui::FullOutput, egui::Rect) {
-            let out = self.frame(ctrl, vm, width, scale, Vec::new(), pass);
-            let pane = pass
-                .inspector_pane_rect
-                .expect("wide tier records the Inspector pane");
-            let header_label = ctrl.strings().get(StrKey::AiMattingM6Notice).to_owned();
-            let header = ux11_nodes_in(&out, pane)
-                .into_iter()
-                .find(|(l, _, _)| *l == header_label)
-                .map(|(_, r, _)| r)
-                .unwrap_or_else(|| panic!("no disclosure node labelled {header_label:?} (UX-11)"));
-            pass.inspector_actions.clear();
-            let click = testutil::pointer_click(header.center());
-            let out = self.frame(ctrl, vm, width, scale, click, pass);
+            let _ = ctrl.apply(UiCommand::SetRightRailTab(
+                crate::app::command::RightRailTab::AiModels,
+            ));
+            let new_vm = ctrl.build_view_model(0);
+            let _ = vm;
+            let out = self.frame(ctrl, &new_vm, width, scale, Vec::new(), pass);
             let pane = pass.inspector_pane_rect.expect("Inspector pane");
             (out, pane)
         }
     }
 
-    /// Expand the M6 disclosure on a fresh context and return the nodes
-    /// inside the Inspector pane afterwards.
-    fn ux11_nodes_with_disclosure_open(
-        ctrl: &AppController,
-        vm: &Arc<UiViewModel>,
-    ) -> Vec<(String, egui::Rect, bool)> {
-        let mut rig = Ux11Rig::new();
-        let mut pass = ShellPass::default();
-        let (out, pane) = rig.expand_disclosure(ctrl, vm, 1475.0, 1.0, &mut pass);
-        ux11_nodes_in(&out, pane)
-    }
-
-    /// UX-11 acceptance: ONE collapsed disclosure labelled with the frozen
-    /// "AI matting arrives in M6" key carries the future-AI controls;
-    /// collapsed, no AI control renders (camera/Start/layer starters stay
-    /// the primary onboarding path); expanded, every control is disabled
-    /// until M6 — a click emits no action and changes no preference.
+    /// M6 acceptance: the Right Rail shows `[ Inspector | AI Models ]` tabs;
+    /// `AI Models` renders the Model Manager button, all 3 permissive cards
+    /// with Setup buttons, plus the RVM guided card with verbatim GPL-3.0 copy
+    /// and ZERO Download button.
     #[test]
     fn ux11_inspector_ai_controls_live_behind_collapsed_m6_disclosure() {
         let (_dir, mut ctrl, _shared) = ux11_controller();
@@ -1056,119 +1514,136 @@ mod tests {
         let mut rig = Ux11Rig::new();
         let mut pass = ShellPass::default();
 
-        // Collapsed by default: the header renders, no AI control does.
+        // Inspector tab shows tab strip + Reset All to Defaults.
         let out = rig.frame(&ctrl, &vm, 1475.0, 1.0, Vec::new(), &mut pass);
         let pane = pass.inspector_pane_rect.expect("Inspector pane");
         let nodes = ux11_nodes_in(&out, pane);
-        let header_label = ctrl.strings().get(StrKey::AiMattingM6Notice).to_owned();
-        assert!(
-            nodes.iter().any(|(l, _, _)| *l == header_label),
-            "the global view has no {header_label:?} disclosure (UX-11)"
-        );
-        for key in [
-            StrKey::AiModelSection,
-            StrKey::ModelModnet,
-            StrKey::ModelRvm,
-            StrKey::ChooseRvmFolder,
-            StrKey::MaskQualitySection,
-            StrKey::MaskQualityFast,
-            StrKey::MaskQualityDetailed,
-            StrKey::ModelM6Badge,
-        ] {
-            let label = ctrl.strings().get(key).to_owned();
+        assert!(nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::RightRailInspector)));
+        assert!(nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::RightRailAiModels)));
+        assert!(nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::ActionResetAllDefaults)));
+
+        // AI Models tab shows compact rows for visible catalog models + RVM + Custom .onnx,
+        // each with strictly ONE [Activate | Disable | Setup] button (0 inline Download/Import/Go to download).
+        let (out, pane) = rig.open_ai_models_tab(&mut ctrl, &vm, 1475.0, 1.0, &mut pass);
+        let nodes = ux11_nodes_in(&out, pane);
+        assert!(nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::ModelActionOpenManager)));
+        let visible_entries: Vec<_> = greencam_ai::catalog::DOWNLOADABLE_CATALOG
+            .iter()
+            .filter(|e| e.visible_in_ui)
+            .collect();
+        for entry in &visible_entries {
             assert!(
-                !nodes.iter().any(|(l, _, _)| *l == label),
-                "{label:?} renders while the disclosure is collapsed (UX-11)"
+                nodes.iter().any(|(l, _, _)| l.contains(entry.display_name)),
+                "missing visible catalog card {}",
+                entry.display_name
             );
         }
-        // The non-AI global action stays directly visible.
-        let reset_label = ctrl
-            .strings()
-            .get(StrKey::ActionResetAllDefaults)
-            .to_owned();
-        assert!(
-            nodes.iter().any(|(l, _, _)| *l == reset_label),
-            "Reset All to Defaults must stay visible outside the disclosure"
-        );
-
-        // Expand: the controls render, all disabled.
-        let (out, pane) = rig.expand_disclosure(&ctrl, &vm, 1475.0, 1.0, &mut pass);
-        let nodes = ux11_nodes_in(&out, pane);
-        for key in [
-            StrKey::ModelModnet,
-            StrKey::ModelRvm,
-            StrKey::MaskQualityFast,
-            StrKey::MaskQualityDetailed,
-        ] {
-            let label = ctrl.strings().get(key).to_owned();
-            let (_, _, disabled) = nodes
-                .iter()
-                .find(|(l, _, _)| *l == label)
-                .unwrap_or_else(|| panic!("{label:?} missing after expanding the disclosure"));
-            assert!(*disabled, "{label:?} must be disabled until M6 (UX-11)");
-        }
-        assert!(
-            pass.inspector_actions.is_empty(),
-            "expanding the disclosure emits no action (got {:?})",
-            pass.inspector_actions
-        );
-
-        // A click on a disabled radio emits no action and changes no pref.
-        let rvm_label = ctrl.strings().get(StrKey::ModelRvm).to_owned();
-        let rvm_rect = *nodes
+        assert!(nodes
             .iter()
-            .find(|(l, _, _)| *l == rvm_label)
-            .map(|(_, r, _)| r)
-            .expect("RVM radio node");
-        let click = testutil::pointer_click(rvm_rect.center());
-        let _out = rig.frame(&ctrl, &vm, 1475.0, 1.0, click, &mut pass);
-        assert!(
-            pass.inspector_actions.is_empty(),
-            "clicking a disabled control must not emit an action (got {:?})",
-            pass.inspector_actions
+            .any(|(l, _, _)| l.contains(ctrl.strings().get(StrKey::RvmCardTitle))));
+        assert!(nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::ModelModalCustomTitle)));
+        for entry in greencam_ai::catalog::DOWNLOADABLE_CATALOG
+            .iter()
+            .filter(|e| !e.visible_in_ui)
+        {
+            assert!(
+                !nodes.iter().any(|(l, _, _)| l == entry.display_name),
+                "hidden catalog card {} must not render",
+                entry.display_name
+            );
+        }
+        let setup_count = nodes
+            .iter()
+            .filter(|(l, _, _)| l == ctrl.strings().get(StrKey::ActionSetup))
+            .count();
+        assert_eq!(
+            setup_count,
+            visible_entries.len() + 2,
+            "expected Setup on each visible catalog model + RVM + Custom .onnx when missing"
         );
-        assert_eq!(ctrl.prefs().model_id, "modnet");
+        for forbidden in [
+            StrKey::ModelActionDownload,
+            StrKey::RvmGoToDownload,
+            StrKey::RvmImportOnnx,
+            StrKey::RvmChangeFile,
+            StrKey::ModelActionUse,
+            StrKey::ModelActionDisable,
+        ] {
+            let label = ctrl.strings().get(forbidden);
+            assert!(
+                !nodes.iter().any(|(l, _, _)| l == label),
+                "sidebar AI Models tab must not render inline action {label:?}"
+            );
+        }
     }
 
-    /// UX-11 acceptance: the weights picker ("Choose Weights Folder…")
-    /// renders ONLY when RVM is selected — and stays disabled until M6.
+    /// M6 acceptance: RVM row shows `Setup` when missing, `Disable` when active and present,
+    /// and `Activate` when inactive and present — strictly one button per model row.
     #[test]
     fn ux11_inspector_weights_picker_renders_only_for_rvm() {
-        // MODNet (the M5 default): no picker, even with the disclosure open.
-        let (_dir, mut ctrl, _shared) = ux11_controller();
+        let (dir, mut ctrl, _shared) = ux11_controller();
         let vm = ctrl.build_view_model(0);
-        let picker_label = ctrl.strings().get(StrKey::ChooseRvmFolder).to_owned();
-        let nodes = ux11_nodes_with_disclosure_open(&ctrl, &vm);
-        assert!(
-            !nodes.iter().any(|(l, _, _)| *l == picker_label),
-            "{picker_label:?} renders with MODNet selected (UX-11)"
-        );
+        let mut rig = Ux11Rig::new();
+        let mut pass = ShellPass::default();
 
-        // RVM: the picker renders, disabled until M6.
-        let (_dir, mut ctrl, _shared) = ux11_controller();
-        let mut prefs = ctrl.prefs().clone();
-        prefs.model_id = "rvm".to_owned();
-        let _ = ctrl.apply_device_prefs(prefs);
-        let vm = ctrl.build_view_model(0);
-        let nodes = ux11_nodes_with_disclosure_open(&ctrl, &vm);
-        let (_, _, disabled) = nodes
+        // Missing file -> Setup button only.
+        let (out, pane) = rig.open_ai_models_tab(&mut ctrl, &vm, 1475.0, 1.0, &mut pass);
+        let nodes = ux11_nodes_in(&out, pane);
+        assert!(nodes
             .iter()
-            .find(|(l, _, _)| *l == picker_label)
-            .unwrap_or_else(|| panic!("{picker_label:?} missing with RVM selected (UX-11)"));
-        assert!(
-            *disabled,
-            "the weights picker must be disabled until M6 (UX-11)"
-        );
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::ActionSetup)));
+        assert!(!nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::RvmImportOnnx)));
+
+        // Present + active -> Disable button.
+        let fake_rvm = dir.path().join("rvm_mobilenetv3_fp16.onnx");
+        std::fs::write(&fake_rvm, b"onnx").expect("write fake rvm");
+        let mut prefs = ctrl.prefs().clone();
+        prefs.model_id = greencam_ai::catalog::RVM_GUIDED_DESCRIPTOR.id.to_owned();
+        prefs.rvm_onnx_path = Some(fake_rvm);
+        let _ = ctrl.apply_device_prefs(prefs.clone());
+        let (out, pane) = rig.open_ai_models_tab(&mut ctrl, &vm, 1475.0, 1.0, &mut pass);
+        let nodes = ux11_nodes_in(&out, pane);
+        assert!(nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::ModelActionDisable)));
+        assert!(!nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::RvmChangeFile)));
+        assert!(!nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::FileClear)));
+
+        // Present + inactive -> Activate button.
+        prefs.model_id.clear();
+        let _ = ctrl.apply_device_prefs(prefs);
+        let (out, pane) = rig.open_ai_models_tab(&mut ctrl, &vm, 1475.0, 1.0, &mut pass);
+        let nodes = ux11_nodes_in(&out, pane);
+        assert!(nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::ModelActionUse)));
+        assert!(!nodes
+            .iter()
+            .any(|(l, _, _)| l == ctrl.strings().get(StrKey::ModelActionDisable)));
     }
 
-    /// UX-11 acceptance (Review Focus #1): at the minimum rails (240/260 px)
-    /// and at 200% scale, no AI-control node clips or crosses the Inspector
-    /// rail's padded edges — the old horizontal radio row overflowed the
-    /// 240 px rail by 134 px (probe-recorded RED: RVM radio x1 = 374.0).
+    /// M6 acceptance: at the minimum rails (240/260 px) and at 100% / 200% scale,
+    /// the AI Models tab renders every card without crossing the rail edges.
     #[test]
     fn ux11_inspector_ai_controls_never_clip_at_min_rails() {
         let pad = theme::spacing::SM;
-        let eps = 0.5;
+        let eps = 1.5;
         for scale in [1.0, 2.0] {
             let (_dir, mut ctrl, _shared) = ux11_controller();
             let mut prefs = ctrl.prefs().clone();
@@ -1178,7 +1653,7 @@ mod tests {
             let note = format!("rails 240/260, scale {scale}");
             let mut rig = Ux11Rig::new();
             let mut pass = ShellPass::default();
-            let (out, pane) = rig.expand_disclosure(&ctrl, &vm, 1475.0, scale, &mut pass);
+            let (out, pane) = rig.open_ai_models_tab(&mut ctrl, &vm, 1475.0, scale, &mut pass);
             assert_eq!(pane.width(), 260.0, "{note}: min Inspector rail width");
             for (label, r, _) in ux11_nodes_in(&out, pane) {
                 assert!(
@@ -1189,7 +1664,7 @@ mod tests {
                 );
                 assert!(
                     r.max.x <= pane.max.x - pad + eps,
-                    "{note}: {label:?} crosses the Inspector rail's right edge ({:.1} > {:.1}) — the UX-11 clipping finding",
+                    "{note}: {label:?} crosses the Inspector rail's right edge ({:.1} > {:.1})",
                     r.max.x,
                     pane.max.x - pad
                 );

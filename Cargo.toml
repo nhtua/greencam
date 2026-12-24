@@ -5,6 +5,7 @@ members = [
     "crates/greencam-io",
     "crates/greencam-gpu",
     "crates/greencam-plugin",
+    "crates/greencam-ai",
     "crates/greencam-ui",
 ]
 

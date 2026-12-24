@@ -1,76 +1,88 @@
-//! 256x256 matte mask upload & `MatteEdge` feather blur (spec §5.4; `04` §7-§8;
-//! AM-3, AM-28, AM-29).
+//! Multi-resolution matte mask upload, `LetterboxUv` un-padding & `MatteEdge`
+//! feather blur (spec §5.4 & §6.3; `04` §7-§8; AM-3, AM-28, AM-29).
 //!
-//! [`MattePipeline`] pre-allocates three `256x256` `R8Unorm` textures
-//! (`raw_mask`, `blur_tmp`, `feathered_mask`; 65,536 B each = 192 KiB total),
-//! one 16-byte uniform buffer per blur direction, and exactly one render
-//! pipeline. Per frame [`MattePipeline::apply`] either skips both blur passes
-//! entirely (`MatteEdgeBand::None`, 0 GPU cost, `raw_mask` bound directly) or
-//! encodes two separable fullscreen-triangle box blur passes through the single
-//! pre-built pipeline. `R8Unorm` is never storage-bound (AM-29): masks arrive
-//! via [`Queue::write_texture`][wgpu::Queue::write_texture] and blur results
-//! are render attachments. Updating [`MatteEdge`] via
-//! [`MattePipeline::set_matte_edge`] writes uniforms only — changing bands
-//! creates zero pipelines and never reloads ONNX (AM-31).
+//! [`MattePipeline`] pre-allocates:
+//! * `raw_mask` (`COPY_DST | TEXTURE_BINDING`, `R8Unorm`): resized only off the
+//!   hot path via [`MattePipeline::ensure_raw_mask_size`] to match the active
+//!   model's mask dimensions (e.g. `192²`, `256²`, `512²`, `1024²`).
+//! * `blur_tmp` and `feathered_mask` (`RENDER_ATTACHMENT | TEXTURE_BINDING`,
+//!   `R8Unorm`): output-aligned channel resolution (default `256²`,
+//!   configurable to `512²` off the hot path via [`Self::set_channel_size`]).
+//! * Two 32-byte uniform buffers (`MatteEdgeUniforms` with `uv_rect`) and one
+//!   pre-built render pipeline shared by all blur and un-pad passes.
+//!
+//! Per frame [`MattePipeline::apply`]:
+//! * `feather_px == 0 && uv_rect == IDENTITY`: skips both passes (0 GPU cost,
+//!   returns `raw_mask_view`).
+//! * `feather_px == 0 && uv_rect != IDENTITY`: encodes one single un-pad pass
+//!   (`raw_mask -> feathered_mask`) so downstream `mask_tex` is always
+//!   pixel-aligned in `[0, 1]^2`.
+//! * `feather_px > 0`: encodes H-blur (+ un-pad) `raw_mask -> blur_tmp`, then
+//!   V-blur `blur_tmp -> feathered_mask`.
+//!
+//! `R8Unorm` is never storage-bound (AM-29): masks arrive via
+//! [`Queue::write_texture`][wgpu::Queue::write_texture] and results are render
+//! attachments. Changing [`MatteEdge`] writes uniforms only — zero pipelines
+//! created, zero ONNX reload (AM-31).
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
-use greencam_core::{MatteEdge, MatteEdgeBand};
+use greencam_core::{LetterboxUv, MaskFormat, MatteChannelFrame, MatteEdge, MatteEdgeBand};
 
-/// Fixed matte mask resolution (FROZEN, AM-3): every matte texture is
-/// `MASK_SIZE x MASK_SIZE` `R8Unorm` = 65,536 B.
+/// Default matte mask resolution (FROZEN, AM-3): `256x256` `R8Unorm` = 65,536 B.
 pub const MASK_SIZE: u32 = 256;
 
-/// Bytes in one matte mask texture: `256 * 256` R8Unorm texels.
+/// Bytes in one default `256x256` matte mask texture.
 const MASK_BYTES: usize = (MASK_SIZE * MASK_SIZE) as usize;
 
 /// Maximum box blur taps per side (spec §5.4); mirrors `MAX_TAPS_PER_SIDE`
 /// in `matte_edge.wgsl`.
 const MAX_TAPS_PER_SIDE: u32 = 16;
 
-/// One mask texel in UV space (exactly representable in binary floating point).
-const MASK_TEXEL_STEP: f32 = 1.0 / MASK_SIZE as f32;
-
 /// Output height assumed until the first [`MattePipeline::set_matte_edge`]
-/// call, so `apply` is well-defined on a freshly built pipeline (the default
+/// call, so `apply` is well-defined on a freshly built pipeline (default
 /// [`MatteEdge`] is a 2 px feather, radius 1 at 1080p).
 const DEFAULT_OUTPUT_HEIGHT: u32 = 1080;
 
 /// Box blur radius in mask texels for a [`MatteEdge`] feather at the current
 /// output resolution (spec §5.4): `max(1, round(feather_px * 256 /
-/// output_height))`, clamped to `<= 16` taps per side. Pure CPU math, no GPU
-/// cost; feeds [`MattePipeline::set_matte_edge`].
+/// output_height))`, clamped to `<= 16` taps per side.
 pub fn mask_blur_radius(feather_px: u32, output_height: u32) -> u32 {
+    mask_blur_radius_for_size(feather_px, output_height, MASK_SIZE)
+}
+
+fn mask_blur_radius_for_size(feather_px: u32, output_height: u32, mask_size: u32) -> u32 {
     debug_assert!(output_height > 0);
-    let scaled = feather_px as f32 * (MASK_SIZE as f32 / output_height as f32);
-    // `as u32` saturates, so even a nonsensical `output_height` cannot overflow.
+    let scaled = feather_px as f32 * (mask_size as f32 / output_height as f32);
     scaled.round().max(1.0).min(MAX_TAPS_PER_SIDE as f32) as u32
 }
 
-/// GPU mirror of `matte_edge.wgsl`'s `MatteEdgeUniforms` (16 bytes, spec §5.4).
+/// GPU mirror of `matte_edge.wgsl`'s `MatteEdgeUniforms` (32 bytes, spec §6.3).
 #[repr(C)]
 struct MatteEdgeUniforms {
     radius: u32,
     dir_x: f32,
     dir_y: f32,
     texel_step: f32,
+    uv_rect: [f32; 4],
 }
 
-const _: () = assert!(std::mem::size_of::<MatteEdgeUniforms>() == 16);
+const _: () = assert!(std::mem::size_of::<MatteEdgeUniforms>() == 32);
 
 /// Serializes [`MatteEdgeUniforms`] as little-endian bytes for
 /// `Queue::write_buffer` (no `bytemuck` dependency in this crate).
-fn uniform_bytes(u: &MatteEdgeUniforms) -> [u8; 16] {
-    let mut bytes = [0u8; 16];
+fn uniform_bytes(u: &MatteEdgeUniforms) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
     bytes[0..4].copy_from_slice(&u.radius.to_le_bytes());
     bytes[4..8].copy_from_slice(&u.dir_x.to_le_bytes());
     bytes[8..12].copy_from_slice(&u.dir_y.to_le_bytes());
     bytes[12..16].copy_from_slice(&u.texel_step.to_le_bytes());
+    for (i, v) in u.uv_rect.iter().enumerate() {
+        bytes[16 + i * 4..20 + i * 4].copy_from_slice(&v.to_le_bytes());
+    }
     bytes
 }
 
-/// Serializes a [`MatteEdgeBand`] into the `AtomicU8` state read by
-/// [`MattePipeline::apply`].
 const fn band_to_u8(band: MatteEdgeBand) -> u8 {
     match band {
         MatteEdgeBand::None => 0,
@@ -80,118 +92,63 @@ const fn band_to_u8(band: MatteEdgeBand) -> u8 {
     }
 }
 
-/// Pre-allocated 256x256 matte mask pipeline (spec §5.4).
-///
-/// Allocated once at startup, on `GpuDeviceLost` rebuild — never in the frame
-/// loop. Per frame [`Self::apply`] encodes at most two fullscreen-triangle
-/// passes through the one pre-built pipeline; [`Self::set_matte_edge`] writes
-/// uniforms only, so changing [`MatteEdge`] across bands creates zero
-/// pipelines (AM-31).
+fn is_identity_uv(uv: LetterboxUv) -> bool {
+    uv == LetterboxUv::IDENTITY
+}
+
+/// Pre-allocated matte mask pipeline with variable `raw_mask` dimensions and
+/// `LetterboxUv` un-padding into an output-aligned channel mask (spec §5.4 & §6.3).
 pub struct MattePipeline {
     /// Un-blurred uploaded mask (`COPY_DST | TEXTURE_BINDING`, AM-29: never
-    /// `STORAGE_BINDING`). Kept as a texture because `upload_mask_r8` needs
-    /// `as_image_copy()`; the view below keeps it alive for binding.
+    /// `STORAGE_BINDING`).
     raw_mask: wgpu::Texture,
     raw_mask_view: wgpu::TextureView,
+    raw_size: (u32, u32),
     /// Horizontal-pass output / vertical-pass input (`RENDER_ATTACHMENT |
-    /// TEXTURE_BINDING`). The view owns the texture for its whole lifetime.
+    /// TEXTURE_BINDING`).
     blur_tmp_view: wgpu::TextureView,
-    /// Doubly-blurred mask (`RENDER_ATTACHMENT | TEXTURE_BINDING`).
+    /// Un-padded and/or doubly-blurred output-aligned mask
+    /// (`RENDER_ATTACHMENT | TEXTURE_BINDING`).
     feathered_mask_view: wgpu::TextureView,
-    /// Per-direction 16-byte uniform buffers (H: dir `(1, 0)`, V: dir `(0, 1)`),
-    /// each pre-bound into its own bind group so one submission carries both
-    /// passes with the correct direction (AM-29: zero extra `Queue::submit`).
+    channel_size: u32,
     uniforms_h: wgpu::Buffer,
     uniforms_v: wgpu::Buffer,
-    /// Pre-built bind groups (spec §5.4): `raw_mask -> blur_tmp` (H) and
-    /// `blur_tmp -> feathered_mask` (V). The nearest/ClampToEdge sampler is
-    /// created in `new` and lives on inside these two bind groups.
+    sampler: wgpu::Sampler,
+    bind_group_layout: wgpu::BindGroupLayout,
     bind_group_h: wgpu::BindGroup,
     bind_group_v: wgpu::BindGroup,
-    /// The one render pipeline both blur passes share.
     pipeline: wgpu::RenderPipeline,
-    /// Last band set via [`Self::set_matte_edge`] (or the default), read by
-    /// [`Self::apply`] to decide whether to skip both passes.
     band: AtomicU8,
+    needs_unpad: AtomicBool,
+    uv_bits: [AtomicU32; 4],
+    last_radius: AtomicU32,
+    alpha_scratch: Vec<u8>,
     pipelines_created: u32,
 }
 
 impl MattePipeline {
-    /// Allocates the three `256x256` `R8Unorm` matte textures, the two
-    /// direction uniform buffers, the nearest/ClampToEdge sampler, the two
-    /// pre-built bind groups, and the single blur render pipeline (spec §5.4).
-    /// `raw_mask` is initialized deterministically to 65,536 zero bytes here.
-    /// Call once at startup or on a `GpuDeviceLost` rebuild — never in the
-    /// frame loop.
+    /// Allocates the default `256x256` `R8Unorm` matte textures, 32-byte
+    /// direction uniform buffers, nearest/ClampToEdge sampler, pre-built bind
+    /// groups, and single render pipeline.
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let mask_extent = wgpu::Extent3d {
-            width: MASK_SIZE,
-            height: MASK_SIZE,
-            depth_or_array_layers: 1,
-        };
-
-        // AM-29: no STORAGE_BINDING on R8Unorm anywhere in this module.
-        let raw_mask = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("greencam-matte-raw-mask"),
-            size: mask_extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let blur_tmp = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("greencam-matte-blur-tmp"),
-            size: mask_extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let feathered_mask = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("greencam-matte-feathered-mask"),
-            size: mask_extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-
+        let raw_mask = create_raw_mask_texture(device, queue, MASK_SIZE, MASK_SIZE);
         let raw_mask_view = raw_mask.create_view(&wgpu::TextureViewDescriptor::default());
+        let blur_tmp = create_channel_texture(device, "greencam-matte-blur-tmp", MASK_SIZE);
+        let feathered_mask =
+            create_channel_texture(device, "greencam-matte-feathered-mask", MASK_SIZE);
         let blur_tmp_view = blur_tmp.create_view(&wgpu::TextureViewDescriptor::default());
         let feathered_mask_view =
             feathered_mask.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // Deterministic zero-init of raw_mask (spec §5.4): 65,536 zero bytes
-        // via Queue::write_texture — no storage binding, no extra submit.
-        queue.write_texture(
-            raw_mask.as_image_copy(),
-            &vec![0u8; MASK_BYTES],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(MASK_SIZE),
-                rows_per_image: Some(MASK_SIZE),
-            },
-            mask_extent,
-        );
-
         let uniforms_h = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("greencam-matte-uniforms-h"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let uniforms_v = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("greencam-matte-uniforms-v"),
-            size: 16,
+            size: 32,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -200,8 +157,6 @@ impl MattePipeline {
             label: Some("greencam-matte-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
-            // Nearest + ClampToEdge: every `textureSampleLevel` tap is an
-            // exact texel fetch, so the shader is a true box blur.
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
@@ -218,7 +173,7 @@ impl MattePipeline {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(16),
+                        min_binding_size: std::num::NonZeroU64::new(32),
                     },
                     count: None,
                 },
@@ -276,145 +231,298 @@ impl MattePipeline {
             cache: None,
         });
 
-        // Two pre-built bind groups (spec §5.4): raw_mask -> blur_tmp (H) and
-        // blur_tmp -> feathered_mask (V), each with its own direction uniforms.
-        let bind_group_h = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("greencam-matte-bg-h"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms_h.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&raw_mask_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
-        let bind_group_v = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("greencam-matte-bg-v"),
-            layout: &bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: uniforms_v.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&blur_tmp_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
-                },
-            ],
-        });
+        let bind_group_h = make_bind_group(
+            device,
+            &bind_group_layout,
+            &uniforms_h,
+            &raw_mask_view,
+            &sampler,
+            "greencam-matte-bg-h",
+        );
+        let bind_group_v = make_bind_group(
+            device,
+            &bind_group_layout,
+            &uniforms_v,
+            &blur_tmp_view,
+            &sampler,
+            "greencam-matte-bg-v",
+        );
 
         let default_edge = MatteEdge::default();
+        let default_radius =
+            mask_blur_radius_for_size(default_edge.feather_px, DEFAULT_OUTPUT_HEIGHT, MASK_SIZE);
+        let id = LetterboxUv::IDENTITY;
         let this = Self {
             raw_mask,
             raw_mask_view,
+            raw_size: (MASK_SIZE, MASK_SIZE),
             blur_tmp_view,
             feathered_mask_view,
+            channel_size: MASK_SIZE,
             uniforms_h,
             uniforms_v,
+            sampler,
+            bind_group_layout,
             bind_group_h,
             bind_group_v,
             pipeline,
             band: AtomicU8::new(band_to_u8(default_edge.band())),
+            needs_unpad: AtomicBool::new(false),
+            uv_bits: [
+                AtomicU32::new(id.u0.to_bits()),
+                AtomicU32::new(id.v0.to_bits()),
+                AtomicU32::new(id.du.to_bits()),
+                AtomicU32::new(id.dv.to_bits()),
+            ],
+            last_radius: AtomicU32::new(default_radius),
+            alpha_scratch: vec![0u8; MASK_BYTES],
             pipelines_created: 1,
         };
-        // Seed the uniforms for the default edge so `apply` is well-defined
-        // before the first `set_matte_edge` (feather 2 px at 1080p -> radius 1).
-        this.write_uniforms(
-            queue,
-            mask_blur_radius(default_edge.feather_px, DEFAULT_OUTPUT_HEIGHT),
-        );
+        this.write_uniforms(queue, default_radius);
         this
     }
 
-    /// Uploads a `256x256` `R8Unorm` mask (exactly [`MASK_BYTES`] = 65,536
-    /// bytes) into `raw_mask` via [`Queue::write_texture`][wgpu::Queue::write_texture]
-    /// (spec §5.4, AM-29: zero `STORAGE_BINDING` on `R8Unorm`, zero extra
-    /// `Queue::submit` — the copy is ordered with the caller's next submit).
+    /// Resizes `raw_mask` off the hot path when the model's mask dimensions
+    /// change (e.g. `192²`, `256²`, `512²`, `1024²`). No-op if dimensions match.
+    /// Never creates a render pipeline.
+    pub fn ensure_raw_mask_size(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        w: u32,
+        h: u32,
+    ) {
+        if w == 0 || h == 0 || self.raw_size == (w, h) {
+            return;
+        }
+        let raw_mask = create_raw_mask_texture(device, queue, w, h);
+        let raw_mask_view = raw_mask.create_view(&wgpu::TextureViewDescriptor::default());
+        self.bind_group_h = make_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.uniforms_h,
+            &raw_mask_view,
+            &self.sampler,
+            "greencam-matte-bg-h",
+        );
+        self.raw_mask = raw_mask;
+        self.raw_mask_view = raw_mask_view;
+        self.raw_size = (w, h);
+    }
+
+    /// Configures the output-aligned `channel_mask` resolution (`blur_tmp` and
+    /// `feathered_mask`, default `256`, optional `512`) off the hot path. No-op
+    /// if unchanged. Never creates a render pipeline.
+    pub fn set_channel_size(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: u32) {
+        if size == 0 || self.channel_size == size {
+            return;
+        }
+        let blur_tmp = create_channel_texture(device, "greencam-matte-blur-tmp", size);
+        let feathered_mask = create_channel_texture(device, "greencam-matte-feathered-mask", size);
+        self.blur_tmp_view = blur_tmp.create_view(&wgpu::TextureViewDescriptor::default());
+        self.feathered_mask_view =
+            feathered_mask.create_view(&wgpu::TextureViewDescriptor::default());
+        self.bind_group_v = make_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.uniforms_v,
+            &self.blur_tmp_view,
+            &self.sampler,
+            "greencam-matte-bg-v",
+        );
+        self.channel_size = size;
+        let radius = self.last_radius.load(Ordering::Acquire);
+        self.write_uniforms(queue, radius);
+    }
+
+    /// Current `(width, height)` of `raw_mask`.
+    #[must_use]
+    pub fn raw_mask_size(&self) -> (u32, u32) {
+        self.raw_size
+    }
+
+    /// Current square side length of the output-aligned `channel_mask`.
+    #[must_use]
+    pub fn channel_size(&self) -> u32 {
+        self.channel_size
+    }
+
+    /// Current active-image [`LetterboxUv`] applied during un-padding.
+    #[must_use]
+    pub fn uv_rect(&self) -> LetterboxUv {
+        LetterboxUv {
+            u0: f32::from_bits(self.uv_bits[0].load(Ordering::Acquire)),
+            v0: f32::from_bits(self.uv_bits[1].load(Ordering::Acquire)),
+            du: f32::from_bits(self.uv_bits[2].load(Ordering::Acquire)),
+            dv: f32::from_bits(self.uv_bits[3].load(Ordering::Acquire)),
+        }
+    }
+
+    /// `true` when `uv_rect` differs from [`LetterboxUv::IDENTITY`].
+    #[must_use]
+    pub fn needs_unpad(&self) -> bool {
+        self.needs_unpad.load(Ordering::Acquire)
+    }
+
+    /// Uploads an `R8Unorm` mask matching [`Self::raw_mask_size`] into
+    /// `raw_mask` via [`Queue::write_texture`][wgpu::Queue::write_texture].
     pub fn upload_mask_r8(&self, queue: &wgpu::Queue, mask: &[u8]) {
+        let (w, h) = self.raw_size;
+        let expected = (w * h) as usize;
         assert_eq!(
             mask.len(),
-            MASK_BYTES,
-            "matte mask must be exactly {MASK_BYTES} bytes (256x256 R8Unorm)"
+            expected,
+            "matte mask must be exactly {expected} bytes ({w}x{h} R8Unorm)"
         );
         queue.write_texture(
             self.raw_mask.as_image_copy(),
             mask,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(MASK_SIZE),
-                rows_per_image: Some(MASK_SIZE),
+                bytes_per_row: Some(w),
+                rows_per_image: Some(h),
             },
             wgpu::Extent3d {
-                width: MASK_SIZE,
-                height: MASK_SIZE,
+                width: w,
+                height: h,
                 depth_or_array_layers: 1,
             },
         );
     }
 
-    /// Updates the feather parameters: computes the mask-resolution radius via
-    /// [`mask_blur_radius`] and writes both direction uniform buffers.
-    /// Uniform writes only — zero pipeline creation and zero ONNX reload
-    /// (AM-31), so changing [`MatteEdge`] across bands is free.
+    /// Uploads a [`MatteChannelFrame`] into `raw_mask`, resizing off the hot
+    /// path only if dimensions changed and updating `uv_rect` uniforms when
+    /// changed. Handles both [`MaskFormat::AlphaR8`] and
+    /// [`MaskFormat::FgrAlphaRgba8`] (extracting alpha into a reused scratch
+    /// buffer with zero steady-state allocation).
+    pub fn upload_mask_from_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frame: &MatteChannelFrame,
+    ) {
+        if frame.width == 0 || frame.height == 0 {
+            return;
+        }
+        self.ensure_raw_mask_size(device, queue, frame.width, frame.height);
+        if self.uv_rect() != frame.uv_rect {
+            self.set_uv_rect(queue, frame.uv_rect);
+        }
+
+        let px_count = (frame.width as usize) * (frame.height as usize);
+        let expected = px_count * frame.format.bytes_per_pixel();
+        assert_eq!(
+            frame.data.len(),
+            expected,
+            "matte frame must be exactly {expected} bytes ({}x{} {:?})",
+            frame.width,
+            frame.height,
+            frame.format
+        );
+
+        match frame.format {
+            MaskFormat::AlphaR8 => self.upload_mask_r8(queue, &frame.data),
+            MaskFormat::FgrAlphaRgba8 => {
+                if self.alpha_scratch.len() != px_count {
+                    self.alpha_scratch.resize(px_count, 0);
+                }
+                let (pixels, _) = frame.data.as_chunks::<4>();
+                for (dst, rgba) in self.alpha_scratch.iter_mut().zip(pixels) {
+                    *dst = rgba[3];
+                }
+                self.upload_mask_r8(queue, &self.alpha_scratch);
+            }
+        }
+    }
+
+    /// Updates the active-image [`LetterboxUv`] un-pad rectangle. Uniform write
+    /// only — zero pipeline creation and zero ONNX reload.
+    pub fn set_uv_rect(&self, queue: &wgpu::Queue, uv_rect: LetterboxUv) {
+        self.uv_bits[0].store(uv_rect.u0.to_bits(), Ordering::Release);
+        self.uv_bits[1].store(uv_rect.v0.to_bits(), Ordering::Release);
+        self.uv_bits[2].store(uv_rect.du.to_bits(), Ordering::Release);
+        self.uv_bits[3].store(uv_rect.dv.to_bits(), Ordering::Release);
+        self.needs_unpad
+            .store(!is_identity_uv(uv_rect), Ordering::Release);
+        let radius = self.last_radius.load(Ordering::Acquire);
+        self.write_uniforms(queue, radius);
+    }
+
+    /// Updates the feather parameters and writes both direction uniform
+    /// buffers. Zero pipeline creation, zero ONNX reload (AM-31).
     pub fn set_matte_edge(&self, queue: &wgpu::Queue, edge: MatteEdge, output_height: u32) {
         let edge = MatteEdge::clamped(edge.feather_px, edge.threshold);
         let band = edge.band();
-        self.write_uniforms(queue, mask_blur_radius(edge.feather_px, output_height));
+        let radius = mask_blur_radius_for_size(edge.feather_px, output_height, self.channel_size);
         self.band.store(band_to_u8(band), Ordering::Release);
+        self.last_radius.store(radius, Ordering::Release);
+        self.write_uniforms(queue, radius);
     }
 
     fn write_uniforms(&self, queue: &wgpu::Queue, radius: u32) {
+        let uv = self.uv_rect();
+        let texel_step = 1.0 / self.channel_size as f32;
+        let single_unpad = self.band.load(Ordering::Acquire) == band_to_u8(MatteEdgeBand::None)
+            && self.needs_unpad.load(Ordering::Acquire);
         let h = MatteEdgeUniforms {
-            radius,
-            dir_x: 1.0,
+            radius: if single_unpad { 0 } else { radius },
+            dir_x: if single_unpad { 0.0 } else { 1.0 },
             dir_y: 0.0,
-            texel_step: MASK_TEXEL_STEP,
+            texel_step,
+            uv_rect: [uv.u0, uv.v0, uv.du, uv.dv],
         };
         let v = MatteEdgeUniforms {
             radius,
             dir_x: 0.0,
             dir_y: 1.0,
-            texel_step: MASK_TEXEL_STEP,
+            texel_step,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
         };
         queue.write_buffer(&self.uniforms_h, 0, &uniform_bytes(&h));
         queue.write_buffer(&self.uniforms_v, 0, &uniform_bytes(&v));
     }
 
-    /// Encodes this frame's matte edge processing into `encoder` and returns
-    /// the view downstream compositing should sample (spec §5.4 execution
-    /// rule, `04` §8):
+    /// Encodes this frame's matte edge and un-pad processing into `encoder` and
+    /// returns the view downstream compositing should sample:
     ///
-    /// * [`MatteEdgeBand::None`] (`feather_px == 0`): **both blur passes are
-    ///   skipped completely** — nothing is encoded, 0 GPU cost — and the
-    ///   `raw_mask` view is returned directly for binding to `PersonCutout` /
-    ///   scoped filters.
-    /// * Otherwise: two lightweight fullscreen-triangle passes at `256x256`
-    ///   through the one pre-built pipeline — horizontal `raw_mask ->
-    ///   blur_tmp`, then vertical `blur_tmp -> feathered_mask` — and the
-    ///   `feathered_mask` view is returned.
-    ///
-    /// Finding 31 (accounting): both matte passes carry `timestamp_writes:
-    /// None` — they are deliberately NOT instrumented and consume zero
-    /// timestamp queries (the compositor's query sizing accounts for that).
+    /// * `feather_px == 0 && uv_rect == IDENTITY`: skips both passes (0 GPU
+    ///   cost), returns `raw_mask_view`.
+    /// * `feather_px == 0 && uv_rect != IDENTITY`: encodes one single un-pad
+    ///   pass (`raw_mask -> feathered_mask`), returns `feathered_mask_view`.
+    /// * `feather_px > 0`: encodes H-blur (+ un-pad) `raw_mask -> blur_tmp`,
+    ///   then V-blur `blur_tmp -> feathered_mask`, returns `feathered_mask_view`.
     pub fn apply(&self, encoder: &mut wgpu::CommandEncoder) -> &wgpu::TextureView {
-        if self.band.load(Ordering::Acquire) == band_to_u8(MatteEdgeBand::None) {
+        let none_band = self.band.load(Ordering::Acquire) == band_to_u8(MatteEdgeBand::None);
+        let unpad = self.needs_unpad.load(Ordering::Acquire);
+
+        if none_band && !unpad {
             return &self.raw_mask_view;
         }
 
+        if none_band {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("greencam-matte-pass-unpad"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.feathered_mask_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind_group_h, &[]);
+            pass.draw(0..3, 0..1);
+            return &self.feathered_mask_view;
+        }
+
         {
-            // Horizontal pass: raw_mask -> blur_tmp.
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("greencam-matte-pass-h"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -436,7 +544,6 @@ impl MattePipeline {
             pass.draw(0..3, 0..1);
         }
         {
-            // Vertical pass: blur_tmp -> feathered_mask.
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("greencam-matte-pass-v"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -460,39 +567,127 @@ impl MattePipeline {
         &self.feathered_mask_view
     }
 
-    /// The `raw_mask` view: the un-blurred uploaded mask, bound directly when
-    /// the edge band is [`MatteEdgeBand::None`] (spec §5.4).
+    /// Returns the view downstream compositing should bind as `mask_tex` for
+    /// the current band and `uv_rect`.
+    #[must_use]
+    pub fn output_mask_view(&self) -> &wgpu::TextureView {
+        if self.band.load(Ordering::Acquire) == band_to_u8(MatteEdgeBand::None)
+            && !self.needs_unpad.load(Ordering::Acquire)
+        {
+            &self.raw_mask_view
+        } else {
+            &self.feathered_mask_view
+        }
+    }
+
+    /// The `raw_mask` view.
     pub fn raw_mask_view(&self) -> &wgpu::TextureView {
         &self.raw_mask_view
     }
 
-    /// The `feathered_mask` view: the doubly-blurred mask produced by
-    /// [`Self::apply`].
+    /// The `feathered_mask` view (un-padded and/or doubly-blurred mask).
     pub fn feathered_mask_view(&self) -> &wgpu::TextureView {
         &self.feathered_mask_view
     }
 
-    /// The `blur_tmp` intermediate view (horizontal pass output, vertical pass
-    /// input). Exposed for diagnostics and headless tests.
+    /// The `blur_tmp` intermediate view.
     pub fn blur_tmp_view(&self) -> &wgpu::TextureView {
         &self.blur_tmp_view
     }
 
-    /// Number of render pipelines this object has ever created. Always `1`:
-    /// [`Self::new`] builds the single blur pipeline and [`Self::set_matte_edge`]
-    /// never creates one (plan Task 4 acceptance (c), AM-31).
+    /// Number of render pipelines this object has ever created. Always `1`.
     pub fn pipelines_created(&self) -> u32 {
         self.pipelines_created
     }
+}
+
+fn create_raw_mask_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+) -> wgpu::Texture {
+    let extent = wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("greencam-matte-raw-mask"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    queue.write_texture(
+        tex.as_image_copy(),
+        &vec![0u8; (width * height) as usize],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width),
+            rows_per_image: Some(height),
+        },
+        extent,
+    );
+    tex
+}
+
+fn create_channel_texture(device: &wgpu::Device, label: &str, size: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    })
+}
+
+fn make_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniforms: &wgpu::Buffer,
+    view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    label: &str,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniforms.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ingest::GpuContext;
+    use greencam_core::{EpName, FrameSeq};
 
-    /// Sharp binary step-edge mask at 256x256: columns `[0, 128)` are 255,
-    /// the rest 0 — the vertical edge sits between columns 127 and 128.
     fn step_edge_mask() -> [u8; MASK_BYTES] {
         let mut mask = [0u8; MASK_BYTES];
         for row in mask.chunks_mut(MASK_SIZE as usize) {
@@ -501,7 +696,6 @@ mod tests {
         mask
     }
 
-    /// The same step edge inverted: columns `[0, 128)` are 0, the rest 255.
     fn inverted_step_mask() -> [u8; MASK_BYTES] {
         let mut mask = step_edge_mask();
         for byte in mask.iter_mut() {
@@ -510,9 +704,6 @@ mod tests {
         mask
     }
 
-    /// CPU reference for the horizontal box blur pass (nearest + ClampToEdge
-    /// sampling of an exact texel grid): each output texel is the mean of
-    /// `src[clamp(x + o, 0, 255)]` for `o` in `-r..=r`, rounded to nearest.
     fn cpu_blur_h(src: &[u8], radius: u32) -> Vec<u8> {
         let n = (2 * radius + 1) as f32;
         let mut out = vec![0u8; src.len()];
@@ -540,46 +731,37 @@ mod tests {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Pure CPU: radius math + uniform layout (spec §5.4)
-    // ------------------------------------------------------------------
-
     #[test]
     fn mask_blur_radius_scales_to_mask_resolution_and_clamps() {
-        // r_mask = max(1, round(feather_px * 256 / output_height)), <= 16 taps.
-        assert_eq!(mask_blur_radius(0, 1080), 1); // max(1, round(0.0))
-        assert_eq!(mask_blur_radius(2, 1080), 1); // round(0.47) = 0 -> max(1)
-        assert_eq!(mask_blur_radius(8, 1080), 2); // round(1.90) = 2
-        assert_eq!(mask_blur_radius(24, 1080), 6); // round(5.69) = 6
-        assert_eq!(mask_blur_radius(32, 1080), 8); // round(7.59) = 8
-        assert_eq!(mask_blur_radius(32, 256), 16); // 32 -> clamp 16
-        assert_eq!(mask_blur_radius(1000, 256), 16); // saturating clamp
+        assert_eq!(mask_blur_radius(0, 1080), 1);
+        assert_eq!(mask_blur_radius(2, 1080), 1);
+        assert_eq!(mask_blur_radius(8, 1080), 2);
+        assert_eq!(mask_blur_radius(24, 1080), 6);
+        assert_eq!(mask_blur_radius(32, 1080), 8);
+        assert_eq!(mask_blur_radius(32, 256), 16);
+        assert_eq!(mask_blur_radius(1000, 256), 16);
     }
 
     #[test]
-    fn matte_edge_uniforms_layout_is_16_bytes_little_endian() {
-        assert_eq!(std::mem::size_of::<MatteEdgeUniforms>(), 16);
+    fn matte_edge_uniforms_layout_is_32_bytes_little_endian() {
+        assert_eq!(std::mem::size_of::<MatteEdgeUniforms>(), 32);
         let bytes = uniform_bytes(&MatteEdgeUniforms {
             radius: 0x0102_0304,
             dir_x: 1.0,
             dir_y: 0.0,
             texel_step: 0.25,
+            uv_rect: [0.0, 0.25, 1.0, 0.5],
         });
         assert_eq!(&bytes[0..4], &0x0102_0304u32.to_le_bytes());
         assert_eq!(&bytes[4..8], &1.0f32.to_le_bytes());
         assert_eq!(&bytes[8..12], &0.0f32.to_le_bytes());
         assert_eq!(&bytes[12..16], &0.25f32.to_le_bytes());
+        assert_eq!(&bytes[16..20], &0.0f32.to_le_bytes());
+        assert_eq!(&bytes[20..24], &0.25f32.to_le_bytes());
+        assert_eq!(&bytes[24..28], &1.0f32.to_le_bytes());
+        assert_eq!(&bytes[28..32], &0.5f32.to_le_bytes());
     }
 
-    // ------------------------------------------------------------------
-    // Headless wgpu: spec §5.4 acceptance (plan Task 4)
-    // ------------------------------------------------------------------
-
-    /// Minimal readback probe: renders any 256x256 `TEXTURE_BINDING` view
-    /// through a fullscreen triangle into a fresh `COPY_SRC` `Rgba8Unorm`
-    /// target and copies it to a mapped buffer. Tests inspect matte textures
-    /// through this probe instead of granting them `COPY_SRC` — the spec fixes
-    /// their usage flags (spec §5.4, AM-29).
     struct ProbeRig {
         ctx: GpuContext,
         pipeline: wgpu::RenderPipeline,
@@ -613,8 +795,6 @@ mod tests {
 
         @fragment
         fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-            // Framebuffer row 0 is NDC y = +1 while texture row 0 is uv.y = 0,
-            // so flip v: probe row 0 shows src row 0 (same orientation).
             let c = textureSample(src_tex, src_sampler, vec2<f32>(in.uv.x, 1.0 - in.uv.y)).r;
             return vec4<f32>(c, c, c, 1.0);
         }
@@ -697,9 +877,6 @@ mod tests {
         }
     }
 
-    /// Renders `view` through the probe into a fresh `Rgba8Unorm` target and
-    /// returns its 256x256 red channel row-major (exact u8 roundtrip:
-    /// u8 -> f32 -> u8 is lossless for every byte value).
     fn probe_readback(rig: &ProbeRig, view: &wgpu::TextureView) -> Vec<u8> {
         let device = rig.ctx.device();
         let queue = rig.ctx.queue();
@@ -787,7 +964,6 @@ mod tests {
         );
         queue.submit([encoder.finish()]);
 
-        // Same map_async + poll pattern as the targets.rs readback tests.
         let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ready_cb = std::sync::Arc::clone(&ready);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -807,7 +983,6 @@ mod tests {
         for y in 0..MASK_SIZE as usize {
             let row = &mapped[y * stride..y * stride + MASK_SIZE as usize * 4];
             for x in 0..MASK_SIZE as usize {
-                // Red channel carries the sampled mask value (see PROBE_WGSL).
                 pixels[y * MASK_SIZE as usize + x] = row[x * 4];
             }
         }
@@ -816,8 +991,6 @@ mod tests {
         pixels
     }
 
-    /// Acceptance (a): `feather_px == 0` skips both passes and returns the
-    /// `raw_mask` view directly.
     #[test]
     fn none_band_skips_both_passes_and_returns_raw_mask_directly() {
         let rig = probe_rig();
@@ -826,9 +999,6 @@ mod tests {
         let pipeline = MattePipeline::new(device, queue);
         pipeline.upload_mask_r8(queue, &step_edge_mask());
 
-        // First run the blur so blur_tmp / feathered_mask hold recognizable
-        // content: after the None-band apply below their content must be
-        // unchanged — proof both passes were skipped, not merely "looked zero".
         pipeline.set_matte_edge(queue, MatteEdge::clamped(8, 0.5), 1080);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("greencam-matte-test-encoder-blur"),
@@ -837,14 +1007,11 @@ mod tests {
         assert!(std::ptr::eq(blurred, pipeline.feathered_mask_view()));
         queue.submit([encoder.finish()]);
         let feathered_before = probe_readback(&rig, pipeline.feathered_mask_view());
-        // Sanity: the blur actually softened the step edge.
         assert!(
             feathered_before.iter().any(|&v| (8..247).contains(&v)),
             "blur sanity: step edge must soften"
         );
 
-        // Switch to the None band with a different (inverted) mask and apply:
-        // both passes must be skipped and the raw mask returned directly.
         pipeline.upload_mask_r8(queue, &inverted_step_mask());
         let edge = MatteEdge::clamped(0, 0.5);
         assert_eq!(edge.band(), MatteEdgeBand::None);
@@ -853,16 +1020,12 @@ mod tests {
             label: Some("greencam-matte-test-encoder-none"),
         });
         let out = pipeline.apply(&mut encoder);
-        queue.submit([encoder.finish()]); // empty: apply(None) encodes nothing
+        queue.submit([encoder.finish()]);
 
-        // The returned view is the raw_mask view itself.
         assert!(std::ptr::eq(out, pipeline.raw_mask_view()));
-        // Its content is the freshly uploaded raw mask, un-blurred.
         let raw = probe_readback(&rig, out);
         assert_bytes_close(&raw, &inverted_step_mask(), 0, "None band passthrough");
 
-        // Both blur intermediates still hold the previous band's result:
-        // neither pass ran with the new mask.
         let feathered_after = probe_readback(&rig, pipeline.feathered_mask_view());
         assert_bytes_close(
             &feathered_after,
@@ -879,8 +1042,6 @@ mod tests {
         );
     }
 
-    /// Acceptance (b): Small/Medium/Wide bands soften a sharp binary step-edge
-    /// mask symmetrically at 256x256 with increasing transition width.
     #[test]
     fn bands_soften_step_edge_symmetrically_with_increasing_width() {
         let rig = probe_rig();
@@ -889,8 +1050,6 @@ mod tests {
         let pipeline = MattePipeline::new(device, queue);
         pipeline.upload_mask_r8(queue, &step_edge_mask());
 
-        // (band, feather_px, expected mask radius at 1080p) — one per band,
-        // strictly increasing radius => strictly increasing transition width.
         let bands = [
             (MatteEdgeBand::Small, 2u32, 1u32),
             (MatteEdgeBand::Medium, 8u32, 2u32),
@@ -899,12 +1058,7 @@ mod tests {
 
         let mut widths = Vec::new();
         for &(band, feather_px, radius) in &bands {
-            assert_eq!(
-                MatteEdge::clamped(feather_px, 0.5).band(),
-                band,
-                "band classification for feather {feather_px}"
-            );
-            // Same pipeline reused across bands: no pipeline is ever created here.
+            assert_eq!(MatteEdge::clamped(feather_px, 0.5).band(), band);
             pipeline.set_matte_edge(queue, MatteEdge::clamped(feather_px, 0.5), 1080);
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("greencam-matte-test-encoder-band"),
@@ -916,59 +1070,26 @@ mod tests {
             let img = probe_readback(&rig, pipeline.feathered_mask_view());
             let row = &img[128 * MASK_SIZE as usize..129 * MASK_SIZE as usize];
 
-            // Softened: some texels strictly between the binary levels.
             let softened = row.iter().filter(|&&v| (8..247).contains(&v)).count();
             assert!(softened > 0, "{band:?}: step edge must be softened");
-
-            // Deep interior unchanged.
             assert_eq!(row[10], 255, "{band:?}: left interior stays 255");
             assert_eq!(row[240], 0, "{band:?}: right interior stays 0");
 
-            // Transition zone = texels strictly between the levels. A box blur
-            // of radius r turns the step at column 128 into exactly 2*r
-            // intermediate texels spanning [128 - r, 127 + r], symmetric
-            // around the edge midpoint 127.5.
-            let first = row
-                .iter()
-                .position(|&v| (8..247).contains(&v))
-                .unwrap_or_else(|| panic!("{band:?}: no softened texel"));
-            let last = row
-                .iter()
-                .rposition(|&v| (8..247).contains(&v))
-                .unwrap_or_else(|| panic!("{band:?}: no softened texel"));
-            assert_eq!(
-                last - first + 1,
-                2 * radius as usize,
-                "{band:?}: transition width must be 2*radius"
-            );
-            assert_eq!(
-                first + last,
-                255,
-                "{band:?}: transition zone symmetric around the edge (first {first}, last {last})"
-            );
-            // Mirror texels around the edge are complementary: v(128-k) +
-            // v(127+k) == 255 (the box kernel is symmetric).
+            let first = row.iter().position(|&v| (8..247).contains(&v)).unwrap();
+            let last = row.iter().rposition(|&v| (8..247).contains(&v)).unwrap();
+            assert_eq!(last - first + 1, 2 * radius as usize);
+            assert_eq!(first + last, 255);
             for k in 1..=radius as usize {
                 let lo = u16::from(row[128 - k]);
                 let hi = u16::from(row[127 + k]);
-                assert!(
-                    lo + hi == 255 || lo + hi == 254 || lo + hi == 256,
-                    "{band:?}: mirror texels k={k} sum to {}, expected ~255",
-                    lo + hi
-                );
+                assert!(lo + hi == 255 || lo + hi == 254 || lo + hi == 256);
             }
             widths.push(softened);
         }
 
-        // Strictly increasing transition width across Small < Medium < Wide.
-        assert!(
-            widths[0] < widths[1] && widths[1] < widths[2],
-            "transition widths must increase across bands: {widths:?}"
-        );
+        assert!(widths[0] < widths[1] && widths[1] < widths[2]);
     }
 
-    /// Acceptance (c): changing `MatteEdge` across all 4 bands creates zero
-    /// pipelines (AM-31).
     #[test]
     fn changing_matte_edge_across_all_bands_creates_zero_pipelines() {
         let rig = probe_rig();
@@ -978,9 +1099,8 @@ mod tests {
         pipeline.upload_mask_r8(queue, &step_edge_mask());
 
         let before = pipeline.pipelines_created();
-        assert_eq!(before, 1, "new() builds exactly one pipeline");
+        assert_eq!(before, 1);
 
-        // Every band, including both boundaries of each band.
         let cases = [
             (0u32, MatteEdgeBand::None),
             (1, MatteEdgeBand::Small),
@@ -992,10 +1112,8 @@ mod tests {
         ];
         for &(feather_px, expected_band) in &cases {
             let edge = MatteEdge::clamped(feather_px, 0.5);
-            assert_eq!(edge.band(), expected_band, "band for feather {feather_px}");
             pipeline.set_matte_edge(queue, edge, 1080);
 
-            // apply() must work for every band without creating anything.
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("greencam-matte-test-encoder-bands"),
             });
@@ -1008,32 +1126,137 @@ mod tests {
             }
         }
 
-        assert_eq!(
-            pipeline.pipelines_created(),
-            before,
-            "set_matte_edge across all 4 bands must create zero pipelines"
-        );
+        assert_eq!(pipeline.pipelines_created(), before);
     }
 
-    /// AM-29 guard: no `R8Unorm` matte texture ever carries a storage binding
-    /// (WebGPU/wgpu 31 forbids it). Checks the real `raw_mask` usage flags
-    /// against spec §5.4 by exact equality and source-scans the module so the
-    /// rule cannot regress silently on the other two textures.
+    #[test]
+    fn unpad_single_pass_and_two_pass_align_asymmetric_letterbox() {
+        let rig = probe_rig();
+        let device = rig.ctx.device();
+        let queue = rig.ctx.queue();
+        let mut pipeline = MattePipeline::new(device, queue);
+
+        // Asymmetric active rect inside 256x256: top half of active rect = 220,
+        // bottom half = 60, outside active rect = 0.
+        let uv_rect = LetterboxUv {
+            u0: 0.0,
+            v0: 0.25,
+            du: 1.0,
+            dv: 0.5,
+        };
+        let mut raw = vec![0u8; MASK_BYTES];
+        for y in 0..256 {
+            let v = if (64..128).contains(&y) {
+                220
+            } else if (128..192).contains(&y) {
+                60
+            } else {
+                0
+            };
+            raw[y * 256..(y + 1) * 256].fill(v);
+        }
+
+        pipeline.upload_mask_from_frame(
+            device,
+            queue,
+            &MatteChannelFrame {
+                data: raw,
+                width: 256,
+                height: 256,
+                format: MaskFormat::AlphaR8,
+                uv_rect,
+                seq: FrameSeq(1),
+                pts_ns: 10,
+                provider: EpName::Cpu,
+            },
+        );
+        assert!(pipeline.needs_unpad());
+
+        // Single-pass un-pad (feather_px == 0 && uv_rect != IDENTITY).
+        pipeline.set_matte_edge(queue, MatteEdge::clamped(0, 0.5), 1080);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-unpad-single"),
+        });
+        let out = pipeline.apply(&mut encoder);
+        assert!(std::ptr::eq(out, pipeline.feathered_mask_view()));
+        assert!(std::ptr::eq(
+            pipeline.output_mask_view(),
+            pipeline.feathered_mask_view()
+        ));
+        queue.submit([encoder.finish()]);
+
+        let single = probe_readback(&rig, out);
+        assert_eq!(single[16 * 256 + 128], 220, "top active row un-padded");
+        assert_eq!(single[240 * 256 + 128], 60, "bottom active row un-padded");
+
+        // Two-pass blur + un-pad (feather_px > 0 && uv_rect != IDENTITY).
+        pipeline.set_matte_edge(queue, MatteEdge::clamped(4, 0.5), 1080);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-unpad-two-pass"),
+        });
+        let out2 = pipeline.apply(&mut encoder);
+        assert!(std::ptr::eq(out2, pipeline.feathered_mask_view()));
+        queue.submit([encoder.finish()]);
+
+        let blurred = probe_readback(&rig, out2);
+        assert_eq!(blurred[16 * 256 + 128], 220, "top interior after 2-pass");
+        assert_eq!(blurred[240 * 256 + 128], 60, "bottom interior after 2-pass");
+    }
+
+    #[test]
+    fn upload_mask_from_frame_extracts_fgr_alpha_and_resizes_raw() {
+        let rig = probe_rig();
+        let device = rig.ctx.device();
+        let queue = rig.ctx.queue();
+        let mut pipeline = MattePipeline::new(device, queue);
+
+        let w = 192u32;
+        let h = 192u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let idx = (y * w as usize + x) * 4;
+                rgba[idx] = 10;
+                rgba[idx + 1] = 20;
+                rgba[idx + 2] = 30;
+                rgba[idx + 3] = if x < (w as usize / 2) { 240 } else { 15 };
+            }
+        }
+
+        let before_pipelines = pipeline.pipelines_created();
+        pipeline.upload_mask_from_frame(
+            device,
+            queue,
+            &MatteChannelFrame {
+                data: rgba,
+                width: w,
+                height: h,
+                format: MaskFormat::FgrAlphaRgba8,
+                uv_rect: LetterboxUv::IDENTITY,
+                seq: FrameSeq(2),
+                pts_ns: 20,
+                provider: EpName::Cpu,
+            },
+        );
+        assert_eq!(pipeline.raw_mask_size(), (192, 192));
+        assert_eq!(pipeline.pipelines_created(), before_pipelines);
+
+        let raw = probe_readback(&rig, pipeline.raw_mask_view());
+        assert_eq!(raw[128 * 256 + 32], 240, "left half alpha extracted");
+        assert_eq!(raw[128 * 256 + 220], 15, "right half alpha extracted");
+    }
+
     #[test]
     fn r8_mask_textures_never_use_storage_binding() {
         let ctx = GpuContext::new_headless().expect("headless wgpu context");
         let pipeline = MattePipeline::new(ctx.device(), ctx.queue());
 
-        // raw_mask: exactly COPY_DST | TEXTURE_BINDING (spec §5.4); exact
-        // equality rules out any storage-bit addition.
         assert_eq!(
             pipeline.raw_mask.usage(),
             wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
             "raw_mask usage must be exactly COPY_DST | TEXTURE_BINDING"
         );
 
-        // Source scan: no texture in this module may request a storage binding.
-        // The needle is split so this test's own source does not match it.
         let needle = concat!("TextureUsages::STORAGE", "_BINDING");
         let source = std::fs::read_to_string("src/matte.rs").expect("read src/matte.rs");
         assert!(

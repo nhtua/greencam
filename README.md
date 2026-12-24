@@ -13,41 +13,40 @@
   </p>
 </div>
 
-**GreenCam turns a webcam into a composited video source you can send to OBS, Zoom, Discord and
-friends** — background replaced, mattes kept, stickers animated, filters stacked, at 1080p60, and
-published as a *virtual camera* other apps can open.
+**Stop fighting browser tabs, ugly green-screen fringes, or single-app webcam locks.** GreenCam turns
+any ordinary webcam into a live, GPU-composited studio feed — swap your room for a sharp virtual
+background, key out a green backdrop, stack animated stickers and color filters, and publish the
+finished video as a **real virtual webcam** that works seamlessly across **OBS, Zoom, Discord,
+Google Meet, Chrome, and any app that opens a camera**.
 
-v2 is the Rust rewrite of the v1 browser app. One process, GPU-resident frames, real matting
-models, and a plugin system that cannot stall the frame loop.
-
-```text
-webcam ─▶ capture ─▶ YUV→RGBA in VRAM ─▶ matting (MODNet / RVM) ─▶ WGSL compositor ─▶ preview
-   (+ Wasm plugins: state, animation curves, physics → uniforms only)         │
-                                                                            ├─ v4l2loopback (Linux)
-                                                                            ├─ CMIO Camera Extension (macOS)
-                                                                            └─ Media Foundation (Windows)
-```
+Built from the ground up in Rust, GreenCam keeps your video frames in VRAM from capture to output,
+runs real AI person matting only when a layer actually needs it (**0 ms AI cost when idle**), and
+never lets a plugin stall your frame loop. Configure it once in the studio app, click **Start**,
+and pick **GreenCam** as your camera everywhere you stream or call.
 
 ## Why rewrite
 
 The v1 app ran BodyPix in TensorFlow.js through HTML canvases. The frame loop did `drawImage` →
 hidden canvas → `segmentPerson` → `toMask` → `drawMask` — a CPU readback and re-upload on every
-frame — and published the result by asking OBS to screenshot a browser tab. Published CPU
-numbers (i7-13620H, 640×480) tell the rest: **BodyPix ≈10 FPS**, MODNet@256px ≈20 FPS,
-RVM@ratio 0.4 ≈25–29 FPS. v1 is frozen in [`boneyard/`](boneyard/) and keeps publishing at
-<https://greencam.netlify.app>.
+frame — and published the result by asking OBS to screenshot a browser tab. In testing, v1 only
+reached 10–15 FPS. In v2, we promise to keep camera output between 30 FPS and 60 FPS. v1 is frozen
+in [`boneyard/`](boneyard/) and keeps publishing at <https://greencam.netlify.app>.
 
 ## How v2 is built
 
 * **Frames stay in VRAM.** One frame type through the pipeline, GPU→GPU, with zero allocations in
   the render loop. CPU contact happens only at camera ingest and in the mapped readback ring.
-* **Matting behind a trait.** MODNet (Apache-2.0) ships by default; RVM (recurrent, flicker-free)
-  is user-loaded because its weights are GPL-3.0 and stay out of the Apache-2.0 tree.
-* **Inference via `ort`** (ONNX Runtime) with an execution-provider chain — TensorRT/CUDA →
-  CoreML (Apple Neural Engine) → DirectML → CPU — so an unsupported operator falls back instead of
-  failing the frame.
-* **Compositing in `wgpu`** (Metal / Vulkan / D3D12): a layer DAG over two ping-pong
-  `Rgba8Unorm` textures — background, filters, stickers, GIF slices.
+* **4-tier AI matting + Model Manager.** Demand-driven matting behind a trait with direct
+  downloads for permissive models (**BiRefNet-lite**, **PP-MattingV2-STDC1**,
+  **PP-HumanSegV2-Lite**), guided manual `.onnx` import for **RVM** (GPL-3.0, never bundled or
+  downloaded in-app), and custom `.onnx` support. Sleeps at **0 ms** when no enabled layer needs
+  matting. Includes automatic `onnxsim` conversion and subprocess-isolated GPU cache precompilation.
+* **Inference via `ort`** (ONNX Runtime, `load-dynamic`) with an execution-provider chain —
+  TensorRT / CUDA / MIGraphX / ROCm / CoreML / DirectML / OpenVINO / XNNPACK / WebGPU → CPU — so
+  the fastest available backend runs automatically and unsupported operators fall back cleanly.
+* **Compositing in `wgpu`** (Metal / Vulkan / D3D12): a free-order layer DAG over two ping-pong
+  `Rgba8Unorm` textures — virtual backgrounds, green backdrops, filters, stickers, and matte-edge
+  feathering.
 * **Plugins are two planes, not one.** Wasm (`wasmtime`, fuel + epoch limits) is the brain: state,
   animation curves, physics, UI parameters, *what* to draw. WGSL shader passes are the muscle:
   pixel math and blending in VRAM. Plugins receive parameters and emit draw commands; they never
@@ -65,16 +64,22 @@ The CPU fallback has its own stated target (256px input, ≥20 FPS) — 1080p60 
 
 ## Status
 
-Milestones **M0, M1, M2, M3, M4, and M5** are complete per [`docs/design/06-roadmap.md`](docs/design/06-roadmap.md). Next up: **M5b** (Plugin Manager) and **M6** (demand-driven AI matting).
+Milestones **M0, M1, M2, M3, M4, M5, and M6** (pending merge of PR #35) are complete per
+[`docs/design/06-roadmap.md`](docs/design/06-roadmap.md). Next up: **M5b** (Plugin Manager),
+**M7** (Tier-2 `wasmi` + `hands` ROI tracking), and cross-OS bring-up (**M8–M10**).
+
+> **Platform testing status:** GreenCam v2 has currently been tested **only on Arch Linux**
+> (V4L2/MJPG capture, `v4l2loopback` + PipeWire virtual cameras, and AMD MIGraphX inference).
+> **Ubuntu**, **Windows**, and **macOS** are next and are not yet tested on hardware.
 
 | Crate | What it owns | Milestones | Today |
 | :--- | :--- | :--- | :--- |
 | `greencam-core` | frame geometry, pixel formats, budgets, mailboxes, pipeline types | M0 | **complete** |
-| `greencam-io` | camera capture + virtual-camera sinks (only crate linking platform frameworks) | M1, M3 | **complete** (Linux V4L2/MJPG capture, `v4l2loopback` + PipeWire sinks) |
-| `greencam-gpu` | wgpu ingest unpack, ping-pong compositor, matte-edge blur, texture manager, YUV pack + readback ring, TDR recovery | M1–M4 | **complete** |
-| `greencam-plugin` | `.gcplug` discovery, manifest validation, shader lint, uniform ABI | M4 | **complete** (Tier-1 declarative; Tier-2 `wasmi` in M7) |
-| `greencam-ui` | desktop studio app (`winit` + `egui` on `wgpu` 31), layer stack, inspector, Look persistence | M5 | **complete** |
-| `greencam-ai` | `ort` wrapper, model adapters (MODNet / RVM), `hands` ROI tracking | M6, M7 | not started |
+| `greencam-io` | camera capture + virtual-camera sinks (only crate linking platform frameworks) | M1, M3, M9, M10 | **Arch Linux complete** (V4L2/MJPG capture, `v4l2loopback` + PipeWire sinks, Linux setup helper; Ubuntu/Windows/macOS next) |
+| `greencam-gpu` | wgpu ingest unpack, AI downscale ring, ping-pong compositor, matte-edge blur, texture manager, YUV pack + readback ring, TDR recovery | M1–M4, M6 | **complete** |
+| `greencam-plugin` | `.gcplug` discovery, manifest validation, shader lint, uniform ABI, group-1 filter assets | M4, M6 | **complete** (Tier-1 declarative incl. `green-backdrop`, `virtual-background`, `tint-color`, `image-sticker`; Tier-2 `wasmi` in M7) |
+| `greencam-ui` | desktop studio app (`winit` + `egui` on `wgpu`), layer stack, inspector, AI Models tab, Model Manager modal, Look persistence | M5, M6 | **complete** |
+| `greencam-ai` | `ort` wrapper, EP chain, MIGraphX cache, 4-tier matting registry, Model Manager, `hands` ROI tracking | M6, M7 | **complete for matting** (M6; `hands` ROI tracking in M7) |
 
 A crate directory appears only when its code lands.
 

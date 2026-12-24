@@ -66,7 +66,7 @@ use winit::{
     window::{Window, WindowAttributes, WindowId},
 };
 
-use crate::app::command::UiCommand;
+use crate::app::command::{ModelPickerTarget, UiCommand};
 use crate::app::controller::{AppController, WindowFitInput};
 use crate::app::diagnostics::{FrameTotals, GateEvaluation, LayerCostSample, TimingSourceKind};
 use crate::app::i18n::StringTable;
@@ -96,10 +96,10 @@ use greencam_gpu::compositor::{PreviewSlot, TimingSource};
 use greencam_gpu::ingest::GpuContext;
 use greencam_gpu::limits::GpuLimits;
 use greencam_io::host::{
-    current_platform, enumerate_capture_devices, enumerate_output_sinks,
-    vcam_setup_helper_available, MOCK_DEVICE_ID,
+    current_platform, diagnose_system_deps, enumerate_capture_devices, enumerate_output_sinks,
+    run_system_deps_setup_streaming, vcam_setup_helper_available, MOCK_DEVICE_ID,
 };
-use greencam_io::RawCaptureFormat;
+use greencam_io::{RawCaptureFormat, SetupEvent, SetupResult};
 use greencam_plugin::manifest::PluginManifest;
 
 /// Window title for a clean Look draft.
@@ -118,8 +118,9 @@ const REPROBE_INTERVAL: Duration = Duration::from_secs(2);
 // ---------------------------------------------------------------------------
 
 /// Events the winit loop reacts to: capture arrival, AccessKit activity, and
-/// the two native-picker results ([`AppEffect::OpenRvmDirPicker`] /
-/// [`AppEffect::OpenPluginFilePicker`] answered off the frame tick).
+/// the native-picker results ([`AppEffect::OpenRvmDirPicker`] /
+/// [`AppEffect::OpenPluginFilePicker`] / [`AppEffect::OpenModelFilePicker`]
+/// answered off the frame tick).
 #[derive(Debug)]
 pub enum AppEvent {
     /// A captured frame is ready (the Capture Thread woke this loop).
@@ -128,6 +129,11 @@ pub enum AppEvent {
     AccessKit(egui_winit::accesskit_winit::Event),
     /// The RVM weights directory picker closed (`None` = cancelled).
     RvmDirPicked(Option<PathBuf>),
+    /// The `.onnx` model file picker closed (`None` = cancelled).
+    ModelFilePicked {
+        target: ModelPickerTarget,
+        path: Option<PathBuf>,
+    },
     /// The layer `file` param picker closed (`None` = cancelled).
     PluginFilePicked {
         instance_id: u64,
@@ -135,6 +141,8 @@ pub enum AppEvent {
         path: Option<PathBuf>,
         dimensions: Option<(u32, u32)>,
     },
+    /// Streaming event emitted by the guided system dependencies installer.
+    SystemSetupEvent(SetupEvent),
 }
 
 impl From<egui_winit::accesskit_winit::Event> for AppEvent {
@@ -502,6 +510,41 @@ impl EguiFrontend {
         self.shell.arm_window_fit_explained()
     }
 
+    /// Show a non-blocking toast reporting the system dependencies helper status.
+    pub fn set_setup_notice(&mut self, message: String) {
+        self.shell.set_setup_notice(message);
+    }
+
+    /// Open the guided System Dependencies Setup modal with a fresh diagnosis snapshot.
+    pub fn open_system_setup(&mut self, report: greencam_io::SystemDepsReport) {
+        self.shell.open_system_setup(report);
+    }
+
+    /// Refresh diagnosis inside the setup modal.
+    pub fn update_system_setup_report(&mut self, report: greencam_io::SystemDepsReport) {
+        self.shell.update_system_setup_report(report);
+    }
+
+    /// Mark an install run as started in the setup modal.
+    pub fn begin_system_setup_run(&mut self) {
+        self.shell.begin_system_setup_run();
+    }
+
+    /// Apply one streaming [`SetupEvent`] to the setup modal.
+    pub fn apply_system_setup_event(&mut self, event: SetupEvent) {
+        self.shell.apply_system_setup_event(event);
+    }
+
+    /// Drain a queued setup start request from the modal.
+    pub fn take_setup_start(&mut self) -> Option<String> {
+        self.shell.take_setup_start()
+    }
+
+    /// Drain a queued setup reprobe request from the modal.
+    pub fn take_setup_reprobe(&mut self) -> bool {
+        self.shell.take_setup_reprobe()
+    }
+
     /// Drain the effects the shell dispatch produced this tick.
     pub fn take_effects(&mut self) -> Vec<AppEffect> {
         std::mem::take(&mut self.pending_effects)
@@ -859,6 +902,7 @@ struct Studio {
     present_fps: f32,
     fps_window_start: Instant,
     tdr_reported: bool,
+    setup_in_flight: bool,
     /// Finding 11: the deadline of the pending egui repaint, as ns since
     /// [`Self::start`] (0 = none). Written by the repaint callback, read by
     /// [`Self::set_wait_until`] so a delayed repaint request is honored
@@ -1138,6 +1182,7 @@ impl Studio {
             present_fps: 0.0,
             fps_window_start: Instant::now(),
             tdr_reported: false,
+            setup_in_flight: false,
             repaint_deadline_ns,
         };
 
@@ -1387,6 +1432,36 @@ impl Studio {
                 self.ctx.request_repaint();
             }
             AppEvent::RvmDirPicked(None) => {}
+            AppEvent::ModelFilePicked { target, path } => {
+                self.apply_commands(
+                    vec![UiCommand::SetCustomModelPath { target, path }],
+                    event_loop,
+                );
+                self.ctx.request_repaint();
+            }
+            AppEvent::SystemSetupEvent(event) => {
+                if let SetupEvent::Finished(ref result) = event {
+                    self.setup_in_flight = false;
+                    let summary = result.summary();
+                    if matches!(
+                        result,
+                        SetupResult::Installed { .. } | SetupResult::AlreadyReady
+                    ) {
+                        self.reprobe();
+                        self.port.with(|p| p.retry_ai_model());
+                        self.frontend.set_setup_notice(summary);
+                    } else if matches!(
+                        result,
+                        SetupResult::Failed { .. } | SetupResult::Unsupported { .. }
+                    ) {
+                        eprintln!("greencam: {summary}");
+                    }
+                    self.frontend
+                        .update_system_setup_report(diagnose_system_deps());
+                }
+                self.frontend.apply_system_setup_event(event);
+                self.ctx.request_repaint();
+            }
             AppEvent::PluginFilePicked {
                 instance_id,
                 param_name,
@@ -1639,6 +1714,27 @@ impl Studio {
         let effects = self.frontend.take_effects();
         self.dispatch_effects(effects, event_loop);
 
+        // 6a. Guided system setup modal intents (re-check / start streaming install).
+        if self.frontend.take_setup_reprobe() {
+            self.reprobe();
+            self.frontend
+                .update_system_setup_report(diagnose_system_deps());
+        }
+        if let Some(password) = self.frontend.take_setup_start() {
+            if !self.setup_in_flight {
+                self.setup_in_flight = true;
+                self.frontend.begin_system_setup_run();
+                let proxy = self.proxy.clone();
+                let pw = (!password.is_empty()).then_some(password);
+                thread::spawn(move || {
+                    run_system_deps_setup_streaming(pw, |ev| {
+                        let _ = proxy.send_event(AppEvent::SystemSetupEvent(ev));
+                    });
+                });
+                self.ctx.request_repaint();
+            }
+        }
+
         // 6b. VL (Task 2/3): drain the shell's re-lock request; skip presenting
         // a frame tessellated for the old size if the display backend applied
         // the resize synchronously (Wayland floating windows).
@@ -1790,8 +1886,48 @@ impl Studio {
                     param_name,
                     extensions,
                 } => self.spawn_file_picker(instance_id, param_name, extensions),
-                // Reserved (M5: `vcam_setup_helper_available() == false`).
-                AppEffect::LaunchVcamSetupHelper => {}
+                AppEffect::OpenExternalUrl(url) => {
+                    self.ctx.open_url(egui::OpenUrl::new_tab(url));
+                }
+                AppEffect::OpenModelFilePicker { target } => {
+                    self.spawn_model_file_picker(target);
+                }
+                AppEffect::StartModelDownload(model_id) => {
+                    self.port.with(|p| {
+                        p.model_manager_action(crate::app::port::ModelManagerAction::Download(
+                            model_id,
+                        ));
+                    });
+                }
+                AppEffect::CancelModelDownload(model_id) => {
+                    self.port.with(|p| {
+                        p.model_manager_action(crate::app::port::ModelManagerAction::Cancel(
+                            model_id,
+                        ));
+                    });
+                }
+                AppEffect::DeleteModel(model_id) => {
+                    self.port.with(|p| {
+                        p.model_manager_action(crate::app::port::ModelManagerAction::Delete(
+                            model_id,
+                        ));
+                    });
+                }
+                AppEffect::SelectAiModel {
+                    model_id,
+                    user_path,
+                } => {
+                    self.port.with(|p| {
+                        p.model_manager_action(crate::app::port::ModelManagerAction::Select {
+                            model_id,
+                            user_path,
+                        });
+                    });
+                }
+                AppEffect::LaunchVcamSetupHelper => {
+                    self.frontend.open_system_setup(diagnose_system_deps());
+                    self.ctx.request_repaint();
+                }
             }
         }
     }
@@ -1902,6 +2038,17 @@ impl Studio {
                 .set_title("Select RVM weights directory")
                 .pick_folder();
             let _ = proxy.send_event(AppEvent::RvmDirPicked(path));
+        });
+    }
+
+    fn spawn_model_file_picker(&self, target: ModelPickerTarget) {
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let path = rfd::FileDialog::new()
+                .set_title("Select ONNX model file")
+                .add_filter("ONNX model", &["onnx"])
+                .pick_file();
+            let _ = proxy.send_event(AppEvent::ModelFilePicked { target, path });
         });
     }
 
@@ -2824,7 +2971,7 @@ mod tests {
         };
         let req = initial_window_lock_geometry(&prefs, 1600.0);
         assert_eq!(req.chrome_w_pts, 650.0);
-        assert_eq!(req.chrome_h_pts, 264.0);
+        assert_eq!(req.chrome_h_pts, 324.0);
         assert_eq!(req.output_aspect_px, (1920, 1080));
     }
 

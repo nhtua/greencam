@@ -148,6 +148,7 @@ fn empty_frame_inputs<'a>() -> [LayerFrameInput<'a>; MAX_LAYERS] {
         active: false,
         uniform_bytes: &[],
         overlay: None,
+        filter_asset: None,
     }; MAX_LAYERS]
 }
 
@@ -719,6 +720,7 @@ fn control_and_render<'a>(
                 uv_rect: eval.uv_rect,
                 opacity: eval.opacity,
             }),
+            filter_asset: None,
         };
     }
     engine.render_frame(config, &inputs[..written])?;
@@ -781,6 +783,7 @@ fn run(args: &Args) -> Result<(), String> {
                 wgsl: tint.shaders[0].source(),
                 vertex_entry: &entry.vertex_entry,
                 fragment_entry: &entry.entry,
+                has_asset_binding: false,
             })
             .map_err(|err| format!("tint-color shader registration failed: {err}"))?;
     }

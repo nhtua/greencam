@@ -53,12 +53,15 @@ pub struct Tier1UniformHeader {
     pub scope: u32,
     /// `PipelineConfig.matte_edge.threshold`, clamped `0.0..=1.0` (byte 24..28).
     pub matte_threshold: f32,
-    /// Reserved padding, always 0 (byte 28..32).
-    pub _pad: u32,
+    /// Texture-array slice index for asset-backed Tier-1 filters; `0` for
+    /// non-asset filters or static images, animated GIF frame index otherwise
+    /// (byte 28..32).
+    pub asset_slice: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<Tier1UniformHeader>() == 32);
 const _: () = assert!(core::mem::align_of::<Tier1UniformHeader>() == 4);
+const _: () = assert!(core::mem::offset_of!(Tier1UniformHeader, asset_slice) == 28);
 
 /// WGSL `std140` uniform payload kind for one manifest param (spec.md §5.4).
 ///
@@ -235,6 +238,20 @@ pub fn pack_tier1_uniforms(
     matte_threshold: f32,
     dst: &mut [u8],
 ) -> Result<usize, PipelineError> {
+    pack_tier1_uniforms_with_slice(manifest, layout, ctx, layer, matte_threshold, 0, dst)
+}
+
+/// Same as [`pack_tier1_uniforms`], setting [`Tier1UniformHeader::asset_slice`]
+/// at byte offset `28..32` for asset-backed Tier-1 filters (M6 spec §6.4).
+pub fn pack_tier1_uniforms_with_slice(
+    manifest: &PluginManifest,
+    layout: &ParamLayout,
+    ctx: &FrameContext,
+    layer: &LayerInstance,
+    matte_threshold: f32,
+    asset_slice: u32,
+    dst: &mut [u8],
+) -> Result<usize, PipelineError> {
     let ceiling = effective_max_uniform_bytes(manifest);
     if layout.total_bytes > ceiling || dst.len() < layout.total_bytes {
         // Trap path only: a diagnostic format! here is off the hot path.
@@ -257,7 +274,7 @@ pub fn pack_tier1_uniforms(
         opacity: clamp_unit(layer.opacity),
         scope: scope_code(layer.scope),
         matte_threshold: MatteEdge::clamped(0, matte_threshold).threshold,
-        _pad: 0,
+        asset_slice,
     };
     write_f32(dst, 0, header.dt_sec);
     write_f32(dst, 4, header.time_sec);
@@ -266,7 +283,7 @@ pub fn pack_tier1_uniforms(
     write_f32(dst, 16, header.opacity);
     write_u32(dst, 20, header.scope);
     write_f32(dst, 24, header.matte_threshold);
-    write_u32(dst, 28, header._pad);
+    write_u32(dst, 28, header.asset_slice);
 
     for slot in &layout.slots {
         let descriptor = manifest
@@ -476,7 +493,26 @@ pub fn eval_overlay_layer(
     })
 }
 
-/// Resolves the [`OverlayAssetRef`] for one overlay layer (M5 spec §6.1A):
+/// Zero-allocation asset resolution for asset-backed Tier-1 `Filter` layers
+/// (M6 spec §6.4).
+///
+/// Returns `None` when `manifest.assets` is empty. Otherwise resolves the
+/// bundled `"asset"` choice index (defaulting to `0` when no `"asset"` choice
+/// param is declared) and optional active `ParamValue::File(Some(_))` param
+/// index, mirroring [`eval_overlay_layer`] with zero heap allocation.
+pub fn eval_filter_asset(
+    manifest: &PluginManifest,
+    layer: &LayerInstance,
+) -> Option<(usize, OverlayAssetRef)> {
+    if manifest.assets.is_empty() {
+        return None;
+    }
+    let asset_index = resolve_asset_index(manifest, layer).ok()?;
+    let asset_source = resolve_asset_source(manifest, layer, asset_index);
+    Some((asset_index, asset_source))
+}
+
+/// Resolves the [`OverlayAssetRef`] for one overlay or asset-backed filter layer (M5 spec §6.1A):
 /// the first manifest `file` param whose layer value is `ParamValue::File(Some(_))`
 /// wins as `CustomFileParam(index)`; otherwise the bundled `asset_index`.
 /// Zero heap allocation.
@@ -613,4 +649,159 @@ fn write_u32(dst: &mut [u8], offset: usize, value: u32) {
 
 fn write_i32(dst: &mut [u8], offset: usize, value: i32) {
     dst[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{AssetEntry, AssetKind, ShaderEntry};
+    use greencam_core::{BlendMode, LayerKind, PassScale, HOST_API_VERSION};
+
+    fn asset_filter_manifest() -> PluginManifest {
+        PluginManifest {
+            id: "vbg".into(),
+            version: "1.0.0".into(),
+            api_version: HOST_API_VERSION,
+            kind: Some(LayerKind::Filter),
+            requires: vec![],
+            shaders: vec![ShaderEntry {
+                name: "vbg".into(),
+                path: "shaders/vbg.wgsl".into(),
+                entry: "fs_main".into(),
+                vertex_entry: "vs_main".into(),
+                scale: 1.0,
+                scope: LayerScope::All,
+                blend: Some(BlendMode::Replace),
+            }],
+            params: vec![
+                ParamDescriptor::Choice {
+                    name: "asset".into(),
+                    index: 0,
+                    default: 0,
+                    options: vec!["dark".into(), "warm".into()],
+                },
+                ParamDescriptor::File {
+                    name: "custom_bg".into(),
+                    index: 1,
+                    extensions: vec!["png".into()],
+                },
+            ],
+            assets: vec![
+                AssetEntry {
+                    name: "dark".into(),
+                    kind: AssetKind::Png,
+                    path: "assets/dark.png".into(),
+                },
+                AssetEntry {
+                    name: "warm".into(),
+                    kind: AssetKind::Png,
+                    path: "assets/warm.png".into(),
+                },
+            ],
+            wasm: None,
+            limits: None,
+            trusted: false,
+        }
+    }
+
+    fn base_layer(params: Vec<(String, ParamValue)>) -> LayerInstance {
+        LayerInstance {
+            instance_id: 1,
+            plugin_id: "vbg".into(),
+            kind: LayerKind::Filter,
+            enabled: true,
+            scope: LayerScope::All,
+            opacity: 1.0,
+            blend: BlendMode::Replace,
+            scale: PassScale::Full,
+            requires: vec![],
+            params,
+        }
+    }
+
+    #[test]
+    fn pack_tier1_uniforms_writes_asset_slice_at_offset_28() {
+        let manifest = asset_filter_manifest();
+        let layout = compile_param_layout(&manifest).unwrap();
+        let layer = base_layer(vec![]);
+        let mut dst = vec![0xAAu8; layout.total_bytes];
+
+        pack_tier1_uniforms_with_slice(
+            &manifest,
+            &layout,
+            &FrameContext::default(),
+            &layer,
+            0.5,
+            7,
+            &mut dst,
+        )
+        .unwrap();
+        assert_eq!(u32::from_le_bytes(dst[28..32].try_into().unwrap()), 7);
+
+        pack_tier1_uniforms(
+            &manifest,
+            &layout,
+            &FrameContext::default(),
+            &layer,
+            0.5,
+            &mut dst,
+        )
+        .unwrap();
+        assert_eq!(u32::from_le_bytes(dst[28..32].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn eval_filter_asset_handles_empty_bundled_and_custom_file() {
+        let mut empty = asset_filter_manifest();
+        empty.assets.clear();
+        assert_eq!(eval_filter_asset(&empty, &base_layer(vec![])), None);
+
+        let manifest = asset_filter_manifest();
+        // Default bundled choice (0).
+        assert_eq!(
+            eval_filter_asset(&manifest, &base_layer(vec![])),
+            Some((0, OverlayAssetRef::Bundled(0)))
+        );
+        // Explicit bundled choice (1).
+        assert_eq!(
+            eval_filter_asset(
+                &manifest,
+                &base_layer(vec![("asset".into(), ParamValue::Choice(1))])
+            ),
+            Some((1, OverlayAssetRef::Bundled(1)))
+        );
+        // Out-of-range choice falls back to default (0).
+        assert_eq!(
+            eval_filter_asset(
+                &manifest,
+                &base_layer(vec![("asset".into(), ParamValue::Choice(99))])
+            ),
+            Some((0, OverlayAssetRef::Bundled(0)))
+        );
+        // Active custom file param overrides source while preserving bundled index.
+        assert_eq!(
+            eval_filter_asset(
+                &manifest,
+                &base_layer(vec![
+                    ("asset".into(), ParamValue::Choice(1)),
+                    (
+                        "custom_bg".into(),
+                        ParamValue::File(Some("/tmp/bg.png".into()))
+                    ),
+                ])
+            ),
+            Some((1, OverlayAssetRef::CustomFileParam(1)))
+        );
+        // Cleared custom file param falls back to bundled.
+        assert_eq!(
+            eval_filter_asset(
+                &manifest,
+                &base_layer(vec![
+                    ("asset".into(), ParamValue::Choice(1)),
+                    ("custom_bg".into(), ParamValue::File(None)),
+                ])
+            ),
+            Some((1, OverlayAssetRef::Bundled(1)))
+        );
+    }
 }

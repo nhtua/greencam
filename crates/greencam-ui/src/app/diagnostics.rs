@@ -295,22 +295,34 @@ pub struct LayerBadge {
     pub passes: u16,
 }
 
+/// AI inference stage sample folded separately from GPU compositing when CPU-EP is active (`AM-28`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AiStageSample {
+    pub preprocess_ns: u32,
+    pub inference_ns: u32,
+    pub postprocess_ns: u32,
+    pub cpu_ep_fallback: bool,
+}
+
 /// Folded diagnostics snapshot, refreshed at ≤ 4 Hz and read by the
 /// diagnostics/layer-stack panels (Task 10) and the gate pill (Task 9).
 #[derive(Clone, Debug)]
 pub struct FoldedDiagnostics {
     stage_summaries: [Option<StageSummary>; StageId::COUNT],
+    postprocess: Option<StageSummary>,
     total_active: Option<StageSummary>,
     ui_cpu_delta: Option<StageSummary>,
     unattributed_gpu: Option<StageSummary>,
     layer_badges: [Option<LayerBadge>; MAX_TRACKED_LAYERS],
     gate: GateEvaluation,
+    ai_cpu_ep_fallback: bool,
 }
 
 impl FoldedDiagnostics {
     const fn empty() -> Self {
         Self {
             stage_summaries: [None; StageId::COUNT],
+            postprocess: None,
             total_active: None,
             ui_cpu_delta: None,
             unattributed_gpu: None,
@@ -320,7 +332,27 @@ impl FoldedDiagnostics {
                 p95_ns: 0,
                 budget_ns: SYSTEM_GATE_RAW_YUV_P95_NS,
             },
+            ai_cpu_ep_fallback: false,
         }
+    }
+
+    /// Folded AI postprocess summary (`write_texture` + EMA), if samples exist.
+    #[must_use]
+    pub const fn postprocess(&self) -> Option<StageSummary> {
+        self.postprocess
+    }
+
+    /// `true` when AI inference is running on CPU-EP fallback (`M-C1`), kept
+    /// strictly separate from the `11.5 ms` GPU gate (`AM-28`).
+    #[must_use]
+    pub const fn ai_cpu_ep_fallback(&self) -> bool {
+        self.ai_cpu_ep_fallback
+    }
+
+    /// `true` when the `11.5 ms` / `22.0 ms` GPU-EP system gate applies.
+    #[must_use]
+    pub const fn gpu_gate_applicable(&self) -> bool {
+        !self.ai_cpu_ep_fallback
     }
 
     /// Folded summary for one pipeline stage, if samples exist.
@@ -537,11 +569,13 @@ impl Default for MeasureDeltaTracker {
 #[derive(Clone, Debug)]
 pub struct DiagnosticsAggregator {
     stages: [RollingWindow; StageId::COUNT],
+    postprocess: RollingWindow,
     total_active: RollingWindow,
     ui_cpu_delta: RollingWindow,
     unattributed_gpu: RollingWindow,
     layers: [LayerSlot; MAX_TRACKED_LAYERS],
     last_timing_source: TimingSourceKind,
+    ai_cpu_ep_fallback: bool,
     fold_interval: Duration,
     last_fold: Option<Instant>,
     frames_recorded: u64,
@@ -553,16 +587,28 @@ impl DiagnosticsAggregator {
     pub fn new() -> Self {
         Self {
             stages: [const { RollingWindow::new() }; StageId::COUNT],
+            postprocess: RollingWindow::new(),
             total_active: RollingWindow::new(),
             ui_cpu_delta: RollingWindow::new(),
             unattributed_gpu: RollingWindow::new(),
             layers: [const { LayerSlot::empty() }; MAX_TRACKED_LAYERS],
             last_timing_source: TimingSourceKind::GpuTimestampQuery,
+            ai_cpu_ep_fallback: false,
             fold_interval: FOLD_INTERVAL,
             last_fold: None,
             frames_recorded: 0,
             folded: FoldedDiagnostics::empty(),
         }
+    }
+
+    /// Records one AI inference sample into the 300-frame rolling windows
+    /// (`Preprocess`, `Inference`, `Postprocess`), tracking CPU-EP fallback
+    /// separately from the GPU-EP system gate (`AM-28`). Zero allocation.
+    pub fn record_ai_stages(&mut self, sample: AiStageSample) {
+        self.stages[StageId::Preprocess.index()].push(sample.preprocess_ns);
+        self.stages[StageId::Inference.index()].push(sample.inference_ns);
+        self.postprocess.push(sample.postprocess_ns);
+        self.ai_cpu_ep_fallback = sample.cpu_ep_fallback;
     }
 
     /// Records one frame (zero allocation: fixed rings + linear slot scan).
@@ -626,6 +672,8 @@ impl DiagnosticsAggregator {
             for (i, stage) in StageId::ALL.iter().enumerate() {
                 self.folded.stage_summaries[i] = self.stages[stage.index()].summary();
             }
+            self.folded.postprocess = self.postprocess.summary();
+            self.folded.ai_cpu_ep_fallback = self.ai_cpu_ep_fallback;
             self.folded.total_active = self.total_active.summary();
             self.folded.ui_cpu_delta = self.ui_cpu_delta.summary();
             self.folded.unattributed_gpu = self.unattributed_gpu.summary();
@@ -997,5 +1045,39 @@ mod tests {
             MeasureDeltaEvent::NeedBaseline
         );
         assert_eq!(tracker.state().baseline_frames, 1);
+    }
+
+    #[test]
+    fn ai_stages_fold_and_cpu_ep_separates_from_gpu_gate() {
+        let mut agg = DiagnosticsAggregator::new();
+        agg.record_ai_stages(AiStageSample {
+            preprocess_ns: 200_000,
+            inference_ns: 4_100_000,
+            postprocess_ns: 150_000,
+            cpu_ep_fallback: false,
+        });
+        let t0 = Instant::now();
+        let folded = agg.fold(t0, CaptureClass::RawYuv);
+        assert_eq!(
+            folded.stage(StageId::Preprocess).expect("pre").median_ns,
+            200_000
+        );
+        assert_eq!(
+            folded.stage(StageId::Inference).expect("inf").median_ns,
+            4_100_000
+        );
+        assert_eq!(folded.postprocess().expect("post").median_ns, 150_000);
+        assert!(!folded.ai_cpu_ep_fallback());
+        assert!(folded.gpu_gate_applicable());
+
+        agg.record_ai_stages(AiStageSample {
+            preprocess_ns: 3_000_000,
+            inference_ns: 28_000_000,
+            postprocess_ns: 1_500_000,
+            cpu_ep_fallback: true,
+        });
+        let folded = agg.fold(t0 + FOLD_INTERVAL, CaptureClass::RawYuv);
+        assert!(folded.ai_cpu_ep_fallback());
+        assert!(!folded.gpu_gate_applicable());
     }
 }

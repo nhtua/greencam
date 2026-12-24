@@ -1,0 +1,62 @@
+# First-party matting plugin (M6 spec.md §6.5): image/GIF virtual background.
+# Field names mirror the frozen `PluginManifest` schema in manifest.rs exactly.
+id = "virtual-background"
+version = "1.0.0"
+api_version = 1
+kind = "filter"
+requires = ["matting"]
+
+[[shaders]]
+name = "virtual_background"
+path = "shaders/virtual_background.wgsl"
+entry = "fs_main"
+vertex_entry = "vs_main"
+scale = 1.0
+scope = "All"
+blend = "Replace"
+
+[[assets]]
+name = "studio-dark"
+kind = "png"
+path = "assets/studio_dark.png"
+
+[[assets]]
+name = "warm-bokeh"
+kind = "png"
+path = "assets/warm_bokeh.png"
+
+[[params]]
+name = "asset"
+kind = "choice"
+index = 0
+default = 0
+options = ["studio-dark", "warm-bokeh"]
+
+[[params]]
+name = "custom_background"
+kind = "file"
+index = 1
+extensions = ["png", "jpg", "jpeg", "gif"]
+
+[[params]]
+name = "fit_mode"
+kind = "choice"
+index = 2
+default = 0
+options = ["Fill", "Fit"]
+
+[[params]]
+name = "strength"
+kind = "slider"
+index = 3
+default = 1.0
+min = 0.0
+max = 1.0
+
+[[params]]
+name = "dim"
+kind = "slider"
+index = 4
+default = 0.0
+min = 0.0
+max = 1.0

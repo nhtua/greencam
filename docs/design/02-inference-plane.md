@@ -2,7 +2,7 @@
 type: spec
 summary: Demand-driven multi-capability VisionModel, 4-tier matting registry (3 direct-download + RVM guided import), ort/EP specs, CPU-EP fallback
 status: approved
-date: 2026-12-22
+date: 2026-12-23
 ---
 
 # 02 — Inference plane (`greencam-ai`)
@@ -93,7 +93,7 @@ Users pick the matting tier that matches their hardware. The **3 permissive tier
 
 A compact Model Manager lets users pick one of the 4 matting tiers (showing tier hint, disk size, license badge, and active-EP suitability warning). Only the **3 MIT/Apache-2.0 tiers** are present in the in-app HTTPS downloader catalog; **RVM (GPL-3.0)** is strictly guided manual import.
 
-* **Transport & thread placement (permissive tiers only):** Reuses the M5b (`AM-35`) background HTTPS worker stack (`ureq` + `rustls`, no OpenSSL, no `tokio`, no `git` CLI). Downloads run strictly off the render thread; inference and rendering stay 100% network-blind.
+* **Transport & thread placement (permissive tiers only):** Uses a background HTTPS worker stack (`ureq` + `rustls`, no OpenSSL, no `tokio`, no `git` CLI; same stack adopted by M5b, AM-35). Downloads run strictly off the render thread; inference and rendering stay 100% network-blind.
 * **Hardcoded downloader catalog (MIT / Apache-2.0 only):** Compile-time static table storing `id`, `display_name`, `tier`, `license`, `url`, `pinned_rev`, `expected_sha256`, `expected_size_bytes`, `input_spec`, and `norm_spec`:
   * **BiRefNet-lite (optional full BiRefNet):** HuggingFace `onnx-community/BiRefNet_lite-ONNX` (`onnx/model.onnx` / `onnx/model_fp16.onnx`) — pinned at M6 to an immutable commit SHA (`resolve/<commit>/onnx/...`) rather than floating `resolve/main/`.
   * **PP-MattingV2-STDC1 & PP-HumanSegV2-Lite:** Official `PaddlePaddle/PaddleSeg` distributes Paddle checkpoints (`.pdparams`, e.g., `paddleseg.bj.bcebos.com/matting/models/ppmattingv2-stdc1-human_512.pdparams`), **not** pre-exported `.onnx` files. Before M6 locks the catalog, either publish reproducible `paddle2onnx` exports (script + checksum) under a pinned GreenCam GitHub release tag, or pin immutable HuggingFace commit SHAs + verified `sha256` digests from audited mirrors (candidates checked: `pstic/spatialthings-onnx` for `ppmattingv2-stdc1-human_512.onnx`; `unography/PP-HumanSegV2-Lite` / `opencv/human_segmentation_pphumanseg` for human-seg variants).

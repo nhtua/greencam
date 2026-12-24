@@ -18,7 +18,7 @@ use egui::{
 
 use greencam_plugin::manifest::PluginManifest;
 
-use crate::app::command::{LookAction, UiCommand};
+use crate::app::command::{LookAction, RightRailTab, UiCommand};
 use crate::app::controller::{AppController, MAX_LAYERS};
 use crate::app::diagnostics::{BadgeSource, FoldedDiagnostics};
 use crate::app::i18n::StringTable;
@@ -34,6 +34,10 @@ use crate::frontend::egui::theme;
 pub enum LayerStackAction {
     /// Instantiate `plugin_id` at the end of the stack.
     AddLayer { plugin_id: String },
+    /// Instantiate the built-in `Person Cutout` matting layer (M6).
+    AddBuiltinPersonCutout,
+    /// Instantiate the built-in `Background Blur` matting layer (M6).
+    AddBuiltinBackgroundBlur,
     /// Remove layer `instance_id` (controller `remove_layer`).
     RemoveLayer { instance_id: u64 },
     /// Toggle enabled state of `instance_id` (controller `set_layer_enabled`).
@@ -149,7 +153,7 @@ pub fn render(
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = theme::spacing::XS;
                 layer_list(ui, vm, strings, ctrl, folded, state, out, actions);
-                rail_footer(ui, strings, vm, folded);
+                rail_footer(ui, strings, ctrl, vm, folded, out);
             });
         }
     });
@@ -540,28 +544,7 @@ fn plugin_picker(
             if show_empty_caption {
                 ui.weak(strings.empty_state_card(0.0));
             }
-            // Built-ins: disabled in M5 with a clear caption — never a broken
-            // no-op control (ui-ux §4.3).
             let caption_size = theme::caption_font().size;
-            ui.horizontal_wrapped(|ui| {
-                ui.add_enabled(
-                    false,
-                    Label::new(
-                        RichText::new(strings.get(StrKey::BuiltinPersonCutout)).size(caption_size),
-                    ),
-                );
-                ui.add_enabled(
-                    false,
-                    Label::new(
-                        RichText::new(strings.get(StrKey::BuiltinBackgroundBlur))
-                            .size(caption_size),
-                    ),
-                );
-            });
-            ui.weak(RichText::new(strings.get(StrKey::RequiresAiMattingM6)).size(caption_size));
-            if !manifests.is_empty() {
-                ui.separator();
-            }
             if at_cap {
                 ui.weak(RichText::new(strings.get(StrKey::MaxLayersReached)).size(caption_size));
             }
@@ -605,6 +588,12 @@ fn plugin_picker_row(
                     RichText::new(strings.get(StrKey::BadgeBundled)).size(caption_size),
                 );
             }
+            for req in &manifest.requires {
+                ui.colored_label(
+                    theme::STATE_INFO_TEXT,
+                    RichText::new(req.as_str()).size(caption_size),
+                );
+            }
             if ui
                 .small_button(
                     RichText::new(strings.get(StrKey::DetailsDisclosure)).size(caption_size),
@@ -623,8 +612,15 @@ fn plugin_picker_row(
     });
 }
 
-/// `Σ layers 0.6 ms` footer: total active layer cost share.
-fn rail_footer(ui: &mut Ui, strings: &StringTable, vm: &UiViewModel, folded: &FoldedDiagnostics) {
+/// Shared GPU layer total + AI capability cost footer (`ui-ux.md` §3.1B).
+fn rail_footer(
+    ui: &mut Ui,
+    strings: &StringTable,
+    ctrl: &AppController,
+    vm: &UiViewModel,
+    folded: &FoldedDiagnostics,
+    out: &mut Vec<UiCommand>,
+) {
     let total_ns: u64 = vm
         .layers
         .iter()
@@ -634,6 +630,38 @@ fn rail_footer(ui: &mut Ui, strings: &StringTable, vm: &UiViewModel, folded: &Fo
         .sum();
     if total_ns > 0 {
         ui.weak(strings.sigma_total(total_ns as f32 / 1_000_000.0));
+    }
+    if vm.ai_models_attention {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                theme::STATE_WARN_TEXT,
+                strings.get(StrKey::AiMissingModelTitle),
+            );
+            if ui.small_button(strings.get(StrKey::ActionSetup)).clicked() {
+                out.push(UiCommand::SetRightRailTab(RightRailTab::AiModels));
+            }
+        });
+    } else if !ctrl.effective_requires_matting() {
+        ui.weak(strings.get(StrKey::AiSharedFooterIdle));
+    } else if vm.ai_telemetry.cpu_ep_clamped {
+        let ms = vm.ai_telemetry.inference_ns as f32 / 1_000_000.0;
+        ui.colored_label(
+            theme::STATE_INFO_TEXT,
+            format!("{} {ms:.1} ms", strings.get(StrKey::AiStatusCpuFallback)),
+        );
+    } else if vm.ai_telemetry.decoupled_30hz {
+        let ms = vm.ai_telemetry.inference_ns as f32 / 1_000_000.0;
+        ui.colored_label(
+            theme::STATE_WARN_TEXT,
+            format!("{} {ms:.1} ms", strings.get(StrKey::DiagDecoupled30Hz)),
+        );
+    } else {
+        let ms = vm.ai_telemetry.inference_ns as f32 / 1_000_000.0;
+        let ep_label = vm.ai_telemetry.active_ep.map_or_else(
+            || strings.get(StrKey::DiagNoGpuProvider).to_owned(),
+            |ep| ep.to_string(),
+        );
+        ui.colored_label(theme::TEXT_SECONDARY, format!("{ep_label} {ms:.1} ms"));
     }
 }
 
@@ -739,7 +767,8 @@ fn layer_row(
 ) {
     let row_id = Id::new(("layer_row", row.instance_id));
     let selected = ctrl.selected_layer() == Some(row.instance_id);
-    let missing = ctrl.manifest(&row.plugin_id).is_none();
+    let is_builtin = matches!(row.plugin_id.as_str(), "person-cutout" | "background-blur");
+    let missing = !is_builtin && ctrl.manifest(&row.plugin_id).is_none();
     let traps = ctrl.gpu_trap_count(&row.plugin_id);
     // Finding 24: show the user's label when one exists, else the humanized
     // plugin id. The same name feeds the row label, its tooltip, and the
@@ -878,11 +907,19 @@ fn layer_row(
                 {
                     render_rename_editor(ui, state, out, actions, row.instance_id);
                 } else {
-                    ui.add(
-                        Label::new(RichText::new(format!("#{} {name}", row.instance_id)))
-                            .truncate(),
-                    )
-                    .on_hover_text(name.as_str());
+                    let title_resp = ui
+                        .add(
+                            Label::new(RichText::new(format!("#{} {name}", row.instance_id)))
+                                .truncate()
+                                .selectable(false)
+                                .sense(Sense::click()),
+                        )
+                        .on_hover_text(name.as_str());
+                    if title_resp.clicked() {
+                        state.roving_index = Some(index);
+                        ui.ctx().memory_mut(|m| m.request_focus(row_id));
+                        out.push(UiCommand::SelectLayer(Some(row.instance_id)));
+                    }
                 }
 
                 // Right-aligned cost badge + menu button. UX-03: painted

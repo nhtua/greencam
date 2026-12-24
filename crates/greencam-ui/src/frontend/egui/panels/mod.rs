@@ -56,6 +56,16 @@ pub enum PanelIntent {
     CheckAgain,
     /// Reserved `"Set Up Virtual Camera…"` helper launch (hidden in M5).
     LaunchVcamSetupHelper,
+    /// Start the system dependencies installer with an optional typed password.
+    StartSystemSetup { password: String },
+    /// Re-run system dependency diagnostics inside the setup modal.
+    ReprobeSystemSetup,
+    /// Close the guided system dependencies setup modal.
+    CloseSystemSetup,
+    /// Open the guided AI Model Manager modal, optionally selecting a catalog model ID.
+    OpenModelManager(Option<String>),
+    /// Close the guided AI Model Manager modal.
+    CloseModelManager,
     /// Two-phase `GpuDeviceLost` banner `"Re-enable all"` (shell calls
     /// [`crate::app::controller::AppController::re_enable_all`]).
     ReEnableAll,
@@ -173,6 +183,16 @@ pub(crate) mod testutil {
                 device_generation: 1,
                 target_generation: 1,
             })
+        }
+        fn poll_ai_telemetry(&self) -> crate::app::port::AiTelemetryView {
+            self.0.lock().expect("mock poisoned").ai_telemetry.clone()
+        }
+        fn model_manager_action(&mut self, action: crate::app::port::ModelManagerAction) {
+            self.0
+                .lock()
+                .expect("mock poisoned")
+                .model_actions
+                .push(action);
         }
     }
 
@@ -574,14 +594,14 @@ const SPLIT_RATIO_MAX: f32 = 0.8;
 const DRAWER_MIN_PANE_H: f32 = 120.0;
 
 // UX-07: calibrated Layers-content model — headless measurement at 300 px
-// rail width, scale 1.0, 2 discovered manifests. Re-measured with the
-// always-open Plugin Picker (n=0/1/8/32 measured 221/292/677/2012 px):
-// chrome ≈ 237 px with ≥ 1 layer, ≈ 55 px per row, +15 px cap notice at
-// MAX_LAYERS, 221 px empty. Drives the content-aware default split so a
-// 1-layer rail never claims half the column (UX-07 blank-area finding).
-const LAYERS_CHROME_H: f32 = 237.0;
+// rail width, scale 1.0, 2 discovered manifests. Re-measured after removing
+// the Person Cutout / Background Blur starter row from the always-open Plugin
+// Picker (n=0 reduced 206→178 px, chrome reduced 241→213 px, ≈ 55 px per row,
+// +15 px cap notice at MAX_LAYERS). Drives the content-aware default split so
+// a 1-layer rail never claims half the column (UX-07 blank-area finding).
+const LAYERS_CHROME_H: f32 = 213.0;
 const LAYER_ROW_H: f32 = 55.0;
-const LAYERS_EMPTY_H: f32 = 221.0;
+const LAYERS_EMPTY_H: f32 = 178.0;
 const LAYERS_CAP_NOTICE_H: f32 = 15.0;
 
 // UX-07: stable ScrollArea ids — the Layers/Inspector panes keep scroll
@@ -721,6 +741,16 @@ pub struct StudioShell {
     /// same pattern as [`Self::notice_until`]); rendered through the Task 11
     /// overlay via the notice slot — zero new chrome.
     fit_explained_until: Option<std::time::Instant>,
+    /// System dependencies setup helper result toast + expiry.
+    setup_notice: Option<String>,
+    setup_notice_until: Option<std::time::Instant>,
+    /// Guided system dependencies setup modal state.
+    pub setup_modal: modals::SystemSetupModalState,
+    /// Guided AI Model Manager modal state.
+    pub model_manager_modal: modals::ModelManagerModalState,
+    /// Queued `(StartSystemSetup, ReprobeSystemSetup)` requests for the window shell.
+    pending_setup_password: Option<String>,
+    want_setup_reprobe: bool,
 }
 
 impl Default for StudioShell {
@@ -773,6 +803,12 @@ impl StudioShell {
             last_banner_height: 0.0,
             pending_window_lock: None,
             fit_explained_until: None,
+            setup_notice: None,
+            setup_notice_until: None,
+            setup_modal: modals::SystemSetupModalState::default(),
+            model_manager_modal: modals::ModelManagerModalState::default(),
+            pending_setup_password: None,
+            want_setup_reprobe: false,
         }
     }
 
@@ -833,6 +869,43 @@ impl StudioShell {
     pub fn arm_window_fit_explained(&mut self) {
         self.fit_explained_until =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+    }
+
+    /// Show a non-blocking toast reporting the system dependencies helper status.
+    pub fn set_setup_notice(&mut self, message: String) {
+        self.setup_notice = Some(message);
+        self.setup_notice_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
+    }
+
+    /// Open the guided System Dependencies Setup modal with a fresh diagnosis snapshot.
+    pub fn open_system_setup(&mut self, report: greencam_io::SystemDepsReport) {
+        self.setup_modal.open_with_report(report);
+    }
+
+    /// Refresh diagnosis inside the setup modal.
+    pub fn update_system_setup_report(&mut self, report: greencam_io::SystemDepsReport) {
+        self.setup_modal.update_report(report);
+    }
+
+    /// Mark an install run as started.
+    pub fn begin_system_setup_run(&mut self) {
+        self.setup_modal.begin_run();
+    }
+
+    /// Apply one streaming [`greencam_io::SetupEvent`] to the modal.
+    pub fn apply_system_setup_event(&mut self, event: greencam_io::SetupEvent) {
+        self.setup_modal.apply_event(event);
+    }
+
+    /// Drain a queued `StartSystemSetup` password request from the modal.
+    pub fn take_setup_start(&mut self) -> Option<String> {
+        self.pending_setup_password.take()
+    }
+
+    /// Drain a queued `ReprobeSystemSetup` request from the modal.
+    pub fn take_setup_reprobe(&mut self) -> bool {
+        std::mem::take(&mut self.want_setup_reprobe)
     }
 
     /// Record one rendered frame's production diagnostics (finding F14).
@@ -985,6 +1058,16 @@ impl StudioShell {
                 None
             }
         });
+        let notice_text = notice_text.or_else(|| {
+            if self
+                .setup_notice_until
+                .is_some_and(|until| std::time::Instant::now() < until)
+            {
+                self.setup_notice.clone()
+            } else {
+                None
+            }
+        });
         // Finding 35: the browser-cache advisory fires on the first
         // transition INTO `Ready` with a live virtual camera while the
         // user has not dismissed it yet (ui-ux §4.2; Dismiss persists
@@ -1106,6 +1189,21 @@ impl StudioShell {
         // --- Quit modal (top-modal layer; renders nothing when clean) ---
         if *close_requested {
             modals::quit_modal(ui, ctrl, strings, &mut pass.out);
+        }
+        // --- Guided system dependencies setup modal ---
+        if self.setup_modal.open {
+            modals::system_setup_modal(ui, strings, &mut self.setup_modal, &mut pass.out);
+        }
+        // --- Guided AI Model Manager modal ---
+        if self.model_manager_modal.open {
+            modals::model_manager_modal(
+                ui,
+                vm,
+                strings,
+                ctrl,
+                &mut self.model_manager_modal,
+                &mut pass.out,
+            );
         }
 
         // --- [6] Transient toast overlay (UX-10 / Task 11): bottom-right,
@@ -1868,6 +1966,8 @@ impl StudioShell {
         self.add_failed_plugin = None;
         self.notice_until = None;
         self.settings_notice_until = None;
+        self.setup_notice = None;
+        self.setup_notice_until = None;
     }
 
     // ------------------------------------------------------------------
@@ -2071,9 +2171,22 @@ impl StudioShell {
                 self.want_reprobe = true;
             }
             PanelIntent::LaunchVcamSetupHelper => {
-                // Reserved hook — hidden in M5 until packaging ships the
-                // polkit helper (`vcam_setup_helper_available() == false`).
                 effects.push(AppEffect::LaunchVcamSetupHelper);
+            }
+            PanelIntent::StartSystemSetup { password } => {
+                self.pending_setup_password = Some(password);
+            }
+            PanelIntent::ReprobeSystemSetup => {
+                self.want_setup_reprobe = true;
+            }
+            PanelIntent::CloseSystemSetup => {
+                self.setup_modal.close();
+            }
+            PanelIntent::OpenModelManager(id) => {
+                self.model_manager_modal.open_for(id);
+            }
+            PanelIntent::CloseModelManager => {
+                self.model_manager_modal.close();
             }
             PanelIntent::ReEnableAll => {
                 effects.extend(ctrl.re_enable_all());
@@ -2114,6 +2227,12 @@ impl StudioShell {
                     self.add_failed_plugin = None;
                     self.notice_until = None;
                 }
+            }
+            layer_stack::LayerStackAction::AddBuiltinPersonCutout => {
+                let _ = ctrl.instantiate_builtin_person_cutout();
+            }
+            layer_stack::LayerStackAction::AddBuiltinBackgroundBlur => {
+                let _ = ctrl.instantiate_builtin_background_blur();
             }
             layer_stack::LayerStackAction::RemoveLayer { instance_id } => {
                 let _ = ctrl.remove_layer(instance_id);
@@ -2197,6 +2316,9 @@ impl StudioShell {
             }
             inspector::InspectorAction::ChooseRvmFolder => {
                 effects.push(AppEffect::OpenRvmDirPicker);
+            }
+            inspector::InspectorAction::OpenModelManager(id) => {
+                self.model_manager_modal.open_for(id);
             }
         }
     }

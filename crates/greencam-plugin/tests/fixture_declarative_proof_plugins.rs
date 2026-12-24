@@ -63,7 +63,9 @@ const PLUGINS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins");
 
 const TINT_ID: &str = "tint-color";
 const STICKER_ID: &str = "image-sticker";
-const PROOF_PLUGINS: [&str; 2] = [TINT_ID, STICKER_ID];
+const GREEN_BACKDROP_ID: &str = "green-backdrop";
+const VIRTUAL_BG_ID: &str = "virtual-background";
+const PROOF_PLUGINS: [&str; 4] = [TINT_ID, STICKER_ID, GREEN_BACKDROP_ID, VIRTUAL_BG_ID];
 
 /// P360 output: 640x360 keeps headless readback buffers small and matches the
 /// capture dimensions 1:1 (no aspect scaling in the probe path).
@@ -301,6 +303,7 @@ fn rt<'a>(id: u64, uniform: &'a [u8]) -> LayerFrameInput<'a> {
         active: true,
         uniform_bytes: uniform,
         overlay: None,
+        filter_asset: None,
     }
 }
 
@@ -316,6 +319,7 @@ fn rt_overlay(id: u64, asset: u32, array_slice: u32) -> LayerFrameInput<'static>
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             opacity: 1.0,
         }),
+        filter_asset: None,
     }
 }
 
@@ -544,7 +548,7 @@ fn a_proof_plugins_discover_enabled_untrusted_zero_wasm() {
     assert_eq!(
         reg.plugins().len(),
         PROOF_PLUGINS.len(),
-        "exactly the two proof bundles should be discovered, got {:?}",
+        "exactly the four bundled plugins should be discovered, got {:?}",
         reg.plugins()
             .iter()
             .map(|d| &d.plugin_id)
@@ -643,6 +647,7 @@ fn c_tint_filter_renders_all_scopes_and_half_scale() {
             wgsl: &plugin_shader_source(&reg, TINT_ID),
             vertex_entry: "vs_main",
             fragment_entry: "fs_main",
+            has_asset_binding: false,
         })
         .expect("register tint-color from the discovered bundle");
     let mut writer = engine.ingest_mut().writer();
@@ -817,6 +822,7 @@ fn c_sticker_assets_render_png_jpeg_gif_pixels() {
                         uv_rect: eval.uv_rect,
                         opacity: eval.opacity,
                     }),
+                    filter_asset: None,
                 }],
             )
             .expect("badge frame");
@@ -865,6 +871,7 @@ fn c_sticker_assets_render_png_jpeg_gif_pixels() {
                         uv_rect: eval.uv_rect,
                         opacity: eval.opacity,
                     }),
+                    filter_asset: None,
                 }],
             )
             .expect("frame.jpg frame");
@@ -916,6 +923,7 @@ fn c_sticker_assets_render_png_jpeg_gif_pixels() {
                             uv_rect: eval.uv_rect,
                             opacity: eval.opacity,
                         }),
+                        filter_asset: None,
                     }],
                 )
                 .expect("pulse frame");
@@ -1042,6 +1050,7 @@ fn c_sticker_depth_ordering_and_batching() {
                             uv_rect: [0.0, 0.0, 1.0, 1.0],
                             opacity: 1.0,
                         }),
+                        filter_asset: None,
                     },
                     LayerFrameInput {
                         instance_id: 2,
@@ -1054,6 +1063,7 @@ fn c_sticker_depth_ordering_and_batching() {
                             uv_rect: [0.0, 0.0, 1.0, 1.0],
                             opacity: 1.0,
                         }),
+                        filter_asset: None,
                     },
                 ],
             )
@@ -1106,6 +1116,7 @@ fn c_uniform_overrun_is_counted_and_layer_skipped() {
         wgsl: &plugin_shader_source(&reg, TINT_ID),
         vertex_entry: "vs_main",
         fragment_entry: "fs_main",
+        has_asset_binding: false,
     })
     .expect("register tint-color from the discovered bundle");
 
@@ -1148,6 +1159,7 @@ fn c_uniform_overrun_is_counted_and_layer_skipped() {
             active: true,
             uniform_bytes: &oversized,
             overlay: None,
+            filter_asset: None,
         }],
     );
     ctx.queue().submit([enc.finish()]);
@@ -1235,6 +1247,7 @@ fn c_custom_file_sticker_alpha_regions_render_correctly() {
                     uv_rect: eval.uv_rect,
                     opacity: eval.opacity,
                 }),
+                filter_asset: None,
             }],
         )
         .expect("custom-file sticker frame");
@@ -1351,6 +1364,7 @@ fn d_output_ring_delivers_yuyv_with_plugins_active() {
             wgsl: &plugin_shader_source(&reg, TINT_ID),
             vertex_entry: "vs_main",
             fragment_entry: "fs_main",
+            has_asset_binding: false,
         })
         .expect("register tint-color");
 
@@ -1447,6 +1461,7 @@ fn e_device_lost_quarantines_tint_and_sticker_assets_redecode() {
             wgsl: &plugin_shader_source(&reg, TINT_ID),
             vertex_entry: "vs_main",
             fragment_entry: "fs_main",
+            has_asset_binding: false,
         })
         .expect("register tint-color");
 
@@ -1656,6 +1671,7 @@ fn f_steady_300_frame_loop_is_zero_alloc() {
             wgsl: &plugin_shader_source(&reg, TINT_ID),
             vertex_entry: "vs_main",
             fragment_entry: "fs_main",
+            has_asset_binding: false,
         })
         .expect("register tint-color");
 

@@ -136,6 +136,10 @@ pub struct FilterPluginShaderDesc<'a> {
     pub vertex_entry: &'a str,
     /// Fragment entry point name.
     pub fragment_entry: &'a str,
+    /// `true` when the shader declares `@group(1)` asset bindings
+    /// (`texture_2d_array<f32>` at binding 0 + `sampler` at binding 1), reusing
+    /// the compositor's overlay asset layout (M6 spec §6.3).
+    pub has_asset_binding: bool,
 }
 
 /// Which dispatch a registered plugin shader serves (spec §5.6B):
@@ -175,6 +179,9 @@ pub struct LayerFrameInput<'a> {
     pub uniform_bytes: &'a [u8],
     /// Overlay placement override for `Overlay` layers.
     pub overlay: Option<OverlayInstanceInput>,
+    /// Optional registered overlay-asset slot for asset-backed Tier-1 `Filter`
+    /// plugins (`@group(1)` binding; ignored by non-asset filters).
+    pub filter_asset: Option<u32>,
 }
 
 /// Which texture a composited frame landed on, for the UI preview presenter
@@ -236,6 +243,9 @@ struct PluginEntry {
     bind_group: Option<wgpu::BindGroup>,
     /// Which dispatch serves this plugin (spec §5.6B).
     kind: PluginShaderKind,
+    /// `true` when this Tier-1 filter pipeline includes `@group(1)` asset
+    /// bindings (reusing `overlay_bgl`).
+    has_asset_binding: bool,
     /// `Filter` plugins only: the two ping-pong-state bind groups over the
     /// plugin's ring and the shared 5-binding filter layout (`src_tex` = the
     /// active target, `cam_tex`, `mask_tex`, `linear_sampler`). `None` until
@@ -388,6 +398,13 @@ impl MatteSlot<'_> {
         match self {
             Self::Borrowed(matte) => matte,
             Self::Owned(matte) => matte,
+        }
+    }
+
+    fn get_mut(&mut self) -> Option<&mut MattePipeline> {
+        match self {
+            Self::Borrowed(_) => None,
+            Self::Owned(matte) => Some(matte),
         }
     }
 }
@@ -1260,6 +1277,12 @@ impl<'m> LayerCompositor<'m> {
         self.matte.get()
     }
 
+    /// Mutable access to the owned matte pipeline (returns `None` when the
+    /// compositor borrows an external matte via [`Self::new`]).
+    pub fn matte_mut(&mut self) -> Option<&mut MattePipeline> {
+        self.matte.get_mut()
+    }
+
     /// Off-hot-path reconciliation (spec §5.7, AM-30): recreate the ping-pong
     /// targets when the output preset changed, rebuild the camera-bound and
     /// ping-pong-bound bind groups, push `config.matte_edge` into the matte
@@ -1294,10 +1317,7 @@ impl<'m> LayerCompositor<'m> {
         self.matte
             .get()
             .set_matte_edge(&self.queue, config.matte_edge, ph);
-        let mask_view = match config.matte_edge.band() {
-            MatteEdgeBand::None => self.matte.get().raw_mask_view(),
-            _ => self.matte.get().feathered_mask_view(),
-        };
+        let mask_view = self.matte.get().output_mask_view();
 
         // Camera view + blit bind group (the camera texture may have changed).
         let cam_view = camera_base.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1885,6 +1905,7 @@ impl<'m> LayerCompositor<'m> {
             uniform_ring,
             bind_group: Some(bind_group),
             kind: PluginShaderKind::Interactive,
+            has_asset_binding: false,
             filter_bind_groups: None,
         });
         Ok(())
@@ -1940,11 +1961,20 @@ impl<'m> LayerCompositor<'m> {
                 label: Some("greencam-compositor-filter-plugin"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(desc.wgsl)),
             });
-        let layout = pipeline_layout(
-            &self.device,
-            "greencam-compositor-filter-plugin-pl",
-            &self.filter_plugin_bgl,
-        );
+        let layout = if desc.has_asset_binding {
+            self.device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("greencam-compositor-filter-plugin-asset-pl"),
+                    bind_group_layouts: &[Some(&self.filter_plugin_bgl), Some(&self.overlay_bgl)],
+                    immediate_size: 0,
+                })
+        } else {
+            pipeline_layout(
+                &self.device,
+                "greencam-compositor-filter-plugin-pl",
+                &self.filter_plugin_bgl,
+            )
+        };
         let pipeline = self
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1989,6 +2019,7 @@ impl<'m> LayerCompositor<'m> {
             uniform_ring,
             bind_group: None,
             kind: PluginShaderKind::Filter,
+            has_asset_binding: desc.has_asset_binding,
             // Built in `sync_pipelines` (needs the camera/mask views); the
             // frame loop skips cleanly while `None`.
             filter_bind_groups: None,
@@ -2116,6 +2147,7 @@ mod tests {
             active: true,
             uniform_bytes: &[],
             overlay: None,
+            filter_asset: None,
         }
     }
 
@@ -2463,5 +2495,336 @@ mod tests {
         attribute_spans(|_q| None, &[], 1.0, &mut out);
         assert!(out.layers.is_empty());
         assert_eq!(out.unattributed_ns, 0);
+    }
+
+    #[test]
+    fn asset_backed_filter_plugin_binds_group1_and_skips_missing_asset() {
+        const ASSET_FILTER_WGSL: &str = r#"
+            struct Uniforms { header: vec4<f32>, }
+            @group(0) @binding(0) var<uniform> u: Uniforms;
+            @group(0) @binding(1) var src_tex: texture_2d<f32>;
+            @group(0) @binding(2) var cam_tex: texture_2d<f32>;
+            @group(0) @binding(3) var mask_tex: texture_2d<f32>;
+            @group(0) @binding(4) var linear_sampler: sampler;
+            @group(1) @binding(0) var asset_tex: texture_2d_array<f32>;
+            @group(1) @binding(1) var asset_sampler: sampler;
+
+            struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, }
+            @vertex
+            fn vs_main(@builtin(vertex_index) idx: u32) -> VOut {
+                let xy = array<vec2<f32>, 3>(vec2(0.0, 0.0), vec2(2.0, 0.0), vec2(0.0, 2.0))[idx];
+                return VOut(vec4(xy * 2.0 - 1.0, 0.0, 1.0), xy);
+            }
+            @fragment
+            fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+                let uv = vec2(in.uv.x, 1.0 - in.uv.y);
+                let _s = textureSample(src_tex, linear_sampler, uv);
+                let _m = textureSample(mask_tex, linear_sampler, uv);
+                return textureSample(asset_tex, asset_sampler, uv, 0);
+            }
+        "#;
+
+        let ctx = headless();
+        let matte = MattePipeline::new(ctx.device(), ctx.queue());
+        let mut comp = LayerCompositor::new(&ctx, &matte).expect("compositor");
+        comp.register_filter_plugin_shader(FilterPluginShaderDesc {
+            plugin_id: "test.asset_filter",
+            wgsl: ASSET_FILTER_WGSL,
+            vertex_entry: "vs_main",
+            fragment_entry: "fs_main",
+            has_asset_binding: true,
+        })
+        .expect("register asset filter");
+
+        let asset_tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-asset-filter-tex"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        ctx.queue().write_texture(
+            asset_tex.as_image_copy(),
+            &[0u8, 255, 128, 255].repeat(16),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: Some(4),
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        let asset_view = asset_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let slot = comp.register_overlay_asset(&asset_view);
+
+        let camera = camera_base(&ctx);
+        let mut f = layer(7, LayerKind::Filter);
+        f.plugin_id = "test.asset_filter".to_owned();
+        let cfg = config(vec![f]);
+        comp.sync_pipelines(&camera, &cfg);
+
+        // Missing asset skips cleanly (base blit only, 0 swaps).
+        let mut enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-asset-skip"),
+            });
+        let frame = comp.encode_frame(
+            &mut enc,
+            &camera,
+            &cfg,
+            &[LayerFrameInput {
+                instance_id: 7,
+                active: true,
+                uniform_bytes: &[0u8; 16],
+                overlay: None,
+                filter_asset: None,
+            }],
+        );
+        ctx.queue().submit([enc.finish()]);
+        assert_eq!(frame.render_passes_executed, 1);
+        assert_eq!(frame.ping_pong_swaps, 0);
+
+        // Out-of-range slot also skips cleanly.
+        let mut enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-asset-oob"),
+            });
+        let frame = comp.encode_frame(
+            &mut enc,
+            &camera,
+            &cfg,
+            &[LayerFrameInput {
+                instance_id: 7,
+                active: true,
+                uniform_bytes: &[0u8; 16],
+                overlay: None,
+                filter_asset: Some(99),
+            }],
+        );
+        ctx.queue().submit([enc.finish()]);
+        assert_eq!(frame.render_passes_executed, 1);
+        assert_eq!(frame.ping_pong_swaps, 0);
+
+        // Valid asset slot binds @group(1) and executes the pass.
+        let mut enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-asset-ok"),
+            });
+        let frame = comp.encode_frame(
+            &mut enc,
+            &camera,
+            &cfg,
+            &[LayerFrameInput {
+                instance_id: 7,
+                active: true,
+                uniform_bytes: &[0u8; 16],
+                overlay: None,
+                filter_asset: Some(slot),
+            }],
+        );
+        ctx.queue().submit([enc.finish()]);
+        let _ = ctx.device().poll(wgpu::PollType::Poll);
+        assert_eq!(frame.render_passes_executed, 2);
+        assert_eq!(frame.ping_pong_swaps, 1);
+    }
+
+    #[test]
+    fn effective_requires_capability_triggers_matte_apply_for_filter_plugin() {
+        let ctx = headless();
+        let matte = MattePipeline::new(ctx.device(), ctx.queue());
+        let mut mask =
+            vec![0u8; crate::matte::MASK_SIZE as usize * crate::matte::MASK_SIZE as usize];
+        for row in mask.chunks_mut(crate::matte::MASK_SIZE as usize) {
+            row[..128].fill(255);
+        }
+        matte.upload_mask_r8(ctx.queue(), &mask);
+        let mut comp = LayerCompositor::new(&ctx, &matte).expect("compositor");
+
+        let camera = camera_base(&ctx);
+        let mut f = layer(1, LayerKind::Filter);
+        f.scope = LayerScope::All;
+        f.requires = vec![greencam_core::CapabilityId::Matting];
+        let mut cfg = config(vec![f]);
+        cfg.matte_edge = greencam_core::MatteEdge::clamped(8, 0.5);
+        comp.sync_pipelines(&camera, &cfg);
+
+        // Run one frame; because layer declares `requires: [Matting]`,
+        // `frame_loop.rs` must call `matte.apply(encoder)` even though scope == All.
+        let mut enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test-effective-matting"),
+            });
+        let _ = comp.encode_frame(&mut enc, &camera, &cfg, &[input(1)]);
+        ctx.queue().submit([enc.finish()]);
+        let _ = ctx.device().poll(wgpu::PollType::Poll);
+
+        // Read back feathered_mask_view to confirm matte blur ran (non-zero left half).
+        let read_tex = ctx.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("test-matte-check"),
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let probe_mod = ctx
+            .device()
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("test-matte-check-wgsl"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(
+                    r#"
+                    @group(0) @binding(0) var t: texture_2d<f32>;
+                    @group(0) @binding(1) var s: sampler;
+                    @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                        let p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0))[i];
+                        return vec4(p, 0.0, 1.0);
+                    }
+                    @fragment fn fs() -> @location(0) vec4<f32> {
+                        let r = textureSampleLevel(t, s, vec2(0.1, 0.5), 0.0).r;
+                        return vec4(r, r, r, 1.0);
+                    }
+                    "#,
+                )),
+            });
+        let bgl = ctx
+            .device()
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[
+                    texture_entry(0, wgpu::TextureViewDimension::D2),
+                    sampler_entry(1),
+                ],
+            });
+        let pl = pipeline_layout(ctx.device(), "test-matte-check-pl", &bgl);
+        let pipe = ctx
+            .device()
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &probe_mod,
+                    entry_point: Some("vs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &probe_mod,
+                    entry_point: Some("fs"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let bg = ctx.device().create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(
+                        comp.matte().feathered_mask_view(),
+                    ),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&comp.linear_sampler),
+                },
+            ],
+        });
+        let read_view = read_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let rb = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 256 * 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = ctx
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &read_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            read_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &rb,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(4),
+                },
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        ctx.queue().submit([enc.finish()]);
+        let done = Arc::new(AtomicU8::new(0));
+        let done_cb = Arc::clone(&done);
+        rb.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            done_cb.store(if r.is_ok() { 1 } else { 2 }, Ordering::Release);
+        });
+        while done.load(Ordering::Acquire) == 0 {
+            let _ = ctx.device().poll(wgpu::PollType::Poll);
+        }
+        assert_eq!(done.load(Ordering::Acquire), 1);
+        let mapped = rb.slice(..).get_mapped_range().unwrap();
+        assert_eq!(
+            mapped[0], 255,
+            "matte.apply must run when enabled filter declares requires=[Matting]"
+        );
     }
 }

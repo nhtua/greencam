@@ -9,6 +9,7 @@ use greencam_core::{FrameFormat, FrameLayout, YuvColorSpace};
 pub mod host;
 pub mod mock;
 pub mod preview;
+pub mod setup_helper;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -16,9 +17,13 @@ pub mod linux;
 /// M5 Task 2 (spec §6.1B): the OS-blind host facade `greencam-ui` uses to
 /// enumerate/open devices and sinks without any `target_os` cfg of its own.
 pub use host::{
-    create_output_sink, current_platform, enumerate_capture_devices, enumerate_output_sinks,
-    open_capture, probe_capture_permission, vcam_setup_helper_available, CaptureDeviceInfo,
+    create_output_sink, current_platform, diagnose_system_deps, enumerate_capture_devices,
+    enumerate_output_sinks, open_capture, probe_capture_permission, run_system_deps_setup,
+    run_system_deps_setup_streaming, vcam_setup_helper_available, CaptureDeviceInfo,
     OutputSinkDescriptor, MOCK_DEVICE_ID, PIPEWIRE_SINK_ID, PREVIEW_SINK_ID, V4L2LOOPBACK_SINK_ID,
+};
+pub use setup_helper::{
+    preview_install_command, DistroFamily, GpuVendor, SetupEvent, SetupResult, SystemDepsReport,
 };
 
 #[cfg(all(target_os = "linux", feature = "backend-linux"))]

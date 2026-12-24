@@ -219,6 +219,7 @@ fn rt(id: u64) -> LayerFrameInput<'static> {
         active: true,
         uniform_bytes: &[],
         overlay: None,
+        filter_asset: None,
     }
 }
 
@@ -234,6 +235,7 @@ fn rt_overlay(id: u64, asset: u32) -> LayerFrameInput<'static> {
             uv_rect: [0.0, 0.0, 1.0, 1.0],
             opacity: 1.0,
         }),
+        filter_asset: None,
     }
 }
 
@@ -922,4 +924,95 @@ fn borrow<'a>(x: &'a str) -> &'a str { x }
     // Sanity: the same tokens in real code are still caught next to a comment.
     let mixed = "// device.create_buffer(&d);\nlet b = device.create_buffer(&d2);\n";
     assert_eq!(banned_constructors_in(mixed), vec!["create_buffer"]);
+}
+
+/// M6 Task 9 zero-alloc gate: `RenderEngine` with `ModelInputPipeline` and
+/// matting channel mailboxes attached stays zero-`countme`-growth and
+/// zero-pipeline-cache-miss across 300 steady-state frames.
+#[test]
+fn steady_state_300_frame_loop_with_ai_channels_is_zero_alloc() {
+    use greencam_core::{
+        layer::ModelInputPreset, triple_mailbox_with, EpName, FrameSeq, LetterboxUv, MaskFormat,
+        MatteChannelFrame, ModelInputFrame,
+    };
+
+    let _guard = acquire_countme_lock();
+    countme::enable(true);
+
+    let (mut engine, mut capture) = build_engine();
+    let (input_tx, _input_rx) = triple_mailbox_with(|_| ModelInputFrame {
+        rgb8: vec![0u8; ModelInputPreset::M256.rgb8_byte_len()],
+        ..Default::default()
+    });
+    let (mut matte_tx, matte_rx) = triple_mailbox_with(|_| MatteChannelFrame {
+        data: vec![0u8; (MASK_SIZE * MASK_SIZE) as usize],
+        width: MASK_SIZE,
+        height: MASK_SIZE,
+        format: MaskFormat::AlphaR8,
+        uv_rect: LetterboxUv::IDENTITY,
+        seq: FrameSeq(0),
+        pts_ns: 0,
+        provider: EpName::Cpu,
+    });
+    matte_tx.write_with(|m| {
+        m.data.fill(128);
+        m.seq = FrameSeq(1);
+    });
+    matte_tx.publish();
+    engine.attach_ai_channels(
+        input_tx,
+        matte_rx,
+        ModelInputPreset::M256,
+        Box::new(|| {}),
+        Box::new(|| {}),
+    );
+
+    let png = solid_png(GREEN);
+    let handle = engine
+        .textures_mut()
+        .request_asset(0, AssetSource::EncodedPngBytes(Arc::from(png.as_slice())));
+    let ready = wait_asset_ready(&mut engine, &handle);
+    let slot = engine
+        .register_overlay_asset(&ready)
+        .expect("overlay asset registered");
+
+    let (cfg, inputs) = stack_5(slot);
+    let mut writer = engine.ingest_mut().writer();
+    let mut record = LoopRecord::new();
+
+    for _ in 0..WARMUP_FRAMES {
+        feed_with(&mut engine, &mut writer, &mut capture, 1000);
+        let frame = engine.render_frame(&cfg, &inputs).expect("warmup frame");
+        assert_eq!(frame.render_passes_executed, PASSES_5);
+    }
+
+    let baseline = countme::get::<LoopRecord>();
+    let misses_before = engine.counters().pipeline_cache_misses;
+    let enqueued_before = engine.ai_downscale_enqueued().expect("ai attached");
+
+    for _ in 0..STEADY_FRAMES {
+        feed_with(&mut engine, &mut writer, &mut capture, 1000);
+        let frame = engine.render_frame(&cfg, &inputs).expect("steady frame");
+        assert_eq!(frame.render_passes_executed, PASSES_5);
+        assert_eq!(frame.ping_pong_swaps, SWAPS_5);
+        record.frames_rendered += 1;
+    }
+
+    let after = countme::get::<LoopRecord>();
+    assert_eq!(
+        after.total - baseline.total,
+        0,
+        "AI-attached steady-state loop must allocate zero LoopRecords"
+    );
+    assert_eq!(after.live, baseline.live);
+    assert_eq!(record.frames_rendered, STEADY_FRAMES);
+    assert_eq!(
+        engine.counters().pipeline_cache_misses,
+        misses_before,
+        "AI-attached steady-state loop must incur zero pipeline-cache misses"
+    );
+    assert!(
+        engine.ai_downscale_enqueued().unwrap_or(0) > enqueued_before,
+        "AI downscale ring must actively run while PersonCutout is enabled"
+    );
 }

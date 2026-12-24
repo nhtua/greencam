@@ -55,10 +55,14 @@ use std::borrow::Cow;
 use std::fmt;
 
 use greencam_core::{
-    layer::{AspectMode, BlendMode, LayerKind, LayerScope, OutputPreset, PassScale},
-    HostError, PipelineConfig, PipelineError, StageTimingRing,
+    layer::{
+        AspectMode, BlendMode, LayerKind, LayerScope, ModelInputPreset, OutputPreset, PassScale,
+    },
+    HostError, MatteChannelFrame, ModelInputFrame, PipelineConfig, PipelineError, StageTimingRing,
+    TripleConsumer, TripleProducer,
 };
 
+use crate::ai_input::ModelInputPipeline;
 use crate::cache::PipelineCacheStats;
 use crate::compositor::{
     background_blur_radius, CompositorError, CompositorFrame, FilterPluginShaderDesc,
@@ -108,6 +112,7 @@ struct PluginState {
     vertex_entry: String,
     fragment_entry: String,
     kind: PluginShaderKind,
+    has_asset_binding: bool,
     health: ShaderHealth,
 }
 
@@ -223,6 +228,22 @@ fn layers_need_blur(config: &PipelineConfig) -> bool {
     })
 }
 
+/// Optional attached AI channel plumbing (M6 Task 9, spec §6.3 item 4):
+/// owns the GPU [`ModelInputPipeline`] downscale ring plus the mailbox
+/// endpoints connecting the Render Thread to the AI Inference Thread.
+struct AiChannels {
+    pipeline: ModelInputPipeline,
+    input_tx: TripleProducer<ModelInputFrame>,
+    matte_rx: TripleConsumer<MatteChannelFrame>,
+    input_preset: ModelInputPreset,
+    /// Cached `TexA` view handle refreshed on `sync_pipelines` / recovery so
+    /// the hot path never borrows from `compositor` while `frame` is live.
+    tex_a_view: Option<wgpu::TextureView>,
+    wake: Box<dyn Fn() + Send + Sync>,
+    on_device_reset: Box<dyn Fn() + Send + Sync>,
+    downscale_enqueued: u64,
+}
+
 /// The Render Thread's single GPU submitter: owns the context, ingest ring,
 /// texture manager, matte pipeline, composable compositor, and the third-party
 /// shader health table, and drives the one-encoder/one-submit/one-poll frame
@@ -282,6 +303,8 @@ pub struct RenderEngine {
     /// [`Self::detach_output`] clears it so a detached session stays detached
     /// across rebuilds (spec §6.5 literal preview-only skip).
     output_config: Option<RingConfig>,
+    /// Optional AI inference channel wiring (M6 Task 9).
+    ai: Option<AiChannels>,
 }
 
 impl RenderEngine {
@@ -316,6 +339,7 @@ impl RenderEngine {
             output_ring: None,
             output_reader: None,
             output_config: None,
+            ai: None,
         })
     }
 
@@ -416,6 +440,67 @@ impl RenderEngine {
         self.output_ring
             .as_ref()
             .is_some_and(OutputReadbackRing::has_published_frame)
+    }
+
+    /// Attaches the demand-driven AI model-input downscale ring and matting
+    /// channel endpoints off the hot path (M6 Task 9, spec §6.3 item 4).
+    /// Replaces any previously attached AI channels.
+    pub fn attach_ai_channels(
+        &mut self,
+        input_tx: TripleProducer<ModelInputFrame>,
+        matte_rx: TripleConsumer<MatteChannelFrame>,
+        input_preset: ModelInputPreset,
+        wake: Box<dyn Fn() + Send + Sync>,
+        on_device_reset: Box<dyn Fn() + Send + Sync>,
+    ) {
+        let mut pipeline =
+            ModelInputPipeline::new(self.ctx.device(), self.ctx.queue(), input_preset);
+        let tex_a_view = self
+            .compositor
+            .as_ref()
+            .and_then(|c| c.preview_view(PreviewSlot::TargetA).cloned());
+        if let Some(view) = tex_a_view.as_ref() {
+            pipeline.prebind_source(view);
+        }
+        self.ai = Some(AiChannels {
+            pipeline,
+            input_tx,
+            matte_rx,
+            input_preset,
+            tex_a_view,
+            wake,
+            on_device_reset,
+            downscale_enqueued: 0,
+        });
+    }
+
+    /// Rebuilds the attached [`ModelInputPipeline`] for `preset` off the hot
+    /// path. No-op when detached or already at `preset`.
+    pub fn set_ai_input_preset(&mut self, preset: ModelInputPreset) {
+        let Some(ai) = self.ai.as_mut() else {
+            return;
+        };
+        if ai.input_preset == preset {
+            return;
+        }
+        let mut pipeline = ModelInputPipeline::new(self.ctx.device(), self.ctx.queue(), preset);
+        if let Some(view) = ai.tex_a_view.as_ref() {
+            pipeline.prebind_source(view);
+        }
+        ai.pipeline = pipeline;
+        ai.input_preset = preset;
+    }
+
+    /// Detaches AI channels so zero downscale passes or mask uploads run.
+    pub fn detach_ai_channels(&mut self) {
+        self.ai = None;
+    }
+
+    /// Diagnostic count of model-input downscale passes enqueued since attach
+    /// (or `None` when AI channels are detached).
+    #[must_use]
+    pub fn ai_downscale_enqueued(&self) -> Option<u64> {
+        self.ai.as_ref().map(|ai| ai.downscale_enqueued)
     }
 
     /// Render-Thread pump access to the attached ring (test/diagnostic use):
@@ -541,6 +626,7 @@ impl RenderEngine {
             vertex_entry: desc.vertex_entry.to_owned(),
             fragment_entry: desc.fragment_entry.to_owned(),
             kind: PluginShaderKind::Interactive,
+            has_asset_binding: false,
             health: ShaderHealth::Active,
         });
         Ok(())
@@ -566,6 +652,7 @@ impl RenderEngine {
             vertex_entry: desc.vertex_entry.to_owned(),
             fragment_entry: desc.fragment_entry.to_owned(),
             kind: PluginShaderKind::Filter,
+            has_asset_binding: desc.has_asset_binding,
             health: ShaderHealth::Active,
         });
         self.need_sync = true;
@@ -607,6 +694,7 @@ impl RenderEngine {
                     wgsl: &plugin.wgsl,
                     vertex_entry: &plugin.vertex_entry,
                     fragment_entry: &plugin.fragment_entry,
+                    has_asset_binding: plugin.has_asset_binding,
                 })?;
             }
         }
@@ -681,6 +769,15 @@ impl RenderEngine {
         // `TIMESTAMP_QUERY` (OPEN-UI-10 fallback).
         self.poll_layer_timings();
 
+        // M6 Task 9: drain any completed model-input readback slot into the
+        // inference mailbox (Render-Thread exclusive unmap, zero alloc) and
+        // wake the Inference Thread.
+        if let Some(ai) = self.ai.as_mut() {
+            if ai.pipeline.drain_completed(&mut ai.input_tx) {
+                (ai.wake)();
+            }
+        }
+
         // From here on `compositor` holds a reborrow of `self.compositor` that
         // must stay live until the returned frame, so every other access below
         // is a disjoint field path — never a whole-`self` method call.
@@ -688,6 +785,27 @@ impl RenderEngine {
             .compositor
             .as_mut()
             .ok_or(RenderError::DeviceLost(HostError::GpuDeviceLost))?;
+
+        // M6 Task 9: consume the latest matting channel snapshot (non-blocking)
+        // and upload via Queue::write_texture before sync/encode so any mask
+        // resize or uv_rect transition takes effect in this same frame.
+        if let Some(ai) = self.ai.as_mut() {
+            if let Some(matte) = compositor.matte_mut() {
+                let prev_size = matte.raw_mask_size();
+                let prev_unpad = matte.needs_unpad();
+                let uploaded = ai
+                    .matte_rx
+                    .try_read_with(|frame| {
+                        matte.upload_mask_from_frame(self.ctx.device(), self.ctx.queue(), frame);
+                    })
+                    .is_some();
+                if uploaded
+                    && (matte.raw_mask_size() != prev_size || matte.needs_unpad() != prev_unpad)
+                {
+                    self.need_sync = true;
+                }
+            }
+        }
 
         // Off-hot-path reconciliation only when the config's STRUCTURE or the
         // device changed (spec §6.2 item 2): non-structural drags (params,
@@ -731,6 +849,15 @@ impl RenderEngine {
             }
             self.structure_key = Some(PipelineStructureKey::from_config(config));
             compositor.sync_pipelines(self.ingest.camera_base(), config);
+            if let Some(ai) = self.ai.as_mut() {
+                ai.pipeline.invalidate_sources();
+                if let Some(tex_a_view) = compositor.preview_view(PreviewSlot::TargetA) {
+                    ai.pipeline.prebind_source(tex_a_view);
+                    ai.tex_a_view = Some(tex_a_view.clone());
+                } else {
+                    ai.tex_a_view = None;
+                }
+            }
         }
 
         // Re-register overlay assets after a rebuild once every asset is Ready.
@@ -750,8 +877,33 @@ impl RenderEngine {
             .ingest
             .encode_latest_into(&self.ctx, &mut encoder)
             .map_err(RenderError::Ingest)?;
-        let frame =
-            compositor.encode_frame(&mut encoder, self.ingest.camera_base(), config, inputs);
+        // M6 Task 9: encode demand-driven model-input downscale from the clean
+        // pre-effects `TexA` view immediately after `encode_blit` inside the
+        // single CommandEncoder (0 GPU work when no capability is active or both
+        // ring slots are occupied).
+        let ai_opt = self.ai.as_mut();
+        let frame = compositor.encode_frame_with_base_hook(
+            &mut encoder,
+            self.ingest.camera_base(),
+            config,
+            inputs,
+            |enc, tex_a_view| {
+                if let (Some(ai), Some(meta)) = (ai_opt, meta) {
+                    if config.effective_requires_any_capability() {
+                        let output_dims = config.output_preset.dimensions();
+                        if ai.pipeline.encode_downscale(
+                            enc,
+                            tex_a_view,
+                            output_dims,
+                            meta.seq,
+                            meta.pts_ns,
+                        ) {
+                            ai.downscale_enqueued += 1;
+                        }
+                    }
+                }
+            },
+        );
 
         // spec §5.2: pump the output readback ring (recycle/map/publish), then
         // encode the pack dispatch + slot copy into the SAME encoder — one
@@ -787,6 +939,9 @@ impl RenderEngine {
             if let Some(ring) = self.output_ring.as_mut() {
                 ring.mark_copy_submitted(slot);
             }
+        }
+        if let Some(ai) = self.ai.as_mut() {
+            ai.pipeline.arm_pending_maps();
         }
         let _ = self.ctx.device().poll(wgpu::PollType::Poll);
 
@@ -850,6 +1005,9 @@ impl RenderEngine {
         // nothing; DEFECT 4).
         self.textures.on_device_lost();
         self.compositor = None;
+        if let Some(ai) = self.ai.as_mut() {
+            ai.tex_a_view = None;
+        }
 
         // Step 4 — rebuild the context, then every GPU resource on the new device.
         // A failed rebuild leaves the lost flag set (or the compositor `None`),
@@ -896,6 +1054,24 @@ impl RenderEngine {
             }
         }
 
+        // Step 4 (M6 Task 9) — recreate ModelInputPipeline on the fresh device
+        // preserving attached mailbox endpoints, then notify InferenceEngine to
+        // reset recurrent model state.
+        if let Some(ai) = self.ai.as_mut() {
+            let mut pipeline =
+                ModelInputPipeline::new(self.ctx.device(), self.ctx.queue(), ai.input_preset);
+            let tex_a_view = self
+                .compositor
+                .as_ref()
+                .and_then(|c| c.preview_view(PreviewSlot::TargetA).cloned());
+            if let Some(view) = tex_a_view.as_ref() {
+                pipeline.prebind_source(view);
+            }
+            ai.pipeline = pipeline;
+            ai.tex_a_view = tex_a_view;
+            (ai.on_device_reset)();
+        }
+
         // Recreate plugin pipelines for still-active shaders only (each kind
         // through its own registration path); quarantined shaders stay out
         // until an explicit unquarantine_shader.
@@ -919,6 +1095,7 @@ impl RenderEngine {
                             wgsl: &plugin.wgsl,
                             vertex_entry: &plugin.vertex_entry,
                             fragment_entry: &plugin.fragment_entry,
+                            has_asset_binding: plugin.has_asset_binding,
                         });
                     }
                 }
@@ -1708,6 +1885,7 @@ mod tests {
                     active: true,
                     uniform_bytes: &[],
                     overlay: None,
+                    filter_asset: None,
                 });
                 LayerInstance {
                     instance_id: id,
@@ -1749,5 +1927,222 @@ mod tests {
                 "Background layer {id} draws four blur passes"
             );
         }
+    }
+
+    #[test]
+    fn ai_channels_skip_when_idle_and_apply_matte_and_reset_on_tdr() {
+        use greencam_core::{triple_mailbox_with, EpName, FrameSeq, LetterboxUv, MaskFormat};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let (mut engine, mut capture) = build_engine();
+        let (input_tx, mut input_rx) = triple_mailbox_with(|_| ModelInputFrame {
+            rgb8: vec![0u8; ModelInputPreset::M256.rgb8_byte_len()],
+            ..Default::default()
+        });
+        let (mut matte_tx, matte_rx) = triple_mailbox_with(|_| MatteChannelFrame {
+            data: vec![0u8; 256 * 256],
+            width: 256,
+            height: 256,
+            format: MaskFormat::AlphaR8,
+            uv_rect: LetterboxUv::IDENTITY,
+            seq: FrameSeq(0),
+            pts_ns: 0,
+            provider: EpName::Cpu,
+        });
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let resets = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let resets_cb = Arc::clone(&resets);
+        engine.attach_ai_channels(
+            input_tx,
+            matte_rx,
+            ModelInputPreset::M256,
+            Box::new(move || {
+                wakes_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+            Box::new(move || {
+                resets_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+
+        let mut writer = engine.ingest_mut().writer();
+        let feed_prep =
+            |eng: &mut RenderEngine, w: &mut CaptureIngestWriter, cap: &mut MockCapture| {
+                for _ in 0..500 {
+                    if w.fill_from_capture(cap).expect("fill").is_some() {
+                        return;
+                    }
+                    let dev = eng.ctx().device().clone();
+                    eng.ingest_mut()
+                        .ring_mut()
+                        .render_prepare_slots(&dev)
+                        .expect("prepare");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                panic!("no writable ingest slot");
+            };
+
+        // (a) With 0 active capabilities, zero downscale dispatches run.
+        let idle_cfg = passthrough_config();
+        assert!(!idle_cfg.effective_requires_any_capability());
+        for _ in 0..3 {
+            feed_prep(&mut engine, &mut writer, &mut capture);
+            let _ = engine.render_frame(&idle_cfg, &[]).expect("idle frame");
+        }
+        assert_eq!(engine.ai_downscale_enqueued(), Some(0));
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        assert!(input_rx.try_read_with(|_| ()).is_none());
+
+        // (b) Publish a MatteChannelFrame (left half = 255, right half = 0) and
+        // render a PersonCutout + Exposure filter stack; cutout keeps camera on
+        // the left and graded background on the right.
+        matte_tx.write_with(|m| {
+            m.width = 256;
+            m.height = 256;
+            m.format = MaskFormat::AlphaR8;
+            m.uv_rect = LetterboxUv::IDENTITY;
+            m.seq = FrameSeq(1);
+            for y in 0..256 {
+                for x in 0..256 {
+                    m.data[y * 256 + x] = if x < 128 { 255 } else { 0 };
+                }
+            }
+        });
+        matte_tx.publish();
+
+        let mut active_cfg = passthrough_config();
+        active_cfg.matte_edge = MatteEdge::clamped(0, 0.5);
+        active_cfg.layers = vec![
+            LayerInstance {
+                instance_id: 1,
+                plugin_id: String::new(),
+                kind: LayerKind::Filter,
+                enabled: true,
+                scope: LayerScope::All,
+                opacity: 1.0,
+                blend: BlendMode::SrcOver,
+                scale: PassScale::Full,
+                requires: Vec::new(),
+                params: vec![("exposure".to_owned(), ParamValue::Slider(-2.0))],
+            },
+            LayerInstance {
+                instance_id: 2,
+                plugin_id: String::new(),
+                kind: LayerKind::PersonCutout,
+                enabled: true,
+                scope: LayerScope::All,
+                opacity: 1.0,
+                blend: BlendMode::SrcOver,
+                scale: PassScale::Full,
+                requires: Vec::new(),
+                params: Vec::new(),
+            },
+        ];
+        assert!(active_cfg.effective_requires_any_capability());
+        let active_inputs = [
+            LayerFrameInput {
+                instance_id: 1,
+                active: true,
+                uniform_bytes: &[],
+                overlay: None,
+                filter_asset: None,
+            },
+            LayerFrameInput {
+                instance_id: 2,
+                active: true,
+                uniform_bytes: &[],
+                overlay: None,
+                filter_asset: None,
+            },
+        ];
+
+        let dev = engine.ctx().device().clone();
+        let queue = engine.ctx().queue().clone();
+        feed_prep(&mut engine, &mut writer, &mut capture);
+        let frame = engine
+            .render_frame(&active_cfg, &active_inputs)
+            .expect("active frame");
+
+        let stride = 256u32;
+        let rb = dev.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-ai-cutout-rb"),
+            size: u64::from(stride * 2),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let copy_px = |enc: &mut wgpu::CommandEncoder, x: u32, dst_off: u64| {
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: frame.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y: H / 2, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &rb,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: dst_off,
+                        bytes_per_row: Some(stride),
+                        rows_per_image: Some(1),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        };
+        copy_px(&mut enc, 80, 0);
+        copy_px(&mut enc, 560, u64::from(stride));
+        queue.submit([enc.finish()]);
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_cb = Arc::clone(&done);
+        rb.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            assert!(r.is_ok());
+            done_cb.store(true, Ordering::Release);
+        });
+        while !done.load(Ordering::Acquire) {
+            let _ = dev.poll(wgpu::PollType::Poll);
+        }
+        assert!(engine.ai_downscale_enqueued().unwrap_or(0) >= 1);
+        let mapped = rb.slice(..).get_mapped_range().unwrap();
+        let left_lum = u32::from(mapped[0]) + u32::from(mapped[1]) + u32::from(mapped[2]);
+        let right_lum = u32::from(mapped[stride as usize])
+            + u32::from(mapped[stride as usize + 1])
+            + u32::from(mapped[stride as usize + 2]);
+        drop(mapped);
+        rb.unmap();
+        assert!(
+            left_lum > right_lum,
+            "matte mask must keep brighter camera on left ({left_lum}) vs darkened bg on right ({right_lum})"
+        );
+
+        // Drain the queued downscale slot on the next tick so wake fires.
+        for _ in 0..200 {
+            feed_prep(&mut engine, &mut writer, &mut capture);
+            let _ = engine.render_frame(&active_cfg, &active_inputs);
+            if wakes.load(Ordering::Relaxed) >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            wakes.load(Ordering::Relaxed) >= 1,
+            "wake must fire on completed downscale"
+        );
+        assert!(input_rx.try_read_with(|f| f.rgb8.len()).is_some());
+
+        // (c) Simulated TDR invokes on_device_reset and preserves attached AI channels.
+        engine.ctx().simulate_device_lost();
+        assert!(matches!(
+            engine.render_frame(&active_cfg, &active_inputs),
+            Err(RenderError::DeviceLost(_))
+        ));
+        assert_eq!(resets.load(Ordering::Relaxed), 1);
+        assert!(engine.ai_downscale_enqueued().is_some());
     }
 }

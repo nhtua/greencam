@@ -10,7 +10,7 @@
 //!
 //! Layout: compact 28 px status strip (truncation priority: capture summary
 //! → VRAM → UI Δ → gate pill always kept; clickable `Over` pill reveals the
-//! heaviest-layer detail) + collapsible 188 px drawer (`Timing | Engine |
+//! heavier-layer detail) + collapsible 248 px drawer (`Timing | Engine |
 //! Plugins` tabs at `< 1440 px`, 3 columns at `≥ 1440 px`).
 
 use egui::{vec2, Align, Frame, Id, Label, Layout, Margin, ScrollArea, Sense, Ui};
@@ -31,8 +31,8 @@ use super::layer_stack::humanize;
 
 /// Compact status-strip height (`ui-ux` §4.6).
 pub const BAR_HEIGHT: f32 = 28.0;
-/// Expanded drawer height (`ui-ux` §4.6).
-pub const DRAWER_HEIGHT: f32 = 188.0;
+/// Expanded drawer height (`ui-ux` §4.6 + 3 extra rows of text).
+pub const DRAWER_HEIGHT: f32 = 248.0;
 /// Responsive breakpoint: tabbed drawer below, 3 columns at/above.
 pub const WIDE_BREAKPOINT: f32 = 1440.0;
 
@@ -126,7 +126,7 @@ pub fn render(
         actions,
     );
     if drawer_open {
-        render_drawer(ui, strings, ctrl, manifests, folded, data, state);
+        render_drawer(ui, vm, strings, ctrl, manifests, folded, data, state);
     }
 }
 
@@ -303,8 +303,10 @@ fn heaviest_detail(
 /// Expanded drawer: 3 tabs (`Timing | Engine | Plugins`) at `< 1440 px`,
 /// 3 columns at `≥ 1440 px` (`ui-ux` §4.6). AccessKit announcements on
 /// transitions are emitted by the shell (T11).
+#[allow(clippy::too_many_arguments)]
 fn render_drawer(
     ui: &mut Ui,
+    vm: &UiViewModel,
     strings: &StringTable,
     ctrl: &AppController,
     manifests: &[PluginManifest],
@@ -322,8 +324,8 @@ fn render_drawer(
                 .show(ui, |ui| {
                     if wide {
                         ui.columns(3, |columns| {
-                            timing_tab(&mut columns[0], strings, folded, data);
-                            engine_tab(&mut columns[1], strings, ctrl, data);
+                            timing_tab(&mut columns[0], vm, strings, folded, data);
+                            engine_tab(&mut columns[1], vm, strings, ctrl, data);
                             plugins_tab(&mut columns[2], strings, ctrl, manifests);
                         });
                     } else {
@@ -343,8 +345,8 @@ fn render_drawer(
                         });
                         ui.separator();
                         match state.tab {
-                            DiagTab::Timing => timing_tab(ui, strings, folded, data),
-                            DiagTab::Engine => engine_tab(ui, strings, ctrl, data),
+                            DiagTab::Timing => timing_tab(ui, vm, strings, folded, data),
+                            DiagTab::Engine => engine_tab(ui, vm, strings, ctrl, data),
                             DiagTab::Plugins => plugins_tab(ui, strings, ctrl, manifests),
                         }
                     }
@@ -356,6 +358,7 @@ fn render_drawer(
 /// and the timestamp-source pill (`ui-ux` §4.6).
 fn timing_tab(
     ui: &mut Ui,
+    vm: &UiViewModel,
     strings: &StringTable,
     folded: &FoldedDiagnostics,
     data: &DiagnosticsBarData,
@@ -374,6 +377,20 @@ fn timing_tab(
         if let Some(summary) = folded.stage(stage) {
             timing_row(ui, strings, strings.get(key), summary);
         }
+    }
+    if let Some(summary) = folded.postprocess().or(vm.diagnostics.ai_postprocess) {
+        timing_row(ui, strings, strings.get(StrKey::StagePostprocess), summary);
+    }
+    if folded.ai_cpu_ep_fallback() || vm.diagnostics.ai_cpu_ep_fallback {
+        ui.colored_label(
+            theme::STATE_INFO_TEXT,
+            strings.get(StrKey::AiStatusCpuFallback),
+        );
+    } else if vm.ai_telemetry.decoupled_30hz {
+        ui.colored_label(
+            theme::STATE_WARN_TEXT,
+            strings.get(StrKey::DiagDecoupled30Hz),
+        );
     }
     ui.separator();
     if let Some(summary) = folded.total_active() {
@@ -411,19 +428,33 @@ fn timing_row(ui: &mut Ui, strings: &StringTable, label: &str, summary: StageSum
     });
 }
 
-/// Engine tab: prefs-backed rows + shell-supplied runtime cells.
-fn engine_tab(ui: &mut Ui, strings: &StringTable, ctrl: &AppController, data: &DiagnosticsBarData) {
+/// Engine tab: prefs-backed rows + live AI telemetry + shell-supplied runtime cells.
+fn engine_tab(
+    ui: &mut Ui,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    ctrl: &AppController,
+    data: &DiagnosticsBarData,
+) {
     let prefs = ctrl.prefs();
-    engine_row(
-        ui,
-        strings.get(StrKey::EngineModel),
-        prefs.model_id.as_str(),
-    );
+    let active_model = vm
+        .ai_telemetry
+        .active_model_id
+        .as_deref()
+        .unwrap_or(prefs.model_id.as_str());
+    engine_row(ui, strings.get(StrKey::DiagActiveModel), active_model);
     engine_row(
         ui,
         strings.get(StrKey::EngineModelInput),
         &prefs.model_input.to_string(),
     );
+    if let Some(prefix) = &vm.ai_telemetry.active_model_sha256_prefix {
+        engine_row(
+            ui,
+            strings.get(StrKey::DiagDigest),
+            &format!("sha256:{prefix}"),
+        );
+    }
     engine_row(
         ui,
         strings.get(StrKey::EngineResolution),
@@ -443,17 +474,47 @@ fn engine_tab(ui: &mut Ui, strings: &StringTable, ctrl: &AppController, data: &D
         strings.get(StrKey::EngineMirrorOutput),
         strings.get(StrKey::MirrorDivergentCaption),
     );
-    // M5: no EP chain, no active AI capabilities.
-    engine_row(
-        ui,
-        strings.get(StrKey::EngineEpChain),
-        strings.get(StrKey::EpNoneM5),
-    );
-    engine_row(
-        ui,
-        strings.get(StrKey::EngineAiCaps),
-        strings.get(StrKey::AiCapabilitiesNone),
-    );
+    let ep_value = if vm.ai_telemetry.model_loading {
+        strings.get(StrKey::AiStatusLoading).to_owned()
+    } else {
+        match vm.ai_telemetry.active_ep {
+            Some(ep) => ep.to_string(),
+            None if !vm.ai_telemetry.gpu_provider_available => {
+                strings.get(StrKey::DiagNoGpuProvider).to_owned()
+            }
+            None => strings.get(StrKey::EpNoneM5).to_owned(),
+        }
+    };
+    engine_row(ui, strings.get(StrKey::DiagActiveEp), &ep_value);
+    let caps_value = if ctrl.effective_requires_matting() {
+        format!("matting (lag {})", vm.ai_telemetry.mask_seq_lag)
+    } else {
+        strings.get(StrKey::AiCapabilitiesNone).to_owned()
+    };
+    engine_row(ui, strings.get(StrKey::DiagCapabilities), &caps_value);
+    if vm.cpu_ep_clamped {
+        engine_row(
+            ui,
+            strings.get(StrKey::DiagMaskClamp),
+            strings.get(StrKey::M256ClampBadge),
+        );
+    }
+    if let Some(warmup_ms) = vm.ai_telemetry.warmup_ms {
+        engine_row(
+            ui,
+            strings.get(StrKey::DiagLastWarmup),
+            &format!(
+                "{warmup_ms:.0} ms ({})",
+                strings.get(StrKey::DiagWarmupExcluded)
+            ),
+        );
+    }
+    if let Some(err) = vm.ai_telemetry.last_error.as_deref() {
+        ui.add(
+            egui::Label::new(egui::RichText::new(err).color(theme::STATE_ERROR_TEXT))
+                .wrap_mode(egui::TextWrapMode::Wrap),
+        );
+    }
     if let (Some(used), Some(total)) = (data.pipeline_cache_used, data.pipeline_cache_total) {
         engine_row(
             ui,

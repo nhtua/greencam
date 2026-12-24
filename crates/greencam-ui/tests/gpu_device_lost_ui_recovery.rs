@@ -153,6 +153,7 @@ fn plugin_input<'a>(uniform: &'a [u8]) -> LayerFrameInput<'a> {
         active: true,
         uniform_bytes: uniform,
         overlay: None,
+        filter_asset: None,
     }
 }
 

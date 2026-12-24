@@ -18,9 +18,14 @@ use naga::ShaderStage;
 /// Workspace-root `plugins/` directory (this crate lives at `<root>/crates/greencam-plugin`).
 const PLUGINS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins");
 
-const PROOF_PLUGINS: [&str; 2] = ["tint-color", "image-sticker"];
+const PROOF_PLUGINS: [&str; 4] = [
+    "tint-color",
+    "image-sticker",
+    "green-backdrop",
+    "virtual-background",
+];
 
-/// (a) Both packages discover from the workspace `plugins/` dir and land in
+/// (a) All four bundled packages discover from the workspace `plugins/` dir and land in
 /// `PluginState::Enabled` with host-derived `trusted == false` (AM-4).
 #[test]
 fn both_proof_plugins_discover_enabled_and_untrusted() {
@@ -29,7 +34,7 @@ fn both_proof_plugins_discover_enabled_and_untrusted() {
     assert_eq!(
         registry.plugins().len(),
         PROOF_PLUGINS.len(),
-        "exactly the two proof bundles should be discovered, got {:?}",
+        "exactly the four bundled plugins should be discovered, got {:?}",
         registry
             .plugins()
             .iter()

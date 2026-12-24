@@ -3,12 +3,15 @@
 //! the app core never touches the clipboard, dialogs, GPUs, or threads
 //! directly.
 
+use std::path::PathBuf;
+
 use greencam_core::CaptureReq;
 
+use crate::app::command::ModelPickerTarget;
 use crate::app::port::OutputCmd;
 
 /// One side effect for the shell/runtime to execute (exact frozen variant
-/// set, spec §6.3).
+/// set, spec §6.3, plus M6 Model Manager additive variants).
 #[derive(Clone, Debug)]
 pub enum AppEffect {
     /// Copy a remediation command to the clipboard
@@ -37,4 +40,20 @@ pub enum AppEffect {
     SendOutputCmd(OutputCmd),
     /// Restore a shader quarantined after a TDR trap (spec §6.6).
     UnquarantineShader(String),
+    // ---- M6 Model Manager side effects (additive) ----
+    /// Open an external HTTPS URL in the user's system browser off the frame tick.
+    OpenExternalUrl(String),
+    /// Open the native file picker filtered strictly to `.onnx`.
+    OpenModelFilePicker { target: ModelPickerTarget },
+    /// Trigger a background HTTPS download for a catalog model ID.
+    StartModelDownload(String),
+    /// Cancel an in-flight model download by catalog ID.
+    CancelModelDownload(String),
+    /// Delete an installed model by catalog ID (drains active session first).
+    DeleteModel(String),
+    /// Notify the inference runtime to select/reload a model.
+    SelectAiModel {
+        model_id: String,
+        user_path: Option<PathBuf>,
+    },
 }

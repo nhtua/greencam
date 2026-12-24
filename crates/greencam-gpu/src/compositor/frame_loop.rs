@@ -20,6 +20,7 @@ use std::time::Instant;
 
 use greencam_core::{
     budget::MAX_UNIFORM_BYTES,
+    inference::CapabilityId,
     layer::{
         BlendMode, LayerInstance, LayerKind, LayerScope, MatteEdgeBand, ParamValue, PassScale,
         PipelineConfig,
@@ -135,6 +136,20 @@ impl<'m> LayerCompositor<'m> {
         config: &'a PipelineConfig,
         inputs: &[LayerFrameInput<'_>],
     ) -> CompositorFrame<'a> {
+        self.encode_frame_with_base_hook(encoder, camera_base, config, inputs, |_, _| {})
+    }
+
+    /// Variant of [`Self::encode_frame`] that invokes `on_base_ready` with the
+    /// clean aspect-corrected, mirrored `TexA` view immediately after the base
+    /// blit and before any layer pass overwrites `TexA`.
+    pub fn encode_frame_with_base_hook<'a>(
+        &'a mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        camera_base: &'a wgpu::Texture,
+        config: &'a PipelineConfig,
+        inputs: &[LayerFrameInput<'_>],
+        on_base_ready: impl FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView),
+    ) -> CompositorFrame<'a> {
         // spec §5.7 step 5 fallback: when the adapter lacks `TIMESTAMP_QUERY`,
         // record a CPU wall-clock span of this encode into the compositor's
         // `StageTimingRing` (`StageId::Composite`). Stack-only — `Instant` is
@@ -191,14 +206,14 @@ impl<'m> LayerCompositor<'m> {
 
         // Step 2 — base fill: `camera_base` -> TexA (AM-28).
         self.encode_blit(encoder, camera_base, config, 0, &mut state);
+        // Let demand-driven AI downscale read the clean pre-effects `TexA`
+        // before any layer pass can overwrite ping-pong target A.
+        on_base_ready(encoder, &self.targets[0].view);
 
         // Step 3 — demand-driven matte (spec §5.7): the blur passes are
         // encoded by the matte pipeline itself and are never counted as
         // compositor passes; the pre-built mask bindings match its band.
-        let needs_matte = config.layers.iter().any(|layer| {
-            layer.enabled
-                && (layer.kind == LayerKind::PersonCutout || layer.scope != LayerScope::All)
-        });
+        let needs_matte = config.effective_requires_capability(CapabilityId::Matting);
         if needs_matte {
             self.matte.get().apply(encoder);
         }
@@ -928,6 +943,15 @@ impl<'m> LayerCompositor<'m> {
             // the pair (the engine marks `need_sync` on filter registration).
             None => return,
         };
+        let asset_slot = if plugin.has_asset_binding {
+            match input.filter_asset {
+                Some(slot) if (slot as usize) < self.overlay_assets.len() => Some(slot as usize),
+                // Asset still decoding or invalid slot: skip cleanly.
+                _ => return,
+            }
+        } else {
+            None
+        };
         self.queue.write_buffer(
             &plugin.uniform_ring,
             pos as u64 * MAX_UNIFORM_BYTES as u64,
@@ -1002,6 +1026,9 @@ impl<'m> LayerCompositor<'m> {
             });
             pass.set_pipeline(&plugin.pipeline);
             pass.set_bind_group(0, bind_group, &[offset]);
+            if let Some(slot) = asset_slot {
+                pass.set_bind_group(1, &self.overlay_assets[slot].bind_group, &[]);
+            }
             pass.draw(0..3, 0..1);
             drop(pass);
             state.passes += 1;
@@ -1051,6 +1078,9 @@ impl<'m> LayerCompositor<'m> {
         });
         pass.set_pipeline(&plugin.pipeline);
         pass.set_bind_group(0, bind_group, &[offset]);
+        if let Some(slot) = asset_slot {
+            pass.set_bind_group(1, &self.overlay_assets[slot].bind_group, &[]);
+        }
         pass.draw(0..3, 0..1);
         drop(pass);
         state.passes += 1;

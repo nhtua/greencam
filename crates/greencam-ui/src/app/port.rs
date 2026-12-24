@@ -3,10 +3,12 @@
 //! Implemented by `PipelineSession` (live, Task 7) and by [`MockPipeline`]
 //! (deterministic headless tests).
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use greencam_core::{CaptureReq, FrameLayout, PipelineConfig, SinkKind, SinkState};
+use greencam_core::{CaptureReq, EpName, FrameLayout, PipelineConfig, SinkKind, SinkState};
 use greencam_io::RawCaptureFormat;
 
 /// Output-sink commands handled by the Output Thread off the UI thread
@@ -112,7 +114,65 @@ impl fmt::Display for RenderError {
 
 impl std::error::Error for RenderError {}
 
-/// The app-core ↔ render/output seam (exact frozen method set, spec §6.3).
+/// Per-model download status projected to the Model Manager UI.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum ModelDownloadState {
+    #[default]
+    NotInstalled,
+    Downloading {
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    },
+    Converting {
+        percent: u8,
+        stage: String,
+    },
+    Verifying,
+    Installed,
+    Failed(String),
+}
+
+/// Live AI engine and Model Manager telemetry snapshot polled by the UI.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AiTelemetryView {
+    pub active_ep: Option<EpName>,
+    pub gpu_provider_available: bool,
+    pub cpu_ep_clamped: bool,
+    pub active_capabilities: u32,
+    pub active_model_id: Option<String>,
+    pub active_model_sha256_prefix: Option<String>,
+    pub model_loading: bool,
+    pub warmup_ms: Option<f32>,
+    pub mask_seq_lag: u64,
+    pub decoupled_30hz: bool,
+    pub last_error: Option<String>,
+    pub installed_models: Vec<String>,
+    pub download_states: BTreeMap<String, ModelDownloadState>,
+    pub download_logs: BTreeMap<String, Vec<String>>,
+    pub preprocess_ns: u64,
+    pub inference_ns: u64,
+    pub postprocess_ns: u64,
+}
+
+/// Actions sent to the Model Manager via [`PipelinePort::model_manager_action`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ModelManagerAction {
+    Download(String),
+    Cancel(String),
+    Delete(String),
+    ImportAndConvert {
+        model_id: String,
+        source_path: PathBuf,
+        input_side: u32,
+    },
+    Select {
+        model_id: String,
+        user_path: Option<PathBuf>,
+    },
+}
+
+/// The app-core ↔ render/output seam (exact frozen method set, spec §6.3,
+/// plus M6 AI telemetry & Model Manager default no-op methods).
 pub trait PipelinePort {
     /// Publish an immutable pipeline config snapshot (`Arc`, AM-6/AM-35).
     fn publish_config(&mut self, cfg: Arc<PipelineConfig>);
@@ -140,6 +200,14 @@ pub trait PipelinePort {
     fn negotiated_wire_format(&self) -> Option<RawCaptureFormat> {
         None
     }
+    /// Poll the latest AI inference & Model Manager telemetry snapshot.
+    fn poll_ai_telemetry(&self) -> AiTelemetryView {
+        AiTelemetryView::default()
+    }
+    /// Forward a Model Manager action to the runtime.
+    fn model_manager_action(&mut self, _action: ModelManagerAction) {}
+    /// Retry loading the active AI model (e.g. after installing `libonnxruntime.so`).
+    fn retry_ai_model(&mut self) {}
 }
 
 /// Deterministic headless [`PipelinePort`] (spec §6.3): records every call
@@ -169,6 +237,10 @@ pub struct MockPipeline {
     /// The [`PipelinePort::negotiated_wire_format`] value (finding 17); set
     /// it to drive the negotiated-mode display in headless tests.
     pub negotiated_codec: Option<RawCaptureFormat>,
+    /// Canned AI telemetry returned by [`PipelinePort::poll_ai_telemetry`].
+    pub ai_telemetry: AiTelemetryView,
+    /// Recorded [`PipelinePort::model_manager_action`] calls.
+    pub model_actions: Vec<ModelManagerAction>,
 }
 
 impl Default for MockPipeline {
@@ -192,6 +264,8 @@ impl Default for MockPipeline {
             ticks: 0,
             active_sink: None,
             negotiated_codec: None,
+            ai_telemetry: AiTelemetryView::default(),
+            model_actions: Vec::new(),
         }
     }
 }
@@ -228,5 +302,13 @@ impl PipelinePort for MockPipeline {
 
     fn negotiated_wire_format(&self) -> Option<RawCaptureFormat> {
         self.negotiated_codec
+    }
+
+    fn poll_ai_telemetry(&self) -> AiTelemetryView {
+        self.ai_telemetry.clone()
+    }
+
+    fn model_manager_action(&mut self, action: ModelManagerAction) {
+        self.model_actions.push(action);
     }
 }

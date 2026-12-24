@@ -1,17 +1,28 @@
-// Separable box blur for the 256x256 R8Unorm matte mask (M2 Task 4, spec §5.4;
-// `04` §7-§8; AM-3, AM-28, AM-29). One pre-built pipeline runs twice per frame:
-// horizontal (raw_mask -> blur_tmp, dir = (1, 0)) then vertical (blur_tmp ->
-// feathered_mask, dir = (0, 1)). The radius is precomputed on the CPU by
-// `mask_blur_radius` (scaled to mask resolution, clamped to <= 16 taps per
-// side), so the loop below has a constant trip bound. R8Unorm is never
-// storage-bound (AM-29): the mask arrives via `Queue::write_texture` and blur
-// results are render attachments sampled through a nearest ClampToEdge sampler.
+// Separable box blur + LetterboxUv un-pad for the R8Unorm matte mask
+// (M2 Task 4, M6 Task 4, spec §5.4 & §6.3; AM-3, AM-28, AM-29).
+//
+// `raw_mask` holds the raw model mask at the model's exact resolution
+// (192², 256², 512², 1024²). `blur_tmp` and `feathered_mask` run at the
+// output-aligned channel resolution (default 256², configurable to 512²).
+//
+// Three modes driven by one pre-built pipeline:
+// 1. `feather_px == 0 && uv_rect == IDENTITY`: CPU skips both passes (0 GPU cost).
+// 2. `feather_px == 0 && uv_rect != IDENTITY`: single un-pad pass
+//    (`dir == (0, 0)`, `radius == 0`) flips V directly so `feathered_mask` row 0
+//    matches `raw_mask` at `uv_rect.y`.
+// 3. `feather_px > 0`: horizontal pass (`dir == (1, 0)`, applies `uv_rect`
+//    un-pad) then vertical pass (`dir == (0, 1)`, `uv_rect == IDENTITY`,
+//    cancels Pass 1's V inversion).
+//
+// R8Unorm is never storage-bound (AM-29): masks arrive via `Queue::write_texture`
+// and results are render attachments sampled through a nearest ClampToEdge sampler.
 
 struct MatteEdgeUniforms {
     radius: u32,
     dir_x: f32,
     dir_y: f32,
     texel_step: f32,
+    uv_rect: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: MatteEdgeUniforms;
@@ -23,10 +34,6 @@ struct VertexOut {
     @location(0) uv: vec2<f32>,
 }
 
-// Fullscreen triangle covering the whole 256x256 mask: visible NDC [-1,1]^2
-// maps to xy in [0,1]^2, so uv spans exactly [0, 1]^2 across the target. Both
-// blur passes use this same triangle and uv convention, so pass 2 samples
-// exactly the texel pass 1 wrote (identity mapping, no row flip needed).
 const TRIANGLE_XY: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
     vec2<f32>(0.0, 0.0),
     vec2<f32>(2.0, 0.0),
@@ -47,22 +54,24 @@ const MAX_TAPS_PER_SIDE: u32 = 16u;
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) f32 {
+    // Single-pass un-pad mode sets dir == (0, 0) and must flip V once so
+    // framebuffer row 0 maps to the top edge of `uv_rect` (`uv_rect.y`).
+    let single_pass = uniforms.dir_x == 0.0 && uniforms.dir_y == 0.0;
+    let base_uv = select(in.uv, vec2<f32>(in.uv.x, 1.0 - in.uv.y), single_pass);
+
     // Clamp defensively even though the CPU already bounds radius to 0..=16.
     let r = min(uniforms.radius, MAX_TAPS_PER_SIDE);
     let dir = vec2<f32>(uniforms.dir_x, uniforms.dir_y);
     var sum = 0.0;
     var count = 0.0;
-    // Constant-bound loop (at most 2 * 16 + 1 iterations): taps run from -r to
-    // +r along `dir` and the loop breaks once past +r. Nearest + ClampToEdge
-    // sampling at pixel-center uv makes every tap an exact texel fetch, so the
-    // result is a box blur; `count` is always >= 1 (the o = -r tap never breaks).
     for (var i: u32 = 0u; i < 2u * MAX_TAPS_PER_SIDE + 1u; i++) {
-        let o = i32(i) - i32(r); // tap offset in -r .. +r
+        let o = i32(i) - i32(r);
         if (o > i32(r)) {
             break;
         }
-        let uv = in.uv + dir * (uniforms.texel_step * f32(o));
-        sum += textureSampleLevel(mask_tex, mask_sampler, uv, 0.0).r;
+        let out_uv = base_uv + dir * (uniforms.texel_step * f32(o));
+        let raw_uv = out_uv * uniforms.uv_rect.zw + uniforms.uv_rect.xy;
+        sum += textureSampleLevel(mask_tex, mask_sampler, raw_uv, 0.0).r;
         count += 1.0;
     }
     return sum / count;

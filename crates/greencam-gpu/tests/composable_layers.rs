@@ -155,6 +155,7 @@ fn rt(id: u64) -> LayerFrameInput<'static> {
         active: true,
         uniform_bytes: &[],
         overlay: None,
+        filter_asset: None,
     }
 }
 
@@ -164,6 +165,7 @@ fn rt_overlay(id: u64, overlay: OverlayInstanceInput) -> LayerFrameInput<'static
         active: true,
         uniform_bytes: &[],
         overlay: Some(overlay),
+        filter_asset: None,
     }
 }
 
@@ -697,6 +699,7 @@ fn e_inactive_interactive_layer_runs_zero_passes() {
                 active: false,
                 uniform_bytes: &[255, 0, 255, 255],
                 overlay: None,
+                filter_asset: None,
             },
         ],
     );
@@ -721,6 +724,7 @@ fn e_inactive_interactive_layer_runs_zero_passes() {
                 active: true,
                 uniform_bytes: &plugin_magenta_uniform(),
                 overlay: None,
+                filter_asset: None,
             },
         ],
     );
@@ -772,6 +776,7 @@ fn f_oversized_uniform_drops_write_and_counts_overrun() {
                 active: true,
                 uniform_bytes: &oversized,
                 overlay: None,
+                filter_asset: None,
             },
         ],
     );
@@ -797,6 +802,7 @@ fn f_oversized_uniform_drops_write_and_counts_overrun() {
                 active: true,
                 uniform_bytes: &at_limit,
                 overlay: None,
+                filter_asset: None,
             },
         ],
     );
@@ -1101,6 +1107,7 @@ fn tier1_input<'a>(id: u64, uniform: &'a [u8]) -> LayerFrameInput<'a> {
         active: true,
         uniform_bytes: uniform,
         overlay: None,
+        filter_asset: None,
     }
 }
 
@@ -1119,6 +1126,7 @@ fn tier1_filter_plugin_samples_src_mask_uniform_at_every_scale() {
         wgsl: FILTER_PLUGIN_WGSL,
         vertex_entry: "vs_main",
         fragment_entry: "fs_main",
+        has_asset_binding: false,
     })
     .expect("register Tier-1 filter plugin");
 
@@ -1182,6 +1190,7 @@ fn tier1_filter_plugin_overuniform_payload_is_counted_and_skipped() {
         wgsl: FILTER_PLUGIN_WGSL,
         vertex_entry: "vs_main",
         fragment_entry: "fs_main",
+        has_asset_binding: false,
     })
     .expect("register Tier-1 filter plugin");
 
@@ -1202,6 +1211,7 @@ fn tier1_filter_plugin_overuniform_payload_is_counted_and_skipped() {
             active: true,
             uniform_bytes: &oversized,
             overlay: None,
+            filter_asset: None,
         }],
     );
     ctx.queue().submit([enc.finish()]);
@@ -1281,6 +1291,7 @@ fn tier1_filter_plugin_quarantines_on_device_lost_without_builtin_fallback() {
             wgsl: FILTER_PLUGIN_WGSL,
             vertex_entry: "vs_main",
             fragment_entry: "fs_main",
+            has_asset_binding: false,
         })
         .expect("register Tier-1 filter plugin");
     feed(&mut engine, &mut capture);
@@ -1432,6 +1443,7 @@ fn m_duplicate_plugin_ids_rejected_before_cap_on_both_kinds() {
         wgsl: FILTER_PLUGIN_WGSL,
         vertex_entry: "vs_main",
         fragment_entry: "fs_main",
+        has_asset_binding: false,
     })
     .expect("register Tier-1 filter plugin");
 
@@ -1466,5 +1478,6 @@ fn m_duplicate_plugin_ids_rejected_before_cap_on_both_kinds() {
         wgsl: FILTER_PLUGIN_WGSL,
         vertex_entry: "vs_main",
         fragment_entry: "fs_main",
+        has_asset_binding: false,
     }));
 }

@@ -1,0 +1,448 @@
+//! OS-blind system dependencies diagnosis and setup-helper contracts.
+//!
+//! Covers the two system prerequisites GreenCam cannot embed in its own process:
+//! 1. The Linux `v4l2loopback` virtual-camera kernel module + persistent config.
+//! 2. The runtime `libonnxruntime.so` shared library loaded by `greencam-ai`.
+//!
+//! All privileged actions run strictly inside a user-initiated `pkexec` call
+//! (native polkit password dialog) — the GreenCam binary itself never runs as
+//! root and never loads kernel modules automatically.
+
+use std::fmt;
+
+/// Detected Linux distribution family from `/etc/os-release`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DistroFamily {
+    ArchManjaro,
+    DebianUbuntu,
+    FedoraRhel,
+    Unknown,
+}
+
+impl fmt::Display for DistroFamily {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::ArchManjaro => "Arch / Manjaro",
+            Self::DebianUbuntu => "Debian / Ubuntu",
+            Self::FedoraRhel => "Fedora / RHEL",
+            Self::Unknown => "Unknown Linux",
+        };
+        f.write_str(name)
+    }
+}
+
+/// Detected primary GPU vendor from PCI sysfs vendor IDs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GpuVendor {
+    Amd,
+    Nvidia,
+    Intel,
+    Unknown,
+}
+
+impl fmt::Display for GpuVendor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::Amd => "AMD",
+            Self::Nvidia => "NVIDIA",
+            Self::Intel => "Intel",
+            Self::Unknown => "Unknown",
+        };
+        f.write_str(name)
+    }
+}
+
+/// Diagnostic snapshot used to decide which system dependencies need installing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SystemDepsReport {
+    pub distro: DistroFamily,
+    pub distro_id: String,
+    pub kernel_release: String,
+    pub gpu_vendor: GpuVendor,
+    pub v4l2loopback_ready: bool,
+    pub onnxruntime_ready: bool,
+    pub pkexec_available: bool,
+    pub sudo_available: bool,
+}
+
+impl SystemDepsReport {
+    /// `true` when every diagnosed dependency is already present.
+    #[must_use]
+    pub const fn all_ready(&self) -> bool {
+        self.v4l2loopback_ready && self.onnxruntime_ready
+    }
+}
+
+/// Outcome returned after running the user-initiated setup helper.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SetupResult {
+    /// Missing packages/config were installed successfully.
+    Installed { message: String },
+    /// Everything was already present; no privileged action was needed.
+    AlreadyReady,
+    /// User dismissed or failed the polkit password dialog.
+    Cancelled,
+    /// Detected OS/distro does not yet have a verified automated recipe.
+    Unsupported { message: String },
+    /// Installation exited with an error.
+    Failed { message: String },
+}
+
+/// Live streaming events emitted during a user-initiated setup run.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SetupEvent {
+    /// One line of installer stdout/stderr.
+    Log(String),
+    /// Estimated completion fraction (`0.0..=1.0`) and short stage label.
+    Progress { fraction: f32, stage: String },
+    /// Terminal outcome of the setup run.
+    Finished(SetupResult),
+}
+
+/// Maps a single `pacman` / shell output line to an approximate `(fraction, stage)` update.
+#[must_use]
+pub fn parse_pacman_progress(line: &str) -> Option<(f32, &'static str)> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("synchronizing package databases") {
+        Some((0.10, "Syncing package databases…"))
+    } else if lower.contains("resolving dependencies") {
+        Some((0.15, "Resolving dependencies…"))
+    } else if lower.contains("looking for conflicting packages") {
+        Some((0.20, "Checking packages…"))
+    } else if lower.contains("retrieving packages") || lower.contains("downloading ") {
+        Some((0.40, "Downloading packages…"))
+    } else if lower.contains("checking keys") || lower.contains("checking keyring") {
+        Some((0.58, "Checking package keys…"))
+    } else if lower.contains("checking package integrity") {
+        Some((0.66, "Verifying package integrity…"))
+    } else if lower.contains("loading package files") {
+        Some((0.72, "Loading packages…"))
+    } else if lower.contains("checking for file conflicts") {
+        Some((0.78, "Checking file conflicts…"))
+    } else if lower.contains("checking available disk space") {
+        Some((0.82, "Checking disk space…"))
+    } else if lower.contains("installing ")
+        || lower.contains("upgrading ")
+        || lower.contains("reinstalling ")
+    {
+        Some((0.88, "Installing packages…"))
+    } else if lower.contains("running post-transaction hooks") || lower.contains("dkms") {
+        Some((0.94, "Running hooks & DKMS build…"))
+    } else if lower.contains("modprobe") {
+        Some((0.98, "Loading virtual camera module…"))
+    } else {
+        None
+    }
+}
+
+/// Returns the human-readable shell script preview if an automated recipe applies.
+#[must_use]
+pub fn preview_install_command(report: &SystemDepsReport) -> Option<String> {
+    build_install_script(report).ok()
+}
+
+impl SetupResult {
+    /// Short human-readable summary suitable for UI toast/status display.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Installed { message } => message.clone(),
+            Self::AlreadyReady => "System dependencies are already installed.".to_owned(),
+            Self::Cancelled => "System setup was cancelled.".to_owned(),
+            Self::Unsupported { message } | Self::Failed { message } => message.clone(),
+        }
+    }
+}
+
+/// Parses `/etc/os-release` content into `(DistroFamily, primary_id)`.
+#[must_use]
+pub fn parse_os_release(content: &str) -> (DistroFamily, String) {
+    let mut id = String::new();
+    let mut id_like = String::new();
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if let Some(val) = line.strip_prefix("ID=") {
+            id = unquote_os_release(val).to_ascii_lowercase();
+        } else if let Some(val) = line.strip_prefix("ID_LIKE=") {
+            id_like = unquote_os_release(val).to_ascii_lowercase();
+        }
+    }
+
+    let matches_any = |needle_set: &[&str]| -> bool {
+        needle_set.iter().any(|n| id == *n)
+            || id_like
+                .split_whitespace()
+                .any(|tok| needle_set.contains(&tok))
+    };
+
+    let family = if matches_any(&["arch", "manjaro", "endeavouros", "cachyos", "garuda"]) {
+        DistroFamily::ArchManjaro
+    } else if matches_any(&["debian", "ubuntu", "linuxmint", "pop", "zorin"]) {
+        DistroFamily::DebianUbuntu
+    } else if matches_any(&["fedora", "rhel", "centos", "rocky", "almalinux"]) {
+        DistroFamily::FedoraRhel
+    } else {
+        DistroFamily::Unknown
+    };
+
+    (family, id)
+}
+
+fn unquote_os_release(raw: &str) -> &str {
+    raw.trim().trim_matches('"').trim_matches('\'')
+}
+
+/// Resolves the Arch / Manjaro kernel-headers package name from `uname -r`.
+///
+/// Examples:
+/// - `"7.3.9-1-MANJARO"` → `"linux73-headers"`
+/// - `"6.12.4-1-MANJARO"` → `"linux612-headers"`
+/// - `"6.12.4-1-lts"` → `"linux-lts-headers"`
+/// - `"6.12.4-arch1-1"` → `"linux-headers"`
+#[must_use]
+pub fn arch_kernel_headers_pkg(distro_id: &str, kernel_release: &str) -> String {
+    let lower_rel = kernel_release.to_ascii_lowercase();
+    if distro_id == "manjaro" || lower_rel.contains("manjaro") {
+        let mut parts = kernel_release.split('.');
+        if let (Some(major), Some(minor_raw)) = (parts.next(), parts.next()) {
+            let minor: String = minor_raw.chars().take_while(char::is_ascii_digit).collect();
+            if !major.is_empty() && major.chars().all(|c| c.is_ascii_digit()) && !minor.is_empty() {
+                return format!("linux{major}{minor}-headers");
+            }
+        }
+    }
+    if lower_rel.contains("-lts") {
+        "linux-lts-headers".to_owned()
+    } else if lower_rel.contains("-zen") {
+        "linux-zen-headers".to_owned()
+    } else if lower_rel.contains("-hardened") {
+        "linux-hardened-headers".to_owned()
+    } else {
+        "linux-headers".to_owned()
+    }
+}
+
+/// Chooses the primary GPU vendor from PCI vendor ID strings (`"0x1002"`, `"0x10de"`, `"0x8086"`).
+///
+/// Prefers discrete-capable vendors (`AMD` / `NVIDIA`) over `Intel` when multiple GPUs exist.
+#[must_use]
+pub fn select_gpu_vendor(vendor_ids: &[&str]) -> GpuVendor {
+    let mut saw_amd = false;
+    let mut saw_intel = false;
+    for raw in vendor_ids {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "0x10de" => return GpuVendor::Nvidia,
+            "0x1002" => saw_amd = true,
+            "0x8086" => saw_intel = true,
+            _ => {}
+        }
+    }
+    if saw_amd {
+        GpuVendor::Amd
+    } else if saw_intel {
+        GpuVendor::Intel
+    } else {
+        GpuVendor::Unknown
+    }
+}
+
+/// Selects the matching Arch `extra` `onnxruntime` package name for `gpu_vendor`.
+#[must_use]
+pub const fn arch_onnxruntime_pkg(gpu_vendor: GpuVendor) -> &'static str {
+    match gpu_vendor {
+        GpuVendor::Nvidia => "onnxruntime-opt-cuda",
+        GpuVendor::Amd => "onnxruntime-opt-rocm",
+        GpuVendor::Intel | GpuVendor::Unknown => "onnxruntime-cpu",
+    }
+}
+
+/// Builds a strict, non-interactive shell script for the detected distro.
+///
+/// Only the verified **Arch / Manjaro** recipe executes privileged commands.
+/// Unverified distros return `Err(SetupResult::Unsupported { .. })` with exact
+/// manual guidance rather than guessing unverified root commands.
+pub fn build_install_script(report: &SystemDepsReport) -> Result<String, SetupResult> {
+    if report.all_ready() {
+        return Err(SetupResult::AlreadyReady);
+    }
+
+    match report.distro {
+        DistroFamily::ArchManjaro => {
+            let mut pkgs: Vec<String> = Vec::new();
+            if !report.v4l2loopback_ready {
+                let headers = arch_kernel_headers_pkg(&report.distro_id, &report.kernel_release);
+                debug_assert!(headers
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+                pkgs.push(headers);
+                pkgs.push("v4l2loopback-dkms".to_owned());
+                pkgs.push("dkms".to_owned());
+                pkgs.push("base-devel".to_owned());
+            }
+            if !report.onnxruntime_ready {
+                pkgs.push(arch_onnxruntime_pkg(report.gpu_vendor).to_owned());
+            }
+
+            let mut script = String::new();
+            if !pkgs.is_empty() {
+                script.push_str("pacman -S --needed --noconfirm ");
+                script.push_str(&pkgs.join(" "));
+                script.push('\n');
+            }
+            if !report.v4l2loopback_ready {
+                script.push_str("printf 'v4l2loopback\\n' > /etc/modules-load.d/v4l2loopback.conf\n");
+                script.push_str(
+                    "printf 'options v4l2loopback video_nr=10 exclusive_caps=1 card_label=\"VirtualCam\"\\n' > /etc/modprobe.d/v4l2loopback.conf\n",
+                );
+                script.push_str(
+                    "modprobe v4l2loopback video_nr=10 exclusive_caps=1 card_label=\"VirtualCam\"\n",
+                );
+            }
+            Ok(script)
+        }
+        DistroFamily::DebianUbuntu => Err(SetupResult::Unsupported {
+            message: format!(
+                "Detected {} (kernel {}): automated setup is verified on Arch/Manjaro only. Install v4l2loopback-dkms and a libonnxruntime.so (>= 1.29) build manually, or set ORT_DYLIB_PATH.",
+                report.distro, report.kernel_release
+            ),
+        }),
+        DistroFamily::FedoraRhel => Err(SetupResult::Unsupported {
+            message: format!(
+                "Detected {} (kernel {}): automated setup is verified on Arch/Manjaro only. Enable RPM Fusion free for v4l2loopback (with Secure Boot MOK signing if enabled) and provide libonnxruntime.so (>= 1.29) via ORT_DYLIB_PATH.",
+                report.distro, report.kernel_release
+            ),
+        }),
+        DistroFamily::Unknown => Err(SetupResult::Unsupported {
+            message: format!(
+                "Unsupported OS/distribution ('{}', kernel {}): install v4l2loopback and libonnxruntime.so (>= 1.29) manually, or set ORT_DYLIB_PATH.",
+                report.distro_id, report.kernel_release
+            ),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_os_release_for_supported_and_unknown_distros() {
+        let manjaro = "NAME=\"Manjaro Linux\"\nID=manjaro\nID_LIKE=arch\n";
+        assert_eq!(
+            parse_os_release(manjaro),
+            (DistroFamily::ArchManjaro, "manjaro".to_owned())
+        );
+
+        let ubuntu = "ID=ubuntu\nID_LIKE=debian\n";
+        assert_eq!(
+            parse_os_release(ubuntu),
+            (DistroFamily::DebianUbuntu, "ubuntu".to_owned())
+        );
+
+        let fedora = "ID=\"fedora\"\n";
+        assert_eq!(
+            parse_os_release(fedora),
+            (DistroFamily::FedoraRhel, "fedora".to_owned())
+        );
+
+        let other = "ID=nixos\n";
+        assert_eq!(
+            parse_os_release(other),
+            (DistroFamily::Unknown, "nixos".to_owned())
+        );
+    }
+
+    #[test]
+    fn maps_kernel_headers_and_gpu_onnxruntime_packages() {
+        assert_eq!(
+            arch_kernel_headers_pkg("manjaro", "7.3.9-1-MANJARO"),
+            "linux73-headers"
+        );
+        assert_eq!(
+            arch_kernel_headers_pkg("manjaro", "6.12.14-1-MANJARO"),
+            "linux612-headers"
+        );
+        assert_eq!(
+            arch_kernel_headers_pkg("arch", "6.12.1-arch1-1"),
+            "linux-headers"
+        );
+        assert_eq!(
+            arch_kernel_headers_pkg("arch", "6.6.70-1-lts"),
+            "linux-lts-headers"
+        );
+        assert_eq!(select_gpu_vendor(&["0x8086", "0x1002"]), GpuVendor::Amd);
+        assert_eq!(select_gpu_vendor(&["0x1002", "0x10de"]), GpuVendor::Nvidia);
+        assert_eq!(select_gpu_vendor(&["0x8086"]), GpuVendor::Intel);
+        assert_eq!(select_gpu_vendor(&[]), GpuVendor::Unknown);
+        assert_eq!(arch_onnxruntime_pkg(GpuVendor::Amd), "onnxruntime-opt-rocm");
+        assert_eq!(
+            arch_onnxruntime_pkg(GpuVendor::Nvidia),
+            "onnxruntime-opt-cuda"
+        );
+        assert_eq!(arch_onnxruntime_pkg(GpuVendor::Intel), "onnxruntime-cpu");
+    }
+
+    #[test]
+    fn builds_minimal_arch_script_and_rejects_unverified_distros() {
+        let both_missing = SystemDepsReport {
+            distro: DistroFamily::ArchManjaro,
+            distro_id: "manjaro".to_owned(),
+            kernel_release: "7.3.9-1-MANJARO".to_owned(),
+            gpu_vendor: GpuVendor::Amd,
+            v4l2loopback_ready: false,
+            onnxruntime_ready: false,
+            pkexec_available: true,
+            sudo_available: true,
+        };
+        let script = build_install_script(&both_missing).expect("arch script");
+        assert!(script.contains("pacman -S --needed --noconfirm linux73-headers v4l2loopback-dkms dkms base-devel onnxruntime-opt-rocm"));
+        assert!(script.contains("/etc/modules-load.d/v4l2loopback.conf"));
+        assert!(script.contains("modprobe v4l2loopback video_nr=10 exclusive_caps=1"));
+
+        let ort_only = SystemDepsReport {
+            v4l2loopback_ready: true,
+            ..both_missing.clone()
+        };
+        let script = build_install_script(&ort_only).expect("ort-only script");
+        assert_eq!(
+            script,
+            "pacman -S --needed --noconfirm onnxruntime-opt-rocm\n"
+        );
+        assert!(!script.contains("modprobe"));
+
+        let ready = SystemDepsReport {
+            v4l2loopback_ready: true,
+            onnxruntime_ready: true,
+            ..both_missing.clone()
+        };
+        assert_eq!(build_install_script(&ready), Err(SetupResult::AlreadyReady));
+
+        let fedora = SystemDepsReport {
+            distro: DistroFamily::FedoraRhel,
+            distro_id: "fedora".to_owned(),
+            ..both_missing
+        };
+        assert!(matches!(
+            build_install_script(&fedora),
+            Err(SetupResult::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn parses_pacman_progress_milestones() {
+        assert_eq!(
+            parse_pacman_progress(":: Retrieving packages..."),
+            Some((0.40, "Downloading packages…"))
+        );
+        assert_eq!(
+            parse_pacman_progress("installing onnxruntime-opt-rocm..."),
+            Some((0.88, "Installing packages…"))
+        );
+        assert_eq!(
+            parse_pacman_progress(":: Running post-transaction hooks..."),
+            Some((0.94, "Running hooks & DKMS build…"))
+        );
+        assert_eq!(parse_pacman_progress("plain noise line"), None);
+    }
+}

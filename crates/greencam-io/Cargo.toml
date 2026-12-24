@@ -41,6 +41,9 @@ greencam-gpu = { path = "../greencam-gpu" }
 # `plugins/*.gcplug` bundles through this crate. Dev-only — the runtime
 # `[dependencies]` above stay plugin-free and wgpu-free (00 §3).
 greencam-plugin = { path = "../greencam-plugin" }
+# M6 Task 14: hardware #[ignore] matting/system gates exercise the AI plane.
+# Dev-only — runtime `[dependencies]` remain AI-free and wgpu-free (00 §3).
+greencam-ai = { path = "../greencam-ai" }
 criterion = "0.7"
 countme = { version = "3.0.1", features = ["enable"] }
 
