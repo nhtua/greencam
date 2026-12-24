@@ -613,19 +613,19 @@ fn filter_hot_load_upgrade_and_uninstall_active_layers() {
         target_subpath: None,
     });
     dispatch_plugin_effects(effects, &port);
-    let view_v1 = wait_installed(&port, "hot-matting", "1.0.0");
+    let view_v1 = wait_installed(&port, "acme-hot-matting-hot-matting", "1.0.0");
     assert!(view_v1
         .installed_listings
         .iter()
-        .any(|l| l.id == "hot-matting" && l.version == "1.0.0"));
+        .any(|l| l.id == "acme-hot-matting-hot-matting" && l.version == "1.0.0"));
     sync_manifests(&mut controller, &port);
 
     // 2. Add 2 active LayerInstances, select one, publish, render & assert matting + 0 drops.
     let id1 = controller
-        .instantiate_layer("hot-matting")
+        .instantiate_layer("acme-hot-matting-hot-matting")
         .expect("instantiate first hot-matting layer");
     let id2 = controller
-        .instantiate_layer("hot-matting")
+        .instantiate_layer("acme-hot-matting-hot-matting")
         .expect("instantiate second hot-matting layer");
     assert_ne!(id1, id2);
     controller.apply(UiCommand::SelectLayer(Some(id1)));
@@ -691,11 +691,11 @@ fn filter_hot_load_upgrade_and_uninstall_active_layers() {
         target_subpath: None,
     });
     dispatch_plugin_effects(up_effects, &port);
-    let _view_v2 = wait_installed(&port, "hot-matting", "1.1.0");
+    let _view_v2 = wait_installed(&port, "acme-hot-matting-hot-matting", "1.1.0");
     sync_manifests(&mut controller, &port);
     assert_eq!(
         controller
-            .manifest("hot-matting")
+            .manifest("acme-hot-matting-hot-matting")
             .map(|m| m.version.as_str()),
         Some("1.1.0")
     );
@@ -711,11 +711,11 @@ fn filter_hot_load_upgrade_and_uninstall_active_layers() {
     );
 
     // 4. Hot-uninstall via UiCommand::UninstallPlugin.
-    let pkg_dir = user_dir.path().join("hot-matting.gcplug");
+    let pkg_dir = user_dir.path().join("acme-hot-matting-hot-matting.gcplug");
     assert!(pkg_dir.is_dir());
 
     let un_effects = controller.apply(UiCommand::UninstallPlugin {
-        plugin_id: "hot-matting".to_owned(),
+        plugin_id: "acme-hot-matting-hot-matting".to_owned(),
     });
     assert_eq!(
         controller.selected_layer(),
@@ -764,13 +764,19 @@ fn filter_hot_load_upgrade_and_uninstall_active_layers() {
     );
 
     // Verify GPU shader unregistered, PluginRegistry::get() is None, dir deleted, lockfile updated.
-    let still_had_shader = port.with(|s| s.engine_mut().unregister_plugin_shader("hot-matting"));
+    let still_had_shader = port.with(|s| {
+        s.engine_mut()
+            .unregister_plugin_shader("acme-hot-matting-hot-matting")
+    });
     assert!(
         !still_had_shader,
         "GPU shader must already be unregistered after hot-uninstall"
     );
     assert!(
-        !port.with(|s| s.manifests().iter().any(|m| m.id == "hot-matting")),
+        !port.with(|s| s
+            .manifests()
+            .iter()
+            .any(|m| m.id == "acme-hot-matting-hot-matting")),
         "PluginRegistry must no longer contain hot-matting"
     );
     assert!(
@@ -779,14 +785,14 @@ fn filter_hot_load_upgrade_and_uninstall_active_layers() {
     );
     let lock = InstalledPluginsLockfile::load(user_dir.path()).expect("load installed.toml");
     assert!(
-        lock.get("hot-matting").is_none(),
+        lock.get("acme-hot-matting-hot-matting").is_none(),
         "installed.toml must remove hot-matting"
     );
     let final_view = port.with(PipelinePort::poll_plugin_manager_view);
     assert!(!final_view
         .installed_listings
         .iter()
-        .any(|l| l.id == "hot-matting"));
+        .any(|l| l.id == "acme-hot-matting-hot-matting"));
 }
 
 #[test]
@@ -835,22 +841,22 @@ fn overlay_uninstall_preserves_surviving_slot_across_tdr() {
         target_subpath: None,
     });
     dispatch_plugin_effects(e_a, &port);
-    wait_installed(&port, "overlay-a", "1.0.0");
+    wait_installed(&port, "acme-overlay-a-overlay-a", "1.0.0");
 
     let e_b = controller.apply(UiCommand::StartPluginInstall {
         url: "https://github.com/acme/overlay-b".to_owned(),
         target_subpath: None,
     });
     dispatch_plugin_effects(e_b, &port);
-    wait_installed(&port, "overlay-b", "1.0.0");
+    wait_installed(&port, "acme-overlay-b-overlay-b", "1.0.0");
     sync_manifests(&mut controller, &port);
 
     // 2. Add active layers for both and wait for both textures to decode & register.
     let id_a = controller
-        .instantiate_layer("overlay-a")
+        .instantiate_layer("acme-overlay-a-overlay-a")
         .expect("instantiate overlay-a");
     let id_b = controller
-        .instantiate_layer("overlay-b")
+        .instantiate_layer("acme-overlay-b-overlay-b")
         .expect("instantiate overlay-b");
     controller
         .flush_frame_boundary()
@@ -872,20 +878,26 @@ fn overlay_uninstall_preserves_surviving_slot_across_tdr() {
 
     // 3. Hot-uninstall overlay-a and drain 1 frame boundary.
     let un_effects = controller.apply(UiCommand::UninstallPlugin {
-        plugin_id: "overlay-a".to_owned(),
+        plugin_id: "acme-overlay-a-overlay-a".to_owned(),
     });
     dispatch_plugin_effects(un_effects, &port);
     let _ = port.with(PipelinePort::tick_render).expect("drain tick 1");
     let _ = port.with(PipelinePort::tick_render).expect("drain tick 2");
 
-    assert!(!user_dir.path().join("overlay-a.gcplug").exists());
+    assert!(!user_dir
+        .path()
+        .join("acme-overlay-a-overlay-a.gcplug")
+        .exists());
     assert!(
-        !port.with(|s| s.manifests().iter().any(|m| m.id == "overlay-a")),
+        !port.with(|s| s
+            .manifests()
+            .iter()
+            .any(|m| m.id == "acme-overlay-a-overlay-a")),
         "overlay-a must be removed from registry"
     );
     let lock = InstalledPluginsLockfile::load(user_dir.path()).expect("load installed.toml");
-    assert!(lock.get("overlay-a").is_none());
-    assert!(lock.get("overlay-b").is_some());
+    assert!(lock.get("acme-overlay-a-overlay-a").is_none());
+    assert!(lock.get("acme-overlay-b-overlay-b").is_some());
     assert_eq!(
         port.with(|s| s.overlay_slot(id_b, 0)),
         Some(slot_b_before),

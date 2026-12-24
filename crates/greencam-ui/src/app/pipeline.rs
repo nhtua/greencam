@@ -3832,7 +3832,7 @@ mod tests {
 
         // 1. Bundled plugins are classified as bundled; user dir starts empty.
         assert!(session.bundled_ids.contains("tint-color"));
-        assert!(!session.bundled_ids.contains("hot-demo"));
+        assert!(!session.bundled_ids.contains("acme-demo-hot-demo"));
 
         // 2. Install v1.0.0 -> hot-loads into registry + manifests without restart.
         session.plugin_manager_action(PluginManagerAction::StartInstall {
@@ -3843,17 +3843,25 @@ mod tests {
         assert!(view_v1
             .installed_listings
             .iter()
-            .any(|l| l.id == "hot-demo"));
+            .any(|l| l.id == "acme-demo-hot-demo"));
         assert_eq!(
-            session.registry.get("hot-demo").unwrap().manifest.version,
+            session
+                .registry
+                .get("acme-demo-hot-demo")
+                .unwrap()
+                .manifest
+                .version,
             "1.0.0"
         );
-        assert!(session.manifests().iter().any(|m| m.id == "hot-demo"));
+        assert!(session
+            .manifests()
+            .iter()
+            .any(|m| m.id == "acme-demo-hot-demo"));
 
         // Activate layer and render frames.
         let mut layer = session
             .registry
-            .instantiate_layer("hot-demo", 99)
+            .instantiate_layer("acme-demo-hot-demo", 99)
             .expect("instantiate hot-demo");
         layer.enabled = true;
         session.publish_config(Arc::new(PipelineConfig {
@@ -3870,20 +3878,25 @@ mod tests {
         });
         let _view_v2 = wait_installed_version(&mut session, "2.0.0");
         assert_eq!(
-            session.registry.get("hot-demo").unwrap().manifest.version,
+            session
+                .registry
+                .get("acme-demo-hot-demo")
+                .unwrap()
+                .manifest
+                .version,
             "2.0.0"
         );
         tick_n(&mut session, 2);
 
         // 4. Guarded uninstall: stays queued while config still references hot-demo.
-        let pkg_dir = user_dir.join("hot-demo.gcplug");
+        let pkg_dir = user_dir.join("acme-demo-hot-demo.gcplug");
         assert!(pkg_dir.is_dir());
         session.plugin_manager_action(PluginManagerAction::Uninstall {
-            plugin_id: "hot-demo".to_owned(),
+            plugin_id: "acme-demo-hot-demo".to_owned(),
         });
         session.tick_render().expect("tick while referenced");
         assert!(pkg_dir.is_dir(), "must not uninstall while layer is active");
-        assert!(session.registry.get("hot-demo").is_some());
+        assert!(session.registry.get("acme-demo-hot-demo").is_some());
 
         // Publish config without hot-demo: tick 1 drains 1->0, tick 2 finalizes.
         session.publish_config(Arc::new(PipelineConfig::default()));
@@ -3897,12 +3910,12 @@ mod tests {
             !pkg_dir.exists(),
             "plugin directory must be removed after drain"
         );
-        assert!(session.registry.get("hot-demo").is_none());
+        assert!(session.registry.get("acme-demo-hot-demo").is_none());
         let final_view = session.poll_plugin_manager_view();
         assert!(!final_view
             .installed_listings
             .iter()
-            .any(|l| l.id == "hot-demo"));
+            .any(|l| l.id == "acme-demo-hot-demo"));
 
         stop.store(true, Ordering::Release);
         let _ = std::fs::remove_dir_all(&user_dir);
