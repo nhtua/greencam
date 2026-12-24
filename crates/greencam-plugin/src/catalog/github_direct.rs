@@ -120,9 +120,17 @@ impl GitHubDirectProvider {
             .new_agent();
 
         let mut current_url = url;
+        let mut seen_https = false;
         let mut hop = 0usize;
         let mut response = loop {
             let validated = validate_github_https_url(&current_url, self.allow_http_for_test)?;
+            if validated.scheme == "https" {
+                seen_https = true;
+            } else if seen_https {
+                return Err(PluginManagerError::InvalidUrl(
+                    "HTTP downgrade across redirect is rejected".to_owned(),
+                ));
+            }
             let resp = agent.get(&validated.full_url).call().map_err(|err| {
                 PluginManagerError::Network(format!("info/refs request failed: {err}"))
             })?;
@@ -142,7 +150,13 @@ impl GitHubDirectProvider {
                         ))
                     })?;
                 let next_url = resolve_redirect_url(&validated, location);
-                validate_github_https_url(&next_url, self.allow_http_for_test)?;
+                let next_validated =
+                    validate_github_https_url(&next_url, self.allow_http_for_test)?;
+                if seen_https && next_validated.scheme != "https" {
+                    return Err(PluginManagerError::InvalidUrl(
+                        "HTTP downgrade across redirect is rejected".to_owned(),
+                    ));
+                }
                 current_url = next_url;
                 hop += 1;
                 continue;
@@ -756,7 +770,7 @@ fn parse_port(port_str: &str, full_url: &str) -> Result<u16, PluginManagerError>
 fn resolve_redirect_url(base: &ValidatedGitHubUrl, location: &str) -> String {
     if location.contains("://") {
         location.to_owned()
-    } else if location.starts_with('/') {
+    } else if location.starts_with('/') && !location.starts_with("//") {
         let default_port = if base.scheme == "https" { 443 } else { 80 };
         let host_fmt = if base.host.contains(':') {
             format!("[{}]", base.host)

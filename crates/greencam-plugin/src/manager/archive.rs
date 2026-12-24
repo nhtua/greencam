@@ -956,7 +956,7 @@ fn parse_port(port_str: &str, full_url: &str) -> Result<u16, PluginManagerError>
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    matches!(host, "127.0.0.1" | "::1")
 }
 
 /// Encodes `bytes` as lowercase ASCII hex.

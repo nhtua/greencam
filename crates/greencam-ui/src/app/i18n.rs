@@ -432,6 +432,98 @@ impl StringTable {
             }
             StrKey::ModelModalCustomLicense => "Custom",
             StrKey::ModelModalRvmInputResolutions => "256×256 · 512×512",
+            // ---- M5b Plugin Manager (additive; see keys.rs) ----
+            StrKey::PluginModalTitle => "Plugin Manager",
+            StrKey::PluginModalSubtitle => "Browse Verified plugins or install from GitHub.",
+            StrKey::PluginActionManage => "Manage Plugins",
+            StrKey::PluginModalClose => "Close",
+            StrKey::PluginTabMarketplace => "Marketplace",
+            StrKey::PluginTabGitHub => "GitHub",
+            StrKey::PluginTabInstalled => "Installed",
+            StrKey::BadgeVerified => "Verified",
+            StrKey::BadgeVerifiedTooltip => "Verified plugin from the GreenCam Marketplace",
+            StrKey::PluginSourceGitHub => "GitHub",
+            StrKey::PluginAiMattingBadge => "AI: matting",
+            StrKey::PluginBadgeRejected => "Rejected",
+            StrKey::PluginBadgeTrapped => "Trapped",
+            StrKey::PluginMarketplaceComingSoonTitle => "GreenCam Marketplace — Coming Soon",
+            StrKey::PluginMarketplaceComingSoonBody => {
+                "Verified plugins will be available to browse and install here soon."
+            }
+            StrKey::PluginMarketplaceInstallFromGitHub => "Install from GitHub URL",
+            StrKey::PluginGitHubSectionTitle => "INSTALL FROM PUBLIC GITHUB REPOSITORY",
+            StrKey::PluginGitHubUrlPlaceholder => "https://github.com/owner/repo",
+            StrKey::PluginGitHubUrlHint => {
+                "Public repositories only. Downloads from the repository's main or master branch. Plugins installed from GitHub are marked Unverified."
+            }
+            StrKey::PluginActionInstall => "Install",
+            StrKey::PluginInvalidUrlReleaseHint => {
+                "Release/tag URLs are not supported yet — paste the repository URL (main or master branch)."
+            }
+            StrKey::PluginInvalidUrlGeneric => {
+                "Enter a public HTTPS GitHub repository URL (https://github.com/owner/repo)."
+            }
+            StrKey::PluginRiskWarningTitle => "UNVERIFIED THIRD-PARTY PLUGIN",
+            StrKey::PluginRiskWarningBody => {
+                "GreenCam has not reviewed or verified this plugin. It installs from the repository's live main or master branch, which can change at any time. Inspect the repository before downloading."
+            }
+            StrKey::PluginRiskWarningSandboxNote => {
+                "Plugins have no filesystem or network access."
+            }
+            StrKey::PluginRiskWarningAckCheckbox => {
+                "I understand this plugin is unverified and accept the risk."
+            }
+            StrKey::PluginActionOpenRepository => "Open repository",
+            StrKey::PluginActionDownloadAndInstall => "Download & Install",
+            StrKey::PluginActionCancel => "Cancel",
+            StrKey::PluginPhaseDownloadingTitle => "DOWNLOADING & VALIDATING",
+            StrKey::PluginPhaseValidating => "Extracting & verifying shaders…",
+            StrKey::PluginPhaseInstalling => "Finishing install…",
+            StrKey::PluginLogsLabel => "Logs",
+            StrKey::PluginInstallCancelDisabledTooltip => "Finishing atomic install…",
+            StrKey::PluginSelectTitle => "SELECT PLUGINS FROM REPOSITORY",
+            StrKey::PluginActionSelectAll => "Select All",
+            StrKey::PluginActionSelectNone => "Select None",
+            StrKey::PluginActionInstallSelected => "Install Selected",
+            StrKey::PluginAlreadyInstalledWillUpdate => "Already installed (will update)",
+            StrKey::PluginDisabledRowSuffix => "(disabled)",
+            StrKey::PluginInstalledReadyTitle => "INSTALLED & READY TO USE",
+            StrKey::PluginActionAddLayer => "+ Add Layer",
+            StrKey::PluginActionViewInInstalled => "View in Installed",
+            StrKey::PluginActionInstallAnother => "Install Another",
+            StrKey::PluginCancelledNotice => "Install cancelled.",
+            StrKey::PluginActionTryAgain => "Try Again",
+            StrKey::PluginActionDismiss => "Dismiss",
+            StrKey::PluginFilterLabel => "Filter installed:",
+            StrKey::PluginSearchPlaceholder => "Search by name, publisher, or id…",
+            StrKey::PluginActionClearFilter => "Clear filter",
+            StrKey::PluginNoCommunityPluginsCaption => {
+                "No community plugins installed yet — switch to GitHub to install one."
+            }
+            StrKey::PluginNoDescription => "No description provided.",
+            StrKey::PluginUnknownDeveloper => "Unknown developer",
+            StrKey::PluginUserPluginsDirLabel => "User plugins dir:",
+            StrKey::PluginActionOpenRepo => "Open Repo",
+            StrKey::PluginTier1Wgsl => "Tier 1 WGSL",
+            StrKey::PluginTier2Wasm => "Tier 2 Wasm",
+            StrKey::PluginDetailsInstalledOn => "Installed",
+            StrKey::PluginDetailsBranch => "Branch",
+            StrKey::PluginDetailsSha256 => "SHA-256",
+            StrKey::PluginActionCheckUpdates => "Check Updates",
+            StrKey::PluginUpdateChecking => "Checking…",
+            StrKey::PluginUpdateUpToDate => "Up to date",
+            StrKey::PluginUpdateAvailable => "Update available",
+            StrKey::PluginActionUpdate => "Update",
+            StrKey::PluginUpdateCheckFailed => "Check failed",
+            StrKey::PluginUpdateRateLimited => {
+                "GitHub rate limit reached — remaining update checks were paused."
+            }
+            StrKey::PluginActionUninstall => "Uninstall",
+            StrKey::PluginActionConfirmUninstall => "Confirm Uninstall",
+            StrKey::PluginErrorTitle => "INSTALL FAILED",
+            StrKey::PluginErrorBundledCollision => {
+                "This plugin ID matches a bundled GreenCam plugin. The bundled plugin was left unchanged."
+            }
         }
     }
 
@@ -669,6 +761,124 @@ impl StringTable {
     #[must_use]
     pub fn timing_cells(&self, median_ms: f32, p95_ms: f32) -> String {
         format!("{median_ms:.1} / {p95_ms:.1} ms")
+    }
+
+    // ---- M5b Plugin Manager formatters ----
+
+    #[must_use]
+    pub fn plugin_tab_installed_count(&self, count: usize) -> String {
+        format!("{} ({count})", self.get(StrKey::PluginTabInstalled))
+    }
+
+    #[must_use]
+    pub fn plugin_view_installed_count(&self, count: usize) -> String {
+        format!("View Installed ({count})")
+    }
+
+    #[must_use]
+    pub fn plugin_risk_target(&self, url: &str) -> String {
+        format!("Target:  {url} (main / master)")
+    }
+
+    #[must_use]
+    pub fn plugin_downloading_progress(
+        &self,
+        branch: &str,
+        downloaded_mb: f32,
+        total_mb: f32,
+        pct: u8,
+    ) -> String {
+        format!("Downloading {branch}.zip… {downloaded_mb:.1} / {total_mb:.1} MB {pct}%")
+    }
+
+    #[must_use]
+    pub fn plugin_found_in_repo(&self, count: usize, repo: &str, branch: &str) -> String {
+        format!("Found {count} plugins in {repo} ({branch})")
+    }
+
+    #[must_use]
+    pub fn plugin_selected_of_valid(&self, selected: usize, valid: usize) -> String {
+        format!("{selected} of {valid} valid sel.")
+    }
+
+    #[must_use]
+    pub fn plugin_already_installed_update_version(&self, previous_version: &str) -> String {
+        format!("Already installed (v{previous_version} — will update)")
+    }
+
+    #[must_use]
+    pub fn plugin_install_selected_count(&self, count: usize) -> String {
+        format!(
+            "{} ({count})",
+            self.get(StrKey::PluginActionInstallSelected)
+        )
+    }
+
+    #[must_use]
+    pub fn plugin_installed_batch_title(&self, count: usize, repo: &str) -> String {
+        format!("Installed {count} plugins from {repo}")
+    }
+
+    #[must_use]
+    pub fn plugin_updated_from_to(&self, prev: &str, next: &str) -> String {
+        format!("Updated from v{prev} to v{next}")
+    }
+
+    #[must_use]
+    pub fn plugin_checking_progress(&self, completed: usize, total: usize) -> String {
+        format!("Checking ({completed}/{total})…")
+    }
+
+    #[must_use]
+    pub fn plugin_no_search_matches(&self, query: &str) -> String {
+        format!("No installed plugins match '{query}'.")
+    }
+
+    #[must_use]
+    pub fn plugin_uninstall_confirm_with_layers(&self, name: &str, active_layers: usize) -> String {
+        let noun = if active_layers == 1 {
+            "layer"
+        } else {
+            "layers"
+        };
+        format!(
+            "Uninstall \"{name}\"? {active_layers} active {noun} in your stack will be removed."
+        )
+    }
+
+    #[must_use]
+    pub fn plugin_uninstall_confirm_no_layers(&self, name: &str) -> String {
+        format!("Uninstall \"{name}\" from your plugins folder?")
+    }
+
+    #[must_use]
+    pub fn plugin_a11y_found_candidates(&self, count: usize) -> String {
+        format!("{count} plugins found — select plugins to install")
+    }
+
+    #[must_use]
+    pub fn plugin_a11y_installed_single(&self, name: &str) -> String {
+        format!("Plugin {name} installed and ready")
+    }
+
+    #[must_use]
+    pub fn plugin_a11y_installed_batch(&self, count: usize) -> String {
+        format!("{count} plugins installed and ready")
+    }
+
+    #[must_use]
+    pub fn plugin_a11y_uninstalled(&self, name: &str) -> String {
+        format!("Plugin {name} uninstalled")
+    }
+
+    #[must_use]
+    pub fn plugin_a11y_updates_available(&self, count: usize) -> String {
+        format!("{count} plugin updates available")
+    }
+
+    #[must_use]
+    pub fn plugin_a11y_all_up_to_date(&self) -> &'static str {
+        "All installed plugins are up to date"
     }
 }
 
@@ -1013,6 +1223,78 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         ModelActionManage,
         ModelActionViewProgress,
         ModelStateConverting,
+        // ---- M5b Plugin Manager additive ----
+        PluginModalTitle,
+        PluginModalSubtitle,
+        PluginActionManage,
+        PluginModalClose,
+        PluginTabMarketplace,
+        PluginTabGitHub,
+        PluginTabInstalled,
+        BadgeVerified,
+        BadgeVerifiedTooltip,
+        PluginSourceGitHub,
+        PluginAiMattingBadge,
+        PluginBadgeRejected,
+        PluginBadgeTrapped,
+        PluginMarketplaceComingSoonTitle,
+        PluginMarketplaceComingSoonBody,
+        PluginMarketplaceInstallFromGitHub,
+        PluginGitHubSectionTitle,
+        PluginGitHubUrlPlaceholder,
+        PluginGitHubUrlHint,
+        PluginActionInstall,
+        PluginInvalidUrlReleaseHint,
+        PluginInvalidUrlGeneric,
+        PluginRiskWarningTitle,
+        PluginRiskWarningBody,
+        PluginRiskWarningSandboxNote,
+        PluginRiskWarningAckCheckbox,
+        PluginActionOpenRepository,
+        PluginActionDownloadAndInstall,
+        PluginActionCancel,
+        PluginPhaseDownloadingTitle,
+        PluginPhaseValidating,
+        PluginPhaseInstalling,
+        PluginLogsLabel,
+        PluginInstallCancelDisabledTooltip,
+        PluginSelectTitle,
+        PluginActionSelectAll,
+        PluginActionSelectNone,
+        PluginActionInstallSelected,
+        PluginAlreadyInstalledWillUpdate,
+        PluginDisabledRowSuffix,
+        PluginInstalledReadyTitle,
+        PluginActionAddLayer,
+        PluginActionViewInInstalled,
+        PluginActionInstallAnother,
+        PluginCancelledNotice,
+        PluginActionTryAgain,
+        PluginActionDismiss,
+        PluginFilterLabel,
+        PluginSearchPlaceholder,
+        PluginActionClearFilter,
+        PluginNoCommunityPluginsCaption,
+        PluginNoDescription,
+        PluginUnknownDeveloper,
+        PluginUserPluginsDirLabel,
+        PluginActionOpenRepo,
+        PluginTier1Wgsl,
+        PluginTier2Wasm,
+        PluginDetailsInstalledOn,
+        PluginDetailsBranch,
+        PluginDetailsSha256,
+        PluginActionCheckUpdates,
+        PluginUpdateChecking,
+        PluginUpdateUpToDate,
+        PluginUpdateAvailable,
+        PluginActionUpdate,
+        PluginUpdateCheckFailed,
+        PluginUpdateRateLimited,
+        PluginActionUninstall,
+        PluginActionConfirmUninstall,
+        PluginErrorTitle,
+        PluginErrorBundledCollision,
     ]
 }
 
@@ -1352,5 +1634,61 @@ mod tests {
             table.unsaved_changes_to("Default"),
             "Unsaved changes to 'Default'"
         );
+    }
+
+    #[test]
+    fn m5b_plugin_manager_strings_and_formatters() {
+        let table = StringTable::new();
+        assert_eq!(table.get(StrKey::PluginModalTitle), "Plugin Manager");
+        assert_eq!(table.get(StrKey::PluginTabMarketplace), "Marketplace");
+        assert_eq!(table.get(StrKey::PluginTabGitHub), "GitHub");
+        assert_eq!(table.get(StrKey::PluginTabInstalled), "Installed");
+        assert_eq!(table.get(StrKey::BadgeVerified), "Verified");
+        assert_eq!(table.get(StrKey::BadgeUnverified), "Unverified");
+        assert_eq!(table.get(StrKey::BadgeBundled), "Bundled");
+        assert_eq!(table.plugin_tab_installed_count(4), "Installed (4)");
+        assert_eq!(
+            table.plugin_install_selected_count(2),
+            "Install Selected (2)"
+        );
+        assert_eq!(
+            table.plugin_uninstall_confirm_with_layers("Neon Glow", 2),
+            "Uninstall \"Neon Glow\"? 2 active layers in your stack will be removed."
+        );
+        assert_eq!(
+            table.plugin_uninstall_confirm_with_layers("Neon Glow", 1),
+            "Uninstall \"Neon Glow\"? 1 active layer in your stack will be removed."
+        );
+        assert_eq!(
+            table.plugin_uninstall_confirm_no_layers("Neon Glow"),
+            "Uninstall \"Neon Glow\" from your plugins folder?"
+        );
+        assert_eq!(
+            table.plugin_updated_from_to("1.1.0", "1.2.0"),
+            "Updated from v1.1.0 to v1.2.0"
+        );
+        assert_eq!(table.plugin_checking_progress(1, 3), "Checking (1/3)…");
+        // Marketplace Coming Soon must contain zero monetary/pricing language.
+        let mkt = format!(
+            "{} {}",
+            table.get(StrKey::PluginMarketplaceComingSoonTitle),
+            table.get(StrKey::PluginMarketplaceComingSoonBody)
+        )
+        .to_ascii_lowercase();
+        for banned in [
+            "price",
+            "pricing",
+            "paid",
+            "buy",
+            "purchase",
+            "subscription",
+            "$",
+            "fee",
+        ] {
+            assert!(
+                !mkt.contains(banned),
+                "unexpected monetary word {banned:?} in {mkt:?}"
+            );
+        }
     }
 }

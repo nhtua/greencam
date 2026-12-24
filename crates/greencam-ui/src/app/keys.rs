@@ -716,4 +716,148 @@ pub enum StrKey {
     ModelModalCustomLicense,
     /// Model Manager RVM supported static presets label: `"256×256 · 512×512"`.
     ModelModalRvmInputResolutions,
+
+    // ---- M5b Plugin Manager (additive; never reorder existing variants) ----
+    /// Plugin Manager modal title: `"Plugin Manager"`.
+    PluginModalTitle,
+    /// Plugin Manager modal subtitle.
+    PluginModalSubtitle,
+    /// Layer Rail / Diagnostics trigger button: `"Manage Plugins"`.
+    PluginActionManage,
+    /// Plugin Manager modal close button: `"Close"`.
+    PluginModalClose,
+    /// Plugin Manager tab 1: `"Marketplace"`.
+    PluginTabMarketplace,
+    /// Plugin Manager tab 2: `"GitHub"`.
+    PluginTabGitHub,
+    /// Plugin Manager tab 3: `"Installed"`.
+    PluginTabInstalled,
+    /// Trust badge for Marketplace plugins: `"Verified"`.
+    BadgeVerified,
+    /// Tooltip for `Verified` badge.
+    BadgeVerifiedTooltip,
+    /// Source badge for GitHub plugins: `"GitHub"`.
+    PluginSourceGitHub,
+    /// Capability badge for matting plugins: `"AI: matting"`.
+    PluginAiMattingBadge,
+    /// Status badge for rejected plugins: `"Rejected"`.
+    PluginBadgeRejected,
+    /// Status badge for TDR-trapped plugins: `"Trapped"`.
+    PluginBadgeTrapped,
+    /// Marketplace Coming Soon card title.
+    PluginMarketplaceComingSoonTitle,
+    /// Marketplace Coming Soon card body (no pricing/monetary info).
+    PluginMarketplaceComingSoonBody,
+    /// Marketplace CTA switching to the GitHub tab.
+    PluginMarketplaceInstallFromGitHub,
+    /// GitHub tab section heading.
+    PluginGitHubSectionTitle,
+    /// GitHub URL input placeholder.
+    PluginGitHubUrlPlaceholder,
+    /// GitHub URL helper note (`main`/`master`).
+    PluginGitHubUrlHint,
+    /// GitHub tab install trigger: `"Install"`.
+    PluginActionInstall,
+    /// Inline URL hint for release/tag URLs.
+    PluginInvalidUrlReleaseHint,
+    /// Generic invalid GitHub URL hint.
+    PluginInvalidUrlGeneric,
+    /// Pre-download unverified warning title.
+    PluginRiskWarningTitle,
+    /// Verbatim pre-download unverified risk warning body.
+    PluginRiskWarningBody,
+    /// Sandbox capability note inside risk warning.
+    PluginRiskWarningSandboxNote,
+    /// Acknowledgment checkbox label inside risk warning.
+    PluginRiskWarningAckCheckbox,
+    /// Link button opening the target repository in browser.
+    PluginActionOpenRepository,
+    /// Primary CTA after acknowledging risk: `"Download & Install"`.
+    PluginActionDownloadAndInstall,
+    /// Generic Plugin Manager cancel button: `"Cancel"`.
+    PluginActionCancel,
+    /// State C progress card heading.
+    PluginPhaseDownloadingTitle,
+    /// State C validating status label.
+    PluginPhaseValidating,
+    /// State C installing status label.
+    PluginPhaseInstalling,
+    /// State C logs heading: `"Logs"`.
+    PluginLogsLabel,
+    /// Tooltip on disabled Cancel during final atomic install rename.
+    PluginInstallCancelDisabledTooltip,
+    /// State C2 multi-plugin selector heading.
+    PluginSelectTitle,
+    /// State C2 select-all button: `"Select All"`.
+    PluginActionSelectAll,
+    /// State C2 select-none button: `"Select None"`.
+    PluginActionSelectNone,
+    /// State C2 base label: `"Install Selected"`.
+    PluginActionInstallSelected,
+    /// State C2 row label when a candidate is already installed.
+    PluginAlreadyInstalledWillUpdate,
+    /// State C2 disabled row suffix: `"(disabled)"`.
+    PluginDisabledRowSuffix,
+    /// State D single-plugin completion heading.
+    PluginInstalledReadyTitle,
+    /// Completion / Installed card action: `"+ Add Layer"`.
+    PluginActionAddLayer,
+    /// Completion card action: `"View in Installed"`.
+    PluginActionViewInInstalled,
+    /// Completion card action: `"Install Another"`.
+    PluginActionInstallAnother,
+    /// Cancelled install notice.
+    PluginCancelledNotice,
+    /// Error recovery button: `"Try Again"`.
+    PluginActionTryAgain,
+    /// Error dismiss button: `"Dismiss"`.
+    PluginActionDismiss,
+    /// Installed tab search filter label.
+    PluginFilterLabel,
+    /// Installed tab search placeholder.
+    PluginSearchPlaceholder,
+    /// Installed tab clear search filter button.
+    PluginActionClearFilter,
+    /// Quiet footer caption when only bundled plugins exist.
+    PluginNoCommunityPluginsCaption,
+    /// Fallback when a manifest has no description.
+    PluginNoDescription,
+    /// Fallback when a manifest has no publisher and no GitHub owner.
+    PluginUnknownDeveloper,
+    /// Footer label before user plugins directory path.
+    PluginUserPluginsDirLabel,
+    /// Installed card link button: `"Open Repo"`.
+    PluginActionOpenRepo,
+    /// Details tier label for Tier-1 WGSL plugins.
+    PluginTier1Wgsl,
+    /// Details tier label for Tier-2 Wasm plugins.
+    PluginTier2Wasm,
+    /// Details metadata prefix: `"Installed"`.
+    PluginDetailsInstalledOn,
+    /// Details metadata prefix: `"Branch"`.
+    PluginDetailsBranch,
+    /// Details metadata prefix: `"SHA-256"`.
+    PluginDetailsSha256,
+    /// Installed tab update check button: `"Check Updates"`.
+    PluginActionCheckUpdates,
+    /// Update status: `"Checking…"`.
+    PluginUpdateChecking,
+    /// Update status: `"Up to date"`.
+    PluginUpdateUpToDate,
+    /// Update status: `"Update available"`.
+    PluginUpdateAvailable,
+    /// Update action button: `"Update"`.
+    PluginActionUpdate,
+    /// Update status: `"Check failed"`.
+    PluginUpdateCheckFailed,
+    /// Rate-limit notice when GitHub returns HTTP 429/403.
+    PluginUpdateRateLimited,
+    /// Installed card action: `"Uninstall"`.
+    PluginActionUninstall,
+    /// Inline uninstall confirmation button: `"Confirm Uninstall"`.
+    PluginActionConfirmUninstall,
+    /// Error card heading.
+    PluginErrorTitle,
+    /// Standalone bundled-ID collision error copy.
+    PluginErrorBundledCollision,
 }

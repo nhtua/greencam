@@ -9,7 +9,7 @@ use greencam_core::{BlendMode, LayerScope, PassScale, StageSummary};
 
 use crate::app::command::RightRailTab;
 use crate::app::persistence::LoadIssue;
-use crate::app::port::AiTelemetryView;
+use crate::app::port::{AiTelemetryView, PluginManagerView};
 
 /// Immutable view-model snapshot; rebuilds gated by `vm_revision` (spec §6.3).
 #[derive(Clone, Debug, Default)]
@@ -43,6 +43,8 @@ pub struct UiViewModel {
     pub cpu_ep_clamped: bool,
     /// M6: latest AI engine & Model Manager telemetry snapshot.
     pub ai_telemetry: AiTelemetryView,
+    /// M5b: latest Plugin Manager snapshot.
+    pub plugin_manager: PluginManagerView,
 }
 
 /// One row of the Layers & Look rail (built by Task 6, rendered by Task 10).
