@@ -731,6 +731,14 @@ impl RenderEngine {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
+        if let Some(existing_slot) = self
+            .overlays
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|reg| reg.handle == *handle))
+        {
+            compositor.register_overlay_asset_at(existing_slot, &view);
+            return Some(existing_slot as u32);
+        }
         let slot = compositor.register_overlay_asset(&view);
         let slot_idx = slot as usize;
         if slot_idx >= self.overlays.len() {

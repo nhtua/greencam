@@ -1948,6 +1948,16 @@ impl PipelineSession {
                 .sum::<usize>()
     }
 
+    /// Cached compositor overlay slot for an active layer instance's bundled
+    /// asset (test observability for tombstone slot preservation across
+    /// hot-uninstall and TDR rebuild).
+    #[must_use]
+    pub fn overlay_slot(&self, instance_id: u64, asset_index: usize) -> Option<u32> {
+        self.bundled_slot
+            .get(&(instance_id, asset_index))
+            .map(|asset| asset.slot)
+    }
+
     /// Registers a loaded plugin's lint-passed WGSL as a Tier-1 filter shader
     /// (spec §5.6B). The source comes from the registry's loaded plugin — never
     /// a retyped copy (m4 QA pattern). Construction registers every discovered
