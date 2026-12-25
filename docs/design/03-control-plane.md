@@ -2,7 +2,7 @@
 type: spec
 summary: Two-tier .gcplug host (declarative Tier 1 + opt-in wasmi interactive Tier 2), manifest, ABI, trust and shader-lint gates
 status: approved
-date: 2026-12-17
+date: 2026-12-25
 ---
 
 # 03 — Control plane (`greencam-plugin`)
@@ -124,7 +124,7 @@ How an optional interactive proof plugin (e.g., `plugins/energy-orb.gcplug`, tar
 | Limit (manifest `limits`, host ceiling) | Trusted default | Untrusted ceiling | Notes |
 | :--- | :--- | :--- | :--- |
 | `wasmi` fuel per `update()` | 500 000 | 150 000 | deterministic fuel accounting inside `wasmi` (AM-32) |
-| per-plugin linear memory | 8 MiB | 2 MiB | `wasmi` store memory ceiling (Tier 2 only; 0 B for Tier 1) |
+| per-plugin linear memory | 8 MiB | 4 MiB | `wasmi` store memory ceiling (Tier 2 only; 0 B for Tier 1; 4 MiB accommodates Rust `wasm32` default 1 MiB stack + I/O buffers + state without custom `-zstack-size` flags) |
 | uniform output per frame | 65 536 B | 65 536 B | `GpuLimits.max_uniform_bytes` (AM-27); device total 8 × 64 KiB |
 | shader passes per plugin | 4 | 2 | charged to §5 compositing row; skipped when `active == 0` |
 | module cache size | 64 modules, LRU | shared with trusted | compiled off the hot thread |
