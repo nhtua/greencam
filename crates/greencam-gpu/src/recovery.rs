@@ -1524,7 +1524,11 @@ mod tests {
 
     /// Fills one captured frame, retrying until a writable slot takes it
     /// (latest-frame-wins, M1 ingest pattern).
-    fn feed_one(writer: &mut CaptureIngestWriter, capture: &mut MockCapture) {
+    fn feed_one(
+        engine: &mut RenderEngine,
+        writer: &mut CaptureIngestWriter,
+        capture: &mut MockCapture,
+    ) {
         for _ in 0..500 {
             if writer
                 .fill_from_capture(capture)
@@ -1533,6 +1537,14 @@ mod tests {
             {
                 return;
             }
+            // Recycle completed GPU readbacks back to writable slots so a tight
+            // single-threaded test loop cannot starve itself waiting on poll().
+            let dev = engine.ctx().device().clone();
+            engine
+                .ingest_mut()
+                .ring_mut()
+                .render_prepare_slots(&dev)
+                .expect("render_prepare_slots should succeed");
             std::thread::sleep(Duration::from_millis(1));
         }
         panic!("no writable ingest slot within 500 ms");
@@ -1565,7 +1577,7 @@ mod tests {
             .expect("attach_output");
         let stale = engine.output_reader().expect("reader handle");
         let mut writer = engine.ingest_mut().writer();
-        feed_one(&mut writer, &mut capture);
+        feed_one(&mut engine, &mut writer, &mut capture);
         let mut published = false;
         for _ in 0..200 {
             engine
@@ -1588,7 +1600,7 @@ mod tests {
         // Steady detached frames: zero pack+readback work — the stale reader
         // never sees a new frame (the mailbox stays empty).
         for _ in 0..10 {
-            feed_one(&mut writer, &mut capture);
+            feed_one(&mut engine, &mut writer, &mut capture);
             engine
                 .render_frame(&config, &[])
                 .expect("render while detached");
@@ -1623,7 +1635,7 @@ mod tests {
             .expect("re-attach after detach + TDR");
         let mut writer = engine.ingest_mut().writer();
         for _ in 0..200 {
-            feed_one(&mut writer, &mut capture);
+            feed_one(&mut engine, &mut writer, &mut capture);
             engine
                 .render_frame(&config, &[])
                 .expect("render after re-attach");
@@ -1657,7 +1669,7 @@ mod tests {
         // A retained handle the test keeps across the detach.
         let retained = engine.output_reader().expect("reader handle");
         let mut writer = engine.ingest_mut().writer();
-        feed_one(&mut writer, &mut capture);
+        feed_one(&mut engine, &mut writer, &mut capture);
 
         // Render until a frame is published into the mailbox — WITHOUT
         // consuming it (nothing calls try_consume before the detach).
@@ -1708,7 +1720,7 @@ mod tests {
             ))
             .expect("attach_output");
         let mut writer = engine.ingest_mut().writer();
-        feed_one(&mut writer, &mut capture);
+        feed_one(&mut engine, &mut writer, &mut capture);
 
         // Steady passthrough packs `camera_base` directly: one cached pass.
         engine.render_frame(&config, &[]).expect("render");
@@ -1734,7 +1746,7 @@ mod tests {
             1,
             "the obsolete pass is dropped and the fresh one prebuilt"
         );
-        feed_one(&mut writer, &mut capture);
+        feed_one(&mut engine, &mut writer, &mut capture);
         engine
             .render_frame(&config, &[])
             .expect("render after reconfigure");
