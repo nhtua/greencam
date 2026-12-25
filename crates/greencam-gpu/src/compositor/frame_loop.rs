@@ -328,7 +328,12 @@ impl<'m> LayerCompositor<'m> {
                     continue;
                 }
             };
-            if overlay.asset as usize >= self.overlay_assets.len() {
+            if self
+                .overlay_assets
+                .get(overlay.asset as usize)
+                .and_then(Option::as_ref)
+                .is_none()
+            {
                 self.flush_overlay_run(encoder, config, inputs, run.take(), current, state);
                 continue;
             }
@@ -945,7 +950,15 @@ impl<'m> LayerCompositor<'m> {
         };
         let asset_slot = if plugin.has_asset_binding {
             match input.filter_asset {
-                Some(slot) if (slot as usize) < self.overlay_assets.len() => Some(slot as usize),
+                Some(slot)
+                    if self
+                        .overlay_assets
+                        .get(slot as usize)
+                        .and_then(Option::as_ref)
+                        .is_some() =>
+                {
+                    Some(slot as usize)
+                }
                 // Asset still decoding or invalid slot: skip cleanly.
                 _ => return,
             }
@@ -1027,7 +1040,9 @@ impl<'m> LayerCompositor<'m> {
             pass.set_pipeline(&plugin.pipeline);
             pass.set_bind_group(0, bind_group, &[offset]);
             if let Some(slot) = asset_slot {
-                pass.set_bind_group(1, &self.overlay_assets[slot].bind_group, &[]);
+                if let Some(asset) = self.overlay_assets[slot].as_ref() {
+                    pass.set_bind_group(1, &asset.bind_group, &[]);
+                }
             }
             pass.draw(0..3, 0..1);
             drop(pass);
@@ -1079,7 +1094,9 @@ impl<'m> LayerCompositor<'m> {
         pass.set_pipeline(&plugin.pipeline);
         pass.set_bind_group(0, bind_group, &[offset]);
         if let Some(slot) = asset_slot {
-            pass.set_bind_group(1, &self.overlay_assets[slot].bind_group, &[]);
+            if let Some(asset) = self.overlay_assets[slot].as_ref() {
+                pass.set_bind_group(1, &asset.bind_group, &[]);
+            }
         }
         pass.draw(0..3, 0..1);
         drop(pass);
@@ -1176,6 +1193,13 @@ impl<'m> LayerCompositor<'m> {
             Some(run) if run.count > 0 => run,
             _ => return,
         };
+        let Some(overlay_asset) = self
+            .overlay_assets
+            .get(run.slot as usize)
+            .and_then(Option::as_ref)
+        else {
+            return;
+        };
         let key = PipelineCacheKey {
             shader_id: overlay_shader_id(run.blend),
             matte_band: MatteEdgeBand::None,
@@ -1242,7 +1266,7 @@ impl<'m> LayerCompositor<'m> {
             multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.overlay_assets[run.slot as usize].bind_group, &[]);
+        pass.set_bind_group(0, &overlay_asset.bind_group, &[]);
         pass.set_vertex_buffer(0, buf.slice(0..run.count as u64 * OVERLAY_INSTANCE_STRIDE));
         pass.draw(0..OVERLAY_VERTICES_PER_QUAD, 0..run.count as u32);
         drop(pass);

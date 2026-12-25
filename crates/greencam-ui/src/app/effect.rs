@@ -56,4 +56,25 @@ pub enum AppEffect {
         model_id: String,
         user_path: Option<PathBuf>,
     },
+    // ---- M5b Plugin Manager side effects (additive) ----
+    /// Start a background plugin install from a public GitHub repository URL.
+    StartPluginInstall {
+        url: String,
+        target_subpath: Option<String>,
+    },
+    /// Confirm selected plugin IDs from a staged multi-plugin repository.
+    ConfirmRepoPluginSelection {
+        job_id: u64,
+        selected_ids: Vec<String>,
+    },
+    /// Discard a staged multi-plugin repository selection.
+    DiscardRepoPluginSelection { job_id: u64 },
+    /// Cancel an in-flight plugin install job.
+    CancelPluginInstall { job_id: u64 },
+    /// Finalize safe 1-frame-drain hot-uninstall for a plugin ID.
+    UninstallPlugin { plugin_id: String },
+    /// Start on-demand update checks for installed remote plugins.
+    CheckPluginUpdates,
+    /// Cancel an in-flight plugin update-check run.
+    CancelPluginUpdateCheck,
 }

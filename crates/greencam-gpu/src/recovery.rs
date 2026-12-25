@@ -259,7 +259,7 @@ pub struct RenderEngine {
     /// rebuild drops the matte with it — no leak, no `Box::leak` (DEFECT 4).
     compositor: Option<LayerCompositor<'static>>,
     plugins: Vec<PluginState>,
-    overlays: Vec<OverlayReg>,
+    overlays: Vec<Option<OverlayReg>>,
     /// Set on rebuild: overlay assets must be re-registered (all-or-nothing) once
     /// every re-decoded asset is Ready on the new device.
     overlays_dirty: bool,
@@ -659,6 +659,20 @@ impl RenderEngine {
         Ok(())
     }
 
+    /// Removes a third-party plugin shader from both the active compositor and
+    /// the TDR recovery list off the hot path. Returns `true` if either table
+    /// held an entry for `plugin_id`.
+    pub fn unregister_plugin_shader(&mut self, plugin_id: &str) -> bool {
+        let before = self.plugins.len();
+        self.plugins.retain(|plugin| plugin.plugin_id != plugin_id);
+        let removed_recovery = self.plugins.len() != before;
+        let removed_compositor = self
+            .compositor
+            .as_mut()
+            .is_some_and(|compositor| compositor.unregister_plugin_shader(plugin_id));
+        removed_recovery || removed_compositor
+    }
+
     /// Re-enables a quarantined third-party shader after an explicit user/UI
     /// action (AM-29: recovery never auto-re-enables). Re-registers its pipeline
     /// into the current compositor off the hot path and marks it Active ONLY
@@ -717,9 +731,43 @@ impl RenderEngine {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
+        if let Some(existing_slot) = self
+            .overlays
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|reg| reg.handle == *handle))
+        {
+            compositor.register_overlay_asset_at(existing_slot, &view);
+            return Some(existing_slot as u32);
+        }
         let slot = compositor.register_overlay_asset(&view);
-        self.overlays.push(OverlayReg { handle: *handle });
+        let slot_idx = slot as usize;
+        if slot_idx >= self.overlays.len() {
+            self.overlays.resize_with(slot_idx + 1, || None);
+        }
+        self.overlays[slot_idx] = Some(OverlayReg { handle: *handle });
         Some(slot)
+    }
+
+    /// Off the hot path: evicts the overlay matching the full `TextureHandle`
+    /// (`index` + `generation`) from the recovery table, clears its compositor
+    /// tombstone slot without shifting surviving slots, and evicts its texture
+    /// from [`TextureManager`]. Returns `true` if a matching overlay existed.
+    pub fn evict_overlay_asset(&mut self, handle: &TextureHandle) -> bool {
+        // Always evict from TextureManager first so pending/unregistered decodes
+        // also release their slot and drop stale worker reports.
+        let mut evicted = self.textures.evict(handle);
+        if let Some(slot) = self
+            .overlays
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|reg| reg.handle == *handle))
+        {
+            self.overlays[slot] = None;
+            if let Some(compositor) = self.compositor.as_mut() {
+                compositor.evict_overlay_asset_slot(slot as u32);
+            }
+            evicted = true;
+        }
+        evicted
     }
 
     /// Uploads the `256x256 R8Unorm` matte mask via `Queue::write_texture`
@@ -861,8 +909,10 @@ impl RenderEngine {
         }
 
         // Re-register overlay assets after a rebuild once every asset is Ready.
-        if self.overlays_dirty && !self.overlays.is_empty() {
-            refresh_overlays(&mut self.textures, &mut self.overlays, compositor);
+        if self.overlays_dirty
+            && !self.overlays.is_empty()
+            && refresh_overlays(&mut self.textures, &self.overlays, compositor)
+        {
             self.overlays_dirty = false;
         }
 
@@ -1004,6 +1054,19 @@ impl RenderEngine {
         // dropped here with the compositor, so repeated recoveries leak
         // nothing; DEFECT 4).
         self.textures.on_device_lost();
+        // Advance expected handles only for slots bumped by `on_device_lost`;
+        // evicted or replaced slots become tombstones so surviving overlays
+        // never deadlock refresh or alias a different asset.
+        for entry in &mut self.overlays {
+            if let Some(reg) = entry.as_mut() {
+                match self.textures.pending_reload_handle(reg.handle.index) {
+                    Some(next) if next.generation == reg.handle.generation + 1 => {
+                        reg.handle = next;
+                    }
+                    _ => *entry = None,
+                }
+            }
+        }
         self.compositor = None;
         if let Some(ai) = self.ai.as_mut() {
             ai.tex_a_view = None;
@@ -1128,37 +1191,38 @@ impl RenderEngine {
     }
 }
 
-/// All-or-nothing overlay re-registration after a rebuild: walks the table in
-/// index order and re-registers every asset once each is Ready on the new
-/// device, so compositor slots stay equal to engine slots. No-op in steady
-/// state (zero per-frame work). A free function so `render_frame` can pass the
-/// three disjoint field borrows while the compositor reborrow is alive.
+/// All-or-nothing overlay re-registration after a rebuild: validates each live
+/// entry's full [`TextureHandle`] (`index` + `generation`) and re-registers it
+/// at its exact tombstone slot index so surviving `u32` overlay slots never
+/// shift across TDR recovery. Returns `true` once every live entry refreshed.
 fn refresh_overlays(
     textures: &mut TextureManager,
-    overlays: &mut [OverlayReg],
+    overlays: &[Option<OverlayReg>],
     compositor: &mut LayerCompositor<'static>,
-) {
-    // Pass 1 — every registered asset must be Ready on the rebuilt device;
-    // otherwise retry the whole refresh on the next frame.
+) -> bool {
+    // Pass 1 — every live registered asset must be Ready at its exact expected
+    // handle (`index` + `generation`); otherwise retry on the next frame.
     let all_ready = overlays
         .iter()
-        .all(|reg| textures.current_handle(reg.handle.index).is_some());
+        .filter_map(Option::as_ref)
+        .all(|reg| textures.current_handle(reg.handle.index) == Some(reg.handle));
     if !all_ready {
-        return;
+        return false;
     }
-    // Pass 2 — re-register all in index order (fresh compositor: slot == index).
-    for reg in overlays.iter_mut() {
-        if let Some(current) = textures.current_handle(reg.handle.index) {
-            if let Some(asset) = textures.resolve(&current) {
-                let view = asset.texture.create_view(&wgpu::TextureViewDescriptor {
-                    dimension: Some(wgpu::TextureViewDimension::D2Array),
-                    ..Default::default()
-                });
-                let _ = compositor.register_overlay_asset(&view);
-                reg.handle = current;
-            }
+    // Pass 2 — re-register all live entries at their exact slot indices.
+    for (slot, entry) in overlays.iter().enumerate() {
+        let Some(reg) = entry.as_ref() else {
+            continue;
+        };
+        if let Some(asset) = textures.resolve(&reg.handle) {
+            let view = asset.texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+            compositor.register_overlay_asset_at(slot, &view);
         }
     }
+    true
 }
 
 #[cfg(test)]
@@ -1460,7 +1524,11 @@ mod tests {
 
     /// Fills one captured frame, retrying until a writable slot takes it
     /// (latest-frame-wins, M1 ingest pattern).
-    fn feed_one(writer: &mut CaptureIngestWriter, capture: &mut MockCapture) {
+    fn feed_one(
+        engine: &mut RenderEngine,
+        writer: &mut CaptureIngestWriter,
+        capture: &mut MockCapture,
+    ) {
         for _ in 0..500 {
             if writer
                 .fill_from_capture(capture)
@@ -1469,6 +1537,14 @@ mod tests {
             {
                 return;
             }
+            // Recycle completed GPU readbacks back to writable slots so a tight
+            // single-threaded test loop cannot starve itself waiting on poll().
+            let dev = engine.ctx().device().clone();
+            engine
+                .ingest_mut()
+                .ring_mut()
+                .render_prepare_slots(&dev)
+                .expect("render_prepare_slots should succeed");
             std::thread::sleep(Duration::from_millis(1));
         }
         panic!("no writable ingest slot within 500 ms");
@@ -1501,7 +1577,7 @@ mod tests {
             .expect("attach_output");
         let stale = engine.output_reader().expect("reader handle");
         let mut writer = engine.ingest_mut().writer();
-        feed_one(&mut writer, &mut capture);
+        feed_one(&mut engine, &mut writer, &mut capture);
         let mut published = false;
         for _ in 0..200 {
             engine
@@ -1524,7 +1600,7 @@ mod tests {
         // Steady detached frames: zero pack+readback work — the stale reader
         // never sees a new frame (the mailbox stays empty).
         for _ in 0..10 {
-            feed_one(&mut writer, &mut capture);
+            feed_one(&mut engine, &mut writer, &mut capture);
             engine
                 .render_frame(&config, &[])
                 .expect("render while detached");
@@ -1559,7 +1635,7 @@ mod tests {
             .expect("re-attach after detach + TDR");
         let mut writer = engine.ingest_mut().writer();
         for _ in 0..200 {
-            feed_one(&mut writer, &mut capture);
+            feed_one(&mut engine, &mut writer, &mut capture);
             engine
                 .render_frame(&config, &[])
                 .expect("render after re-attach");
@@ -1593,7 +1669,7 @@ mod tests {
         // A retained handle the test keeps across the detach.
         let retained = engine.output_reader().expect("reader handle");
         let mut writer = engine.ingest_mut().writer();
-        feed_one(&mut writer, &mut capture);
+        feed_one(&mut engine, &mut writer, &mut capture);
 
         // Render until a frame is published into the mailbox — WITHOUT
         // consuming it (nothing calls try_consume before the detach).
@@ -1644,7 +1720,7 @@ mod tests {
             ))
             .expect("attach_output");
         let mut writer = engine.ingest_mut().writer();
-        feed_one(&mut writer, &mut capture);
+        feed_one(&mut engine, &mut writer, &mut capture);
 
         // Steady passthrough packs `camera_base` directly: one cached pass.
         engine.render_frame(&config, &[]).expect("render");
@@ -1670,7 +1746,7 @@ mod tests {
             1,
             "the obsolete pass is dropped and the fresh one prebuilt"
         );
-        feed_one(&mut writer, &mut capture);
+        feed_one(&mut engine, &mut writer, &mut capture);
         engine
             .render_frame(&config, &[])
             .expect("render after reconfigure");
@@ -2144,5 +2220,141 @@ mod tests {
         ));
         assert_eq!(resets.load(Ordering::Relaxed), 1);
         assert!(engine.ai_downscale_enqueued().is_some());
+    }
+
+    #[test]
+    fn evict_overlay_asset_preserves_slot_across_tdr_and_unregister_removes_shader() {
+        use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+        use std::sync::Arc;
+
+        const TEST_WGSL: &str = r#"
+            struct Uniforms { header: vec4<f32>, }
+            @group(0) @binding(0) var<uniform> u: Uniforms;
+            @group(0) @binding(1) var src_tex: texture_2d<f32>;
+            @group(0) @binding(2) var cam_tex: texture_2d<f32>;
+            @group(0) @binding(3) var mask_tex: texture_2d<f32>;
+            @group(0) @binding(4) var linear_sampler: sampler;
+            struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32>, }
+            @vertex
+            fn vs_main(@builtin(vertex_index) idx: u32) -> VOut {
+                let xy = array<vec2<f32>, 3>(vec2(0.0, 0.0), vec2(2.0, 0.0), vec2(0.0, 2.0))[idx];
+                return VOut(vec4(xy * 2.0 - 1.0, 0.0, 1.0), xy);
+            }
+            @fragment
+            fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+                let _s = textureSample(src_tex, linear_sampler, in.uv);
+                let _m = textureSample(mask_tex, linear_sampler, in.uv);
+                return vec4(0.0, 1.0, 0.0, 1.0);
+            }
+        "#;
+
+        let make_png = |rgba: [u8; 4]| {
+            let mut buf = Vec::new();
+            PngEncoder::new(&mut buf)
+                .write_image(&rgba.repeat(4), 2, 2, ExtendedColorType::Rgba8)
+                .expect("png");
+            buf
+        };
+        let wait_ready = |eng: &mut RenderEngine, idx: u32| {
+            for _ in 0..2000 {
+                eng.textures_mut().poll_decoded().expect("poll_decoded");
+                if let Some(h) = eng.textures().current_handle(idx) {
+                    return h;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            panic!("texture slot {idx} never ready");
+        };
+
+        let (mut engine, _capture) = build_engine();
+        assert!(!engine.unregister_plugin_shader("missing"));
+        engine
+            .register_filter_plugin_shader(FilterPluginShaderDesc {
+                plugin_id: "test.tdr_fx",
+                wgsl: TEST_WGSL,
+                vertex_entry: "vs_main",
+                fragment_entry: "fs_main",
+                has_asset_binding: false,
+            })
+            .expect("register");
+        assert!(engine.unregister_plugin_shader("test.tdr_fx"));
+        assert!(!engine.unregister_plugin_shader("test.tdr_fx"));
+
+        let h0 = engine.textures_mut().request_asset(
+            1,
+            crate::texture::AssetSource::EncodedPngBytes(Arc::from(make_png([255, 0, 0, 255]))),
+        );
+        let h1 = engine.textures_mut().request_asset(
+            2,
+            crate::texture::AssetSource::EncodedPngBytes(Arc::from(make_png([0, 0, 255, 255]))),
+        );
+        let r0 = wait_ready(&mut engine, h0.index);
+        let r1 = wait_ready(&mut engine, h1.index);
+        assert_eq!(engine.textures().total_vram_bytes(), 32);
+
+        let slot0 = engine.register_overlay_asset(&r0).expect("slot 0");
+        let slot1 = engine.register_overlay_asset(&r1).expect("slot 1");
+        assert_eq!((slot0, slot1), (0, 1));
+
+        // Wrong generation fails cleanly without touching live overlays.
+        let wrong_gen = TextureHandle {
+            index: r0.index,
+            generation: r0.generation + 1,
+        };
+        assert!(!engine.evict_overlay_asset(&wrong_gen));
+        assert_eq!(engine.textures().total_vram_bytes(), 32);
+
+        // Evicting slot 0 removes its texture and leaves slot 1 intact.
+        assert!(engine.evict_overlay_asset(&r0));
+        assert!(!engine.evict_overlay_asset(&r0));
+        assert_eq!(engine.textures().total_vram_bytes(), 16);
+
+        // Simulated TDR rebuild preserves slot 1 at exact index 1.
+        engine.ctx().simulate_device_lost();
+        assert!(matches!(
+            engine.render_frame(&passthrough_config(), &[]),
+            Err(RenderError::DeviceLost(_))
+        ));
+        let r1_after = wait_ready(&mut engine, h1.index);
+        assert_eq!(r1_after.generation, r1.generation + 1);
+
+        let mut cfg = passthrough_config();
+        cfg.layers = vec![LayerInstance {
+            instance_id: 10,
+            plugin_id: String::new(),
+            kind: LayerKind::Overlay,
+            enabled: true,
+            scope: LayerScope::All,
+            opacity: 1.0,
+            blend: BlendMode::SrcOver,
+            scale: PassScale::Full,
+            requires: Vec::new(),
+            params: Vec::new(),
+        }];
+        let inputs = [LayerFrameInput {
+            instance_id: 10,
+            active: true,
+            uniform_bytes: &[],
+            overlay: Some(crate::compositor::OverlayInstanceInput {
+                asset: slot1,
+                array_slice: 0,
+                rect: [0.0, 0.0, 1.0, 1.0],
+                uv_rect: [0.0, 0.0, 1.0, 1.0],
+                opacity: 1.0,
+            }),
+            filter_asset: None,
+        }];
+        let frame = engine
+            .render_frame(&cfg, &inputs)
+            .expect("post-TDR render with surviving slot 1");
+        assert_eq!(
+            frame.render_passes_executed, 2,
+            "blit + surviving overlay at preserved slot 1"
+        );
+        assert!(engine.overlays[0].is_none());
+        assert_eq!(
+            engine.overlays[1].as_ref().map(|reg| reg.handle),
+            Some(r1_after)
+        );
     }
 }

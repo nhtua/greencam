@@ -5,19 +5,24 @@
 //! [`LayerStackAction`]s for the layer-stack operations the frozen `UiCommand`
 //! set cannot express (the Task 11 shell dispatches those to `AppController`
 //! mutators). Zero inline user-facing string literals (all copy via
-//! [`StrKey`]/[`StringTable`]); zero pipeline or `std::fs` calls.
+//! [`StrKey`]/[`StringTable`]); zero pipeline calls and no direct `std::fs`
+//! (plugin icons decode through the Plugin Manager modal's cached resolver).
 //!
 //! Layout: Look header (dropdown + `*` dirty + Save/SaveAs/Revert/Rename/
-//! Delete) → `"3 layers (2 on)"` count → always-open Plugin Picker card →
-//! compact 2-line rows (top = foreground) → `Σ layers` footer.
+//! Delete) → `"3 layers (2 on)"` count + `+ Add Layer` → unchanged-camera
+//! caption (0 enabled) → compact 2-line rows (top = foreground) → `Σ layers`
+//! footer.
+
+use std::collections::HashMap;
 
 use egui::{
-    pos2, vec2, Align, Button, ComboBox, Event, Frame, Id, Key, Label, Layout, Margin, Popup,
-    PopupAnchor, PopupCloseBehavior, Rect, RichText, Sense, Stroke, TextEdit, Ui,
+    pos2, vec2, Align, Button, Color32, ComboBox, Event, Frame, Id, Key, Label, Layout, Margin,
+    Popup, PopupAnchor, PopupCloseBehavior, Rect, RichText, Sense, Stroke, TextEdit, Ui,
 };
 
-use greencam_plugin::manifest::PluginManifest;
+use greencam_plugin::catalog::PluginListing;
 
+use super::modals::CachedPluginIcon;
 use crate::app::command::{LookAction, RightRailTab, UiCommand};
 use crate::app::controller::{AppController, MAX_LAYERS};
 use crate::app::diagnostics::{BadgeSource, FoldedDiagnostics};
@@ -59,6 +64,8 @@ pub enum LayerStackAction {
     ReEnableShader { plugin_id: String },
     /// `Enter` on a focused row moves keyboard focus into the Inspector.
     FocusInspector,
+    /// Open the Plugin Manager modal on the `Installed` tab.
+    OpenPluginManager,
 }
 
 /// Inline Look-name editor modes (`ui-ux` §4.3 popover actions).
@@ -96,6 +103,9 @@ pub struct LayerStackState {
     pub last_row_rects: Vec<(u64, Rect)>,
     /// AccessKit announcement text for the shell (reorder announcements).
     pub last_announcement: Option<String>,
+    /// Decoded plugin-icon textures for the rail rows (shared cache type
+    /// with the Plugin Manager modal; bounded by the installed plugin set).
+    pub(crate) icon_cache: HashMap<String, CachedPluginIcon>,
 }
 
 /// Pictographic glyph kept as text: `*` (dirty marker) — ASCII, renders in
@@ -106,9 +116,9 @@ pub struct LayerStackState {
 const GLYPH_DIRTY: &str = "*";
 
 /// Humanize a plugin slug for display (`tint-color` → `Tint Color`). The
-/// controller's humanizer is private and `PluginManifest` carries no title
-/// field, so panels do it locally (pure string transform, no I/O). Shared
-/// by the layer-stack and inspector panels.
+/// controller's humanizer is private, so panels do it locally (pure string
+/// transform, no I/O). Last-resort fallback only — the manifest's
+/// author-defined `name` wins via [`AppController::plugin_display_name`].
 pub(crate) fn humanize(slug: &str) -> String {
     slug.split(['-', '_', '.'])
         .filter(|word| !word.is_empty())
@@ -123,6 +133,45 @@ pub(crate) fn humanize(slug: &str) -> String {
         .join(" ")
 }
 
+/// Paint a plugin icon centered in `slot`, preserving its aspect ratio
+/// (fit inside the square; upscaled when the source is smaller). Drawn with
+/// the same 4 px corner radius as the monogram chip so both slots round alike.
+fn paint_rail_icon(painter: &egui::Painter, slot: Rect, tex: &egui::TextureHandle) {
+    let [w, h] = tex.size();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let scale = (slot.width() / w as f32).min(slot.height() / h as f32);
+    let icon_rect = Rect::from_center_size(slot.center(), vec2(w as f32 * scale, h as f32 * scale));
+    // A textured RectShape — how egui's Image widget draws corner_radius != 0
+    // (its rounded path is filled with the texture via fill_with_uv). The fill
+    // color is the texture tint: WHITE = untinted, matching Painter::image.
+    painter.add(
+        egui::epaint::RectShape::filled(icon_rect, 4.0, Color32::WHITE)
+            .with_texture(tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
+    );
+}
+
+/// The installed-plugin listing for `plugin_id` — the rail's icon source
+/// (absolute `PluginIconRef::LocalFile` paths come from the plugin manager
+/// view). `None` for unknown/uninstalled ids.
+#[must_use]
+pub(crate) fn rail_listing<'a>(vm: &'a UiViewModel, plugin_id: &str) -> Option<&'a PluginListing> {
+    vm.plugin_manager
+        .installed_listings
+        .iter()
+        .find(|listing| listing.id == plugin_id)
+}
+
+/// The display name a rail row shows: the user's rename if set, else the
+/// manifest's author-defined `name` (humanized id only as last resort).
+/// Feeds the row label, its tooltip, and every announcement.
+fn row_display_name(ctrl: &AppController, row: &LayerRowView) -> String {
+    ctrl.layer_label(row.instance_id)
+        .map(str::to_owned)
+        .unwrap_or_else(|| ctrl.plugin_display_name(&row.plugin_id))
+}
+
 /// Render the Layers & Look rail content into `ui` (`ui-ux` §4.3).
 #[allow(clippy::too_many_arguments)]
 pub fn render(
@@ -130,13 +179,12 @@ pub fn render(
     vm: &UiViewModel,
     strings: &StringTable,
     ctrl: &AppController,
-    manifests: &[PluginManifest],
     folded: &FoldedDiagnostics,
     state: &mut LayerStackState,
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<LayerStackAction>,
 ) {
-    handle_keyboard(ui, vm, strings, state, out, actions);
+    handle_keyboard(ui, vm, strings, ctrl, state, out, actions);
     ui.vertical(|ui| {
         // UX-05: 8 px section gaps on the 4 px scale (egui's 3 px default
         // packed the header, the count row, and the list together).
@@ -145,9 +193,11 @@ pub fn render(
         // UX-05: `border.subtle` hairline between the Look header and the
         // stack (the theme's noninteractive stroke IS `BORDER_SUBTLE`).
         ui.separator();
-        stack_controls(ui, vm, strings);
+        stack_controls(ui, vm, strings, actions);
         let enabled = vm.layers.iter().filter(|row| row.enabled).count();
-        plugin_picker(ui, vm, strings, enabled == 0, manifests, actions);
+        if enabled == 0 {
+            ui.weak(strings.empty_state_card(0.0));
+        }
         if !vm.layers.is_empty() {
             // UX-05: 4 px row/control gaps inside the stack block.
             ui.vertical(|ui| {
@@ -172,6 +222,7 @@ fn handle_keyboard(
     ui: &mut Ui,
     vm: &UiViewModel,
     strings: &StringTable,
+    ctrl: &AppController,
     state: &mut LayerStackState,
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<LayerStackAction>,
@@ -202,9 +253,9 @@ fn handle_keyboard(
         match key {
             Key::ArrowUp => {
                 if modifiers.alt {
-                    reorder(vm, strings, state, actions, idx, -1);
+                    reorder(vm, strings, ctrl, state, actions, idx, -1);
                 } else if state.grabbed.is_some() {
-                    reorder(vm, strings, state, actions, idx, -1);
+                    reorder(vm, strings, ctrl, state, actions, idx, -1);
                     state.grabbed = Some(clamp_index(idx as isize - 1, vm.layers.len()));
                 } else {
                     move_roving(vm, state, out, -1);
@@ -212,9 +263,9 @@ fn handle_keyboard(
             }
             Key::ArrowDown => {
                 if modifiers.alt {
-                    reorder(vm, strings, state, actions, idx, 1);
+                    reorder(vm, strings, ctrl, state, actions, idx, 1);
                 } else if state.grabbed.is_some() {
-                    reorder(vm, strings, state, actions, idx, 1);
+                    reorder(vm, strings, ctrl, state, actions, idx, 1);
                     state.grabbed = Some(clamp_index(idx as isize + 1, vm.layers.len()));
                 } else {
                     move_roving(vm, state, out, 1);
@@ -275,6 +326,7 @@ fn move_roving(
 fn reorder(
     vm: &UiViewModel,
     strings: &StringTable,
+    ctrl: &AppController,
     state: &mut LayerStackState,
     actions: &mut Vec<LayerStackAction>,
     from: usize,
@@ -291,7 +343,7 @@ fn reorder(
             target,
         });
         state.last_announcement =
-            Some(strings.moved_to_position(&humanize(&row.plugin_id), target + 1, total));
+            Some(strings.moved_to_position(&row_display_name(ctrl, row), target + 1, total));
         state.roving_index = Some(target);
     }
 }
@@ -511,102 +563,28 @@ fn look_actions(
 }
 
 // ---------------------------------------------------------------------------
-// Stack controls & always-open Plugin Picker
+// Stack controls
 // ---------------------------------------------------------------------------
 
-fn stack_controls(ui: &mut Ui, vm: &UiViewModel, strings: &StringTable) {
+/// Count row: `"N layers (M on)"` left, `+ Add Layer` right — the single
+/// entry point to the Plugin Manager (`Installed` tab), where plugins are
+/// installed and added as layers.
+fn stack_controls(
+    ui: &mut Ui,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    actions: &mut Vec<LayerStackAction>,
+) {
     let total = vm.layers.len();
     let enabled = vm.layers.iter().filter(|row| row.enabled).count();
     ui.horizontal(|ui| {
         ui.strong(strings.layer_count(total, enabled));
-    });
-}
-
-/// Always-open Plugin Picker card (`ui-ux` §4.3): keeps discovered plugins,
-/// M6-disabled built-ins, `Bundled`/`Unverified` badges, `Details ▸`, and the
-/// `MAX_LAYERS` cap visible at all times. Shows the unchanged-camera caption
-/// only while zero layers are enabled.
-fn plugin_picker(
-    ui: &mut Ui,
-    vm: &UiViewModel,
-    strings: &StringTable,
-    show_empty_caption: bool,
-    manifests: &[PluginManifest],
-    actions: &mut Vec<LayerStackAction>,
-) {
-    let at_cap = vm.layers.len() >= MAX_LAYERS;
-    Frame::new()
-        .fill(theme::BG_SURFACE)
-        .corner_radius(theme::spacing::SM)
-        .inner_margin(theme::spacing::SM)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            if show_empty_caption {
-                ui.weak(strings.empty_state_card(0.0));
-            }
-            let caption_size = theme::caption_font().size;
-            if at_cap {
-                ui.weak(RichText::new(strings.get(StrKey::MaxLayersReached)).size(caption_size));
-            }
-            for manifest in manifests {
-                plugin_picker_row(ui, strings, manifest, at_cap, actions);
-            }
-        });
-}
-
-fn plugin_picker_row(
-    ui: &mut Ui,
-    strings: &StringTable,
-    manifest: &PluginManifest,
-    at_cap: bool,
-    actions: &mut Vec<LayerStackAction>,
-) {
-    let name = humanize(&manifest.id);
-    let caption_size = theme::caption_font().size;
-    ui.push_id(&manifest.id, |ui| {
-        let details_id = ui.make_persistent_id("details");
-        let mut details = egui::collapsing_header::CollapsingState::load_with_default_open(
-            ui.ctx(),
-            details_id,
-            false,
-        );
-        ui.horizontal_wrapped(|ui| {
-            let mut add_btn = ui.add_enabled(!at_cap, Button::new(name.as_str()).small());
-            if at_cap {
-                add_btn = add_btn.on_hover_text(strings.get(StrKey::MaxLayersReached));
-            }
-            if add_btn.clicked() {
-                actions.push(LayerStackAction::AddLayer {
-                    plugin_id: manifest.id.clone(),
-                });
-            }
-            // Show `Bundled` only when verified by the host; omit `Unverified`
-            // until a plugin verification mechanism exists.
-            if manifest.trusted {
-                ui.colored_label(
-                    theme::ACCENT_SIGNAL_TEXT,
-                    RichText::new(strings.get(StrKey::BadgeBundled)).size(caption_size),
-                );
-            }
-            for req in &manifest.requires {
-                ui.colored_label(
-                    theme::STATE_INFO_TEXT,
-                    RichText::new(req.as_str()).size(caption_size),
-                );
-            }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
-                .small_button(
-                    RichText::new(strings.get(StrKey::DetailsDisclosure)).size(caption_size),
-                )
+                .small_button(strings.get(StrKey::PluginActionAddLayer))
                 .clicked()
             {
-                details.toggle(ui);
-            }
-        });
-        details.show_body_unindented(ui, |ui| {
-            ui.weak(RichText::new(strings.get(StrKey::Tier1Wgsl)).size(caption_size));
-            for requirement in &manifest.requires {
-                ui.monospace(requirement);
+                actions.push(LayerStackAction::OpenPluginManager);
             }
         });
     });
@@ -770,12 +748,11 @@ fn layer_row(
     let is_builtin = matches!(row.plugin_id.as_str(), "person-cutout" | "background-blur");
     let missing = !is_builtin && ctrl.manifest(&row.plugin_id).is_none();
     let traps = ctrl.gpu_trap_count(&row.plugin_id);
-    // Finding 24: show the user's label when one exists, else the humanized
-    // plugin id. The same name feeds the row label, its tooltip, and the
-    // reorder announcement.
-    let name = ctrl
-        .layer_label(row.instance_id)
-        .map_or_else(|| humanize(&row.plugin_id), |l| l.to_owned());
+    // Finding 24: show the user's label when one exists, else the plugin's
+    // display name (manifest `name`, humanized id only as last resort). The
+    // same name feeds the row label, its tooltip, and the reorder
+    // announcement.
+    let name = row_display_name(ctrl, row);
     let total = vm.layers.len();
 
     // Register the row background click BEFORE painting child widgets so the
@@ -811,28 +788,58 @@ fn layer_row(
         ))
         .corner_radius(theme::spacing::XS)
         .inner_margin(Margin::symmetric(
-            theme::spacing::SM as i8,
+            theme::spacing::XS as i8,
             theme::spacing::XS as i8,
         ))
         .show(ui, |ui| {
-            // --- Line 1: handle, switch, name, cost badge, ⋯ menu ---
+            // The icon column spans two text lines; the 28 px ⋯ button grows
+            // line 1, so the two-line stack decides the final card height.
+            let line_h = ui.text_style_height(&egui::TextStyle::Body);
+            let rows_h = 2.0 * line_h + ui.spacing().item_spacing.y;
+
             ui.horizontal(|ui| {
+                // Tighter row spacing (default is 8 px) so the icon column and
+                // text stack sit close to the drag handle. Scoped to this row
+                // (child Uis inherit the copy).
+                ui.spacing_mut().item_spacing.x = theme::spacing::XS;
                 // UX-03: drag handle — painted grip dots (the `⠿` glyph was a
-                // fallback box), a ≥28×28 response rect, visible tooltip and
-                // AccessKit name (frozen `A11yDrag`). Pointer reorder keeps
-                // the insertion bar.
-                let (handle_rect, drag_resp) = ui.allocate_exact_size(
+                // fallback box), a ≥28×28 hit target, visible tooltip and
+                // AccessKit name (frozen `A11yDrag`). The layout slot hugs the
+                // glyph so the icon column sits close; the hit target is an
+                // invisible interact rect anchored at the slot's left edge (a
+                // centered rect would be clipped by the frame). egui routes a
+                // drag to the only drag-sensing widget under the pointer, so
+                // the overlap with the hover-only icon column is harmless.
+                // Pointer reorder keeps the insertion bar.
+                const GRIP_SLOT_WIDTH: f32 = 16.0;
+                let (slot_rect, _) = ui.allocate_exact_size(
+                    vec2(GRIP_SLOT_WIDTH, theme::MIN_HIT_TARGET),
+                    Sense::hover(),
+                );
+                // Paint the grip at its natural size (paint_icon scales by the
+                // rect's short edge), centered in the slot.
+                let glyph_rect = Rect::from_center_size(
+                    slot_rect.center(),
                     vec2(theme::MIN_HIT_TARGET, theme::MIN_HIT_TARGET),
-                    Sense::drag(),
                 );
                 theme::paint_icon(
-                    &ui.painter_at(handle_rect),
-                    handle_rect,
+                    &ui.painter_at(glyph_rect),
+                    glyph_rect,
                     theme::Icon::DragGrip,
                     theme::TEXT_MUTED,
                 );
+                let hit_rect = Rect::from_min_size(
+                    slot_rect.left_top(),
+                    vec2(theme::MIN_HIT_TARGET, theme::MIN_HIT_TARGET),
+                );
                 let drag_name = strings.get(StrKey::A11yDrag);
-                let drag = drag_resp.on_hover_text(drag_name);
+                let drag = ui
+                    .interact(
+                        hit_rect,
+                        Id::new(("layer_drag", row.instance_id)),
+                        Sense::drag(),
+                    )
+                    .on_hover_text(drag_name);
                 let drag_enabled = drag.enabled();
                 drag.widget_info(|| egui::WidgetInfo {
                     typ: egui::WidgetType::Other,
@@ -876,10 +883,7 @@ fn layer_row(
                                     target,
                                 });
                                 state.last_announcement = Some(strings.moved_to_position(
-                                    &ctrl.layer_label(dragged_row.instance_id).map_or_else(
-                                        || humanize(&dragged_row.plugin_id),
-                                        |l| l.to_owned(),
-                                    ),
+                                    &row_display_name(ctrl, dragged_row),
                                     target + 1,
                                     total,
                                 ));
@@ -888,109 +892,189 @@ fn layer_row(
                     }
                 }
 
-                // Enable switch — toggling emits SetLayerEnabled.
-                let mut enabled = row.enabled;
-                if ui.checkbox(&mut enabled, "").changed() {
-                    actions.push(LayerStackAction::SetLayerEnabled {
-                        instance_id: row.instance_id,
-                        enabled,
-                    });
+                // Icon column: square, two text lines tall, spanning both
+                // rows. Decode + cache shared with the Plugin Manager modal;
+                // plugins without an icon fall back to a grey monogram on the
+                // icon surface (same as the modal's list rows).
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(rows_h, rows_h), Sense::hover());
+                let painter = ui.painter_at(icon_rect);
+                let mut icon_drawn = false;
+                if let Some(listing) = rail_listing(vm, &row.plugin_id) {
+                    if let Some(tex) =
+                        super::modals::resolve_plugin_icon(&mut state.icon_cache, ui.ctx(), listing)
+                    {
+                        paint_rail_icon(&painter, icon_rect, &tex);
+                        icon_drawn = true;
+                    }
                 }
-
-                // Truncated name with stable `#N` + full tooltip — or the
-                // inline rename editor (finding 24) when this row is the one
-                // being renamed.
-                if state
-                    .renaming
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == row.instance_id)
-                {
-                    render_rename_editor(ui, state, out, actions, row.instance_id);
-                } else {
-                    let title_resp = ui
-                        .add(
-                            Label::new(RichText::new(format!("#{} {name}", row.instance_id)))
-                                .truncate()
-                                .selectable(false)
-                                .sense(Sense::click()),
-                        )
-                        .on_hover_text(name.as_str());
-                    if title_resp.clicked() {
-                        state.roving_index = Some(index);
-                        ui.ctx().memory_mut(|m| m.request_focus(row_id));
-                        out.push(UiCommand::SelectLayer(Some(row.instance_id)));
+                if !icon_drawn {
+                    // White rounded square, grey monogram (user spec) — the
+                    // 4 px radius matches the Plugin Manager's icon chip. One
+                    // shape carries fill + stroke so both share a single
+                    // tessellated path; drawing them as two rects (fill via
+                    // `rect_filled`, stroke via `rect_stroke`) tessellates the
+                    // rounded corners independently and the edges diverge at
+                    // the corners — visible as broken corners on the white chip.
+                    painter.rect(
+                        icon_rect,
+                        4.0,
+                        Color32::WHITE,
+                        egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+                        egui::StrokeKind::Inside,
+                    );
+                    if let Some(monogram) = super::modals::monogram_for_name(
+                        ctrl.plugin_display_name(&row.plugin_id).as_str(),
+                    ) {
+                        let font = egui::FontId::new(
+                            (rows_h * 0.36).clamp(11.0, 15.0),
+                            egui::FontFamily::Proportional,
+                        );
+                        painter.text(
+                            icon_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            monogram,
+                            font,
+                            theme::TEXT_MUTED,
+                        );
                     }
                 }
 
-                // Right-aligned cost badge + menu button. UX-03: painted
-                // three-dot icon (the `⋯` glyph was a fallback box), ≥28×28
-                // target, frozen `A11yLayerMenu` name + visible tooltip.
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let menu_name = strings.get(StrKey::A11yLayerMenu);
-                    theme::icon_menu_button(
-                        ui,
-                        Id::new(("row_menu_button", row.instance_id)),
-                        theme::Icon::MenuDots,
-                        theme::TEXT_SECONDARY,
-                        menu_name,
-                        menu_name,
-                        |ui| {
-                            row_menu(
-                                ui,
-                                row,
-                                index,
-                                total,
-                                strings,
-                                state,
-                                name.as_str(),
-                                out,
-                                actions,
-                            );
-                        },
-                    );
-                    if row.enabled && !missing {
-                        if let Some(badge) = folded.layer(row.instance_id) {
-                            let ms = badge.median_ns as f32 / 1_000_000.0;
-                            let approximate = badge.source == BadgeSource::CpuFallbackApprox;
-                            let text = strings.cost_badge(ms, approximate);
-                            if approximate {
-                                // CPU-fallback approximation: "~" pill with a
-                                // subtle stroke (dashed styling is cosmetic).
-                                Frame::new()
-                                    .fill(theme::BG_CHROME)
-                                    .stroke(Stroke::new(1.0, theme::TEXT_MUTED))
-                                    .corner_radius(theme::spacing::XS)
-                                    .inner_margin(Margin::symmetric(theme::spacing::XS as i8, 1))
-                                    .show(ui, |ui| {
-                                        ui.monospace(text);
-                                    });
-                            } else {
-                                ui.monospace(RichText::new(text).color(theme::ACCENT_SIGNAL_TEXT));
+                ui.vertical(|ui| {
+                    // --- Line 1: switch, name, ⋯ menu ---
+                    ui.horizontal(|ui| {
+                        // Enable switch — toggling emits SetLayerEnabled.
+                        let mut enabled = row.enabled;
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            actions.push(LayerStackAction::SetLayerEnabled {
+                                instance_id: row.instance_id,
+                                enabled,
+                            });
+                        }
+
+                        // Truncated name with stable `#N` + full tooltip — or the
+                        // inline rename editor (finding 24) when this row is the one
+                        // being renamed. The ⋯ menu's width is reserved so a long
+                        // name truncates with "…" instead of painting over it.
+                        if state
+                            .renaming
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == row.instance_id)
+                        {
+                            render_rename_editor(ui, state, out, actions, row.instance_id);
+                        } else {
+                            let reserve = theme::MIN_HIT_TARGET + ui.spacing().item_spacing.x;
+                            let name_width =
+                                (ui.available_width() - reserve).max(theme::MIN_HIT_TARGET);
+                            // Explicit left-aligned slot: `add_sized` wraps the label
+                            // in a centered-and-justified layout, which centers short
+                            // names and stretches them across the whole slot.
+                            let title_resp = ui
+                                .allocate_ui_with_layout(
+                                    vec2(name_width, line_h),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            Label::new(RichText::new(format!(
+                                                "#{} {name}",
+                                                row.instance_id
+                                            )))
+                                            .truncate()
+                                            .selectable(false)
+                                            .sense(Sense::click()),
+                                        )
+                                    },
+                                )
+                                .inner
+                                .on_hover_text(name.as_str());
+                            if title_resp.clicked() {
+                                state.roving_index = Some(index);
+                                ui.ctx().memory_mut(|m| m.request_focus(row_id));
+                                out.push(UiCommand::SelectLayer(Some(row.instance_id)));
                             }
                         }
-                    }
-                });
-            });
 
-            // --- Line 2: status pills (+ share bar drawn below the frame) ---
-            ui.horizontal(|ui| {
-                if missing {
-                    ui.colored_label(
-                        theme::STATE_WARN_TEXT,
-                        strings.get(StrKey::PillMissingPlugin),
-                    );
-                }
-                if traps >= 1 {
-                    ui.colored_label(theme::STATE_ERROR_TEXT, strings.get(StrKey::PillTrappedTdr));
-                    if ui
-                        .small_button(strings.get(ctrl.re_enable_key(&row.plugin_id)))
-                        .clicked()
-                    {
-                        actions.push(LayerStackAction::ReEnableShader {
-                            plugin_id: row.plugin_id.clone(),
+                        // Right-aligned ⋯ menu. UX-03: painted three-dot icon (the
+                        // `⋯` glyph was a fallback box), ≥28×28 target, frozen
+                        // `A11yLayerMenu` name + visible tooltip.
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let menu_name = strings.get(StrKey::A11yLayerMenu);
+                            theme::icon_menu_button(
+                                ui,
+                                Id::new(("row_menu_button", row.instance_id)),
+                                theme::Icon::MenuDots,
+                                theme::TEXT_SECONDARY,
+                                menu_name,
+                                menu_name,
+                                |ui| {
+                                    row_menu(
+                                        ui,
+                                        row,
+                                        index,
+                                        total,
+                                        strings,
+                                        state,
+                                        name.as_str(),
+                                        out,
+                                        actions,
+                                    );
+                                },
+                            );
                         });
-                    }
-                }
+                    });
+
+                    // --- Line 2: status pills + right-aligned cost badge (under the
+                    // ⋯ menu); the share bar is drawn below the frame ---
+                    ui.horizontal(|ui| {
+                        if missing {
+                            ui.colored_label(
+                                theme::STATE_WARN_TEXT,
+                                strings.get(StrKey::PillMissingPlugin),
+                            );
+                        }
+                        if traps >= 1 {
+                            ui.colored_label(
+                                theme::STATE_ERROR_TEXT,
+                                strings.get(StrKey::PillTrappedTdr),
+                            );
+                            if ui
+                                .small_button(strings.get(ctrl.re_enable_key(&row.plugin_id)))
+                                .clicked()
+                            {
+                                actions.push(LayerStackAction::ReEnableShader {
+                                    plugin_id: row.plugin_id.clone(),
+                                });
+                            }
+                        }
+                        if row.enabled && !missing {
+                            if let Some(badge) = folded.layer(row.instance_id) {
+                                let ms = badge.median_ns as f32 / 1_000_000.0;
+                                let approximate = badge.source == BadgeSource::CpuFallbackApprox;
+                                let text = strings.cost_badge(ms, approximate);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if approximate {
+                                        // CPU-fallback approximation: "~" pill with a
+                                        // subtle stroke (dashed styling is cosmetic).
+                                        Frame::new()
+                                            .fill(theme::BG_CHROME)
+                                            .stroke(Stroke::new(1.0, theme::TEXT_MUTED))
+                                            .corner_radius(theme::spacing::XS)
+                                            .inner_margin(Margin::symmetric(
+                                                theme::spacing::XS as i8,
+                                                1,
+                                            ))
+                                            .show(ui, |ui| {
+                                                ui.monospace(text);
+                                            });
+                                    } else {
+                                        ui.monospace(
+                                            RichText::new(text).color(theme::ACCENT_SIGNAL_TEXT),
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                    });
+                });
             });
         });
 

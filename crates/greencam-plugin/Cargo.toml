@@ -18,6 +18,11 @@ toml = "1"
 # M4 shader lint (plan Task 2). naga reuses the 31.0.1 already locked by wgpu 31
 # via greencam-gpu (zero new transitive crates).
 naga = { version = "31", default-features = false, features = ["wgsl-in"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+sha2 = "0.10"
+directories = "6"
+serde_json = "1"
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 greencam-gpu = { path = "../greencam-gpu" }

@@ -10,6 +10,8 @@ use std::sync::Arc;
 
 use greencam_core::{CaptureReq, EpName, FrameLayout, PipelineConfig, SinkKind, SinkState};
 use greencam_io::RawCaptureFormat;
+use greencam_plugin::catalog::PluginListing;
+use greencam_plugin::manifest::PluginManifest;
 
 /// Output-sink commands handled by the Output Thread off the UI thread
 /// (spec §6.5).
@@ -171,6 +173,105 @@ pub enum ModelManagerAction {
     },
 }
 
+/// Actions sent to the Plugin Manager via [`PipelinePort::plugin_manager_action`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PluginManagerAction {
+    StartInstall {
+        url: String,
+        target_subpath: Option<String>,
+    },
+    ConfirmRepoSelection {
+        job_id: u64,
+        selected_ids: Vec<String>,
+    },
+    DiscardRepoSelection {
+        job_id: u64,
+    },
+    CancelInstall {
+        job_id: u64,
+    },
+    Uninstall {
+        plugin_id: String,
+    },
+    CheckUpdates,
+    CancelUpdateCheck,
+}
+
+/// UI-framework-blind projection of a staged multi-plugin repository candidate.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RepoPluginCandidateView {
+    pub id: String,
+    pub subpath: String,
+    pub result: Result<PluginListing, String>,
+    pub previous_version: Option<String>,
+}
+
+/// UI-framework-blind summary of a completed plugin install or upgrade item.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InstalledPluginSummaryView {
+    pub listing: PluginListing,
+    pub previous_version: Option<String>,
+}
+
+/// Active install-job phase displayed by the Plugin Manager modal (`ui-ux.md` §4).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum PluginInstallPhase {
+    #[default]
+    Idle,
+    Downloading {
+        job_id: u64,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+    },
+    Validating {
+        job_id: u64,
+    },
+    SelectingPlugins {
+        job_id: u64,
+        repo: String,
+        resolved_ref: String,
+        candidates: Vec<RepoPluginCandidateView>,
+    },
+    Installing {
+        job_id: u64,
+    },
+    Installed {
+        items: Vec<InstalledPluginSummaryView>,
+    },
+    Cancelled,
+    Failed {
+        error: String,
+    },
+}
+
+/// Per-plugin update check state displayed on the `Installed` tab.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum PluginUpdateView {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    UpdateAvailable {
+        latest_commit: Option<String>,
+    },
+    Failed(String),
+}
+
+/// Live Plugin Manager snapshot polled by the UI (`spec.md` §6.5).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PluginManagerView {
+    pub revision: u64,
+    pub install_phase: PluginInstallPhase,
+    pub logs: Vec<String>,
+    pub installed_listings: Vec<PluginListing>,
+    pub update_states: BTreeMap<String, PluginUpdateView>,
+    pub update_check_in_flight: Option<(usize, usize)>,
+    pub update_rate_limited: bool,
+    pub user_plugins_dir: PathBuf,
+    pub marketplace_enabled: bool,
+    pub bundled_ids: Vec<String>,
+}
+
 /// The app-core ↔ render/output seam (exact frozen method set, spec §6.3,
 /// plus M6 AI telemetry & Model Manager default no-op methods).
 pub trait PipelinePort {
@@ -208,6 +309,16 @@ pub trait PipelinePort {
     fn model_manager_action(&mut self, _action: ModelManagerAction) {}
     /// Retry loading the active AI model (e.g. after installing `libonnxruntime.so`).
     fn retry_ai_model(&mut self) {}
+    /// Poll the latest Plugin Manager view snapshot.
+    fn poll_plugin_manager_view(&mut self) -> PluginManagerView {
+        PluginManagerView::default()
+    }
+    /// Forward a Plugin Manager action to the runtime.
+    fn plugin_manager_action(&mut self, _action: PluginManagerAction) {}
+    /// Snapshot of currently loaded plugin manifests (for live UI sync).
+    fn manifests(&self) -> Vec<PluginManifest> {
+        Vec::new()
+    }
 }
 
 /// Deterministic headless [`PipelinePort`] (spec §6.3): records every call
@@ -241,6 +352,12 @@ pub struct MockPipeline {
     pub ai_telemetry: AiTelemetryView,
     /// Recorded [`PipelinePort::model_manager_action`] calls.
     pub model_actions: Vec<ModelManagerAction>,
+    /// Canned Plugin Manager view returned by [`PipelinePort::poll_plugin_manager_view`].
+    pub plugin_manager_view: PluginManagerView,
+    /// Recorded [`PipelinePort::plugin_manager_action`] calls.
+    pub plugin_manager_actions: Vec<PluginManagerAction>,
+    /// Canned manifests returned by [`PipelinePort::manifests`].
+    pub manifests: Vec<PluginManifest>,
 }
 
 impl Default for MockPipeline {
@@ -266,6 +383,9 @@ impl Default for MockPipeline {
             negotiated_codec: None,
             ai_telemetry: AiTelemetryView::default(),
             model_actions: Vec::new(),
+            plugin_manager_view: PluginManagerView::default(),
+            plugin_manager_actions: Vec::new(),
+            manifests: Vec::new(),
         }
     }
 }
@@ -310,5 +430,17 @@ impl PipelinePort for MockPipeline {
 
     fn model_manager_action(&mut self, action: ModelManagerAction) {
         self.model_actions.push(action);
+    }
+
+    fn poll_plugin_manager_view(&mut self) -> PluginManagerView {
+        self.plugin_manager_view.clone()
+    }
+
+    fn plugin_manager_action(&mut self, action: PluginManagerAction) {
+        self.plugin_manager_actions.push(action);
+    }
+
+    fn manifests(&self) -> Vec<PluginManifest> {
+        self.manifests.clone()
     }
 }

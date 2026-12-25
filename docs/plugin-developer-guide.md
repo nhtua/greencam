@@ -1,0 +1,479 @@
+---
+type: spec
+summary: First developer guide for creating GreenCam .gcplug plugins — standalone and multi-plugin GitHub repository layouts, manifest.toml reference, Tier-1 WGSL shader & asset contracts, local testing, and publishing checklist
+status: drafting
+date: 2026-12-25
+---
+
+# GreenCam Plugin Developer Guide & Repository Specification
+
+**Audience:** Developers, shader authors, and creators building `.gcplug` plugins for GreenCam v2.
+**Status:** First developer guide for **Tier-1 declarative `.gcplug` plugins** (WGSL filters, asset-backed filters, AI-matted backdrops, and PNG/JPEG/GIF overlays). Tier-2 interactive `wasmi` plugins (`wasm = "plugin.wasm"`) land in M7 (v2.1).
+**Companion M5b docs:** [`modules/m5b-plugin-manager/ui-ux.md`](modules/m5b-plugin-manager/ui-ux.md) (Plugin Manager UX), [`modules/m5b-plugin-manager/spec.md`](modules/m5b-plugin-manager/spec.md) (installer & provider architecture), [`modules/m5b-plugin-manager/plan.md`](modules/m5b-plugin-manager/plan.md) (implementation plan).
+**Upstream contracts:** [`design/03-control-plane.md`](design/03-control-plane.md) (§2, §4, §6, §7, §12), [`../plugins/`](../plugins/) (first-party reference plugins).
+
+---
+
+## 1. Developer Experience Principles (Lean UX)
+
+GreenCam's plugin packaging format is designed around three developer-experience goals:
+
+1. **Zero build toolchain for Tier-1 plugins:** Authoring a WGSL filter or sticker overlay requires only `manifest.toml`, plain `.wgsl` text, and standard `.png`/`.jpg`/`.gif` files — no Rust compiler, no bundler, and no extra repo index file.
+2. **One repo or a plugin pack — your choice:** Publish a single standalone plugin in its own GitHub repository, or group up to **32 plugins** inside one multi-plugin repository (`plugins/<id>.gcplug/`). GreenCam detects the layout automatically and lets users tick which plugins they want to install.
+3. **Fail fast with clear errors:** Every manifest, asset limit, and WGSL lint rule runs locally when you launch GreenCam with `--plugins-dir` — identical to what runs inside `.staging/` when a user installs your repository via Plugin Manager.
+
+---
+
+## 2. How a Plugin Repository Looks
+
+GreenCam's Plugin Manager installs directly from **public GitHub repositories** (`main` or `master` branch in M5b; pinned release tags follow in a later update). It supports two repository layouts with zero extra configuration files.
+
+### 2.1 Layout A — Standalone Plugin Repository (Single Plugin)
+
+When a repository contains **1 plugin**, GreenCam validates it in `.staging/` and installs it automatically after the user acknowledges the unverified-plugin warning. Both root-level and wrapped `.gcplug` folder shapes are accepted:
+
+#### Shape A1 — Root-level `manifest.toml` (Simplest)
+
+```text
+greencam-neon-glow/                  # GitHub repository root
+├── manifest.toml                    # id = "neon-glow"
+├── shaders/
+│   └── neon_glow.wgsl
+├── assets/
+│   └── icon.png                     # Optional plugin icon (<= 64 KiB PNG/JPEG)
+├── README.md                        # Optional (ignored by installer)
+└── LICENSE                          # Recommended (ignored by installer)
+```
+
+#### Shape A2 — Single `.gcplug` Folder
+
+```text
+greencam-neon-glow/
+├── neon-glow.gcplug/                # Folder name must match `id` or `<id>.gcplug`
+│   ├── manifest.toml                # id = "neon-glow"
+│   ├── shaders/
+│   │   └── neon_glow.wgsl
+│   └── assets/
+│       └── icon.png
+├── README.md
+└── LICENSE
+```
+
+### 2.2 Layout B — Multi-Plugin Repository (Plugin Pack / Monorepo)
+
+When a repository contains **2 to 32 plugins**, GreenCam validates every plugin in `.staging/` and presents a **checkbox picker** in the Plugin Manager so users can tick the exact plugins they want to install (and later update individual plugins from the pack without reinstalling unselected siblings).
+
+#### Shape B1 — `plugins/` Directory (Recommended — Matches GreenCam's Own Repo)
+
+```text
+my-greencam-pack/                    # GitHub repository root
+├── plugins/
+│   ├── neon-glow.gcplug/            # Folder name must match `id` or `<id>.gcplug`
+│   │   ├── manifest.toml            # id = "neon-glow"
+│   │   ├── shaders/
+│   │   │   └── neon_glow.wgsl
+│   │   └── assets/
+│   │       └── icon.png
+│   ├── retro-crt.gcplug/
+│   │   ├── manifest.toml            # id = "retro-crt"
+│   │   ├── shaders/
+│   │   │   └── retro_crt.wgsl
+│   │   └── assets/
+│   │       └── icon.png
+│   └── stream-badges.gcplug/
+│       ├── manifest.toml            # id = "stream-badges"
+│       └── assets/
+│           ├── icon.png
+│           ├── live.png
+│           └── brb.gif
+├── README.md
+└── LICENSE
+```
+
+#### Shape B2 — Flat Top-Level `.gcplug` Folders
+
+```text
+my-greencam-pack/
+├── neon-glow.gcplug/
+│   ├── manifest.toml                # id = "neon-glow"
+│   └── shaders/neon_glow.wgsl
+├── retro-crt.gcplug/
+│   ├── manifest.toml                # id = "retro-crt"
+│   └── shaders/retro_crt.wgsl
+├── README.md
+└── LICENSE
+```
+
+### 2.3 Repository Discovery & Archive Packaging Rules
+
+GreenCam enforces strict, deterministic discovery rules when extracting a GitHub repository archive:
+
+| Rule | Limit / Requirement | Reason |
+| :--- | :--- | :--- |
+| Allowed `manifest.toml` locations | Root (`manifest.toml`), depth-1 folder (`<id>.gcplug/manifest.toml` or `<id>/manifest.toml`), or depth-2 under `plugins/` (`plugins/<id>.gcplug/manifest.toml` or `plugins/<id>/manifest.toml`). Do **not** mix a root `manifest.toml` with nested manifests. | Zero ambiguity; prevents hidden or accidental manifests in `docs/` or `examples/` from breaking install. |
+| Directory name match | Every non-root plugin folder must be named `<id>` or `<id>.gcplug` matching `manifest.id` verbatim. (Root-level standalone repos are re-rooted automatically to `<id>.gcplug/` at install time.) | Matches `PluginRegistry` discovery rules (`manifest.rs`). |
+| Unique IDs | Every plugin `id` in a multi-plugin repository must be unique, and must not collide with GreenCam's bundled first-party IDs (`tint-color`, `image-sticker`, `green-backdrop`, `virtual-background`). Cross-repository collisions are resolved automatically: at install time GreenCam namespaces every GitHub-direct id as `<owner>-<repo>-<internal_id>` (§3.1), so the same internal id from two different repositories installs side-by-side. | Prevents shadowing bundled plugins, overwriting siblings, or overwriting another developer's plugin. |
+| Plugins per repository | `1..=32` (`MAX_REPO_PLUGINS = 32`). | Keeps staging validation fast and checkbox lists scannable. |
+| Repository archive caps | Compressed `.zip` `<= 32 MiB`, total uncompressed `<= 64 MiB`, total archive entries `<= 512`. | Protects users from zip bombs and huge downloads. |
+| Forbidden archive contents | No symlinks, FIFOs, sockets, device files, SUID/SGID bits, `..` traversal, absolute paths, backslashes (`\`), colons (`:`), NUL bytes, Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), or case-colliding paths (`Icon.png` + `icon.png`). | Cross-OS safety (Linux, macOS, Windows). |
+| Default branch (M5b) | Publish on public **`main`** or **`master`** branch (`main` is tried first, then `master`). | M5b downloads branch archives without requiring GitHub Releases yet. |
+
+> **Tip for repo size:** Keep large raw design files (`.psd`, `.xcf`, `.blend`, uncompressed video) out of your plugin repository so the archive stays well under the `32 MiB` compressed / `64 MiB` uncompressed ceilings.
+
+### 2.4 Official Example Repository
+
+For a tested, working repository you can paste directly into **Plugin Manager → `GitHub`**, see [`https://github.com/nhtua/greencam-plugins`](https://github.com/nhtua/greencam-plugins). It uses **Shape B1** (`plugins/<id>.gcplug/`) with an AI-matted Tier-1 filter plugin (`snowy.gcplug`):
+
+```text
+greencam-plugins/                    # https://github.com/nhtua/greencam-plugins (main)
+├── plugins/
+│   └── snowy.gcplug/                # id = "snowy", kind = "filter", requires = ["matting"]
+│       ├── manifest.toml
+│       ├── shaders/
+│       │   └── snowy.wgsl
+│       └── assets/
+│           └── icon.png
+├── docs/                            # Optional design notes (ignored by installer)
+├── AGENTS.md                        # Optional contributor rules (ignored by installer)
+├── README.md                        # Explains effects & install steps for users
+└── LICENSE                          # MIT
+```
+
+* Because it currently holds 1 plugin under `plugins/snowy.gcplug/`, Plugin Manager validates and installs it automatically after the unverified-plugin acknowledgement. Adding a second `plugins/<other-id>.gcplug/` folder switches it automatically to the multi-plugin checkbox picker (§2.2).
+* Installed IDs are namespaced by the host to `nhtua-greencam-plugins-snowy` (§3.1).
+
+---
+
+## 3. `manifest.toml` Complete Reference
+
+GreenCam parses `manifest.toml` with **strict schema validation (`deny_unknown_fields`)**: any typo or unknown key rejects the plugin immediately.
+
+### 3.1 Top-Level Fields
+
+| Field | Required | Type & Rules | Purpose |
+| :--- | :--- | :--- | :--- |
+| `id` | **Yes** | `1..=128` chars in `[a-z0-9_.-]`, no leading/trailing `.`, no `..` | Stable unique plugin slug within your repository (e.g., `"neon-glow"`). GitHub installs rewrite it host-side to `<owner>-<repo>-<id>` (lowercased, `<= 128` chars total) in the installed copy — keep the internal id short to leave room for the prefix, and set `name` for a friendly display title. |
+| `version` | **Yes** | Minimal SemVer `major.minor.patch` (optional `-prerelease` / `+build`), `1..=64` chars | Plugin display version (e.g., `"1.0.0"`). |
+| `api_version` | **Yes** | `u32`, must equal **`1`** (`HOST_API_VERSION`) | Host ABI compatibility check. |
+| `name` | Optional | `1..=64` UTF-8 chars, no control chars | Human-readable title in Plugin Manager & Layer Stack (defaults to humanized `id`). |
+| `publisher` | Optional | `1..=64` UTF-8 chars, no control chars | Developer or studio name shown in Plugin Manager (falls back to GitHub owner). |
+| `description` | Optional | `1..=280` UTF-8 chars, no control chars | Short summary shown on plugin cards (clamped to 2 lines in list, full text in Details). |
+| `released_at` | Optional | Exact Gregorian `YYYY-MM-DD` (e.g., `"2026-12-24"`) | Release date displayed in Plugin Manager header. |
+| `icon` | Optional | Relative `/`-separated path inside package (`.png`, `.jpg`, or `.jpeg`), `<= 64 KiB` | `40×40` card icon in Plugin Manager (square `128×128` PNG recommended; falls back to 2-letter monogram). |
+| `homepage` | Optional | `"https://..."` URL, `1..=256` chars | Optional docs/repository link. |
+| `kind` | Optional | `"filter"` \| `"overlay"` (inferred from `shaders`/`assets` if omitted) | `"filter"` requires exactly 1 shader (and optional assets); `"overlay"` requires `>= 1` asset and 0 shaders. |
+| `requires` | Optional | Array of capability names: `[]` or `["matting"]` (future: `"hands"`, `"face"`, `"pose"`) | Activates GreenCam's AI Inference Plane on demand (**0 ms** when your layer is disabled). |
+| `wasm` | Reserved | Optional relative path (`"plugin.wasm"`) | **Do not set in v2.0** — Tier-2 interactive `wasmi` plugins land in M7 (v2.1); setting `wasm` rejects with `Tier2Unavailable` today. |
+| `limits` | Optional | `[limits]` table (`max_uniform_bytes`, `max_shader_passes`, `max_assets`, `max_asset_bytes`) | Optional tighter self-imposed caps (must be `<=` host untrusted ceilings). |
+
+> **Never write `trusted = true` in `manifest.toml`.** Trust is strictly host-derived (`#[serde(skip)]`); writing `trusted` in TOML fails parsing immediately.
+
+### 3.2 `[[shaders]]` (Required for `kind = "filter"`)
+
+| Field | Required | Allowed Values | Notes |
+| :--- | :--- | :--- | :--- |
+| `name` | **Yes** | Non-empty string | Logical shader pass name. |
+| `path` | **Yes** | Package-relative `/`-separated `.wgsl` path | Must stay inside package root (no symlinks/`..`). |
+| `entry` | **Yes** | Fragment entry point name (e.g., `"fs_main"`) | Must exist as `@fragment` in the WGSL file. |
+| `vertex_entry` | Optional | Vertex entry point name (default `"vs_main"`) | Must exist as `@vertex` in the WGSL file. |
+| `scale` | Optional | `0.25` \| `0.5` \| `1.0` (default `1.0`) | Pass resolution multiplier (lower scale saves GPU time on heavy blur/glow passes). |
+| `scope` | Optional | `"All"` \| `"BackgroundOnly"` \| `"ForegroundOnly"` (default `"All"`) | Default mask scope (`0 = All`, `1 = BackgroundOnly`, `2 = ForegroundOnly`). |
+| `blend` | Optional | `"Replace"` (default for `filter`) | Tier-1 filters always composite with `Replace` in linear sRGB round-trip space. |
+
+* Untrusted host ceiling: **`1` shader** for Tier-1 `filter` (host untrusted ceiling `<= 2` passes).
+
+### 3.3 `[[assets]]` (Required for `kind = "overlay"`, Optional for `kind = "filter"`)
+
+| Field | Required | Allowed Values | Notes |
+| :--- | :--- | :--- | :--- |
+| `name` | **Yes** | Unique non-empty string | Referenced by `choice` param `"asset"`. |
+| `kind` | **Yes** | `"png"` \| `"jpeg"` \| `"gif"` (`"lut"` not yet enabled) | Animated GIFs automatically populate `uniforms.asset_slice` per frame. |
+| `path` | **Yes** | Package-relative `/`-separated path | Must be `<= 32 MiB` per file and `<= 16` assets per untrusted plugin. |
+
+### 3.4 `[[params]]` (Auto-Generates the Dynamic Inspector UI)
+
+Parameters must have unique lowercase names (`[a-z0-9_-]{1,64}`) and **contiguous `index` values `0..params.len()`** (no gaps, no duplicates). Total params `<= 64`.
+
+| `kind` | Required Fields | WGSL Type & `std140` Size / Align | Inspector Widget |
+| :--- | :--- | :--- | :--- |
+| `"slider"` | `name`, `index`, `default`, `min`, `max` (`min <= default <= max`) | `f32` (4 B / align 4) | Slider |
+| `"toggle"` | `name`, `index`, `default` (`bool`) | `u32` (`0u` or `1u`, 4 B / align 4) | Checkbox |
+| `"choice"` | `name`, `index`, `default` (`0..options.len()`), `options` (`1..=64` non-empty strings) | `i32` (4 B / align 4) | Dropdown / segmented control |
+| `"color"` | `name`, `index`, `default` (`[r, g, b, a]` each `0.0..=1.0`) | `vec4<f32>` (16 B / align 16) | HSV / HEX Color picker |
+| `"vec2"` | `name`, `index`, `default`, `min`, `max` (`[x, y]`) | `vec2<f32>` (8 B / align 8) | 2D pad (paired `position` + `size` also enable live Viewport Gizmo drag!) |
+| `"file"` | `name`, `index`, optional `extensions` (default `["png","jpg","jpeg","gif"]`) | **0 uniform bytes** (host-resolved!) | Native file picker (`<= 1` `file` param per plugin; requires `overlay` or asset-backed `filter`) |
+
+* **Special convention for `"asset"` choice:** On `overlay` or asset-backed `filter` plugins, a `choice` param named `"asset"` must list only names declared in `[[assets]]`.
+* **Special convention for `preset_color` + `color`:** A `choice` param named `"preset_color"` whose last option is `"Custom"` paired with a `color` param automatically switches `preset_color` to `"Custom"` when the user edits the color picker (see `plugins/green-backdrop.gcplug`).
+
+---
+
+## 4. Tier-1 WGSL Shader Contract & Lint Gate
+
+Every Tier-1 `filter` shader runs on `wgpu` (`naga` WGSL) with a frozen uniform header and binding layout.
+
+### 4.1 Frozen Bindings
+
+* **`@group(0)` (Required on every `filter` shader):**
+  * `@binding(0) var<uniform> uniforms: MyUniforms;` — `Tier1UniformHeader` (`32 B`) followed by your non-`file` params in `index` order under WGSL `std140` alignment (total struct size rounded up to a multiple of `16 B`, ceiling **`65,536 B`**).
+  * `@binding(1) var src_tex: texture_2d<f32>;` — Current ping-pong frame (`Rgba8Unorm`, **sRGB-encoded**).
+  * `@binding(2) var cam_tex: texture_2d<f32>;` — Clean, unmodified camera frame (`Rgba8Unorm`, sRGB-encoded).
+  * `@binding(3) var mask_tex: texture_2d<f32>;` — Output-aligned person matting silhouette (`R8Unorm`, `0.0` = background, `1.0` = foreground; valid when `requires = ["matting"]` or `scope != 0u`).
+  * `@binding(4) var linear_sampler: sampler;` — Filtering non-comparison sampler.
+* **`@group(1)` (Optional — allowed ONLY when `[[assets]]` is non-empty):**
+  * `@binding(0) var asset_tex: texture_2d_array<f32>;` — Selected bundled or custom PNG/JPEG/GIF (`Rgba8UnormSrgb`, premultiplied — hardware decodes to linear RGB on sample; sample slice `uniforms.asset_slice`).
+  * `@binding(1) var asset_sampler: sampler;` — Filtering non-comparison sampler.
+
+### 4.2 Canonical 32-Byte `Tier1UniformHeader`
+
+Copy these exact 8 fields at the top of your uniform struct (`offset 0..32`):
+
+```wgsl
+struct MyPluginUniforms {
+    // --- Tier1UniformHeader (32 bytes, frozen) ---
+    dt_sec: f32,          // 0..4   frame delta seconds
+    time_sec: f32,        // 4..8   monotonic time seconds
+    width: f32,           // 8..12  output width in pixels
+    height: f32,          // 12..16 output height in pixels
+    opacity: f32,         // 16..20 layer opacity [0.0..=1.0]
+    scope: u32,           // 20..24 0 = All, 1 = BackgroundOnly, 2 = ForegroundOnly
+    matte_threshold: f32, // 24..28 shared Cutout Edge threshold [0.0..=1.0]
+    asset_slice: u32,     // 28..32 GIF frame index for @group(1) asset_tex (0 otherwise)
+    // --- Your non-`file` [[params]] follow in `index` order (std140) ---
+}
+```
+
+### 4.3 `naga` Security & Performance Lint Rules
+
+Every WGSL file is statically checked at load time before reaching the GPU:
+
+* **No `while` loops** (`WHILE_NOT_ALLOWED`).
+* **Constant-bounded loops only** (`LOOP_UNBOUNDED`): every `for` / `loop` (including nested loops) must use a constant-initialized `i32`/`u32` counter, constant upper bound `<= 1024`, and literal `+ 1` step. Prefer zero-loop shaders whenever possible!
+* **Constant arrays `<= 1024` elements** (`ARRAY_OVER_LIMIT`); no runtime-sized arrays.
+* **No storage buffers or storage textures** (`STORAGE_FORBIDDEN`).
+* **No comparison samplers** (`COMPARISON_SAMPLER_FORBIDDEN`).
+* **Color-space rule:** Decode `src_tex`/`cam_tex` via `srgb_to_linear`, blend in linear space, and re-encode via `linear_to_srgb` before returning `@location(0) vec4<f32>`. Sample textures using `let uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);`.
+
+---
+
+## 5. Starter Templates (Copy-Paste Ready)
+
+### 5.1 Example 1 — Standalone Filter Plugin (`vignette`)
+
+**`manifest.toml`:**
+```toml
+id = "studio-vignette"
+version = "1.0.0"
+api_version = 1
+name = "Studio Vignette"
+publisher = "Your Name"
+description = "Soft radial edge darkening for studio camera framing."
+released_at = "2026-12-24"
+icon = "assets/icon.png"
+kind = "filter"
+requires = []
+
+[[shaders]]
+name = "vignette"
+path = "shaders/vignette.wgsl"
+entry = "fs_main"
+vertex_entry = "vs_main"
+scale = 1.0
+scope = "All"
+blend = "Replace"
+
+[[params]]
+name = "strength"
+kind = "slider"
+index = 0
+default = 0.45
+min = 0.0
+max = 1.0
+
+[[params]]
+name = "softness"
+kind = "slider"
+index = 1
+default = 0.50
+min = 0.05
+max = 1.0
+```
+
+**`shaders/vignette.wgsl`:**
+```wgsl
+struct VignetteUniforms {
+    dt_sec: f32,
+    time_sec: f32,
+    width: f32,
+    height: f32,
+    opacity: f32,
+    scope: u32,
+    matte_threshold: f32,
+    asset_slice: u32,
+    // Params in index order (std140 -> 48 B total)
+    strength: f32,
+    softness: f32,
+}
+
+@group(0) @binding(0) var<uniform> uniforms: VignetteUniforms;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var cam_tex: texture_2d<f32>;
+@group(0) @binding(3) var mask_tex: texture_2d<f32>;
+@group(0) @binding(4) var linear_sampler: sampler;
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
+fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let hi = pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4)) * 1.055 - 0.055;
+    let lo = c * 12.92;
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
+}
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+
+const TRIANGLE_XY: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
+    vec2<f32>(0.0, 0.0),
+    vec2<f32>(2.0, 0.0),
+    vec2<f32>(0.0, 2.0),
+);
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
+    let xy = TRIANGLE_XY[index];
+    var out: VertexOut;
+    out.position = vec4<f32>(xy * 2.0 - 1.0, 0.0, 1.0);
+    out.uv = xy;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
+    let src = textureSample(src_tex, linear_sampler, uv);
+    let src_lin = srgb_to_linear(src.rgb);
+
+    let dist = length((uv - vec2<f32>(0.5)) * vec2<f32>(2.0));
+    let vig = smoothstep(1.2, max(1.2 - uniforms.softness, 0.01), dist);
+    let amount = clamp(uniforms.strength * uniforms.opacity, 0.0, 1.0);
+    let out_lin = mix(src_lin, src_lin * vig, amount);
+    return vec4<f32>(linear_to_srgb(out_lin), src.a);
+}
+```
+
+### 5.2 Example 2 — Sticker Overlay Plugin (Zero WGSL Required)
+
+**`manifest.toml`:**
+```toml
+id = "stream-badges"
+version = "1.0.0"
+api_version = 1
+name = "Stream Badges"
+publisher = "Your Name"
+description = "Draggable PNG and animated GIF status badges with custom file support."
+released_at = "2026-12-24"
+icon = "assets/icon.png"
+kind = "overlay"
+requires = []
+
+[[assets]]
+name = "live"
+kind = "png"
+path = "assets/live.png"
+
+[[assets]]
+name = "brb"
+kind = "gif"
+path = "assets/brb.gif"
+
+[[params]]
+name = "asset"
+kind = "choice"
+index = 0
+default = 0
+options = ["live", "brb"]
+
+[[params]]
+name = "position"
+kind = "vec2"
+index = 1
+default = [0.75, 0.05]
+min = [0.0, 0.0]
+max = [1.0, 1.0]
+
+[[params]]
+name = "size"
+kind = "vec2"
+index = 2
+default = [0.20, 0.20]
+min = [0.01, 0.01]
+max = [1.0, 1.0]
+
+[[params]]
+name = "opacity"
+kind = "slider"
+index = 3
+default = 1.0
+min = 0.0
+max = 1.0
+
+[[params]]
+name = "visible"
+kind = "toggle"
+index = 4
+default = true
+
+[[params]]
+name = "custom_file"
+kind = "file"
+index = 5
+extensions = ["png", "jpg", "jpeg", "gif"]
+```
+
+### 5.3 More Reference Plugins
+
+* **Official external plugin repository (tested with Plugin Manager):** [`nhtua/greencam-plugins`](https://github.com/nhtua/greencam-plugins) — `plugins/snowy.gcplug/` (AI-matted 3-layer snow WGSL filter with `assets/icon.png`)
+* **Color filter (no AI):** [`plugins/tint-color.gcplug/manifest.toml`](../plugins/tint-color.gcplug/manifest.toml) + [`tint.wgsl`](../plugins/tint-color.gcplug/shaders/tint.wgsl)
+* **AI matting chroma backdrop:** [`plugins/green-backdrop.gcplug/manifest.toml`](../plugins/green-backdrop.gcplug/manifest.toml) + [`green_backdrop.wgsl`](../plugins/green-backdrop.gcplug/shaders/green_backdrop.wgsl)
+* **AI matting + `@group(1)` image/GIF virtual background:** [`plugins/virtual-background.gcplug/manifest.toml`](../plugins/virtual-background.gcplug/manifest.toml) + [`virtual_background.wgsl`](../plugins/virtual-background.gcplug/shaders/virtual_background.wgsl)
+* **Overlay sticker pack with GIF & custom file:** [`plugins/image-sticker.gcplug/manifest.toml`](../plugins/image-sticker.gcplug/manifest.toml)
+
+---
+
+## 6. Local Testing & Publishing Checklist
+
+### 6.1 Test Locally Before Pushing to GitHub
+
+Point GreenCam at the parent folder holding your `<id>.gcplug/` directory (or `plugins/` inside a multi-plugin pack):
+
+```sh
+# Test against the built-in synthetic mock camera (no webcam needed)
+greencam --mock --plugins-dir /path/to/my-greencam-pack/plugins
+
+# Or from a source checkout:
+cargo run -p greencam-ui --bin greencam -- --mock --plugins-dir /path/to/my-greencam-pack/plugins
+```
+
+Open the **Diagnostics** drawer → **`Plugins`** tab to confirm your plugin shows **`Enabled`** (zero `Rejected` reasons) and check its per-layer GPU pass time (ms) against GreenCam's `1.5–2.5 ms` composite budget.
+
+### 6.2 Pre-Publish Checklist (GitHub)
+
+* [ ] Repository is **public** on `github.com`, pushes to **`main`** or **`master`**, and sets the GitHub repository topic **`greencam-plugin`** so users can discover it easily on GitHub.
+* [ ] Layout follows §2.1 (standalone) or §2.2 (multi-plugin pack, `<= 32` plugins, no mixed root + nested manifests).
+* [ ] Every `manifest.toml` sets `api_version = 1`, valid SemVer `version`, unique short `[a-z0-9_.-]` `id` (no collision with bundled IDs; the `<owner>-<repo>-` prefix is added at install time and the composite must stay `<= 128` chars), and no `trusted` field.
+* [ ] Optional `icon` is PNG/JPEG `<= 64 KiB`; each asset `<= 32 MiB` (`<= 16` assets per plugin); entire repo archive `<= 32 MiB` compressed / `<= 64 MiB` uncompressed / `<= 512` files.
+* [ ] No symlinks, no `..`/backslash paths, no Windows reserved filenames, and no case-colliding filenames.
+* [ ] Tested live in GreenCam (`Enabled`, zero shader lint errors, smooth FPS) and includes a `README.md` + `LICENSE` so users inspecting your repository before accepting the Unverified warning can audit your code easily.
+
+### 6.3 How Users Install & Update Your Repository
+
+1. User opens **Plugin Manager → `GitHub`**, pastes `https://github.com/<you>/<repo>`, clicks **`Install`**, and reviews & acknowledges the Unverified warning.
+2. **Standalone repo:** GreenCam downloads, validates, and installs your plugin automatically.
+3. **Multi-plugin repo:** GreenCam validates all plugins in the repo and displays a checkbox list so the user can tick and install only the plugins they want.
+4. **Updates:** When you push a new commit to `main`/`master`, users clicking **`[ Check Updates ]`** in the **`Installed`** tab see **`● Update available`** and can update individual plugins cleanly.

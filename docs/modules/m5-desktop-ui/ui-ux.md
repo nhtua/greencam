@@ -2,7 +2,7 @@
 type: ui-ux
 summary: Visual design system, studio layout, interaction patterns, host-state UX, and WCAG 2.1 AA accessibility specification for M5 (greencam-ui)
 status: approved
-date: 2026-12-22
+date: 2026-12-24
 ---
 
 # UI/UX Design Spec: M5 — GreenCam Desktop Studio (`greencam-ui`)
@@ -181,10 +181,7 @@ Renders directly beneath the Top I/O Bar as part of the I/O region whenever capt
 * **Look Header (top of rail):**
   * Look selector dropdown (`Default`, user Looks, with `*` dirty indicator) + popover actions: **Save** (`Cmd/Ctrl+S`; triggers Save As on read-only `Default`), **Save As…** (`Cmd/Ctrl+Shift+S`), **Revert** (`Cmd/Ctrl+Shift+R`, undoable), **Rename**, **Delete** (inline confirm + undo toast).
   * Switching Look or triggering Reset while dirty pushes the previous Look onto the Undo ring and displays a non-blocking inline toast: `"Loaded 'Studio' — Undo"`.
-* **Stack Controls & Plugin Picker:** Header shows **`3 layers (2 on)`** above an **always-open Plugin Picker** card (stays visible after adding layers; at cap `32/32`, plugin add buttons disable with `"Maximum 32 layers reached"`):
-  * **Built-in:** `Person Cutout` and `Background Blur` shown **disabled in M5** with clear caption `"Requires AI Matting — available in M6"` (never presenting broken no-op controls!).
-  * **Installed Plugins:** Displays humanized plugin name (e.g., `Tint Color`, `Image Sticker` — humanizing slug when manifest lacks a display title), **`Bundled`** badge for first-party shipped plugins vs **`Unverified`** (with tooltip) for community unsigned plugins, and a collapsible `Details ▸` toggle revealing `Tier 1 (WGSL)` / `requires[]` metadata. Rejected plugins appear in a muted footer section with inline `RejectionReason`.
-  * Adding a layer inserts it **directly above the currently selected layer** (or at top if none selected) with a **stable never-reused instance number** (`#1`, `#2`, never shifting existing labels on add/delete) and optional user-editable label (`F2`).
+* **Stack Controls:** Header shows **`3 layers (2 on)`** with a right-aligned **`+ Add Layer`** button that opens the Plugin Manager modal on the **Installed** tab — plugins are installed and added to layers there, so the rail carries no plugin-picker chrome (no per-plugin rows, `Bundled`/`Unverified` badges, or `Details ▸`). Adding a layer inserts it **directly above the currently selected layer** (or at top if none selected) with a **stable never-reused instance number** (`#1`, `#2`, never shifting existing labels on add/delete) and optional user-editable label (`F2`). Row-menu `Duplicate` pins at the `32/32` cap with the `"Maximum 32 layers reached"` tooltip.
 * **Layer Order Convention:** **Top of list = Foreground (drawn last, highest index in `PipelineConfig.layers`); Bottom of list = Background (drawn first, index `0`)**, labeled with subtle `▲ Foreground` / `▼ Background` anchors.
 * **Compact 2-Line Layer Row Anatomy (fits `228 px` usable width cleanly):**
   * **Line 1:** Drag handle (`⠿`) + Enable switch (`[✓]`) + Truncated layer name (with full tooltip) + right-aligned **Live Cost Badge** (monospace: `0.4 ms` for GPU timestamps, dashed pill `~0.4 ms` for CPU fallback, hidden when disabled) + **`⋯` Menu Button** (and right-click context menu: `Duplicate Cmd/Ctrl+D`, `Rename F2`, `Move Up/Down`, `Move to Top/Bottom`, `Measure Δ` [A/B toggles ~30 frames to measure exact real ms delta on fallback GPUs!], `Remove Delete`).
@@ -194,7 +191,7 @@ Renders directly beneath the Top I/O Bar as part of the I/O region whenever capt
   * **Roving tabindex:** Entire Layer Stack list is **1 Tab stop** (never `32 × 4` tab stops!). `↑`/`↓` select rows, `Space` toggles enabled, `Enter` moves focus into Inspector, `Delete` removes (undoable via `Cmd/Ctrl+Z`).
   * **Keyboard reorder:** Both WAI-ARIA `Shift+Space` grab → `↑`/`↓` move → `Space` drop / `Esc` cancel AND quick `Alt+↑`/`Alt+↓`, announcing `"Moved Tint Color to position 2 of 3"`. Pointer drag auto-scrolls near rail top/bottom edges with a 2 px `accent.signal` insertion bar.
 * **Empty State (0 enabled layers — Zero-Pass Passthrough):**
-  * Shows *"Showing your camera unchanged (0.0 ms effects)"* at the top of the always-open Plugin Picker card; the caption hides once at least one layer is enabled while the picker stays open.
+  * Shows the plain caption *"Showing your camera unchanged. Add plugins to layers below. (0.0 ms effects)"* beneath the count row; it hides once at least one layer is enabled.
 
 ### 4.4 Live Viewport Stage (`[3]`)
 

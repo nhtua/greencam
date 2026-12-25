@@ -22,6 +22,15 @@ pub enum ModelPickerTarget {
     CustomOnnx,
 }
 
+/// Active tab inside the Plugin Manager modal (`ui-ux.md` §3).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum PluginManagerTab {
+    #[default]
+    Marketplace,
+    GitHub,
+    Installed,
+}
+
 /// One user action or intent flowing frontend → app core.
 #[derive(Clone, Debug)]
 pub enum UiCommand {
@@ -93,6 +102,27 @@ pub enum UiCommand {
     OpenExternalUrl(String),
     /// Launch the user-initiated polkit system dependencies helper.
     LaunchSystemSetup,
+    // ---- M5b Plugin Manager commands (additive) ----
+    /// Start installing a plugin package from a public GitHub repository URL.
+    StartPluginInstall {
+        url: String,
+        target_subpath: Option<String>,
+    },
+    /// Confirm selected plugin IDs from a staged multi-plugin repository.
+    ConfirmRepoPluginSelection {
+        job_id: u64,
+        selected_ids: Vec<String>,
+    },
+    /// Discard a staged multi-plugin repository selection and clean `.staging/`.
+    DiscardRepoPluginSelection { job_id: u64 },
+    /// Cancel an in-flight plugin download or validation job.
+    CancelPluginInstall { job_id: u64 },
+    /// Hot-uninstall a user-installed plugin (strips active layers first).
+    UninstallPlugin { plugin_id: String },
+    /// Trigger on-demand update checks for installed remote plugins.
+    CheckPluginUpdates,
+    /// Cancel an in-flight update-check run.
+    CancelPluginUpdateCheck,
 }
 
 /// Look lifecycle action carried by [`UiCommand::Look`].

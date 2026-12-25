@@ -1202,6 +1202,2508 @@ fn model_status_badge(
     }
 }
 
+use std::collections::{BTreeSet, HashMap};
+
+use crate::app::command::PluginManagerTab;
+use crate::app::port::{
+    InstalledPluginSummaryView, PluginInstallPhase, PluginManagerView, PluginUpdateView,
+    RepoPluginCandidateView,
+};
+use greencam_gpu::limits::GpuLimits;
+use greencam_gpu::texture::{decode_asset, AssetSource};
+use greencam_plugin::catalog::github_direct::parse_public_github_url;
+use greencam_plugin::catalog::{PluginIconRef, PluginListing, PluginSource, VerificationBadge};
+use greencam_plugin::manifest::{PluginManifest, MAX_ICON_BYTES};
+use greencam_plugin::state::PluginTier;
+
+/// Stable modal id for the 3-tab `Plugin Manager` window.
+#[must_use]
+pub fn plugin_manager_modal_id() -> egui::Id {
+    egui::Id::new("greencam.plugin_manager_modal")
+}
+
+fn pm_seen_id() -> egui::Id {
+    plugin_manager_modal_id().with("seen")
+}
+
+fn pm_trigger_focus_id() -> egui::Id {
+    plugin_manager_modal_id().with("trigger_focus")
+}
+
+fn pm_url_field_id() -> egui::Id {
+    plugin_manager_modal_id().with("url_field")
+}
+
+fn pm_search_field_id() -> egui::Id {
+    plugin_manager_modal_id().with("search_field")
+}
+
+fn pm_marketplace_cta_id() -> egui::Id {
+    plugin_manager_modal_id().with("marketplace_cta")
+}
+
+fn pm_risk_checkbox_id() -> egui::Id {
+    plugin_manager_modal_id().with("risk_ack_checkbox")
+}
+
+fn pm_uninstall_cancel_id() -> egui::Id {
+    plugin_manager_modal_id().with("uninstall_cancel")
+}
+
+fn pm_tab_id(tab: PluginManagerTab) -> egui::Id {
+    match tab {
+        PluginManagerTab::Marketplace => plugin_manager_modal_id().with("tab_marketplace"),
+        PluginManagerTab::GitHub => plugin_manager_modal_id().with("tab_github"),
+        PluginManagerTab::Installed => plugin_manager_modal_id().with("tab_installed"),
+    }
+}
+
+/// Reason why the pasted GitHub URL failed client-side validation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvalidUrlKind {
+    ReleaseOrTag,
+    Generic,
+}
+
+/// Pending pre-download unverified-plugin warning target (State B).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingRiskAck {
+    pub normalized_url: String,
+    pub target_subpath: Option<String>,
+}
+
+/// Unread background-job status badge rendered on the `GitHub` tab.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GitHubUnreadBadge {
+    #[default]
+    None,
+    Success,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PluginModalFocus {
+    ActiveTabPrimary,
+    RiskCheckbox,
+    UninstallCancel,
+}
+
+#[derive(Clone)]
+pub(crate) struct CachedPluginIcon {
+    pub(crate) cache_key: String,
+    pub(crate) texture: Option<egui::TextureHandle>,
+}
+
+impl std::fmt::Debug for CachedPluginIcon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedPluginIcon")
+            .field("cache_key", &self.cache_key)
+            .field("texture", &self.texture.as_ref().map(|t| t.id()))
+            .finish()
+    }
+}
+
+/// Persistent UI state for the 3-tab `Plugin Manager` modal (`ui-ux.md` §§2–6).
+pub struct PluginManagerModalState {
+    pub open: bool,
+    pub active_tab: PluginManagerTab,
+    pub url_input: String,
+    pub invalid_url: Option<InvalidUrlKind>,
+    pub risk_ack: Option<PendingRiskAck>,
+    pub risk_ack_checked: bool,
+    pub selected_repo_job_id: Option<u64>,
+    pub selected_repo_ids: BTreeSet<String>,
+    pub search_query: String,
+    pub pending_uninstall_id: Option<String>,
+    pub expanded_details: BTreeSet<String>,
+    pub logs_expanded: bool,
+    pub unread_github: GitHubUnreadBadge,
+    pub cancelled_notice: bool,
+    pub dismissed_phase_revision: Option<u64>,
+    last_seen_revision: u64,
+    last_announced_phase: u8,
+    was_update_checking: bool,
+    pending_announcement: Option<(String, bool)>,
+    focus_request: Option<PluginModalFocus>,
+    icon_cache: HashMap<String, CachedPluginIcon>,
+}
+
+impl std::fmt::Debug for PluginManagerModalState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginManagerModalState")
+            .field("open", &self.open)
+            .field("active_tab", &self.active_tab)
+            .field("url_input", &self.url_input)
+            .field("invalid_url", &self.invalid_url)
+            .field("risk_ack", &self.risk_ack)
+            .field("risk_ack_checked", &self.risk_ack_checked)
+            .field("selected_repo_job_id", &self.selected_repo_job_id)
+            .field("selected_repo_ids", &self.selected_repo_ids)
+            .field("search_query", &self.search_query)
+            .field("pending_uninstall_id", &self.pending_uninstall_id)
+            .field("unread_github", &self.unread_github)
+            .field("cancelled_notice", &self.cancelled_notice)
+            .field("icon_cache_len", &self.icon_cache.len())
+            .finish()
+    }
+}
+
+impl Default for PluginManagerModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            active_tab: PluginManagerTab::Marketplace,
+            url_input: String::new(),
+            invalid_url: None,
+            risk_ack: None,
+            risk_ack_checked: false,
+            selected_repo_job_id: None,
+            selected_repo_ids: BTreeSet::new(),
+            search_query: String::new(),
+            pending_uninstall_id: None,
+            expanded_details: BTreeSet::new(),
+            logs_expanded: false,
+            unread_github: GitHubUnreadBadge::None,
+            cancelled_notice: false,
+            dismissed_phase_revision: None,
+            last_seen_revision: 0,
+            last_announced_phase: 0,
+            was_update_checking: false,
+            pending_announcement: None,
+            focus_request: None,
+            icon_cache: HashMap::new(),
+        }
+    }
+}
+
+impl PluginManagerModalState {
+    /// Opens the modal on `tab` (defaults to [`PluginManagerTab::Marketplace`]).
+    pub fn open_on(&mut self, tab: Option<PluginManagerTab>) {
+        let next_tab = tab.unwrap_or(PluginManagerTab::Marketplace);
+        if self.active_tab != next_tab {
+            self.switch_tab(next_tab);
+        } else if next_tab == PluginManagerTab::GitHub {
+            self.unread_github = GitHubUnreadBadge::None;
+        }
+        self.pending_uninstall_id = None;
+        self.focus_request = Some(PluginModalFocus::ActiveTabPrimary);
+        self.open = true;
+    }
+
+    /// Closes the modal without cancelling any in-flight background job.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.pending_uninstall_id = None;
+    }
+
+    /// Switches active tab; leaving `GitHub` clears any armed risk gate so a
+    /// stale warning can never remain checked across tab switches.
+    pub fn switch_tab(&mut self, tab: PluginManagerTab) {
+        if self.active_tab == PluginManagerTab::GitHub && tab != PluginManagerTab::GitHub {
+            self.clear_risk_ack();
+        }
+        if tab == PluginManagerTab::GitHub {
+            self.unread_github = GitHubUnreadBadge::None;
+        }
+        self.active_tab = tab;
+        self.pending_uninstall_id = None;
+        self.focus_request = Some(PluginModalFocus::ActiveTabPrimary);
+    }
+
+    /// Clears the pre-download unverified-plugin risk gate.
+    pub fn clear_risk_ack(&mut self) {
+        self.risk_ack = None;
+        self.risk_ack_checked = false;
+    }
+
+    /// Handles an edit to `url_input`, immediately invalidating any armed risk
+    /// acknowledgment (prevents swapping Repo A for Repo B after ticking).
+    pub fn on_url_edited(&mut self, view_revision: u64, phase: &PluginInstallPhase) {
+        self.clear_risk_ack();
+        self.invalid_url = None;
+        self.cancelled_notice = false;
+        if matches!(
+            phase,
+            PluginInstallPhase::Installed { .. } | PluginInstallPhase::Failed { .. }
+        ) {
+            self.dismissed_phase_revision = Some(view_revision);
+        }
+    }
+
+    /// Validates `url_input` and either opens State B (`risk_ack`) or records
+    /// an inline [`InvalidUrlKind`]. Never performs network I/O.
+    pub fn try_arm_risk_ack(&mut self, target_subpath: Option<String>) -> bool {
+        let trimmed = self.url_input.trim();
+        if trimmed.is_empty() {
+            self.invalid_url = Some(InvalidUrlKind::Generic);
+            self.clear_risk_ack();
+            return false;
+        }
+        match parse_public_github_url(trimmed) {
+            Ok(parsed) => {
+                self.invalid_url = None;
+                self.cancelled_notice = false;
+                self.risk_ack = Some(PendingRiskAck {
+                    normalized_url: parsed.homepage_url,
+                    target_subpath,
+                });
+                self.risk_ack_checked = false;
+                self.focus_request = Some(PluginModalFocus::RiskCheckbox);
+                true
+            }
+            Err(err) => {
+                let is_release =
+                    trimmed.contains("/releases/") || err.to_string().contains("release/tag");
+                self.invalid_url = Some(if is_release {
+                    InvalidUrlKind::ReleaseOrTag
+                } else {
+                    InvalidUrlKind::Generic
+                });
+                self.clear_risk_ack();
+                false
+            }
+        }
+    }
+
+    /// Drains any pending AccessKit live-region announcement `(text, assertive)`.
+    pub fn take_announcement(&mut self) -> Option<(String, bool)> {
+        self.pending_announcement.take()
+    }
+
+    /// Number of cached icon textures currently held in memory.
+    #[cfg(test)]
+    pub(crate) fn cached_icon_count(&self) -> usize {
+        self.icon_cache.len()
+    }
+
+    /// Synchronizes unread badges, multi-plugin candidate defaults, icon cache
+    /// eviction, and AccessKit transition announcements even while closed.
+    pub fn sync_view(
+        &mut self,
+        ctx: &egui::Context,
+        view: &PluginManagerView,
+        strings: &StringTable,
+    ) {
+        let _ = ctx;
+        // Evict cached icons for uninstalled or upgraded plugins.
+        self.icon_cache.retain(|id, entry| {
+            view.installed_listings
+                .iter()
+                .any(|listing| &listing.id == id && icon_cache_key(listing) == entry.cache_key)
+        });
+
+        let phase_tag = phase_discriminant(&view.install_phase);
+        let revision_changed = view.revision != self.last_seen_revision;
+        let phase_changed = phase_tag != self.last_announced_phase || revision_changed;
+
+        if phase_changed {
+            match &view.install_phase {
+                PluginInstallPhase::SelectingPlugins {
+                    job_id, candidates, ..
+                } => {
+                    if self.selected_repo_job_id != Some(*job_id) {
+                        self.selected_repo_job_id = Some(*job_id);
+                        self.selected_repo_ids.clear();
+                        for c in candidates {
+                            if c.result.is_ok() {
+                                self.selected_repo_ids.insert(c.id.clone());
+                            }
+                        }
+                        self.pending_announcement = Some((
+                            strings.plugin_a11y_found_candidates(candidates.len()),
+                            false,
+                        ));
+                    }
+                    self.dismissed_phase_revision = None;
+                }
+                PluginInstallPhase::Installed { items } => {
+                    if !self.open || self.active_tab != PluginManagerTab::GitHub {
+                        self.unread_github = GitHubUnreadBadge::Success;
+                    }
+                    if items.len() == 1 {
+                        self.pending_announcement = Some((
+                            strings.plugin_a11y_installed_single(&items[0].listing.name),
+                            false,
+                        ));
+                    } else if items.len() > 1 {
+                        self.pending_announcement =
+                            Some((strings.plugin_a11y_installed_batch(items.len()), false));
+                    }
+                    self.selected_repo_job_id = None;
+                    self.selected_repo_ids.clear();
+                    if revision_changed {
+                        self.dismissed_phase_revision = None;
+                    }
+                }
+                PluginInstallPhase::Failed { error } => {
+                    if !self.open || self.active_tab != PluginManagerTab::GitHub {
+                        self.unread_github = GitHubUnreadBadge::Error;
+                    }
+                    self.pending_announcement = Some((error.clone(), true));
+                    self.selected_repo_job_id = None;
+                    self.selected_repo_ids.clear();
+                    if revision_changed {
+                        self.dismissed_phase_revision = None;
+                    }
+                }
+                PluginInstallPhase::Cancelled => {
+                    self.cancelled_notice = true;
+                    self.pending_announcement =
+                        Some((strings.get(StrKey::PluginCancelledNotice).to_owned(), false));
+                    self.selected_repo_job_id = None;
+                    self.selected_repo_ids.clear();
+                }
+                PluginInstallPhase::Downloading { .. }
+                | PluginInstallPhase::Validating { .. }
+                | PluginInstallPhase::Installing { .. } => {
+                    self.cancelled_notice = false;
+                    self.dismissed_phase_revision = None;
+                }
+                PluginInstallPhase::Idle => {
+                    self.selected_repo_job_id = None;
+                    self.selected_repo_ids.clear();
+                }
+            }
+            self.last_seen_revision = view.revision;
+            self.last_announced_phase = phase_tag;
+        }
+
+        let checking_now = view.update_check_in_flight.is_some();
+        if self.was_update_checking && !checking_now {
+            let updates = view
+                .update_states
+                .values()
+                .filter(|s| matches!(s, PluginUpdateView::UpdateAvailable { .. }))
+                .count();
+            let text = if updates > 0 {
+                strings.plugin_a11y_updates_available(updates)
+            } else {
+                strings.plugin_a11y_all_up_to_date().to_owned()
+            };
+            self.pending_announcement = Some((text, false));
+        }
+        self.was_update_checking = checking_now;
+    }
+
+    fn resolve_icon_texture(
+        &mut self,
+        ctx: &egui::Context,
+        listing: &PluginListing,
+    ) -> Option<egui::TextureHandle> {
+        resolve_plugin_icon(&mut self.icon_cache, ctx, listing)
+    }
+}
+
+/// Decode + cache a listing's icon texture — shared by the Plugin Manager
+/// modal and the Layers & Look rail rows. The cache is keyed by plugin id
+/// and invalidated when the listing's version/sha cache key changes; a
+/// failed decode is cached too (no per-frame disk retry).
+pub(crate) fn resolve_plugin_icon(
+    cache: &mut HashMap<String, CachedPluginIcon>,
+    ctx: &egui::Context,
+    listing: &PluginListing,
+) -> Option<egui::TextureHandle> {
+    let Some(PluginIconRef::LocalFile(path)) = &listing.icon else {
+        return None;
+    };
+    let key = icon_cache_key(listing);
+    if let Some(entry) = cache.get(&listing.id) {
+        if entry.cache_key == key {
+            return entry.texture.clone();
+        }
+    }
+    let texture = decode_cached_icon(ctx, &listing.id, path);
+    cache.insert(
+        listing.id.clone(),
+        CachedPluginIcon {
+            cache_key: key,
+            texture: texture.clone(),
+        },
+    );
+    texture
+}
+
+fn phase_discriminant(phase: &PluginInstallPhase) -> u8 {
+    match phase {
+        PluginInstallPhase::Idle => 0,
+        PluginInstallPhase::Downloading { .. } => 1,
+        PluginInstallPhase::Validating { .. } => 2,
+        PluginInstallPhase::SelectingPlugins { .. } => 3,
+        PluginInstallPhase::Installing { .. } => 4,
+        PluginInstallPhase::Installed { .. } => 5,
+        PluginInstallPhase::Cancelled => 6,
+        PluginInstallPhase::Failed { .. } => 7,
+    }
+}
+
+fn icon_cache_key(listing: &PluginListing) -> String {
+    let sha = listing.sha256_prefix.as_deref().unwrap_or("");
+    format!("{}:{}", listing.version, sha)
+}
+
+fn decode_cached_icon(
+    ctx: &egui::Context,
+    plugin_id: &str,
+    path: &std::path::Path,
+) -> Option<egui::TextureHandle> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_ICON_BYTES {
+        return None;
+    }
+    let ext = path.extension()?.to_str()?;
+    let source = match ext {
+        "png" => AssetSource::PngFile(path.to_path_buf()),
+        "jpg" | "jpeg" => AssetSource::JpegFile(path.to_path_buf()),
+        _ => return None,
+    };
+    let decoded = decode_asset(&source, &GpuLimits::default()).ok()?;
+    if decoded.width == 0 || decoded.height == 0 {
+        return None;
+    }
+    let image = egui::ColorImage::from_rgba_premultiplied(
+        [decoded.width as usize, decoded.height as usize],
+        &decoded.pixels,
+    );
+    Some(ctx.load_texture(
+        format!("greencam.plugin_icon.{plugin_id}"),
+        image,
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
+fn paint_plugin_icon_or_monogram(
+    ui: &mut egui::Ui,
+    size: f32,
+    name: &str,
+    texture: Option<&egui::TextureHandle>,
+) {
+    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    if let Some(tex) = texture {
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        ui.painter_at(rect)
+            .image(tex.id(), rect, uv, egui::Color32::WHITE);
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, theme::BG_SURFACE_ACTIVE);
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+        egui::StrokeKind::Inside,
+    );
+    if let Some(monogram) = monogram_for_name(name) {
+        let font = egui::FontId::new(
+            (size * 0.36).clamp(11.0, 15.0),
+            egui::FontFamily::Proportional,
+        );
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            monogram,
+            font,
+            theme::TEXT_PRIMARY,
+        );
+    } else {
+        theme::paint_icon(
+            &painter,
+            rect.shrink(size * 0.15),
+            theme::Icon::Dot,
+            theme::TEXT_PRIMARY,
+        );
+    }
+}
+
+/// Initials for a plugin without an icon: the first character of the first
+/// two words, uppercased ("Virtual Background" → "VB", "Super Rentina
+/// Virtual Pet Friend" → "SR"). `None` when the name has no leading
+/// ASCII-alphanumeric character.
+pub(crate) fn monogram_for_name(name: &str) -> Option<String> {
+    let mut words = name
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '_' || c == '.')
+        .filter(|w| !w.is_empty());
+    let first = words.next()?;
+    let c1 = first.chars().next()?;
+    if !c1.is_ascii_alphanumeric() {
+        return None;
+    }
+    if let Some(second) = words.next() {
+        if let Some(c2) = second.chars().next().filter(|c| c.is_ascii_alphanumeric()) {
+            return Some(format!(
+                "{}{}",
+                c1.to_ascii_uppercase(),
+                c2.to_ascii_uppercase()
+            ));
+        }
+    }
+    Some(c1.to_ascii_uppercase().to_string())
+}
+
+fn truncate_description(desc: &str, max_chars: usize) -> String {
+    let mut chars = desc.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let trimmed = collected.trim_end();
+        format!("{trimmed}…")
+    } else {
+        collected
+    }
+}
+
+fn short_branch_name(resolved_ref: &str) -> &str {
+    resolved_ref
+        .strip_prefix("refs/heads/")
+        .unwrap_or(resolved_ref)
+}
+
+fn is_install_busy(phase: &PluginInstallPhase) -> bool {
+    matches!(
+        phase,
+        PluginInstallPhase::Downloading { .. }
+            | PluginInstallPhase::Validating { .. }
+            | PluginInstallPhase::SelectingPlugins { .. }
+            | PluginInstallPhase::Installing { .. }
+    )
+}
+
+fn fallback_listing_from_manifest(
+    manifest: &PluginManifest,
+    bundled_ids: &[String],
+) -> PluginListing {
+    let bundled = manifest.trusted || bundled_ids.iter().any(|id| id == &manifest.id);
+    let name = manifest
+        .name
+        .clone()
+        .unwrap_or_else(|| crate::frontend::egui::panels::layer_stack::humanize(&manifest.id));
+    let publisher = manifest.publisher.clone().unwrap_or_default();
+    let description = manifest.description.clone().unwrap_or_default();
+    let tier = if manifest.wasm.is_some() {
+        PluginTier::Tier2Wasm
+    } else {
+        PluginTier::Tier1Declarative
+    };
+    PluginListing {
+        id: manifest.id.clone(),
+        name,
+        publisher,
+        version: manifest.version.clone(),
+        released_at: manifest.released_at.clone(),
+        description,
+        icon: None,
+        homepage_url: manifest.homepage.clone(),
+        source: PluginSource::LocalPath {
+            path: std::path::PathBuf::new(),
+        },
+        requires: manifest.requires.clone(),
+        tier,
+        verification: if bundled {
+            VerificationBadge::Bundled
+        } else {
+            VerificationBadge::UnverifiedCommunity
+        },
+        sha256_prefix: None,
+    }
+}
+
+fn effective_installed_listings(
+    view: &PluginManagerView,
+    manifests: &[PluginManifest],
+) -> Vec<PluginListing> {
+    let mut items = view.installed_listings.clone();
+    for manifest in manifests {
+        if !items.iter().any(|l| l.id == manifest.id) {
+            items.push(fallback_listing_from_manifest(manifest, &view.bundled_ids));
+        }
+    }
+    items
+}
+
+fn left_accent_card(
+    ui: &mut egui::Ui,
+    accent: egui::Color32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let frame_resp = egui::Frame::new()
+        .fill(theme::BG_SURFACE)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin {
+            left: (theme::spacing::MD + 2.0) as i8,
+            right: theme::spacing::MD as i8,
+            top: theme::spacing::SM as i8,
+            bottom: theme::spacing::SM as i8,
+        })
+        .show(ui, add_contents);
+    let r = frame_resp.response.rect;
+    let bar = egui::Rect::from_min_max(r.min, egui::pos2(r.min.x + 2.0, r.max.y));
+    ui.painter().rect_filled(bar, 0.0, accent);
+}
+
+fn icon_badge_pill(
+    ui: &mut egui::Ui,
+    icon: Option<theme::Icon>,
+    text: &str,
+    color: egui::Color32,
+    tooltip: Option<&str>,
+) {
+    let resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if let Some(ic) = icon {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                theme::paint_icon(&ui.painter_at(rect), rect, ic, color);
+            }
+            ui.label(
+                egui::RichText::new(text)
+                    .font(theme::caption_font())
+                    .color(color),
+            )
+        })
+        .response;
+    if let Some(tip) = tooltip {
+        let _ = resp.on_hover_text(tip);
+    }
+}
+
+fn icon_link_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    icon: theme::Icon,
+    color: egui::Color32,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        let btn = ui.small_button(label);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+        theme::paint_icon(&ui.painter_at(rect), rect, icon, color);
+        btn
+    })
+    .inner
+}
+
+/// Renders the 3-tab `Plugin Manager` popup modal (`ui-ux.md` §§2–6):
+/// `Marketplace` (default, Coming Soon) -> `GitHub` (URL installer, risk gate,
+/// State C2 multi-plugin selector, State D summary) -> `Installed` (detailed
+/// cards, search, update checks, inline two-step hot-uninstall).
+pub fn plugin_manager_modal(
+    ui: &mut egui::Ui,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    ctrl: &AppController,
+    manifests: &[PluginManifest],
+    state: &mut PluginManagerModalState,
+    out: &mut PanelOut,
+) {
+    let ctx = ui.ctx().clone();
+    if !state.open {
+        ctx.data_mut(|d| d.remove_temp::<bool>(pm_seen_id()));
+        if let Some(trigger) = ctx.data(|d| d.get_temp::<egui::Id>(pm_trigger_focus_id())) {
+            ctx.data_mut(|d| d.remove::<egui::Id>(pm_trigger_focus_id()));
+            ctx.memory_mut(|m| m.request_focus(trigger));
+        }
+        return;
+    }
+
+    state.sync_view(&ctx, &vm.plugin_manager, strings);
+
+    let first_frame = !ctx
+        .data(|d| d.get_temp::<bool>(pm_seen_id()))
+        .unwrap_or(false);
+    ctx.data_mut(|d| d.insert_temp(pm_seen_id(), true));
+
+    if first_frame
+        && ctx
+            .data(|d| d.get_temp::<egui::Id>(pm_trigger_focus_id()))
+            .is_none()
+    {
+        if let Some(focus) = ctx.memory(|m| m.focused()) {
+            ctx.data_mut(|d| d.insert_temp(pm_trigger_focus_id(), focus));
+        }
+        state.focus_request = Some(PluginModalFocus::ActiveTabPrimary);
+    }
+
+    let screen = ctx.input(|i| i.content_rect());
+    let viewport_w = screen.width().max(320.0);
+    let viewport_h = screen.height().max(240.0);
+    let target_w = (viewport_w - 32.0).clamp(320.0, 680.0);
+    let min_w = target_w.min(560.0);
+    let max_body_h = (viewport_h - 190.0).clamp(160.0, 400.0);
+    let compact = target_w < 520.0;
+    let icon_size = if compact { 32.0 } else { 40.0 };
+
+    // Escape precedence (`ui-ux.md` §6): inline uninstall -> AwaitingRiskAck ->
+    // SelectingPlugins (discards .staging/) -> close modal (keeps jobs alive).
+    let mut close_requested = false;
+    let escape_pressed = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    let mut escape_handled_inner = false;
+    if escape_pressed {
+        if state.pending_uninstall_id.is_some() {
+            state.pending_uninstall_id = None;
+            escape_handled_inner = true;
+        } else if state.risk_ack.is_some() {
+            state.clear_risk_ack();
+            escape_handled_inner = true;
+        } else if state.active_tab == PluginManagerTab::GitHub {
+            if let PluginInstallPhase::SelectingPlugins { job_id, .. } =
+                &vm.plugin_manager.install_phase
+            {
+                out.command(UiCommand::DiscardRepoPluginSelection { job_id: *job_id });
+                state.selected_repo_job_id = None;
+                state.selected_repo_ids.clear();
+                escape_handled_inner = true;
+            } else {
+                close_requested = true;
+            }
+        } else {
+            close_requested = true;
+        }
+    }
+
+    let listings = effective_installed_listings(&vm.plugin_manager, manifests);
+    let installed_count = listings.len();
+
+    let modal = egui::Modal::new(plugin_manager_modal_id())
+        .frame(
+            egui::Frame::popup(ui.style())
+                .fill(theme::BG_SURFACE)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+                .inner_margin(theme::spacing::LG),
+        )
+        .backdrop_color(BACKDROP)
+        .show(&ctx, |ui| {
+            ui.set_min_width(min_w);
+            ui.set_max_width(target_w);
+
+            // Header row: Title + Close [×]
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.heading(
+                        egui::RichText::new(strings.get(StrKey::PluginModalTitle))
+                            .font(theme::title_font())
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        egui::RichText::new(strings.get(StrKey::PluginModalSubtitle))
+                            .font(theme::caption_font())
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                    let close_label = strings.get(StrKey::A11yClose);
+                    if theme::icon_button(
+                        ui,
+                        theme::Icon::Cross,
+                        theme::TEXT_SECONDARY,
+                        close_label,
+                        close_label,
+                    )
+                    .clicked()
+                    {
+                        close_requested = true;
+                    }
+                });
+            });
+            ui.add_space(theme::spacing::SM);
+
+            // Fixed 3-tab bar: Marketplace -> GitHub -> Installed (N)
+            pm_tab_bar(ui, strings, &vm.plugin_manager, installed_count, state);
+            ui.separator();
+
+            // Persistent status strip above body when a GitHub job is active or
+            // unread while viewing another tab.
+            if state.active_tab != PluginManagerTab::GitHub {
+                pm_background_status_strip(ui, strings, &vm.plugin_manager, state);
+            }
+
+            // Scrollable middle tab body.
+            egui::ScrollArea::vertical()
+                .id_salt("greencam.plugin_manager_body")
+                .max_height(max_body_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    match state.active_tab {
+                        PluginManagerTab::Marketplace => {
+                            pm_marketplace_tab(ui, strings, installed_count, state);
+                        }
+                        PluginManagerTab::GitHub => {
+                            pm_github_tab(
+                                ui,
+                                &ctx,
+                                strings,
+                                &vm.plugin_manager,
+                                icon_size,
+                                compact,
+                                state,
+                                out,
+                            );
+                        }
+                        PluginManagerTab::Installed => {
+                            pm_installed_tab(
+                                ui, &ctx, vm, strings, ctrl, &listings, icon_size, compact, state,
+                                out,
+                            );
+                        }
+                    }
+                });
+
+            ui.add_space(theme::spacing::SM);
+            ui.separator();
+            // Fixed footer: User plugins dir (on Installed) + Close.
+            ui.horizontal_wrapped(|ui| {
+                if state.active_tab == PluginManagerTab::Installed {
+                    let dir_str = vm.plugin_manager.user_plugins_dir.display().to_string();
+                    let label = format!(
+                        "{} {dir_str}",
+                        strings.get(StrKey::PluginUserPluginsDirLabel)
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&label)
+                                .font(theme::caption_font())
+                                .color(theme::TEXT_MUTED),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(dir_str);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(strings.get(StrKey::PluginModalClose)).clicked() {
+                        close_requested = true;
+                    }
+                });
+            });
+        });
+
+    if let Some(target) = state.focus_request.take() {
+        let id = match target {
+            PluginModalFocus::ActiveTabPrimary => match state.active_tab {
+                PluginManagerTab::Marketplace => pm_marketplace_cta_id(),
+                PluginManagerTab::GitHub => pm_url_field_id(),
+                PluginManagerTab::Installed => pm_search_field_id(),
+            },
+            PluginModalFocus::RiskCheckbox => pm_risk_checkbox_id(),
+            PluginModalFocus::UninstallCancel => pm_uninstall_cancel_id(),
+        };
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+
+    let modal_closed = modal.backdrop_response.clicked()
+        || (modal.should_close() && !escape_handled_inner && !first_frame);
+    if close_requested || modal_closed {
+        state.close();
+        ctx.data_mut(|d| d.remove_temp::<bool>(pm_seen_id()));
+        if let Some(trigger) = ctx.data(|d| d.get_temp::<egui::Id>(pm_trigger_focus_id())) {
+            ctx.data_mut(|d| d.remove::<egui::Id>(pm_trigger_focus_id()));
+            ctx.memory_mut(|m| m.request_focus(trigger));
+        }
+        out.intent(crate::frontend::egui::panels::PanelIntent::ClosePluginManager);
+    }
+}
+
+fn pm_tab_bar(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    view: &PluginManagerView,
+    installed_count: usize,
+    state: &mut PluginManagerModalState,
+) {
+    let tabs = [
+        PluginManagerTab::Marketplace,
+        PluginManagerTab::GitHub,
+        PluginManagerTab::Installed,
+    ];
+    let focused = ui.ctx().memory(|m| m.focused());
+    let focused_idx = tabs.iter().position(|t| focused == Some(pm_tab_id(*t)));
+    if let Some(idx) = focused_idx {
+        if ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+        {
+            let next = tabs[(idx + 1) % tabs.len()];
+            state.switch_tab(next);
+            ui.ctx().memory_mut(|m| m.request_focus(pm_tab_id(next)));
+        } else if ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft))
+        {
+            let prev = tabs[(idx + tabs.len() - 1) % tabs.len()];
+            state.switch_tab(prev);
+            ui.ctx().memory_mut(|m| m.request_focus(pm_tab_id(prev)));
+        }
+    }
+
+    let in_flight = is_install_busy(&view.install_phase);
+    let github_badge = if in_flight {
+        Some((theme::Icon::Spinner, theme::STATE_INFO_TEXT))
+    } else {
+        match state.unread_github {
+            GitHubUnreadBadge::Success => Some((theme::Icon::Check, theme::ACCENT_SIGNAL_TEXT)),
+            GitHubUnreadBadge::Error => Some((theme::Icon::Cross, theme::STATE_ERROR_TEXT)),
+            GitHubUnreadBadge::None => None,
+        }
+    };
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = theme::spacing::SM;
+        for tab in tabs {
+            let selected = state.active_tab == tab;
+            let text = match tab {
+                PluginManagerTab::Marketplace => {
+                    strings.get(StrKey::PluginTabMarketplace).to_owned()
+                }
+                PluginManagerTab::GitHub => strings.get(StrKey::PluginTabGitHub).to_owned(),
+                PluginManagerTab::Installed => strings.plugin_tab_installed_count(installed_count),
+            };
+            let btn = egui::Button::selectable(selected, text);
+            let resp = ui.push_id(pm_tab_id(tab), |ui| ui.add(btn)).inner;
+            if tab == PluginManagerTab::GitHub {
+                if let Some((icon, color)) = github_badge {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    theme::paint_icon(&ui.painter_at(rect), rect, icon, color);
+                }
+            }
+            if resp.clicked() && !selected {
+                state.switch_tab(tab);
+            }
+        }
+    });
+}
+
+fn pm_background_status_strip(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    view: &PluginManagerView,
+    state: &mut PluginManagerModalState,
+) {
+    let strip = match &view.install_phase {
+        PluginInstallPhase::Downloading { .. } => Some((
+            theme::Icon::Spinner,
+            theme::STATE_INFO_TEXT,
+            strings.get(StrKey::PluginPhaseDownloadingTitle),
+        )),
+        PluginInstallPhase::Validating { .. } => Some((
+            theme::Icon::Spinner,
+            theme::STATE_INFO_TEXT,
+            strings.get(StrKey::PluginPhaseValidating),
+        )),
+        PluginInstallPhase::Installing { .. } => Some((
+            theme::Icon::Spinner,
+            theme::STATE_INFO_TEXT,
+            strings.get(StrKey::PluginPhaseInstalling),
+        )),
+        PluginInstallPhase::SelectingPlugins { .. } => Some((
+            theme::Icon::Check,
+            theme::STATE_INFO_TEXT,
+            strings.get(StrKey::PluginSelectTitle),
+        )),
+        PluginInstallPhase::Installed { .. }
+            if state.unread_github == GitHubUnreadBadge::Success =>
+        {
+            Some((
+                theme::Icon::Check,
+                theme::ACCENT_SIGNAL_TEXT,
+                strings.get(StrKey::PluginInstalledReadyTitle),
+            ))
+        }
+        PluginInstallPhase::Failed { .. } if state.unread_github == GitHubUnreadBadge::Error => {
+            Some((
+                theme::Icon::Cross,
+                theme::STATE_ERROR_TEXT,
+                strings.get(StrKey::PluginErrorTitle),
+            ))
+        }
+        _ => None,
+    };
+    if let Some((icon, color, text)) = strip {
+        egui::Frame::new()
+            .fill(theme::BG_CHROME)
+            .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+            .corner_radius(4.0)
+            .inner_margin(theme::spacing::XS)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                    theme::paint_icon(&ui.painter_at(rect), rect, icon, color);
+                    ui.colored_label(color, text);
+                    if ui
+                        .small_button(strings.get(StrKey::PluginTabGitHub))
+                        .clicked()
+                    {
+                        state.switch_tab(PluginManagerTab::GitHub);
+                    }
+                });
+            });
+        ui.add_space(theme::spacing::XS);
+    }
+}
+
+fn pm_marketplace_tab(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    installed_count: usize,
+    state: &mut PluginManagerModalState,
+) {
+    ui.add_space(theme::spacing::SM);
+    egui::Frame::new()
+        .fill(theme::BG_CHROME)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .corner_radius(4.0)
+        .inner_margin(theme::spacing::LG)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.strong(
+                egui::RichText::new(strings.get(StrKey::PluginMarketplaceComingSoonTitle))
+                    .font(theme::title_font())
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add_space(theme::spacing::XS);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(strings.get(StrKey::PluginMarketplaceComingSoonBody))
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+            ui.add_space(theme::spacing::MD);
+            ui.horizontal_wrapped(|ui| {
+                let cta_resp = ui.add(
+                    egui::Button::new(
+                        egui::RichText::new(
+                            strings.get(StrKey::PluginMarketplaceInstallFromGitHub),
+                        )
+                        .color(theme::ACCENT_SIGNAL_ON),
+                    )
+                    .fill(theme::ACCENT_SIGNAL),
+                );
+                let _ = cta_resp.id;
+                if ui.ctx().memory(|m| m.focused()) == Some(pm_marketplace_cta_id()) {
+                    ui.ctx().memory_mut(|m| m.request_focus(cta_resp.id));
+                }
+                if cta_resp.clicked() {
+                    state.switch_tab(PluginManagerTab::GitHub);
+                }
+                if ui
+                    .button(strings.plugin_view_installed_count(installed_count))
+                    .clicked()
+                {
+                    state.switch_tab(PluginManagerTab::Installed);
+                }
+            });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pm_github_tab(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    strings: &StringTable,
+    view: &PluginManagerView,
+    icon_size: f32,
+    compact: bool,
+    state: &mut PluginManagerModalState,
+    out: &mut PanelOut,
+) {
+    let busy = is_install_busy(&view.install_phase);
+    let risk_open = state.risk_ack.is_some();
+
+    ui.label(
+        egui::RichText::new(strings.get(StrKey::PluginGitHubSectionTitle))
+            .font(theme::caption_font())
+            .color(theme::TEXT_MUTED),
+    );
+    ui.add_space(theme::spacing::XS);
+
+    let prev_url = state.url_input.clone();
+    let mut submit_install = false;
+    let mut validate_now = false;
+    let pasted = ui
+        .ctx()
+        .input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+
+    ui.horizontal(|ui| {
+        let btn_reserve = 88.0;
+        let field_w = (ui.available_width() - btn_reserve).max(140.0);
+        let edit_resp = ui.add_enabled(
+            !busy,
+            egui::TextEdit::singleline(&mut state.url_input)
+                .id(pm_url_field_id())
+                .desired_width(field_w)
+                .hint_text(strings.get(StrKey::PluginGitHubUrlPlaceholder)),
+        );
+        if edit_resp.changed() && state.url_input != prev_url {
+            state.on_url_edited(view.revision, &view.install_phase);
+        }
+        if edit_resp.lost_focus() && !edit_resp.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit_install = true;
+            } else if !state.url_input.trim().is_empty() && state.risk_ack.is_none() {
+                validate_now = true;
+            }
+        }
+        if edit_resp.has_focus() && pasted {
+            validate_now = true;
+        }
+        let install_enabled = !busy && !risk_open && !state.url_input.trim().is_empty();
+        if ui
+            .add_enabled(
+                install_enabled,
+                egui::Button::new(strings.get(StrKey::PluginActionInstall)),
+            )
+            .clicked()
+        {
+            submit_install = true;
+        }
+    });
+
+    if submit_install && !busy && !risk_open {
+        state.try_arm_risk_ack(None);
+    } else if validate_now && !busy && !risk_open && !state.url_input.trim().is_empty() {
+        let trimmed = state.url_input.trim();
+        match parse_public_github_url(trimmed) {
+            Ok(_) => state.invalid_url = None,
+            Err(err) => {
+                let is_release =
+                    trimmed.contains("/releases/") || err.to_string().contains("release/tag");
+                state.invalid_url = Some(if is_release {
+                    InvalidUrlKind::ReleaseOrTag
+                } else {
+                    InvalidUrlKind::Generic
+                });
+            }
+        }
+    }
+
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(strings.get(StrKey::PluginGitHubUrlHint))
+                .font(theme::caption_font())
+                .color(theme::TEXT_MUTED),
+        )
+        .wrap_mode(egui::TextWrapMode::Wrap),
+    );
+
+    if let Some(kind) = state.invalid_url {
+        ui.add_space(theme::spacing::XS);
+        let msg_key = match kind {
+            InvalidUrlKind::ReleaseOrTag => StrKey::PluginInvalidUrlReleaseHint,
+            InvalidUrlKind::Generic => StrKey::PluginInvalidUrlGeneric,
+        };
+        ui.horizontal_wrapped(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+            theme::paint_icon(
+                &ui.painter_at(rect),
+                rect,
+                theme::Icon::Cross,
+                theme::STATE_ERROR_TEXT,
+            );
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(strings.get(msg_key)).color(theme::STATE_ERROR_TEXT),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        });
+    }
+
+    if state.cancelled_notice
+        && state.risk_ack.is_none()
+        && matches!(
+            view.install_phase,
+            PluginInstallPhase::Idle | PluginInstallPhase::Cancelled
+        )
+    {
+        ui.add_space(theme::spacing::XS);
+        ui.horizontal_wrapped(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+            theme::paint_icon(
+                &ui.painter_at(rect),
+                rect,
+                theme::Icon::Circle,
+                theme::TEXT_SECONDARY,
+            );
+            ui.label(
+                egui::RichText::new(strings.get(StrKey::PluginCancelledNotice))
+                    .color(theme::TEXT_SECONDARY),
+            );
+        });
+    }
+
+    // State B: Pre-download unverified-plugin risk gate.
+    if let Some(target) = state.risk_ack.clone() {
+        ui.add_space(theme::spacing::SM);
+        left_accent_card(ui, theme::STATE_WARN, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                theme::paint_icon(
+                    &ui.painter_at(rect),
+                    rect,
+                    theme::Icon::TriangleUp,
+                    theme::STATE_WARN_TEXT,
+                );
+                ui.strong(
+                    egui::RichText::new(strings.get(StrKey::PluginRiskWarningTitle))
+                        .color(theme::STATE_WARN_TEXT),
+                );
+            });
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(strings.plugin_risk_target(&target.normalized_url))
+                        .font(theme::mono_font())
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+            ui.add_space(theme::spacing::XS);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(strings.get(StrKey::PluginRiskWarningBody))
+                        .color(theme::TEXT_SECONDARY),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+            ui.add_space(theme::spacing::XS);
+            ui.horizontal_wrapped(|ui| {
+                if icon_link_button(
+                    ui,
+                    strings.get(StrKey::PluginActionOpenRepository),
+                    theme::Icon::OpenExternal,
+                    theme::STATE_INFO_TEXT,
+                )
+                .clicked()
+                {
+                    out.command(UiCommand::OpenExternalUrl(target.normalized_url.clone()));
+                }
+                ui.label(
+                    egui::RichText::new(strings.get(StrKey::PluginRiskWarningSandboxNote))
+                        .font(theme::caption_font())
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+            ui.add_space(theme::spacing::XS);
+            ui.horizontal_wrapped(|ui| {
+                let chk = ui.add(egui::Checkbox::new(
+                    &mut state.risk_ack_checked,
+                    strings.get(StrKey::PluginRiskWarningAckCheckbox),
+                ));
+                if ui.ctx().memory(|m| m.focused()) == Some(pm_risk_checkbox_id()) {
+                    ui.ctx().memory_mut(|m| m.request_focus(chk.id));
+                }
+            });
+            ui.add_space(theme::spacing::SM);
+            ui.horizontal_wrapped(|ui| {
+                let download_btn = egui::Button::new(
+                    egui::RichText::new(strings.get(StrKey::PluginActionDownloadAndInstall)).color(
+                        if state.risk_ack_checked {
+                            theme::ACCENT_SIGNAL_ON
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                    ),
+                )
+                .fill(if state.risk_ack_checked {
+                    theme::ACCENT_SIGNAL
+                } else {
+                    theme::BG_SURFACE_ACTIVE
+                });
+                if ui
+                    .add_enabled(state.risk_ack_checked, download_btn)
+                    .clicked()
+                {
+                    out.command(UiCommand::StartPluginInstall {
+                        url: target.normalized_url,
+                        target_subpath: target.target_subpath,
+                    });
+                    state.clear_risk_ack();
+                    state.dismissed_phase_revision = None;
+                }
+                if ui.button(strings.get(StrKey::PluginActionCancel)).clicked() {
+                    state.clear_risk_ack();
+                }
+            });
+        });
+        return;
+    }
+
+    let phase_dismissed = state.dismissed_phase_revision == Some(view.revision);
+    match &view.install_phase {
+        PluginInstallPhase::Downloading {
+            job_id,
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            ui.add_space(theme::spacing::SM);
+            pm_progress_card(
+                ui,
+                strings,
+                *job_id,
+                Some((*downloaded_bytes, *total_bytes)),
+                StrKey::PluginPhaseDownloadingTitle,
+                true,
+                &view.logs,
+                out,
+            );
+        }
+        PluginInstallPhase::Validating { job_id } => {
+            ui.add_space(theme::spacing::SM);
+            pm_progress_card(
+                ui,
+                strings,
+                *job_id,
+                None,
+                StrKey::PluginPhaseValidating,
+                true,
+                &view.logs,
+                out,
+            );
+        }
+        PluginInstallPhase::Installing { job_id } => {
+            ui.add_space(theme::spacing::SM);
+            pm_progress_card(
+                ui,
+                strings,
+                *job_id,
+                None,
+                StrKey::PluginPhaseInstalling,
+                false,
+                &view.logs,
+                out,
+            );
+        }
+        PluginInstallPhase::SelectingPlugins {
+            job_id,
+            repo,
+            resolved_ref,
+            candidates,
+        } => {
+            ui.add_space(theme::spacing::SM);
+            pm_select_plugins_card(
+                ui,
+                strings,
+                *job_id,
+                repo,
+                resolved_ref,
+                candidates,
+                icon_size,
+                state,
+                out,
+            );
+        }
+        PluginInstallPhase::Installed { items } if !phase_dismissed && !items.is_empty() => {
+            ui.add_space(theme::spacing::SM);
+            pm_installed_summary_card(ui, ctx, strings, items, icon_size, compact, state, out);
+        }
+        PluginInstallPhase::Failed { error } if !phase_dismissed => {
+            ui.add_space(theme::spacing::SM);
+            pm_failed_card(ui, strings, error, &view.logs, view.revision, state);
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pm_progress_card(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    job_id: u64,
+    bytes: Option<(u64, u64)>,
+    title_key: StrKey,
+    cancel_enabled: bool,
+    logs: &[String],
+    out: &mut PanelOut,
+) {
+    left_accent_card(ui, theme::STATE_INFO_TEXT, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            theme::paint_icon(
+                &ui.painter_at(rect),
+                rect,
+                theme::Icon::Spinner,
+                theme::STATE_INFO_TEXT,
+            );
+            ui.strong(strings.get(title_key));
+        });
+        ui.add_space(theme::spacing::XS);
+        let (frac, label) = match bytes {
+            Some((dl, total)) if total > 0 => {
+                let f = (dl as f32 / total as f32).clamp(0.0, 1.0);
+                let pct = (f * 100.0).round() as u8;
+                let dl_mb = dl as f32 / (1024.0 * 1024.0);
+                let total_mb = total as f32 / (1024.0 * 1024.0);
+                let branch = if logs.iter().any(|l| l.contains("master")) {
+                    "master"
+                } else {
+                    "main"
+                };
+                (
+                    f,
+                    strings.plugin_downloading_progress(branch, dl_mb, total_mb, pct),
+                )
+            }
+            Some((dl, _)) => {
+                let dl_mb = dl as f32 / (1024.0 * 1024.0);
+                (
+                    0.35,
+                    strings.plugin_downloading_progress("main", dl_mb, 0.0, 0),
+                )
+            }
+            None => (0.65, strings.get(title_key).to_owned()),
+        };
+        ui.add(egui::ProgressBar::new(frac).text(label).animate(true));
+
+        if !logs.is_empty() {
+            ui.add_space(theme::spacing::XS);
+            ui.weak(strings.get(StrKey::PluginLogsLabel));
+            pm_logs_box(ui, logs);
+        }
+
+        ui.add_space(theme::spacing::XS);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mut btn = ui.add_enabled(
+                cancel_enabled,
+                egui::Button::new(strings.get(StrKey::PluginActionCancel)),
+            );
+            if !cancel_enabled {
+                btn = btn.on_hover_text(strings.get(StrKey::PluginInstallCancelDisabledTooltip));
+            }
+            if btn.clicked() {
+                out.command(UiCommand::CancelPluginInstall { job_id });
+            }
+        });
+    });
+}
+
+fn pm_logs_box(ui: &mut egui::Ui, logs: &[String]) {
+    egui::Frame::default()
+        .fill(theme::BG_CHROME)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .inner_margin(theme::spacing::SM)
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("greencam.plugin_manager_logs")
+                .max_height(130.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for line in logs {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(line)
+                                    .font(theme::mono_font())
+                                    .color(theme::TEXT_SECONDARY),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    }
+                });
+        });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pm_select_plugins_card(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    job_id: u64,
+    repo: &str,
+    resolved_ref: &str,
+    candidates: &[RepoPluginCandidateView],
+    icon_size: f32,
+    state: &mut PluginManagerModalState,
+    out: &mut PanelOut,
+) {
+    let valid_ids: Vec<String> = candidates
+        .iter()
+        .filter(|c| c.result.is_ok())
+        .map(|c| c.id.clone())
+        .collect();
+    let valid_count = valid_ids.len();
+    let selected_count = valid_ids
+        .iter()
+        .filter(|id| state.selected_repo_ids.contains(*id))
+        .count();
+
+    left_accent_card(ui, theme::STATE_INFO_TEXT, |ui| {
+        ui.strong(strings.get(StrKey::PluginSelectTitle));
+        ui.label(
+            egui::RichText::new(strings.plugin_found_in_repo(
+                candidates.len(),
+                repo,
+                short_branch_name(resolved_ref),
+            ))
+            .color(theme::TEXT_SECONDARY),
+        );
+        ui.add_space(theme::spacing::XS);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .small_button(strings.get(StrKey::PluginActionSelectAll))
+                .clicked()
+            {
+                for id in &valid_ids {
+                    state.selected_repo_ids.insert(id.clone());
+                }
+            }
+            if ui
+                .small_button(strings.get(StrKey::PluginActionSelectNone))
+                .clicked()
+            {
+                state.selected_repo_ids.clear();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(
+                        strings.plugin_selected_of_valid(selected_count, valid_count),
+                    )
+                    .font(theme::caption_font())
+                    .color(theme::TEXT_MUTED),
+                );
+            });
+        });
+        ui.separator();
+
+        for candidate in candidates {
+            ui.push_id(&candidate.id, |ui| {
+                match &candidate.result {
+                    Ok(listing) => {
+                        let mut checked = state.selected_repo_ids.contains(&candidate.id);
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut checked, "").changed() {
+                                if checked {
+                                    state.selected_repo_ids.insert(candidate.id.clone());
+                                } else {
+                                    state.selected_repo_ids.remove(&candidate.id);
+                                }
+                            }
+                            paint_plugin_icon_or_monogram(
+                                ui,
+                                icon_size.min(32.0),
+                                &listing.name,
+                                None,
+                            );
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.strong(&listing.name);
+                                    let meta = match &listing.released_at {
+                                        Some(date) => format!("v{} · {date}", listing.version),
+                                        None => format!("v{}", listing.version),
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(meta)
+                                            .font(theme::mono_font())
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                });
+                                if listing.requires.iter().any(|r| r == "matting") {
+                                    icon_badge_pill(
+                                        ui,
+                                        None,
+                                        strings.get(StrKey::PluginAiMattingBadge),
+                                        theme::STATE_INFO_TEXT,
+                                        None,
+                                    );
+                                }
+                                let desc = if listing.description.is_empty() {
+                                    strings.get(StrKey::PluginNoDescription).to_owned()
+                                } else {
+                                    truncate_description(&listing.description, 120)
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(desc).color(theme::TEXT_SECONDARY),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                );
+                                if let Some(prev) = &candidate.previous_version {
+                                    icon_badge_pill(
+                                        ui,
+                                        Some(theme::Icon::Dot),
+                                        &strings.plugin_already_installed_update_version(prev),
+                                        theme::STATE_INFO_TEXT,
+                                        None,
+                                    );
+                                }
+                            });
+                        });
+                    }
+                    Err(reason) => {
+                        let mut unchecked = false;
+                        ui.horizontal(|ui| {
+                            ui.add_enabled(false, egui::Checkbox::new(&mut unchecked, ""));
+                            paint_plugin_icon_or_monogram(
+                                ui,
+                                icon_size.min(32.0),
+                                &candidate.id,
+                                None,
+                            );
+                            ui.vertical(|ui| {
+                                let title = format!(
+                                    "{} {}",
+                                    candidate.id,
+                                    strings.get(StrKey::PluginDisabledRowSuffix)
+                                );
+                                ui.label(egui::RichText::new(title).color(theme::TEXT_MUTED));
+                                ui.horizontal_wrapped(|ui| {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(12.0, 12.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    theme::paint_icon(
+                                        &ui.painter_at(rect),
+                                        rect,
+                                        theme::Icon::Cross,
+                                        theme::STATE_ERROR_TEXT,
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(reason)
+                                                .color(theme::STATE_ERROR_TEXT),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Wrap),
+                                    );
+                                });
+                            });
+                        });
+                    }
+                }
+                ui.separator();
+            });
+        }
+
+        ui.horizontal_wrapped(|ui| {
+            let install_btn = egui::Button::new(
+                egui::RichText::new(strings.plugin_install_selected_count(selected_count)).color(
+                    if selected_count > 0 {
+                        theme::ACCENT_SIGNAL_ON
+                    } else {
+                        theme::TEXT_MUTED
+                    },
+                ),
+            )
+            .fill(if selected_count > 0 {
+                theme::ACCENT_SIGNAL
+            } else {
+                theme::BG_SURFACE_ACTIVE
+            });
+            if ui.add_enabled(selected_count > 0, install_btn).clicked() {
+                let selected_ids: Vec<String> = candidates
+                    .iter()
+                    .filter(|c| c.result.is_ok() && state.selected_repo_ids.contains(&c.id))
+                    .map(|c| c.id.clone())
+                    .collect();
+                out.command(UiCommand::ConfirmRepoPluginSelection {
+                    job_id,
+                    selected_ids,
+                });
+                state.selected_repo_job_id = None;
+                state.selected_repo_ids.clear();
+            }
+            if ui.button(strings.get(StrKey::PluginActionCancel)).clicked() {
+                out.command(UiCommand::DiscardRepoPluginSelection { job_id });
+                state.selected_repo_job_id = None;
+                state.selected_repo_ids.clear();
+            }
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pm_installed_summary_card(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    strings: &StringTable,
+    items: &[InstalledPluginSummaryView],
+    icon_size: f32,
+    compact: bool,
+    state: &mut PluginManagerModalState,
+    out: &mut PanelOut,
+) {
+    left_accent_card(ui, theme::ACCENT_SIGNAL, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            theme::paint_icon(
+                &ui.painter_at(rect),
+                rect,
+                theme::Icon::Check,
+                theme::ACCENT_SIGNAL_TEXT,
+            );
+            ui.strong(
+                egui::RichText::new(strings.get(StrKey::PluginInstalledReadyTitle))
+                    .color(theme::ACCENT_SIGNAL_TEXT),
+            );
+        });
+        ui.add_space(theme::spacing::XS);
+
+        if items.len() == 1 {
+            let item = &items[0];
+            let tex = state.resolve_icon_texture(ctx, &item.listing);
+            ui.horizontal(|ui| {
+                paint_plugin_icon_or_monogram(ui, icon_size, &item.listing.name, tex.as_ref());
+                ui.vertical(|ui| {
+                    let meta = match &item.listing.released_at {
+                        Some(d) => format!("v{} · {d}", item.listing.version),
+                        None => format!("v{}", item.listing.version),
+                    };
+                    if compact {
+                        ui.strong(&item.listing.name);
+                        ui.label(
+                            egui::RichText::new(meta)
+                                .font(theme::mono_font())
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.strong(&item.listing.name);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(meta)
+                                            .font(theme::mono_font())
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                },
+                            );
+                        });
+                    }
+                    if let Some(prev) = &item.previous_version {
+                        ui.label(
+                            egui::RichText::new(
+                                strings.plugin_updated_from_to(prev, &item.listing.version),
+                            )
+                            .color(theme::ACCENT_SIGNAL_TEXT),
+                        );
+                    }
+                    let publisher = if item.listing.publisher.is_empty() {
+                        strings.get(StrKey::PluginUnknownDeveloper)
+                    } else {
+                        item.listing.publisher.as_str()
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(publisher)
+                                .font(theme::caption_font())
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        icon_badge_pill(
+                            ui,
+                            None,
+                            strings.get(StrKey::PluginSourceGitHub),
+                            theme::STATE_INFO_TEXT,
+                            None,
+                        );
+                        icon_badge_pill(
+                            ui,
+                            Some(theme::Icon::TriangleUp),
+                            strings.get(StrKey::BadgeUnverified),
+                            theme::STATE_WARN_TEXT,
+                            Some(strings.get(StrKey::BadgeUnverifiedTooltip)),
+                        );
+                    });
+                    if !item.listing.description.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(truncate_description(
+                                    &item.listing.description,
+                                    if compact { 88 } else { 140 },
+                                ))
+                                .color(theme::TEXT_SECONDARY),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    }
+                });
+            });
+            ui.add_space(theme::spacing::SM);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(strings.get(StrKey::PluginActionAddLayer))
+                    .clicked()
+                {
+                    out.intent(crate::frontend::egui::panels::PanelIntent::AddPluginLayer(
+                        item.listing.id.clone(),
+                    ));
+                }
+                if ui
+                    .button(strings.get(StrKey::PluginActionViewInInstalled))
+                    .clicked()
+                {
+                    state.switch_tab(PluginManagerTab::Installed);
+                }
+                if ui
+                    .button(strings.get(StrKey::PluginActionInstallAnother))
+                    .clicked()
+                {
+                    state.url_input.clear();
+                    state.clear_risk_ack();
+                    state.invalid_url = None;
+                    state.cancelled_notice = false;
+                    state.dismissed_phase_revision = Some(state.last_seen_revision);
+                }
+            });
+        } else {
+            let repo = match &items[0].listing.source {
+                PluginSource::GitHost { repo, .. } => repo.as_str(),
+                _ => strings.get(StrKey::PluginSourceGitHub),
+            };
+            ui.label(
+                egui::RichText::new(strings.plugin_installed_batch_title(items.len(), repo))
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add_space(theme::spacing::XS);
+            for item in items {
+                let tex = state.resolve_icon_texture(ctx, &item.listing);
+                ui.horizontal_wrapped(|ui| {
+                    paint_plugin_icon_or_monogram(ui, 32.0, &item.listing.name, tex.as_ref());
+                    ui.strong(&item.listing.name);
+                    ui.label(
+                        egui::RichText::new(format!("v{}", item.listing.version))
+                            .font(theme::mono_font())
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    if let Some(prev) = &item.previous_version {
+                        ui.label(
+                            egui::RichText::new(
+                                strings.plugin_updated_from_to(prev, &item.listing.version),
+                            )
+                            .font(theme::caption_font())
+                            .color(theme::ACCENT_SIGNAL_TEXT),
+                        );
+                    }
+                    if ui
+                        .small_button(strings.get(StrKey::PluginActionAddLayer))
+                        .clicked()
+                    {
+                        out.intent(crate::frontend::egui::panels::PanelIntent::AddPluginLayer(
+                            item.listing.id.clone(),
+                        ));
+                    }
+                });
+            }
+            ui.add_space(theme::spacing::SM);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button(strings.get(StrKey::PluginActionViewInInstalled))
+                    .clicked()
+                {
+                    state.switch_tab(PluginManagerTab::Installed);
+                }
+                if ui
+                    .button(strings.get(StrKey::PluginActionInstallAnother))
+                    .clicked()
+                {
+                    state.url_input.clear();
+                    state.clear_risk_ack();
+                    state.invalid_url = None;
+                    state.cancelled_notice = false;
+                    state.dismissed_phase_revision = Some(state.last_seen_revision);
+                }
+            });
+        }
+    });
+}
+
+fn pm_failed_card(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    error: &str,
+    logs: &[String],
+    revision: u64,
+    state: &mut PluginManagerModalState,
+) {
+    left_accent_card(ui, theme::STATE_ERROR, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            theme::paint_icon(
+                &ui.painter_at(rect),
+                rect,
+                theme::Icon::Cross,
+                theme::STATE_ERROR_TEXT,
+            );
+            ui.strong(
+                egui::RichText::new(strings.get(StrKey::PluginErrorTitle))
+                    .color(theme::STATE_ERROR_TEXT),
+            );
+        });
+        if error.to_ascii_lowercase().contains("bundled") {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(strings.get(StrKey::PluginErrorBundledCollision))
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        }
+        ui.add(
+            egui::Label::new(egui::RichText::new(error).color(theme::STATE_ERROR_TEXT))
+                .wrap_mode(egui::TextWrapMode::Wrap),
+        );
+        if !logs.is_empty() {
+            ui.add_space(theme::spacing::XS);
+            ui.collapsing(strings.get(StrKey::PluginLogsLabel), |ui| {
+                pm_logs_box(ui, logs);
+            });
+        }
+        ui.add_space(theme::spacing::XS);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(strings.get(StrKey::PluginActionTryAgain))
+                .clicked()
+            {
+                state.dismissed_phase_revision = Some(revision);
+                state.focus_request = Some(PluginModalFocus::ActiveTabPrimary);
+            }
+            if ui
+                .button(strings.get(StrKey::PluginActionDismiss))
+                .clicked()
+            {
+                state.dismissed_phase_revision = Some(revision);
+            }
+        });
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pm_installed_tab(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    ctrl: &AppController,
+    listings: &[PluginListing],
+    icon_size: f32,
+    compact: bool,
+    state: &mut PluginManagerModalState,
+    out: &mut PanelOut,
+) {
+    let remote_count = listings
+        .iter()
+        .filter(|l| matches!(l.source, PluginSource::GitHost { .. }))
+        .count();
+    let community_count = listings
+        .iter()
+        .filter(|l| {
+            l.verification != VerificationBadge::Bundled
+                && !vm.plugin_manager.bundled_ids.iter().any(|b| b == &l.id)
+        })
+        .count();
+
+    // Filter + Check Updates row.
+    ui.horizontal_wrapped(|ui| {
+        ui.label(strings.get(StrKey::PluginFilterLabel));
+        let filter_w = (ui.available_width() - 180.0).clamp(120.0, 280.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut state.search_query)
+                .id(pm_search_field_id())
+                .desired_width(filter_w)
+                .hint_text(strings.get(StrKey::PluginSearchPlaceholder)),
+        );
+        if let Some((done, total)) = vm.plugin_manager.update_check_in_flight {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+            theme::paint_icon(
+                &ui.painter_at(rect),
+                rect,
+                theme::Icon::Spinner,
+                theme::STATE_INFO_TEXT,
+            );
+            ui.label(
+                egui::RichText::new(strings.plugin_checking_progress(done, total))
+                    .color(theme::STATE_INFO_TEXT),
+            );
+            if ui
+                .small_button(strings.get(StrKey::PluginActionCancel))
+                .clicked()
+            {
+                out.command(UiCommand::CancelPluginUpdateCheck);
+            }
+        } else if ui
+            .add_enabled(
+                remote_count > 0,
+                egui::Button::new(strings.get(StrKey::PluginActionCheckUpdates)),
+            )
+            .clicked()
+        {
+            out.command(UiCommand::CheckPluginUpdates);
+        }
+    });
+
+    if vm.plugin_manager.update_rate_limited {
+        ui.add_space(theme::spacing::XS);
+        left_accent_card(ui, theme::STATE_WARN, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                theme::paint_icon(
+                    &ui.painter_at(rect),
+                    rect,
+                    theme::Icon::TriangleUp,
+                    theme::STATE_WARN_TEXT,
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(strings.get(StrKey::PluginUpdateRateLimited))
+                            .color(theme::STATE_WARN_TEXT),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            });
+        });
+    }
+
+    ui.add_space(theme::spacing::SM);
+
+    let q = state.search_query.trim().to_ascii_lowercase();
+    let filtered: Vec<&PluginListing> = listings
+        .iter()
+        .filter(|l| {
+            q.is_empty()
+                || l.name.to_ascii_lowercase().contains(&q)
+                || l.publisher.to_ascii_lowercase().contains(&q)
+                || l.id.to_ascii_lowercase().contains(&q)
+        })
+        .collect();
+
+    if filtered.is_empty() && !q.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(strings.plugin_no_search_matches(state.search_query.trim()))
+                    .color(theme::TEXT_SECONDARY),
+            );
+            if ui
+                .small_button(strings.get(StrKey::PluginActionClearFilter))
+                .clicked()
+            {
+                state.search_query.clear();
+            }
+        });
+        return;
+    }
+
+    for listing in filtered {
+        let is_bundled = listing.verification == VerificationBadge::Bundled
+            || vm
+                .plugin_manager
+                .bundled_ids
+                .iter()
+                .any(|b| b == &listing.id);
+        let update_state = vm.plugin_manager.update_states.get(&listing.id);
+        let traps = ctrl.gpu_trap_count(&listing.id);
+        let active_layers = vm
+            .layers
+            .iter()
+            .filter(|l| l.plugin_id == listing.id)
+            .count();
+        plugin_list_item(
+            ui,
+            ctx,
+            strings,
+            listing,
+            is_bundled,
+            update_state,
+            traps,
+            active_layers,
+            icon_size,
+            compact,
+            state,
+            out,
+        );
+        ui.add_space(theme::spacing::XS);
+    }
+
+    if community_count == 0 {
+        ui.add_space(theme::spacing::XS);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(strings.get(StrKey::PluginNoCommunityPluginsCaption))
+                    .font(theme::caption_font())
+                    .color(theme::TEXT_MUTED),
+            )
+            .wrap_mode(egui::TextWrapMode::Wrap),
+        );
+    }
+}
+
+/// Shared detailed plugin list card rendered across `Installed` (and future
+/// `Marketplace` listings) (`ui-ux.md` §3.3).
+#[allow(clippy::too_many_arguments)]
+pub fn plugin_list_item(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    strings: &StringTable,
+    listing: &PluginListing,
+    is_bundled: bool,
+    update_state: Option<&PluginUpdateView>,
+    traps: u32,
+    active_layers: usize,
+    icon_size: f32,
+    compact: bool,
+    state: &mut PluginManagerModalState,
+    out: &mut PanelOut,
+) {
+    let tex = state.resolve_icon_texture(ctx, listing);
+    let expanded = state.expanded_details.contains(&listing.id);
+    let confirm_open = state.pending_uninstall_id.as_deref() == Some(listing.id.as_str());
+
+    ui.push_id(&listing.id, |ui| {
+        egui::Frame::new()
+            .fill(theme::BG_CHROME)
+            .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+            .corner_radius(4.0)
+            .inner_margin(theme::spacing::SM)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    paint_plugin_icon_or_monogram(ui, icon_size, &listing.name, tex.as_ref());
+                    ui.vertical(|ui| {
+                        let meta = match &listing.released_at {
+                            Some(date) => format!("v{} · {date}", listing.version),
+                            None => format!("v{}", listing.version),
+                        };
+                        if compact {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&listing.name)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&listing.name);
+                            ui.label(
+                                egui::RichText::new(meta)
+                                    .font(theme::mono_font())
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&listing.name)
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&listing.name);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(meta)
+                                                .font(theme::mono_font())
+                                                .color(theme::TEXT_SECONDARY),
+                                        );
+                                    },
+                                );
+                            });
+                        }
+
+                        // Publisher + trust/source/capability/state badges.
+                        let publisher = if !listing.publisher.is_empty() {
+                            listing.publisher.as_str()
+                        } else if let PluginSource::GitHost { repo, .. } = &listing.source {
+                            repo.split('/')
+                                .next()
+                                .unwrap_or_else(|| strings.get(StrKey::PluginUnknownDeveloper))
+                        } else if is_bundled {
+                            "GreenCam"
+                        } else {
+                            strings.get(StrKey::PluginUnknownDeveloper)
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(publisher)
+                                    .font(theme::caption_font())
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            match listing.verification {
+                                VerificationBadge::Bundled => {
+                                    icon_badge_pill(
+                                        ui,
+                                        None,
+                                        strings.get(StrKey::BadgeBundled),
+                                        theme::STATE_INFO_TEXT,
+                                        None,
+                                    );
+                                }
+                                VerificationBadge::VerifiedMarketplace => {
+                                    icon_badge_pill(
+                                        ui,
+                                        Some(theme::Icon::Check),
+                                        strings.get(StrKey::BadgeVerified),
+                                        theme::ACCENT_SIGNAL_TEXT,
+                                        Some(strings.get(StrKey::BadgeVerifiedTooltip)),
+                                    );
+                                }
+                                VerificationBadge::UnverifiedCommunity => {
+                                    icon_badge_pill(
+                                        ui,
+                                        None,
+                                        strings.get(StrKey::PluginSourceGitHub),
+                                        theme::STATE_INFO_TEXT,
+                                        None,
+                                    );
+                                    icon_badge_pill(
+                                        ui,
+                                        Some(theme::Icon::TriangleUp),
+                                        strings.get(StrKey::BadgeUnverified),
+                                        theme::STATE_WARN_TEXT,
+                                        Some(strings.get(StrKey::BadgeUnverifiedTooltip)),
+                                    );
+                                }
+                            }
+                            if listing.requires.iter().any(|r| r == "matting") {
+                                icon_badge_pill(
+                                    ui,
+                                    None,
+                                    strings.get(StrKey::PluginAiMattingBadge),
+                                    theme::STATE_INFO_TEXT,
+                                    None,
+                                );
+                            }
+                            if traps > 0 {
+                                icon_badge_pill(
+                                    ui,
+                                    Some(theme::Icon::TriangleUp),
+                                    strings.get(StrKey::PluginBadgeTrapped),
+                                    theme::STATE_WARN_TEXT,
+                                    None,
+                                );
+                            }
+                        });
+
+                        // 2-line description clamp.
+                        let desc = if listing.description.is_empty() {
+                            strings.get(StrKey::PluginNoDescription).to_owned()
+                        } else {
+                            truncate_description(
+                                &listing.description,
+                                if compact { 88 } else { 140 },
+                            )
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(desc).color(theme::TEXT_SECONDARY),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+
+                        // Per-row update status (GitHub-installed plugins).
+                        if let Some(status) = update_state {
+                            match status {
+                                PluginUpdateView::Checking => icon_badge_pill(
+                                    ui,
+                                    Some(theme::Icon::Spinner),
+                                    strings.get(StrKey::PluginUpdateChecking),
+                                    theme::STATE_INFO_TEXT,
+                                    None,
+                                ),
+                                PluginUpdateView::UpToDate => icon_badge_pill(
+                                    ui,
+                                    Some(theme::Icon::Check),
+                                    strings.get(StrKey::PluginUpdateUpToDate),
+                                    theme::TEXT_SECONDARY,
+                                    None,
+                                ),
+                                PluginUpdateView::UpdateAvailable { .. } => icon_badge_pill(
+                                    ui,
+                                    Some(theme::Icon::Dot),
+                                    strings.get(StrKey::PluginUpdateAvailable),
+                                    theme::ACCENT_SIGNAL_TEXT,
+                                    None,
+                                ),
+                                PluginUpdateView::Failed(reason) => icon_badge_pill(
+                                    ui,
+                                    Some(theme::Icon::TriangleUp),
+                                    strings.get(StrKey::PluginUpdateCheckFailed),
+                                    theme::STATE_WARN_TEXT,
+                                    Some(reason.as_str()),
+                                ),
+                                PluginUpdateView::Idle => {}
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(theme::spacing::XS);
+                // Action row (wraps cleanly at 480-560 px).
+                ui.horizontal_wrapped(|ui| {
+                    let details_icon = if expanded {
+                        theme::Icon::ChevronDown
+                    } else {
+                        theme::Icon::ChevronRight
+                    };
+                    if icon_link_button(
+                        ui,
+                        strings.get(StrKey::DetailsDisclosure),
+                        details_icon,
+                        theme::TEXT_SECONDARY,
+                    )
+                    .clicked()
+                    {
+                        if expanded {
+                            state.expanded_details.remove(&listing.id);
+                        } else {
+                            state.expanded_details.insert(listing.id.clone());
+                        }
+                    }
+                    if let Some(url) = &listing.homepage_url {
+                        if icon_link_button(
+                            ui,
+                            strings.get(StrKey::PluginActionOpenRepo),
+                            theme::Icon::OpenExternal,
+                            theme::STATE_INFO_TEXT,
+                        )
+                        .clicked()
+                        {
+                            out.command(UiCommand::OpenExternalUrl(url.clone()));
+                        }
+                    }
+                    if ui
+                        .small_button(strings.get(StrKey::PluginActionAddLayer))
+                        .clicked()
+                    {
+                        out.intent(crate::frontend::egui::panels::PanelIntent::AddPluginLayer(
+                            listing.id.clone(),
+                        ));
+                    }
+                    if matches!(update_state, Some(PluginUpdateView::UpdateAvailable { .. })) {
+                        if let PluginSource::GitHost { repo, subpath, .. } = &listing.source {
+                            if ui
+                                .small_button(strings.get(StrKey::PluginActionUpdate))
+                                .clicked()
+                            {
+                                let repo_url = format!("https://github.com/{repo}");
+                                state.switch_tab(PluginManagerTab::GitHub);
+                                state.url_input = repo_url;
+                                state.try_arm_risk_ack(subpath.clone());
+                            }
+                        }
+                    }
+                    if is_bundled {
+                        ui.label(
+                            egui::RichText::new(strings.get(StrKey::BadgeBundled))
+                                .font(theme::caption_font())
+                                .color(theme::TEXT_MUTED),
+                        );
+                    } else if ui
+                        .small_button(strings.get(StrKey::PluginActionUninstall))
+                        .clicked()
+                    {
+                        state.pending_uninstall_id = Some(listing.id.clone());
+                        state.focus_request = Some(PluginModalFocus::UninstallCancel);
+                    }
+                });
+
+                if expanded {
+                    ui.add_space(theme::spacing::XS);
+                    ui.separator();
+                    if !listing.description.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&listing.description)
+                                    .font(theme::caption_font())
+                                    .color(theme::TEXT_SECONDARY),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new(listing.id.as_str())
+                            .font(theme::mono_font())
+                            .color(theme::TEXT_MUTED),
+                    );
+                    let tier_key = match listing.tier {
+                        PluginTier::Tier1Declarative => StrKey::PluginTier1Wgsl,
+                        PluginTier::Tier2Wasm => StrKey::PluginTier2Wasm,
+                    };
+                    ui.label(
+                        egui::RichText::new(strings.get(tier_key))
+                            .font(theme::caption_font())
+                            .color(theme::TEXT_MUTED),
+                    );
+                    if let PluginSource::GitHost { resolved_ref, .. } = &listing.source {
+                        let branch_line = format!(
+                            "{}: {}",
+                            strings.get(StrKey::PluginDetailsBranch),
+                            resolved_ref
+                        );
+                        ui.label(
+                            egui::RichText::new(branch_line)
+                                .font(theme::mono_font())
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+                    if let Some(sha) = &listing.sha256_prefix {
+                        let sha_line =
+                            format!("{}: sha256:{sha}", strings.get(StrKey::PluginDetailsSha256));
+                        ui.label(
+                            egui::RichText::new(sha_line)
+                                .font(theme::mono_font())
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+                }
+
+                if confirm_open {
+                    ui.add_space(theme::spacing::XS);
+                    left_accent_card(ui, theme::STATE_WARN, |ui| {
+                        let prompt = if active_layers > 0 {
+                            strings
+                                .plugin_uninstall_confirm_with_layers(&listing.name, active_layers)
+                        } else {
+                            strings.plugin_uninstall_confirm_no_layers(&listing.name)
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                            theme::paint_icon(
+                                &ui.painter_at(rect),
+                                rect,
+                                theme::Icon::TriangleUp,
+                                theme::STATE_WARN_TEXT,
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(prompt).color(theme::TEXT_PRIMARY),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                            );
+                        });
+                        ui.add_space(theme::spacing::XS);
+                        ui.horizontal_wrapped(|ui| {
+                            let confirm_btn = egui::Button::new(
+                                egui::RichText::new(
+                                    strings.get(StrKey::PluginActionConfirmUninstall),
+                                )
+                                .color(theme::STATE_ERROR_ON),
+                            )
+                            .fill(theme::STATE_ERROR);
+                            if ui.add(confirm_btn).clicked() {
+                                out.command(UiCommand::UninstallPlugin {
+                                    plugin_id: listing.id.clone(),
+                                });
+                                state.pending_uninstall_id = None;
+                                state.pending_announcement =
+                                    Some((strings.plugin_a11y_uninstalled(&listing.name), false));
+                            }
+                            let cancel_resp =
+                                ui.add(egui::Button::new(strings.get(StrKey::PluginActionCancel)));
+                            if ui.ctx().memory(|m| m.focused()) == Some(pm_uninstall_cancel_id()) {
+                                ui.ctx().memory_mut(|m| m.request_focus(cancel_resp.id));
+                            }
+                            if cancel_resp.clicked() {
+                                state.pending_uninstall_id = None;
+                            }
+                        });
+                    });
+                }
+            });
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1225,6 +3727,12 @@ mod tests {
             assets: Vec::new(),
             wasm: None,
             limits: None,
+            name: None,
+            publisher: None,
+            description: None,
+            released_at: None,
+            icon: None,
+            homepage: None,
             trusted: false,
         }
     }
@@ -2219,5 +4727,457 @@ mod tests {
         assert!(custom_nodes
             .iter()
             .any(|(t, _)| t == strings.get(StrKey::CustomOnnxBrowse)));
+    }
+
+    // ---- M5b Task 9: 3-tab Plugin Manager modal tests ----
+
+    fn sample_listing(
+        id: &str,
+        name: &str,
+        verification: VerificationBadge,
+        source: PluginSource,
+    ) -> PluginListing {
+        PluginListing {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            publisher: "alice".to_owned(),
+            version: "1.2.0".to_owned(),
+            released_at: Some("2026-12-20".to_owned()),
+            description: "Adds an edge-reactive neon rim glow around your silhouette.".to_owned(),
+            icon: None,
+            homepage_url: Some("https://github.com/alice/greencam-neon-glow".to_owned()),
+            source,
+            requires: vec!["matting".to_owned()],
+            tier: PluginTier::Tier1Declarative,
+            verification,
+            sha256_prefix: Some("7c4e9b2a10f8".to_owned()),
+        }
+    }
+
+    fn github_source(repo: &str, subpath: Option<&str>) -> PluginSource {
+        PluginSource::GitHost {
+            host: greencam_plugin::catalog::AllowedHost::GitHub,
+            repo: repo.to_owned(),
+            subpath: subpath.map(str::to_owned),
+            resolved_ref: "refs/heads/main".to_owned(),
+            resolved_commit: Some("a".repeat(40)),
+            asset_url: format!("https://github.com/{repo}/archive/refs/heads/main.zip"),
+            sha256: "b".repeat(64),
+        }
+    }
+
+    #[test]
+    fn plugin_manager_renders_across_sizes_and_scales_on_all_tabs() {
+        let strings = StringTable::new();
+        let (_dir, mut ctrl, _shared) = testutil::controller(greencam_core::SinkState::Ready);
+        let mut vm = (*ctrl.build_view_model(0)).clone();
+        vm.plugin_manager.installed_listings.push(sample_listing(
+            "neon-glow",
+            "Neon Glow",
+            VerificationBadge::UnverifiedCommunity,
+            github_source("alice/greencam-neon-glow", None),
+        ));
+        vm.plugin_manager.user_plugins_dir = std::path::PathBuf::from("/tmp/greencam/plugins");
+        let manifests = Vec::new();
+
+        for tab in [
+            PluginManagerTab::Marketplace,
+            PluginManagerTab::GitHub,
+            PluginManagerTab::Installed,
+        ] {
+            for (w, h) in testutil::SIZES {
+                for scale in testutil::SCALES {
+                    let mut state = PluginManagerModalState::default();
+                    state.open_on(Some(tab));
+                    let mut out = PanelOut::default();
+                    testutil::headless(w, h, scale, Vec::new(), |ui| {
+                        plugin_manager_modal(
+                            ui, &vm, &strings, &ctrl, &manifests, &mut state, &mut out,
+                        );
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_manager_stale_url_resets_risk_ack_and_blocks_install() {
+        let strings = StringTable::new();
+        let (_dir, mut ctrl, _shared) = testutil::controller(greencam_core::SinkState::Ready);
+        let vm = (*ctrl.build_view_model(0)).clone();
+        let mut state = PluginManagerModalState::default();
+        state.open_on(Some(PluginManagerTab::GitHub));
+        state.url_input = "https://github.com/alice/repo-a".to_owned();
+        assert!(state.try_arm_risk_ack(None));
+        state.risk_ack_checked = true;
+        assert!(state.risk_ack.is_some());
+
+        // Editing the URL must immediately reset risk_ack_checked and close State B.
+        state.url_input = "https://github.com/evil/repo-b".to_owned();
+        state.on_url_edited(vm.plugin_manager.revision, &vm.plugin_manager.install_phase);
+        assert!(state.risk_ack.is_none());
+        assert!(!state.risk_ack_checked);
+
+        // Release/tag URL shows dedicated release hint and never arms risk gate.
+        state.url_input = "https://github.com/alice/repo-a/releases/tag/v1.0.0".to_owned();
+        assert!(!state.try_arm_risk_ack(None));
+        assert_eq!(state.invalid_url, Some(InvalidUrlKind::ReleaseOrTag));
+        assert!(state.risk_ack.is_none());
+
+        // Switching away from GitHub also clears armed risk ack.
+        state.url_input = "https://github.com/alice/repo-a".to_owned();
+        assert!(state.try_arm_risk_ack(None));
+        state.risk_ack_checked = true;
+        state.switch_tab(PluginManagerTab::Marketplace);
+        assert!(state.risk_ack.is_none());
+        assert!(!state.risk_ack_checked);
+
+        let _ = strings;
+    }
+
+    #[test]
+    fn plugin_manager_state_c2_select_all_none_disabled_and_escape_discard() {
+        let strings = StringTable::new();
+        let (_dir, mut ctrl, _shared) = testutil::controller(greencam_core::SinkState::Ready);
+        let ctx = modal_ctx();
+        ctx.enable_accesskit();
+
+        let job_id = 42;
+        let mut vm = (*ctrl.build_view_model(0)).clone();
+        vm.plugin_manager.revision = 1;
+        vm.plugin_manager.install_phase = PluginInstallPhase::SelectingPlugins {
+            job_id,
+            repo: "alice/my-greencam-pack".to_owned(),
+            resolved_ref: "refs/heads/main".to_owned(),
+            candidates: vec![
+                RepoPluginCandidateView {
+                    id: "neon-glow".to_owned(),
+                    subpath: "plugins/neon-glow.gcplug".to_owned(),
+                    result: Ok(sample_listing(
+                        "neon-glow",
+                        "Neon Glow",
+                        VerificationBadge::UnverifiedCommunity,
+                        github_source("alice/my-greencam-pack", Some("plugins/neon-glow.gcplug")),
+                    )),
+                    previous_version: Some("1.1.0".to_owned()),
+                },
+                RepoPluginCandidateView {
+                    id: "stream-badges".to_owned(),
+                    subpath: "plugins/stream-badges.gcplug".to_owned(),
+                    result: Ok(sample_listing(
+                        "stream-badges",
+                        "Stream Badges",
+                        VerificationBadge::UnverifiedCommunity,
+                        github_source(
+                            "alice/my-greencam-pack",
+                            Some("plugins/stream-badges.gcplug"),
+                        ),
+                    )),
+                    previous_version: None,
+                },
+                RepoPluginCandidateView {
+                    id: "broken-blur".to_owned(),
+                    subpath: "plugins/broken-blur.gcplug".to_owned(),
+                    result: Err("ShaderRejected: unbounded loop".to_owned()),
+                    previous_version: None,
+                },
+            ],
+        };
+
+        let mut state = PluginManagerModalState::default();
+        state.open_on(Some(PluginManagerTab::GitHub));
+        let manifests = Vec::new();
+        let mut out = PanelOut::default();
+        let _ = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            plugin_manager_modal(ui, &vm, &strings, &ctrl, &manifests, &mut state, &mut out);
+        });
+        // Valid siblings default-checked; invalid sibling never selected.
+        assert_eq!(state.selected_repo_ids.len(), 2);
+        assert!(state.selected_repo_ids.contains("neon-glow"));
+        assert!(state.selected_repo_ids.contains("stream-badges"));
+        assert!(!state.selected_repo_ids.contains("broken-blur"));
+
+        let f_sel = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            plugin_manager_modal(ui, &vm, &strings, &ctrl, &manifests, &mut state, &mut out);
+        });
+        let nodes = accesskit_nodes(&f_sel);
+        assert!(nodes
+            .iter()
+            .any(|(t, _)| t == &strings.plugin_install_selected_count(2)));
+        assert!(nodes
+            .iter()
+            .any(|(t, _)| t == &strings.plugin_already_installed_update_version("1.1.0")));
+        assert!(nodes
+            .iter()
+            .any(|(t, _)| t == "ShaderRejected: unbounded loop"));
+
+        // Click "Select None" -> Install Selected (0) disabled.
+        let none_rect = nodes
+            .iter()
+            .find(|(t, _)| t == strings.get(StrKey::PluginActionSelectNone))
+            .expect("Select None")
+            .1;
+        for events in [
+            vec![
+                egui::Event::PointerMoved(none_rect.center()),
+                egui::Event::PointerButton {
+                    pos: none_rect.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            vec![egui::Event::PointerButton {
+                pos: none_rect.center(),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+        ] {
+            testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, events, |ui| {
+                plugin_manager_modal(ui, &vm, &strings, &ctrl, &manifests, &mut state, &mut out);
+            });
+        }
+        assert!(state.selected_repo_ids.is_empty());
+        let f_zero = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            plugin_manager_modal(ui, &vm, &strings, &ctrl, &manifests, &mut state, &mut out);
+        });
+        let zero_update = f_zero
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("accesskit");
+        let zero_label = strings.plugin_install_selected_count(0);
+        assert!(zero_update.nodes.iter().any(|(_, n)| {
+            n.role() == egui::accesskit::Role::Button
+                && n.label() == Some(zero_label.as_str())
+                && n.is_disabled()
+        }));
+
+        // Escape in State C2 emits DiscardRepoPluginSelection and keeps modal open.
+        let mut esc_out = PanelOut::default();
+        testutil::headless_in(
+            &ctx,
+            1024.0,
+            768.0,
+            1.0,
+            testutil::key_press(egui::Key::Escape),
+            |ui| {
+                plugin_manager_modal(
+                    ui,
+                    &vm,
+                    &strings,
+                    &ctrl,
+                    &manifests,
+                    &mut state,
+                    &mut esc_out,
+                );
+            },
+        );
+        assert!(state.open, "Escape in State C2 must not close modal");
+        assert!(esc_out
+            .commands
+            .iter()
+            .any(|c| matches!(c, UiCommand::DiscardRepoPluginSelection { job_id: 42 })));
+    }
+
+    #[test]
+    fn plugin_manager_state_d_summary_and_upgrade_copy() {
+        let strings = StringTable::new();
+        let (_dir, mut ctrl, _shared) = testutil::controller(greencam_core::SinkState::Ready);
+        let ctx = modal_ctx();
+        ctx.enable_accesskit();
+
+        let mut vm = (*ctrl.build_view_model(0)).clone();
+        vm.plugin_manager.revision = 2;
+        vm.plugin_manager.install_phase = PluginInstallPhase::Installed {
+            items: vec![InstalledPluginSummaryView {
+                listing: sample_listing(
+                    "neon-glow",
+                    "Neon Glow",
+                    VerificationBadge::UnverifiedCommunity,
+                    github_source("alice/greencam-neon-glow", None),
+                ),
+                previous_version: Some("1.1.0".to_owned()),
+            }],
+        };
+
+        let mut state = PluginManagerModalState::default();
+        state.open_on(Some(PluginManagerTab::GitHub));
+        let manifests = Vec::new();
+        let _ = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            plugin_manager_modal(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &mut state,
+                &mut PanelOut::default(),
+            );
+        });
+        let frame = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            plugin_manager_modal(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &mut state,
+                &mut PanelOut::default(),
+            );
+        });
+        let nodes = accesskit_nodes(&frame);
+        assert!(nodes
+            .iter()
+            .any(|(t, _)| t == strings.get(StrKey::PluginInstalledReadyTitle)));
+        assert!(nodes
+            .iter()
+            .any(|(t, _)| t == &strings.plugin_updated_from_to("1.1.0", "1.2.0")));
+        assert!(nodes
+            .iter()
+            .any(|(t, _)| t == strings.get(StrKey::PluginActionAddLayer)));
+    }
+
+    #[test]
+    fn plugin_manager_uninstall_escape_precedence_and_focus_return() {
+        let strings = StringTable::new();
+        let (_dir, mut ctrl, _shared) = testutil::controller(greencam_core::SinkState::Ready);
+        let ctx = modal_ctx();
+        ctx.enable_accesskit();
+
+        let trigger = egui::Id::new("greencam.pm_test_trigger");
+        let mut vm = (*ctrl.build_view_model(0)).clone();
+        vm.plugin_manager.installed_listings.push(sample_listing(
+            "neon-glow",
+            "Neon Glow",
+            VerificationBadge::UnverifiedCommunity,
+            github_source("alice/greencam-neon-glow", None),
+        ));
+        let manifests = Vec::new();
+
+        // Frame 1: trigger holds focus before modal opens.
+        testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            behind_widget(ui, trigger);
+        });
+        ctx.memory_mut(|m| m.request_focus(trigger));
+
+        // Frame 2: open modal on Installed with pending uninstall.
+        let mut state = PluginManagerModalState::default();
+        state.open_on(Some(PluginManagerTab::Installed));
+        state.pending_uninstall_id = Some("neon-glow".to_owned());
+        testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            behind_widget(ui, trigger);
+            plugin_manager_modal(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &mut state,
+                &mut PanelOut::default(),
+            );
+        });
+
+        // First Escape cancels inline uninstall only; modal stays open.
+        let mut out1 = PanelOut::default();
+        testutil::headless_in(
+            &ctx,
+            1024.0,
+            768.0,
+            1.0,
+            testutil::key_press(egui::Key::Escape),
+            |ui| {
+                behind_widget(ui, trigger);
+                plugin_manager_modal(ui, &vm, &strings, &ctrl, &manifests, &mut state, &mut out1);
+            },
+        );
+        assert!(state.open);
+        assert!(state.pending_uninstall_id.is_none());
+        assert!(out1.intents.is_empty());
+
+        // Second Escape closes modal and restores focus to trigger.
+        let mut out2 = PanelOut::default();
+        testutil::headless_in(
+            &ctx,
+            1024.0,
+            768.0,
+            1.0,
+            testutil::key_press(egui::Key::Escape),
+            |ui| {
+                behind_widget(ui, trigger);
+                plugin_manager_modal(ui, &vm, &strings, &ctrl, &manifests, &mut state, &mut out2);
+            },
+        );
+        assert!(!state.open);
+        assert!(out2.intents.iter().any(|i| matches!(
+            i,
+            crate::frontend::egui::panels::PanelIntent::ClosePluginManager
+        )));
+        assert_eq!(ctx.memory(|m| m.focused()), Some(trigger));
+    }
+
+    #[test]
+    fn plugin_manager_icon_cache_evicts_on_uninstall_and_marketplace_has_no_pricing() {
+        let strings = StringTable::new();
+        let (_dir, mut ctrl, _shared) = testutil::controller(greencam_core::SinkState::Ready);
+        let ctx = modal_ctx();
+        ctx.enable_accesskit();
+
+        let mut vm = (*ctrl.build_view_model(0)).clone();
+        let mut listing = sample_listing(
+            "neon-glow",
+            "Neon Glow",
+            VerificationBadge::UnverifiedCommunity,
+            github_source("alice/greencam-neon-glow", None),
+        );
+        listing.icon = Some(PluginIconRef::LocalFile(std::path::PathBuf::from(
+            "/nonexistent/icon.png",
+        )));
+        vm.plugin_manager.installed_listings.push(listing);
+
+        let mut state = PluginManagerModalState::default();
+        state.open_on(Some(PluginManagerTab::Installed));
+        let manifests = Vec::new();
+        let _ = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            plugin_manager_modal(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &mut state,
+                &mut PanelOut::default(),
+            );
+        });
+        assert_eq!(state.cached_icon_count(), 1);
+
+        // Uninstall evicts the cache entry.
+        vm.plugin_manager.installed_listings.clear();
+        state.sync_view(&ctx, &vm.plugin_manager, &strings);
+        assert_eq!(state.cached_icon_count(), 0);
+
+        // Marketplace tab shows Coming Soon with zero monetary/pricing terms.
+        state.open_on(Some(PluginManagerTab::Marketplace));
+        let frame = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            plugin_manager_modal(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &manifests,
+                &mut state,
+                &mut PanelOut::default(),
+            );
+        });
+        let text: String = accesskit_nodes(&frame)
+            .into_iter()
+            .map(|(t, _)| t.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("coming soon"));
+        for banned in ["$", "price", "pricing", "subscription", "paid", "revenue"] {
+            assert!(!text.contains(banned), "unexpected pricing term {banned}");
+        }
     }
 }

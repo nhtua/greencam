@@ -56,7 +56,7 @@ use crate::app::persistence::{
 };
 use crate::app::port::{
     ActiveSink, AiTelemetryView, LayerAssetWarning, ModelManagerAction, OutputCmd, PipelinePort,
-    StatusSnapshot,
+    PluginManagerView, StatusSnapshot,
 };
 use crate::app::retry::SinkRetryTimer;
 use crate::app::view_model::{
@@ -279,6 +279,8 @@ pub struct AppController {
     ai_telemetry: AiTelemetryView,
     diagnostics_agg: DiagnosticsAggregator,
     model_error: Option<String>,
+    // ---- M5b Plugin Manager state (Device/View scope — never dirty) ----
+    plugin_manager: PluginManagerView,
 }
 impl AppController {
     /// A controller over `pipeline` + `store` for `platform`. Loads
@@ -337,6 +339,7 @@ impl AppController {
             ai_telemetry: AiTelemetryView::default(),
             diagnostics_agg: DiagnosticsAggregator::new(),
             model_error: None,
+            plugin_manager: PluginManagerView::default(),
         };
         controller.publish();
         controller
@@ -357,6 +360,46 @@ impl AppController {
     #[must_use]
     pub fn manifest(&self, plugin_id: &str) -> Option<&PluginManifest> {
         self.manifests.get(plugin_id)
+    }
+
+    /// Remove a registered plugin manifest (returns `true` if it was present).
+    pub fn unregister_manifest(&mut self, plugin_id: &str) -> bool {
+        let removed = self.manifests.remove(plugin_id).is_some();
+        if removed {
+            self.bump_revision();
+        }
+        removed
+    }
+
+    /// Strip all active layer instances belonging to `plugin_id` (used prior to
+    /// hot-uninstall drain). Clears `selected_layer` if it pointed at a removed
+    /// instance, marks the Look `*` dirty only if layers were removed, and
+    /// immediately publishes the updated [`PipelineConfig`] so the pipeline
+    /// releases GPU/AI references on the next frame boundary.
+    pub fn remove_layers_by_plugin(&mut self, plugin_id: &str) -> usize {
+        let removed_ids: Vec<u64> = self
+            .layers
+            .iter()
+            .filter(|l| l.plugin_id == plugin_id)
+            .map(|l| l.instance_id)
+            .collect();
+        if removed_ids.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        self.layers.retain(|l| l.plugin_id != plugin_id);
+        for id in &removed_ids {
+            self.aspect_locks.remove(id);
+            self.layer_labels.remove(id);
+        }
+        if self.selected.is_some_and(|sel| removed_ids.contains(&sel)) {
+            self.selected = None;
+        }
+        self.mark_dirty();
+        self.publish();
+        self.publish_pending = false;
+        self.prefs_pending = false;
+        removed_ids.len()
     }
 
     /// Instantiate a layer from the registered manifest with manifest
@@ -760,6 +803,12 @@ impl AppController {
         &self.ai_telemetry
     }
 
+    /// Latest polled Plugin Manager snapshot.
+    #[must_use]
+    pub fn plugin_manager(&self) -> &PluginManagerView {
+        &self.plugin_manager
+    }
+
     /// Most recent model import/validation error (e.g., `.pth` rejection).
     #[must_use]
     pub fn model_error(&self) -> Option<&str> {
@@ -1014,6 +1063,32 @@ impl AppController {
             }
             UiCommand::OpenExternalUrl(url) => vec![AppEffect::OpenExternalUrl(url)],
             UiCommand::LaunchSystemSetup => vec![AppEffect::LaunchVcamSetupHelper],
+            UiCommand::StartPluginInstall {
+                url,
+                target_subpath,
+            } => vec![AppEffect::StartPluginInstall {
+                url,
+                target_subpath,
+            }],
+            UiCommand::ConfirmRepoPluginSelection {
+                job_id,
+                selected_ids,
+            } => vec![AppEffect::ConfirmRepoPluginSelection {
+                job_id,
+                selected_ids,
+            }],
+            UiCommand::DiscardRepoPluginSelection { job_id } => {
+                vec![AppEffect::DiscardRepoPluginSelection { job_id }]
+            }
+            UiCommand::CancelPluginInstall { job_id } => {
+                vec![AppEffect::CancelPluginInstall { job_id }]
+            }
+            UiCommand::UninstallPlugin { plugin_id } => {
+                self.remove_layers_by_plugin(&plugin_id);
+                vec![AppEffect::UninstallPlugin { plugin_id }]
+            }
+            UiCommand::CheckPluginUpdates => vec![AppEffect::CheckPluginUpdates],
+            UiCommand::CancelPluginUpdateCheck => vec![AppEffect::CancelPluginUpdateCheck],
         }
     }
 
@@ -1875,6 +1950,12 @@ impl AppController {
             }
             self.bump_revision();
         }
+        // M5b: poll Plugin Manager snapshot.
+        let pm_snap = self.pipeline.poll_plugin_manager_view();
+        if pm_snap != self.plugin_manager {
+            self.plugin_manager = pm_snap;
+            self.bump_revision();
+        }
         // Finding 12: dispatch due retries through the one cancelable path —
         // `StopRetrying` cancels the timer, so a stopped ladder never fires.
         // Only the backoff class (DeviceBusy/DeviceLost) rebuilds an output
@@ -2001,6 +2082,7 @@ impl AppController {
             missing_model_recommendation: self.missing_model_recommendation().map(str::to_owned),
             cpu_ep_clamped: self.ai_telemetry.cpu_ep_clamped,
             ai_telemetry: self.ai_telemetry.clone(),
+            plugin_manager: self.plugin_manager.clone(),
         });
         self.built = Some(vm.clone());
         vm
@@ -2043,7 +2125,7 @@ impl AppController {
             };
             gizmos.push(ViewportGizmo {
                 instance_id: layer.instance_id,
-                label: humanize(&layer.plugin_id),
+                label: self.plugin_display_name(&layer.plugin_id),
                 selected: self.selected == Some(layer.instance_id),
                 rect: [px, py, sx, sy],
                 min_pos: *pos_min,
@@ -2363,10 +2445,22 @@ impl AppController {
     }
 
     /// The user label for a layer, if it was renamed (`None` until then —
-    /// the rail humanizes `plugin_id` for display).
+    /// [`Self::plugin_display_name`] supplies the fallback).
     #[must_use]
     pub fn layer_label(&self, instance_id: u64) -> Option<&str> {
         self.layer_labels.get(&instance_id).map(String::as_str)
+    }
+
+    /// Display name for a plugin: the manifest's author-defined `name` when
+    /// registered, else the humanized id as a last resort. Namespaced ids
+    /// (`owner-repo-internal`) must never be humanized into display text —
+    /// the author-defined name is the display contract.
+    #[must_use]
+    pub fn plugin_display_name(&self, plugin_id: &str) -> String {
+        self.manifests
+            .get(plugin_id)
+            .and_then(|m| m.name.clone())
+            .unwrap_or_else(|| humanize(plugin_id))
     }
 
     /// Kick off the 30-off/30-on `Measure Δ` flow (ui-ux §4.3) for a layer:
@@ -3754,6 +3848,12 @@ mod tests {
             assets: Vec::new(),
             wasm: None,
             limits: None,
+            name: None,
+            publisher: None,
+            description: None,
+            released_at: None,
+            icon: None,
+            homepage: None,
             trusted: true,
         });
         let id = c.instantiate_layer("test-backdrop").expect("layer");
@@ -3916,6 +4016,12 @@ mod tests {
             assets: Vec::new(),
             wasm: None,
             limits: None,
+            name: None,
+            publisher: None,
+            description: None,
+            released_at: None,
+            icon: None,
+            homepage: None,
             trusted: false,
         }
     }
@@ -5284,5 +5390,211 @@ mod tests {
                 && second.height_px.abs_diff(first.height_px) <= 2,
             "no-op drift: {first:?} → {second:?}"
         );
+    }
+
+    // ---- M5b Plugin Manager controller tests ----
+
+    #[test]
+    fn unregister_manifest_removes_entry_and_bumps_revision() {
+        let (mut c, _tmp) = controller("pm-unreg");
+        assert!(c.manifest("tint-color").is_some());
+        let rev0 = c.vm_revision();
+        assert!(c.unregister_manifest("tint-color"));
+        assert!(c.manifest("tint-color").is_none());
+        assert!(c.vm_revision() > rev0);
+        let rev1 = c.vm_revision();
+        assert!(!c.unregister_manifest("tint-color"));
+        assert_eq!(c.vm_revision(), rev1);
+    }
+
+    struct RecordingPort(std::sync::Arc<std::sync::Mutex<MockPipeline>>);
+
+    impl RecordingPort {
+        fn new() -> (Self, std::sync::Arc<std::sync::Mutex<MockPipeline>>) {
+            let inner = std::sync::Arc::new(std::sync::Mutex::new(MockPipeline::default()));
+            (Self(std::sync::Arc::clone(&inner)), inner)
+        }
+    }
+
+    impl PipelinePort for RecordingPort {
+        fn publish_config(&mut self, cfg: Arc<PipelineConfig>) {
+            self.0.lock().unwrap().publish_config(cfg);
+        }
+
+        fn reconfigure_capture(&mut self, req: greencam_core::CaptureReq) {
+            self.0.lock().unwrap().reconfigure_capture(req);
+        }
+
+        fn send_output_cmd(&mut self, cmd: OutputCmd) {
+            self.0.lock().unwrap().send_output_cmd(cmd);
+        }
+
+        fn unquarantine_shader(&mut self, plugin_id: &str) {
+            self.0.lock().unwrap().unquarantine_shader(plugin_id);
+        }
+
+        fn poll_status(&mut self) -> StatusSnapshot {
+            self.0.lock().unwrap().poll_status()
+        }
+
+        fn tick_render(
+            &mut self,
+        ) -> Result<crate::app::port::RenderTickOutcome, crate::app::port::RenderError> {
+            self.0.lock().unwrap().tick_render()
+        }
+
+        fn poll_plugin_manager_view(&mut self) -> PluginManagerView {
+            self.0.lock().unwrap().poll_plugin_manager_view()
+        }
+
+        fn plugin_manager_action(&mut self, action: crate::app::port::PluginManagerAction) {
+            self.0.lock().unwrap().plugin_manager_action(action);
+        }
+
+        fn manifests(&self) -> Vec<PluginManifest> {
+            self.0.lock().unwrap().manifests()
+        }
+    }
+
+    #[test]
+    fn remove_layers_by_plugin_strips_matching_clears_selected_and_publishes() {
+        let tmp = TempDir::new("pm-strip");
+        let (port, shared) = RecordingPort::new();
+        let mut c = AppController::new(
+            Box::new(port),
+            SettingsStore::with_root(tmp.path()),
+            HostPlatform::Linux,
+        );
+        c.register_manifest(fixture_manifest("tint-color"));
+        c.register_manifest(fixture_manifest("image-sticker"));
+
+        // No matching layers: no undo, no dirty, no extra publish.
+        let publishes_before = shared.lock().unwrap().published_configs.len();
+        assert_eq!(c.remove_layers_by_plugin("tint-color"), 0);
+        assert!(!c.is_dirty());
+        assert_eq!(c.undo_depth(), 0);
+        assert_eq!(
+            shared.lock().unwrap().published_configs.len(),
+            publishes_before
+        );
+
+        let t1 = c.instantiate_layer("tint-color").expect("tint 1");
+        let s1 = c.instantiate_layer("image-sticker").expect("sticker 1");
+        let t2 = c.instantiate_layer("tint-color").expect("tint 2");
+        assert_eq!(c.selected_layer(), Some(t2));
+        c.apply(UiCommand::SetGizmoAspectLock {
+            instance_id: t2,
+            locked: false,
+        });
+        c.rename_layer(t1, "Warm Tint");
+
+        let rev_before = c.vm_revision();
+        let publishes_mid = shared.lock().unwrap().published_configs.len();
+        let removed = c.remove_layers_by_plugin("tint-color");
+        assert_eq!(removed, 2);
+        assert_eq!(c.selected_layer(), None);
+        assert!(c.is_dirty());
+        assert!(!c.publish_pending());
+        assert!(c.vm_revision() > rev_before);
+        assert!(c.layer_label(t1).is_none());
+        let published = shared.lock().unwrap().published_configs.clone();
+        assert_eq!(published.len(), publishes_mid + 1);
+        let last = published.last().expect("published config");
+        assert_eq!(last.layers.len(), 1);
+        assert_eq!(last.layers[0].instance_id, s1);
+    }
+
+    #[test]
+    fn uninstall_plugin_command_strips_layers_before_emitting_effect() {
+        let tmp = TempDir::new("pm-uninstall-cmd");
+        let (port, shared) = RecordingPort::new();
+        let mut c = AppController::new(
+            Box::new(port),
+            SettingsStore::with_root(tmp.path()),
+            HostPlatform::Linux,
+        );
+        c.register_manifest(fixture_manifest("tint-color"));
+        let _ = c.instantiate_layer("tint-color").expect("tint layer");
+
+        let effects = c.apply(UiCommand::UninstallPlugin {
+            plugin_id: "tint-color".to_owned(),
+        });
+        assert!(matches!(
+            effects.as_slice(),
+            [AppEffect::UninstallPlugin { plugin_id }] if plugin_id == "tint-color"
+        ));
+        let last = shared
+            .lock()
+            .unwrap()
+            .published_configs
+            .last()
+            .cloned()
+            .expect("published config");
+        assert!(last.layers.is_empty());
+        assert!(c.is_dirty());
+    }
+
+    #[test]
+    fn plugin_manager_commands_emit_matching_effects_and_sync_vm() {
+        let tmp = TempDir::new("pm-cmds");
+        let (port, shared) = RecordingPort::new();
+        let mut c = AppController::new(
+            Box::new(port),
+            SettingsStore::with_root(tmp.path()),
+            HostPlatform::Linux,
+        );
+
+        let e = c.apply(UiCommand::StartPluginInstall {
+            url: "https://github.com/alice/glow".into(),
+            target_subpath: Some("plugins/glow.gcplug".into()),
+        });
+        assert!(matches!(
+            e.as_slice(),
+            [AppEffect::StartPluginInstall { url, target_subpath }]
+                if url == "https://github.com/alice/glow"
+                && target_subpath.as_deref() == Some("plugins/glow.gcplug")
+        ));
+
+        let e = c.apply(UiCommand::ConfirmRepoPluginSelection {
+            job_id: 7,
+            selected_ids: vec!["a".into(), "b".into()],
+        });
+        assert!(matches!(
+            e.as_slice(),
+            [AppEffect::ConfirmRepoPluginSelection { job_id: 7, selected_ids }]
+                if selected_ids == &["a", "b"]
+        ));
+
+        assert!(matches!(
+            c.apply(UiCommand::DiscardRepoPluginSelection { job_id: 7 })
+                .as_slice(),
+            [AppEffect::DiscardRepoPluginSelection { job_id: 7 }]
+        ));
+        assert!(matches!(
+            c.apply(UiCommand::CancelPluginInstall { job_id: 7 })
+                .as_slice(),
+            [AppEffect::CancelPluginInstall { job_id: 7 }]
+        ));
+        assert!(matches!(
+            c.apply(UiCommand::CheckPluginUpdates).as_slice(),
+            [AppEffect::CheckPluginUpdates]
+        ));
+        assert!(matches!(
+            c.apply(UiCommand::CancelPluginUpdateCheck).as_slice(),
+            [AppEffect::CancelPluginUpdateCheck]
+        ));
+
+        let rev0 = c.vm_revision();
+        {
+            let mut guard = shared.lock().unwrap();
+            guard.plugin_manager_view.revision = 3;
+            guard.plugin_manager_view.update_rate_limited = true;
+            guard.plugin_manager_view.marketplace_enabled = false;
+        }
+        let vm = c.build_view_model(100);
+        assert!(c.vm_revision() > rev0);
+        assert_eq!(vm.plugin_manager.revision, 3);
+        assert!(vm.plugin_manager.update_rate_limited);
+        assert!(!vm.plugin_manager.marketplace_enabled);
     }
 }

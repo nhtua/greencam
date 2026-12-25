@@ -30,6 +30,25 @@ const MAX_ASSET_DIMENSION: u32 = 16_384;
 /// overlay PNG/JPEG/GIF (typically < 1 MiB compressed) while still bounding the read.
 const MAX_ASSET_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum bounding box for user-selected custom images, matching the 1080p output goal.
+const CUSTOM_ASSET_MAX_WIDTH: u32 = 1920;
+const CUSTOM_ASSET_MAX_HEIGHT: u32 = 1080;
+/// Bounded CPU scratch allowance for decoding a source that will be downscaled.
+const MAX_SCALED_SOURCE_BYTES: u64 = 256 * 1024 * 1024;
+/// Headroom left in the per-plugin VRAM budget when fitting custom GIFs so
+/// co-resident bundled fallback assets on the same plugin instance still fit.
+const CUSTOM_GIF_BUDGET_HEADROOM: u64 = 256 * 1024;
+/// Minimum frame count preferred when subsampling frames to avoid resizing
+/// `<= 1080p` GIFs (below this, shrink dimensions instead to keep playback smooth).
+const MIN_SUBSAMPLED_GIF_FRAMES: usize = 12;
+
+/// Controls whether an asset is decoded at its source size or fitted to the custom-image bound.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AssetResizePolicy {
+    Original,
+    Fit1080p,
+}
+
 /// Generation-tagged handle to a GPU texture or 2D array texture owned by [`TextureManager`].
 /// Stale generations (device loss, eviction, slot re-allocation) no longer resolve.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -124,6 +143,9 @@ fn linear_to_srgb(c: f32) -> f32 {
 /// Premultiplies RGBA in place in sRGB space: `rgb_out = linear_to_srgb(srgb_to_linear(rgb)
 /// * alpha)` (spec §5.5). Alpha bytes pass through unchanged.
 fn premultiply_in_place(pixels: &mut [u8]) {
+    static SRGB_TO_LINEAR_LUT: std::sync::LazyLock<[f32; 256]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)));
+    let lut = &*SRGB_TO_LINEAR_LUT;
     let (chunks, _remainder) = pixels.as_chunks_mut::<4>();
     for px in chunks {
         let alpha = px[3];
@@ -138,7 +160,7 @@ fn premultiply_in_place(pixels: &mut [u8]) {
         }
         let alpha = f32::from(alpha) / 255.0;
         for channel in &mut px[0..3] {
-            let linear = srgb_to_linear(f32::from(*channel) / 255.0) * alpha;
+            let linear = lut[usize::from(*channel)] * alpha;
             *channel = (linear_to_srgb(linear) * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
@@ -169,31 +191,69 @@ pub fn probe_asset_dimensions(path: &Path) -> Option<(u32, u32)> {
     (dims.0 > 0 && dims.1 > 0).then_some(dims)
 }
 
+/// Fits nonzero source dimensions inside the custom-image bounding box without upscaling.
+fn fit_dimensions(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (0, 0);
+    }
+    if width <= CUSTOM_ASSET_MAX_WIDTH && height <= CUSTOM_ASSET_MAX_HEIGHT {
+        return (width, height);
+    }
+
+    let width = u64::from(width);
+    let height = u64::from(height);
+    let max_width = u64::from(CUSTOM_ASSET_MAX_WIDTH);
+    let max_height = u64::from(CUSTOM_ASSET_MAX_HEIGHT);
+    if width * max_height > height * max_width {
+        let scaled_height = (height * max_width + width / 2) / width;
+        (
+            CUSTOM_ASSET_MAX_WIDTH,
+            scaled_height.clamp(1, max_height) as u32,
+        )
+    } else {
+        let scaled_width = (width * max_height + height / 2) / height;
+        (
+            scaled_width.clamp(1, max_width) as u32,
+            CUSTOM_ASSET_MAX_HEIGHT,
+        )
+    }
+}
+
 /// Synchronously decodes a compressed [`AssetSource`] into premultiplied sRGB RGBA8.
 /// The render thread reaches this only through [`AssetWorker`]; tests call it directly
 /// for determinism (spec §5.5).
 pub fn decode_asset(source: &AssetSource, limits: &GpuLimits) -> Result<DecodedAsset, AssetError> {
+    decode_asset_with_policy(source, limits, AssetResizePolicy::Original)
+}
+
+fn decode_asset_with_policy(
+    source: &AssetSource,
+    limits: &GpuLimits,
+    policy: AssetResizePolicy,
+) -> Result<DecodedAsset, AssetError> {
     match source {
         AssetSource::PngFile(path) => decode_static_image(
             &read_asset_file(path)?,
             image::ImageFormat::Png,
             "png",
             limits,
+            policy,
         ),
         AssetSource::JpegFile(path) => decode_static_image(
             &read_asset_file(path)?,
             image::ImageFormat::Jpeg,
             "jpeg",
             limits,
+            policy,
         ),
-        AssetSource::GifFile(path) => decode_gif(&read_asset_file(path)?, limits),
+        AssetSource::GifFile(path) => decode_gif(&read_asset_file(path)?, limits, policy),
         AssetSource::EncodedPngBytes(bytes) => {
-            decode_static_image(bytes, image::ImageFormat::Png, "png", limits)
+            decode_static_image(bytes, image::ImageFormat::Png, "png", limits, policy)
         }
         AssetSource::EncodedJpegBytes(bytes) => {
-            decode_static_image(bytes, image::ImageFormat::Jpeg, "jpeg", limits)
+            decode_static_image(bytes, image::ImageFormat::Jpeg, "jpeg", limits, policy)
         }
-        AssetSource::EncodedGifBytes(bytes) => decode_gif(bytes, limits),
+        AssetSource::EncodedGifBytes(bytes) => decode_gif(bytes, limits, policy),
     }
 }
 
@@ -243,40 +303,74 @@ fn decode_static_image(
     format: image::ImageFormat,
     label: &'static str,
     limits: &GpuLimits,
+    policy: AssetResizePolicy,
 ) -> Result<DecodedAsset, AssetError> {
     ensure_compressed_input_within_cap(bytes.len())?;
     // image 0.25 limits API: `max_image_width`/`max_image_height` are STRICT and are
     // checked against the declared header dimensions before any pixel buffer exists;
     // `max_alloc` is reserved against the decoder's declared output size
-    // (width*height*channels) before pixel data is read. Both derive from the
-    // module cap and the [`GpuLimits`] per-plugin budget. (`Limits` is
-    // `#[non_exhaustive]`, so it is built from Default + field assignment.)
-    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    // (width*height*channels) before pixel data is read. Custom sources get a separate
+    // bounded scratch allowance; the final texture budget is checked below.
+    let source_budget = match policy {
+        AssetResizePolicy::Original => decoded_byte_budget(limits),
+        AssetResizePolicy::Fit1080p => MAX_SCALED_SOURCE_BYTES,
+    };
     let mut decode_limits = image::Limits::default();
     decode_limits.max_image_width = Some(MAX_ASSET_DIMENSION);
     decode_limits.max_image_height = Some(MAX_ASSET_DIMENSION);
-    decode_limits.max_alloc = Some(decoded_byte_budget(limits));
-    reader.limits(decode_limits);
-    let image = reader.decode().map_err(|err| map_image_error(err, label))?;
-    // Explicit RGBA8 ceiling before `to_rgba8` allocates: the decoder's own reserve
-    // bounds the SOURCE channel count, and a 3-byte-per-pixel source (every baseline
-    // JPEG is 3-channel RGB) expands past it at 4 bytes/pixel (e.g. 28.8 MiB RGB ->
-    // 38.4 MiB RGBA under a 32 MiB budget).
-    let pixel_bytes = u64::from(image.width())
-        .saturating_mul(u64::from(image.height()))
+    decode_limits.max_alloc = Some(source_budget);
+    // Reject oversized RGBA expansions from the header alone before decoding RGB/gray pixels.
+    let mut header_reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    header_reader.limits(decode_limits.clone());
+    let (source_width, source_height) = header_reader
+        .into_dimensions()
+        .map_err(|err| map_image_error(err, label))?;
+    let source_pixel_bytes = u64::from(source_width)
+        .saturating_mul(u64::from(source_height))
         .saturating_mul(4);
-    let budget = decoded_byte_budget(limits);
-    if pixel_bytes > budget {
+    if source_pixel_bytes > source_budget {
         return Err(AssetError::BudgetExceeded(format!(
-            "{label} {}x{} decodes to {pixel_bytes} rgba bytes, max {budget} per plugin",
-            image.width(),
-            image.height()
+            "{label} source {}x{} requires {source_pixel_bytes} rgba bytes, max {source_budget}",
+            source_width, source_height
         )));
     }
-    let rgba = image.to_rgba8();
-    let (width, height) = (rgba.width(), rgba.height());
-    let mut pixels = rgba.into_raw();
-    premultiply_in_place(&mut pixels);
+    let (width, height) = match policy {
+        AssetResizePolicy::Original => (source_width, source_height),
+        AssetResizePolicy::Fit1080p => fit_dimensions(source_width, source_height),
+    };
+    let output_pixel_bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4);
+    let output_budget = decoded_byte_budget(limits);
+    if output_pixel_bytes > output_budget {
+        return Err(AssetError::BudgetExceeded(format!(
+            "{label} {}x{} decodes to {output_pixel_bytes} rgba bytes, max {output_budget} per plugin",
+            width, height
+        )));
+    }
+
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(decode_limits);
+    let image = reader.decode().map_err(|err| map_image_error(err, label))?;
+    let has_alpha = format != image::ImageFormat::Jpeg && image.color().has_alpha();
+    // Move existing Rgba8 buffers instead of cloning; premultiply only when alpha exists.
+    let mut pixels = image.into_rgba8().into_raw();
+    if has_alpha {
+        premultiply_in_place(&mut pixels);
+    }
+    let pixels = if (width, height) == (source_width, source_height) {
+        pixels
+    } else {
+        let source = image::RgbaImage::from_raw(source_width, source_height, pixels)
+            .expect("decoded RGBA buffer matches its dimensions");
+        image::imageops::resize(
+            &source,
+            width,
+            height,
+            image::imageops::FilterType::Lanczos3,
+        )
+        .into_raw()
+    };
     Ok(DecodedAsset {
         width,
         height,
@@ -286,43 +380,211 @@ fn decode_static_image(
     })
 }
 
+/// Maps GIF decode failures: `gif` memory-limit / OOM rejections surface as
+/// [`AssetError::BudgetExceeded`]; everything else is corrupt input.
+fn map_gif_error(err: gif::DecodingError, context: &str) -> AssetError {
+    let is_budget = match &err {
+        gif::DecodingError::Io(io) => io.kind() == std::io::ErrorKind::OutOfMemory,
+        gif::DecodingError::Format(msg) => msg.to_string() == "memory limit reached",
+    };
+    if is_budget {
+        AssetError::BudgetExceeded(format!("{context}: {err}"))
+    } else {
+        AssetError::Decode(format!("{context}: {err}"))
+    }
+}
+
+/// Fits `width x height` proportionally (never upscaling) so `frames` RGBA8
+/// slices fit within `budget_bytes`. Returns `None` if even 1x1 exceeds it.
+fn fit_gif_dimensions(
+    width: u32,
+    height: u32,
+    frames: usize,
+    budget_bytes: u64,
+) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 || frames == 0 {
+        return None;
+    }
+    let bytes_per_pixel_total = 4u64.saturating_mul(frames as u64);
+    let max_pixels_per_frame = budget_bytes / bytes_per_pixel_total;
+    if max_pixels_per_frame == 0 {
+        return None;
+    }
+    let src_pixels = u64::from(width) * u64::from(height);
+    if src_pixels <= max_pixels_per_frame {
+        return Some((width, height));
+    }
+    let scale = (max_pixels_per_frame as f64 / src_pixels as f64).sqrt();
+    let mut target_w = (f64::from(width) * scale).floor().max(1.0) as u32;
+    let mut target_h = (f64::from(height) * scale).floor().max(1.0) as u32;
+    while u64::from(target_w) * u64::from(target_h) > max_pixels_per_frame {
+        if target_w >= target_h && target_w > 1 {
+            target_w -= 1;
+        } else if target_h > 1 {
+            target_h -= 1;
+        } else {
+            return None;
+        }
+    }
+    Some((target_w, target_h))
+}
+
+/// Counts frames in a GIF without running LZW pixel decoding.
+fn count_gif_frames(bytes: &[u8], source_budget: u64) -> Result<usize, AssetError> {
+    let mut options = gif::DecodeOptions::new();
+    options.skip_frame_decoding(true);
+    if let Some(limit) = std::num::NonZeroU64::new(source_budget) {
+        options.set_memory_limit(gif::MemoryLimit::Bytes(limit));
+    }
+    let mut decoder = options
+        .read_info(bytes)
+        .map_err(|err| map_gif_error(err, "gif"))?;
+    let mut count = 0usize;
+    while decoder
+        .read_next_frame()
+        .map_err(|err| map_gif_error(err, "gif frame"))?
+        .is_some()
+    {
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Selects `max_layers` evenly distributed frames from `0..total` (always keeps frame 0).
+fn keep_gif_frame(index: usize, total: usize, max_layers: usize) -> bool {
+    if total <= max_layers {
+        return true;
+    }
+    if max_layers == 0 {
+        return false;
+    }
+    if index == 0 {
+        return true;
+    }
+    let i = index as u64;
+    let m = max_layers as u64;
+    let t = total as u64;
+    (i * m) / t != ((i - 1) * m) / t
+}
+
 /// Decodes an animated GIF into composited disposal-frame slices (spec §5.5). GIF alpha
 /// is 1-bit, so compositing is an opaque replace; each slice is the fully composited
 /// canvas, premultiplied, with delays clamped to `>= 16 ms`.
-fn decode_gif(bytes: &[u8], limits: &GpuLimits) -> Result<DecodedAsset, AssetError> {
+///
+/// Under [`AssetResizePolicy::Fit1080p`], custom GIFs are also fitted to
+/// `limits.max_array_layers` (even frame subsampling with merged delays) and
+/// `limits.max_texture_bytes_per_plugin` (aspect-preserving downscale) so
+/// real-world animations fit without raising the render-plane budgets.
+fn decode_gif(
+    bytes: &[u8],
+    limits: &GpuLimits,
+    policy: AssetResizePolicy,
+) -> Result<DecodedAsset, AssetError> {
     ensure_compressed_input_within_cap(bytes.len())?;
+    let source_budget = match policy {
+        AssetResizePolicy::Original => decoded_byte_budget(limits),
+        AssetResizePolicy::Fit1080p => MAX_SCALED_SOURCE_BYTES,
+    };
     let mut options = gif::DecodeOptions::new();
     options.set_color_output(gif::ColorOutput::RGBA);
+    if let Some(limit) = std::num::NonZeroU64::new(source_budget) {
+        options.set_memory_limit(gif::MemoryLimit::Bytes(limit));
+    }
     let mut decoder = options
         .read_info(bytes)
-        .map_err(|err| AssetError::Decode(format!("gif: {err}")))?;
+        .map_err(|err| map_gif_error(err, "gif"))?;
 
     let (canvas_w, canvas_h) = (u32::from(decoder.width()), u32::from(decoder.height()));
     if canvas_w == 0 || canvas_h == 0 {
         return Err(AssetError::Decode("gif canvas is empty".into()));
     }
-    // Canvas ceiling BEFORE the canvas allocation: a declared 65535x65535 canvas is
-    // ~17 GiB of RAM (u32 math would also overflow). u64 product, then compare.
-    let budget = decoded_byte_budget(limits);
-    let canvas_bytes = u64::from(canvas_w) * u64::from(canvas_h) * 4;
-    if canvas_bytes > budget {
+    if canvas_w > MAX_ASSET_DIMENSION || canvas_h > MAX_ASSET_DIMENSION {
         return Err(AssetError::BudgetExceeded(format!(
-            "gif canvas {canvas_w}x{canvas_h} decodes to {canvas_bytes} bytes, max {budget} per plugin"
+            "gif canvas {canvas_w}x{canvas_h} exceeds max dimension {MAX_ASSET_DIMENSION}"
+        )));
+    }
+    // Canvas ceiling BEFORE the canvas allocation: a declared 65535x65535 canvas is
+    // ~17 GiB of RAM (u32 math would also overflow). Custom sources use bounded scratch;
+    // the final per-plugin budget applies to the scaled slices below.
+    let canvas_bytes = u64::from(canvas_w) * u64::from(canvas_h) * 4;
+    if canvas_bytes > source_budget {
+        return Err(AssetError::BudgetExceeded(format!(
+            "gif canvas {canvas_w}x{canvas_h} decodes to {canvas_bytes} bytes, max {source_budget} per plugin"
+        )));
+    }
+    let output_budget = decoded_byte_budget(limits);
+    let max_layers = limits.max_array_layers as usize;
+    let (total_frames, kept_limit, output_width, output_height) = match policy {
+        AssetResizePolicy::Original => (None, max_layers, canvas_w, canvas_h),
+        AssetResizePolicy::Fit1080p => {
+            let total = count_gif_frames(bytes, source_budget)?;
+            if total == 0 {
+                return Err(AssetError::Decode("gif has no frames".into()));
+            }
+            if max_layers == 0 {
+                return Err(AssetError::TooManyLayers(total));
+            }
+            let max_kept = total.min(max_layers);
+            let (fit_w, fit_h) = fit_dimensions(canvas_w, canvas_h);
+            let target_budget = if output_budget >= 2 * 1024 * 1024 {
+                output_budget - CUSTOM_GIF_BUDGET_HEADROOM
+            } else {
+                output_budget
+            };
+            let slice_bytes = u64::from(fit_w)
+                .saturating_mul(u64::from(fit_h))
+                .saturating_mul(4);
+            let max_frames_for_budget = target_budget
+                .checked_div(slice_bytes)
+                .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
+            if max_frames_for_budget >= max_kept {
+                // Fits at <= 1080p dimensions and <= max_layers: no resize beyond Fit1080p.
+                (Some(total), max_kept, fit_w, fit_h)
+            } else if max_frames_for_budget >= MIN_SUBSAMPLED_GIF_FRAMES {
+                // Prefer subsampling frames over resizing every frame so <= 1080p GIFs
+                // keep native sharpness and skip CPU resampling entirely.
+                (Some(total), max_frames_for_budget, fit_w, fit_h)
+            } else {
+                let (out_w, out_h) = fit_gif_dimensions(fit_w, fit_h, max_kept, target_budget)
+                    .ok_or_else(|| {
+                        AssetError::BudgetExceeded(format!(
+                            "gif {canvas_w}x{canvas_h} ({max_kept} frames) cannot fit in {output_budget} bytes"
+                        ))
+                    })?;
+                (Some(total), max_kept, out_w, out_h)
+            }
+        }
+    };
+    let output_slice_bytes = u64::from(output_width) * u64::from(output_height) * 4;
+    if output_slice_bytes > output_budget {
+        return Err(AssetError::BudgetExceeded(format!(
+            "gif scaled canvas {output_width}x{output_height} requires {output_slice_bytes} bytes, max {output_budget} per plugin"
         )));
     }
     let stride = canvas_w as usize;
-    let budget_usize = usize::try_from(budget).unwrap_or(usize::MAX);
+    let budget_usize = usize::try_from(output_budget).unwrap_or(usize::MAX);
 
-    // Straight-alpha composite canvas; the snapshot supports `Dispose::Previous` restore.
+    // Straight-alpha composite canvas; GIF alpha from `gif::ColorOutput::RGBA` is
+    // strictly 1-bit (`0x00` or `0xFF`), and unwritten/cleared pixels are zeroed, so
+    // `canvas` is already premultiplied at all times.
     let mut canvas = vec![0u8; stride * canvas_h as usize * 4];
     let mut snapshot: Vec<u8> = Vec::new();
     let mut pending_disposal: Option<(gif::DisposalMethod, u32, u32, u32, u32)> = None;
-    let mut slices: Vec<u8> = Vec::new();
-    let mut delays_ms: Vec<u32> = Vec::new();
+    let initial_cap = if total_frames.is_some() {
+        kept_limit
+            .saturating_mul(output_slice_bytes as usize)
+            .min(budget_usize)
+    } else {
+        0
+    };
+    let mut slices: Vec<u8> = Vec::with_capacity(initial_cap);
+    let mut delays_ms: Vec<u32> = Vec::with_capacity(kept_limit.min(max_layers));
+    let mut frame_index = 0usize;
+    let needs_resize = (output_width, output_height) != (canvas_w, canvas_h);
 
     while let Some(frame) = decoder
         .read_next_frame()
-        .map_err(|err| AssetError::Decode(format!("gif frame: {err}")))?
+        .map_err(|err| map_gif_error(err, "gif frame"))?
     {
         // Apply the previous frame's disposal before compositing this one.
         if let Some((disposal, left, top, width, height)) = pending_disposal.take() {
@@ -334,45 +596,93 @@ fn decode_gif(bytes: &[u8], limits: &GpuLimits) -> Result<DecodedAsset, AssetErr
                 gif::DisposalMethod::Keep | gif::DisposalMethod::Any => {}
             }
         }
-        snapshot.clone_from(&canvas);
+        if frame.dispose == gif::DisposalMethod::Previous {
+            snapshot.clone_from(&canvas);
+        }
 
         // Clip the frame rect to the canvas: malformed GIFs may overrun it.
         let (left, top) = (u32::from(frame.left), u32::from(frame.top));
-        let width = u32::from(frame.width).min(canvas_w.saturating_sub(left));
-        let height = u32::from(frame.height).min(canvas_h.saturating_sub(top));
-        for y in 0..height {
-            for x in 0..width {
-                let src = &frame.buffer[((y as usize) * width as usize + x as usize) * 4..][..4];
-                if src[3] == 0 {
-                    continue; // 1-bit transparency: the canvas pixel stays as-is
+        let frame_w = u32::from(frame.width) as usize;
+        let width = (frame_w).min(canvas_w.saturating_sub(left) as usize);
+        let height = u32::from(frame.height).min(canvas_h.saturating_sub(top)) as usize;
+        let left_px = left as usize;
+        let top_px = top as usize;
+        let row_bytes = width * 4;
+        if frame.transparent.is_none() {
+            for y in 0..height {
+                let src_start = y * frame_w * 4;
+                let dst_start = ((top_px + y) * stride + left_px) * 4;
+                canvas[dst_start..dst_start + row_bytes]
+                    .copy_from_slice(&frame.buffer[src_start..src_start + row_bytes]);
+            }
+        } else {
+            for y in 0..height {
+                let src_start = y * frame_w * 4;
+                let dst_start = ((top_px + y) * stride + left_px) * 4;
+                let src_row = frame.buffer[src_start..src_start + row_bytes]
+                    .as_chunks::<4>()
+                    .0;
+                let dst_row = canvas[dst_start..dst_start + row_bytes]
+                    .as_chunks_mut::<4>()
+                    .0;
+                for (dst, src) in dst_row.iter_mut().zip(src_row) {
+                    if src[3] != 0 {
+                        *dst = *src; // 1-bit alpha: opaque replace, transparent keeps canvas
+                    }
                 }
-                let dst = &mut canvas
-                    [((top as usize + y as usize) * stride + left as usize + x as usize) * 4..]
-                    [..4];
-                dst.copy_from_slice(src);
             }
         }
 
-        let mut slice = canvas.clone();
-        premultiply_in_place(&mut slice);
-        // Slice-accumulation ceiling BEFORE the extend (early exit, not after-cap):
-        // bounds decode-time RAM for frame counts under `max_array_layers`, which
-        // only fires after a full-canvas slice was already appended.
-        let projected = slices.len().saturating_add(slice.len());
-        if projected > budget_usize {
-            return Err(AssetError::BudgetExceeded(format!(
-                "gif slices would reach {projected} bytes, max {budget} decoded per plugin"
-            )));
-        }
-        slices.extend_from_slice(&slice);
-        delays_ms.push(
-            u32::from(frame.delay)
-                .saturating_mul(10)
-                .max(MIN_GIF_SLICE_MS),
-        );
-        pending_disposal = Some((frame.dispose, left, top, width, height));
+        let delay_ms = u32::from(frame.delay)
+            .saturating_mul(10)
+            .max(MIN_GIF_SLICE_MS);
+        let keep = match total_frames {
+            Some(total) => keep_gif_frame(frame_index, total, kept_limit),
+            None => true,
+        };
+        frame_index += 1;
 
-        if delays_ms.len() > limits.max_array_layers as usize {
+        if keep {
+            // Slice-accumulation ceiling BEFORE the extend (early exit, not after-cap):
+            // bounds decode-time RAM for frame counts under `max_array_layers`, which
+            // only fires after a full-canvas slice was already appended.
+            if !needs_resize {
+                let projected = slices.len().saturating_add(canvas.len());
+                if projected > budget_usize {
+                    return Err(AssetError::BudgetExceeded(format!(
+                        "gif slices would reach {projected} bytes, max {output_budget} decoded per plugin"
+                    )));
+                }
+                slices.extend_from_slice(&canvas);
+            } else {
+                let source = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+                    canvas_w,
+                    canvas_h,
+                    &canvas[..],
+                )
+                .expect("composited GIF canvas matches its dimensions");
+                let resized = image::imageops::resize(
+                    &source,
+                    output_width,
+                    output_height,
+                    image::imageops::FilterType::Triangle,
+                );
+                let slice = resized.as_raw();
+                let projected = slices.len().saturating_add(slice.len());
+                if projected > budget_usize {
+                    return Err(AssetError::BudgetExceeded(format!(
+                        "gif slices would reach {projected} bytes, max {output_budget} decoded per plugin"
+                    )));
+                }
+                slices.extend_from_slice(slice);
+            }
+            delays_ms.push(delay_ms);
+        } else if let Some(last) = delays_ms.last_mut() {
+            *last = last.saturating_add(delay_ms);
+        }
+        pending_disposal = Some((frame.dispose, left, top, width as u32, height as u32));
+
+        if delays_ms.len() > max_layers {
             return Err(AssetError::TooManyLayers(delays_ms.len()));
         }
     }
@@ -381,8 +691,8 @@ fn decode_gif(bytes: &[u8], limits: &GpuLimits) -> Result<DecodedAsset, AssetErr
         return Err(AssetError::Decode("gif has no frames".into()));
     }
     Ok(DecodedAsset {
-        width: canvas_w,
-        height: canvas_h,
+        width: output_width,
+        height: output_height,
         layers: delays_ms.len() as u32,
         pixels: slices,
         delays_ms,
@@ -398,10 +708,16 @@ fn clear_rect(
     width: u32,
     height: u32,
 ) {
-    for y in top..(top + height).min(canvas_h) {
-        for x in left..(left + width).min(stride as u32) {
-            canvas[((y as usize) * stride + x as usize) * 4..][..4].fill(0);
-        }
+    let x_start = (left as usize).min(stride);
+    let x_end = (left.saturating_add(width) as usize).min(stride);
+    if x_start >= x_end {
+        return;
+    }
+    let y_start = (top as usize).min(canvas_h as usize);
+    let y_end = (top.saturating_add(height) as usize).min(canvas_h as usize);
+    for y in y_start..y_end {
+        let row = y * stride;
+        canvas[(row + x_start) * 4..(row + x_end) * 4].fill(0);
     }
 }
 
@@ -427,12 +743,15 @@ pub fn select_gif_slice(elapsed_ms: u64, delays_ms: &[u32]) -> u32 {
 
 struct DecodeRequest {
     slot: usize,
+    generation: u32,
     source: AssetSource,
     limits: GpuLimits,
+    policy: AssetResizePolicy,
 }
 
 struct DecodeReport {
     slot: usize,
+    generation: u32,
     result: Result<DecodedAsset, AssetError>,
 }
 
@@ -449,10 +768,12 @@ impl AssetWorker {
         let (results, results_rx) = channel::<DecodeReport>();
         thread::spawn(move || {
             for request in requests_rx {
-                let result = decode_asset(&request.source, &request.limits);
+                let result =
+                    decode_asset_with_policy(&request.source, &request.limits, request.policy);
                 if results
                     .send(DecodeReport {
                         slot: request.slot,
+                        generation: request.generation,
                         result,
                     })
                     .is_err()
@@ -487,6 +808,7 @@ struct AssetSlot {
     plugin_id: u32,
     /// Compressed source only — decoded RGBA is never retained (AM-29).
     source: Option<AssetSource>,
+    policy: AssetResizePolicy,
     redecode_queued: bool,
     texture: Option<wgpu::Texture>,
     view: Option<wgpu::TextureView>,
@@ -505,6 +827,7 @@ impl AssetSlot {
             generation: 0,
             plugin_id: 0,
             source: None,
+            policy: AssetResizePolicy::Original,
             redecode_queued: false,
             texture: None,
             view: None,
@@ -521,6 +844,7 @@ impl AssetSlot {
     fn release(&mut self) {
         self.state = SlotState::Empty;
         self.source = None;
+        self.policy = AssetResizePolicy::Original;
         self.redecode_queued = false;
         self.texture = None;
         self.view = None;
@@ -562,6 +886,16 @@ impl TextureManager {
     /// [`AssetWorker`]. The returned handle resolves only once [`Self::poll_decoded`]
     /// has uploaded the asset.
     pub fn request_asset(&mut self, plugin_id: u32, source: AssetSource) -> TextureHandle {
+        self.request_asset_with_policy(plugin_id, source, AssetResizePolicy::Original)
+    }
+
+    /// Requests an asset with an explicit decode policy for custom user files.
+    pub fn request_asset_with_policy(
+        &mut self,
+        plugin_id: u32,
+        source: AssetSource,
+        policy: AssetResizePolicy,
+    ) -> TextureHandle {
         let index = self.free_slot_index();
         let worker_source = source.clone();
         let last_used = self.next_use();
@@ -571,23 +905,27 @@ impl TextureManager {
         slot.generation += 1;
         slot.plugin_id = plugin_id;
         slot.source = Some(source);
+        slot.policy = policy;
         slot.redecode_queued = false;
         slot.texture = None;
         slot.view = None;
         slot.delays_ms.clear();
         slot.vram_bytes = 0;
         slot.last_used = last_used;
+        let generation = slot.generation;
         self.worker
             .requests
             .send(DecodeRequest {
                 slot: index,
+                generation,
                 source: worker_source,
                 limits: self.limits,
+                policy,
             })
             .expect("asset worker is alive");
         TextureHandle {
             index: index as u32,
-            generation: slot.generation,
+            generation,
         }
     }
 
@@ -600,6 +938,13 @@ impl TextureManager {
         // Collect first: the receiver borrow must not overlap `self.upload(&mut self)`.
         let reports: Vec<DecodeReport> = self.worker.results.try_iter().collect();
         for report in reports {
+            // Drop stale reports from evicted, superseded, or pre-device-loss decodes.
+            let Some(slot) = self.slots.get(report.slot) else {
+                continue;
+            };
+            if slot.state == SlotState::Empty || slot.generation != report.generation {
+                continue;
+            }
             match report.result {
                 Err(AssetError::TooManyLayers(frames)) => {
                     self.slots[report.slot].state = SlotState::Failed;
@@ -801,6 +1146,32 @@ impl TextureManager {
         })
     }
 
+    /// Off the hot path: evicts the slot matching both `handle.index` and
+    /// `handle.generation`, dropping its cached texture/view and compressed
+    /// source and decrementing live VRAM accounting. Returns `true` if a live
+    /// slot matched.
+    pub fn evict(&mut self, handle: &TextureHandle) -> bool {
+        let Some(slot) = self.slots.get_mut(handle.index as usize) else {
+            return false;
+        };
+        if slot.state == SlotState::Empty || slot.generation != handle.generation {
+            return false;
+        }
+        // Bump generation so any in-flight DecodeReport for this evicted slot is dropped.
+        slot.generation += 1;
+        slot.release();
+        true
+    }
+
+    /// Handle of a slot awaiting post-device-loss reload, if any.
+    pub(crate) fn pending_reload_handle(&self, index: u32) -> Option<TextureHandle> {
+        let slot = self.slots.get(index as usize)?;
+        (slot.state == SlotState::PendingReload).then_some(TextureHandle {
+            index,
+            generation: slot.generation,
+        })
+    }
+
     /// The handle currently valid for a slot index, or `None` while the slot is not
     /// Ready (decoding, pending reload, failed, empty).
     pub fn current_handle(&self, index: u32) -> Option<TextureHandle> {
@@ -824,9 +1195,12 @@ impl TextureManager {
                     slot.generation += 1;
                     slot.state = SlotState::PendingReload;
                 }
-                // In-flight decode: bump so its handle goes stale; the result uploads
-                // on the rebuilt device.
-                SlotState::Decoding => slot.generation += 1,
+                // In-flight decode: bump generation and transition to PendingReload so
+                // the old report is dropped and a fresh decode runs on the rebuilt device.
+                SlotState::Decoding => {
+                    slot.generation += 1;
+                    slot.state = SlotState::PendingReload;
+                }
                 SlotState::Empty | SlotState::Failed => {}
             }
         }
@@ -861,8 +1235,10 @@ impl TextureManager {
             .requests
             .send(DecodeRequest {
                 slot: index,
+                generation: slot.generation,
                 source,
                 limits: self.limits,
+                policy: slot.policy,
             })
             .expect("asset worker is alive");
     }
@@ -919,13 +1295,13 @@ impl TextureManager {
 /// Re-lays out `pixels` with every row padded to `stride` bytes (write_texture alignment).
 fn pad_rows(pixels: &[u8], width: u32, height: u32, layers: u32, stride: usize) -> Vec<u8> {
     let row_bytes = width as usize * 4;
-    let mut padded = Vec::with_capacity(stride * height as usize * layers as usize);
-    for layer in 0..layers as usize {
-        for row in 0..height as usize {
-            let start = (layer * height as usize + row) * row_bytes;
-            padded.extend_from_slice(&pixels[start..start + row_bytes]);
-            padded.extend(std::iter::repeat_n(0u8, stride - row_bytes));
-        }
+    let total_rows = height as usize * layers as usize;
+    let mut padded = vec![0u8; stride * total_rows];
+    for row in 0..total_rows {
+        let src_start = row * row_bytes;
+        let dst_start = row * stride;
+        padded[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&pixels[src_start..src_start + row_bytes]);
     }
     padded
 }
@@ -935,6 +1311,7 @@ mod tests {
     use super::*;
     use crate::ingest::GpuContext;
     use greencam_core::PipelineError;
+    use std::borrow::Cow;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -986,6 +1363,17 @@ mod tests {
         frame.left = left;
         frame.top = top;
         frame
+    }
+
+    /// Builds a solid indexed GIF frame without allocating an RGBA shadow.
+    fn indexed_frame(width: u16, height: u16, palette: &[u8]) -> gif::Frame<'static> {
+        gif::Frame {
+            width,
+            height,
+            palette: Some(palette.to_vec()),
+            buffer: Cow::Owned(vec![0; usize::from(width) * usize::from(height)]),
+            ..Default::default()
+        }
     }
 
     /// Encodes GIF frames onto a `width`x`height` canvas.
@@ -1404,6 +1792,246 @@ mod tests {
         )
         .expect_err("65 frames exceed max_array_layers 64");
         assert_eq!(err, AssetError::TooManyLayers(65));
+    }
+
+    #[test]
+    fn fit_dimensions_respects_1080p_without_upscaling() {
+        assert_eq!(fit_dimensions(3840, 2160), (1920, 1080));
+        assert_eq!(fit_dimensions(2160, 3840), (608, 1080));
+        assert_eq!(fit_dimensions(100, 50), (100, 50));
+    }
+
+    #[test]
+    fn custom_png_fit_1080p_decodes_before_final_budget_check() {
+        let width = 3200;
+        let height = 3200;
+        let pixels = vec![[10, 20, 30, 255]; (width * height) as usize];
+        let png = png_bytes(width, height, &pixels);
+        let source = AssetSource::EncodedPngBytes(Arc::from(png));
+
+        assert!(matches!(
+            decode_asset(&source, &GpuLimits::default()),
+            Err(AssetError::BudgetExceeded(_))
+        ));
+        let scaled =
+            decode_asset_with_policy(&source, &GpuLimits::default(), AssetResizePolicy::Fit1080p)
+                .expect("custom PNG scales before the final budget check");
+        assert_eq!((scaled.width, scaled.height), (1080, 1080));
+        assert_eq!(scaled.pixels.len(), 1080 * 1080 * 4);
+    }
+
+    #[test]
+    fn custom_gif_fit_1080p_scales_composited_frames() {
+        let width = 2000;
+        let height = 2000;
+        let frames = [
+            rgba_frame(
+                width,
+                height,
+                [255, 0, 0, 255],
+                1,
+                gif::DisposalMethod::Keep,
+                0,
+                0,
+            ),
+            rgba_frame(
+                width,
+                height,
+                [0, 255, 0, 255],
+                5,
+                gif::DisposalMethod::Keep,
+                0,
+                0,
+            ),
+        ];
+        let gif = gif_bytes(width, height, &frames);
+        let source = AssetSource::EncodedGifBytes(Arc::from(gif));
+        let limits = GpuLimits {
+            max_texture_bytes_per_plugin: 12 * 1024 * 1024,
+            ..GpuLimits::default()
+        };
+
+        assert!(matches!(
+            decode_asset(&source, &limits),
+            Err(AssetError::BudgetExceeded(_))
+        ));
+        let scaled = decode_asset_with_policy(&source, &limits, AssetResizePolicy::Fit1080p)
+            .expect("custom GIF scales before the final budget check");
+        assert_eq!((scaled.width, scaled.height), (1080, 1080));
+        assert_eq!(scaled.layers, 2);
+        assert_eq!(scaled.delays_ms, vec![16, 50]);
+        assert_eq!(scaled.pixels.len(), 2 * 1080 * 1080 * 4);
+    }
+
+    #[test]
+    fn gif_decode_enforces_the_shared_dimension_cap() {
+        let gif = gif_with_declared_canvas(20_000, 1);
+        for policy in [AssetResizePolicy::Original, AssetResizePolicy::Fit1080p] {
+            let err = decode_asset_with_policy(
+                &AssetSource::EncodedGifBytes(Arc::from(gif.clone())),
+                &GpuLimits::default(),
+                policy,
+            )
+            .expect_err("GIF canvas side exceeds MAX_ASSET_DIMENSION");
+            assert!(
+                matches!(err, AssetError::BudgetExceeded(_)),
+                "dimension overrun must be a budget error, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_gif_frame_limit_uses_the_scaled_source_budget() {
+        // A solid indexed frame keeps the fixture small while its RGBA output is
+        // 51,840,000 bytes: above gif 0.13's independent 50,000,000-byte default,
+        // but below the custom 256 MiB scratch allowance.
+        let frame = indexed_frame(3600, 3600, &[255, 0, 0]);
+        let gif = gif_bytes(3600, 3600, &[frame]);
+        let scaled = decode_asset_with_policy(
+            &AssetSource::EncodedGifBytes(Arc::from(gif)),
+            &GpuLimits::default(),
+            AssetResizePolicy::Fit1080p,
+        )
+        .expect("custom GIF frame limit must come from the decode policy");
+        assert_eq!((scaled.width, scaled.height), (1080, 1080));
+        assert_eq!(scaled.layers, 1);
+    }
+
+    #[test]
+    fn gif_decode_clips_overrunning_frame_using_source_stride() {
+        // Frame is 4x2 (row 0 = red, row 1 = green) on a 2x2 canvas: clipping
+        // width to 2 must still read row 1 from source offset 4*4, not 2*4.
+        let mut pixels = vec![0u8; 4 * 2 * 4];
+        for x in 0..4 {
+            pixels[x * 4..x * 4 + 4].copy_from_slice(&[255, 0, 0, 255]);
+            pixels[(4 + x) * 4..(4 + x) * 4 + 4].copy_from_slice(&[0, 255, 0, 255]);
+        }
+        let mut frame = gif::Frame::from_rgba(4, 2, &mut pixels);
+        frame.delay = 2;
+        frame.dispose = gif::DisposalMethod::Keep;
+        let gif = gif_bytes(2, 2, &[frame]);
+
+        let decoded = decode_asset_with_policy(
+            &AssetSource::EncodedGifBytes(Arc::from(gif)),
+            &GpuLimits::default(),
+            AssetResizePolicy::Fit1080p,
+        )
+        .expect("clipped GIF frame decodes");
+        assert_eq!((decoded.width, decoded.height, decoded.layers), (2, 2, 1));
+        assert_eq!(&decoded.pixels[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&decoded.pixels[4..8], &[255, 0, 0, 255]);
+        assert_eq!(&decoded.pixels[8..12], &[0, 255, 0, 255]);
+        assert_eq!(&decoded.pixels[12..16], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn custom_gif_subsamples_frames_before_resizing_under_budget() {
+        // 120x120 x 44 frames = 2,534,400 B (> 2 MiB budget), already <= 1080p.
+        // Because 31 frames fit in (2 MiB - 256 KiB) at native 120x120
+        // (>= MIN_SUBSAMPLED_GIF_FRAMES), Fit1080p subsamples frames and skips
+        // CPU resampling completely.
+        let frames: Vec<gif::Frame<'static>> = (0..44)
+            .map(|i| {
+                let mut f = indexed_frame(120, 120, &[i as u8 * 5, 100, 200]);
+                f.delay = 7;
+                f
+            })
+            .collect();
+        let gif = gif_bytes(120, 120, &frames);
+        let source = AssetSource::EncodedGifBytes(Arc::from(gif));
+        let limits = GpuLimits {
+            max_texture_bytes_per_plugin: 2 * 1024 * 1024,
+            ..GpuLimits::default()
+        };
+
+        assert!(matches!(
+            decode_asset(&source, &limits),
+            Err(AssetError::BudgetExceeded(_))
+        ));
+        let fitted = decode_asset_with_policy(&source, &limits, AssetResizePolicy::Fit1080p)
+            .expect("Fit1080p subsamples GIF frames to fit without resizing");
+        assert_eq!((fitted.width, fitted.height), (120, 120));
+        assert_eq!(fitted.layers, 31);
+        assert!(fitted.pixels.len() <= limits.max_texture_bytes_per_plugin);
+        assert_eq!(fitted.delays_ms.iter().sum::<u32>(), 44 * 70);
+    }
+
+    #[test]
+    fn custom_gif_scales_down_when_subsampling_would_drop_too_many_frames() {
+        // 240x240 x 20 frames = 4,608,000 B (> 1 MiB budget); only 4 native frames
+        // fit (< MIN_SUBSAMPLED_GIF_FRAMES), so Fit1080p scales dimensions instead.
+        let frames: Vec<gif::Frame<'static>> = (0..20)
+            .map(|i| {
+                let mut f = indexed_frame(240, 240, &[i as u8 * 10, 100, 200]);
+                f.delay = 5;
+                f
+            })
+            .collect();
+        let gif = gif_bytes(240, 240, &frames);
+        let source = AssetSource::EncodedGifBytes(Arc::from(gif));
+        let limits = GpuLimits {
+            max_texture_bytes_per_plugin: 1024 * 1024,
+            ..GpuLimits::default()
+        };
+
+        let scaled = decode_asset_with_policy(&source, &limits, AssetResizePolicy::Fit1080p)
+            .expect("Fit1080p scales GIF frames when few native frames fit");
+        assert_eq!(scaled.layers, 20);
+        assert_eq!(scaled.width, scaled.height);
+        assert!(scaled.width < 240);
+        assert!(scaled.pixels.len() <= limits.max_texture_bytes_per_plugin);
+        assert_eq!(scaled.delays_ms.iter().sum::<u32>(), 20 * 50);
+    }
+
+    #[test]
+    fn custom_gif_subsamples_frames_over_max_array_layers_preserving_duration() {
+        let frames: Vec<gif::Frame<'static>> = (0..100)
+            .map(|i| {
+                let mut f = indexed_frame(8, 8, &[i as u8 * 2, 50, 150]);
+                f.delay = 5;
+                f
+            })
+            .collect();
+        let gif = gif_bytes(8, 8, &frames);
+        let source = AssetSource::EncodedGifBytes(Arc::from(gif));
+        let limits = GpuLimits::default();
+
+        assert_eq!(
+            decode_asset(&source, &limits).unwrap_err(),
+            AssetError::TooManyLayers(65)
+        );
+        let fitted = decode_asset_with_policy(&source, &limits, AssetResizePolicy::Fit1080p)
+            .expect("Fit1080p caps GIF frames to max_array_layers");
+        assert_eq!((fitted.width, fitted.height), (8, 8));
+        assert_eq!(fitted.layers, limits.max_array_layers);
+        assert_eq!(fitted.delays_ms.iter().sum::<u32>(), 100 * 50);
+    }
+
+    #[test]
+    fn custom_scaled_png_policy_survives_device_redecode() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let mut mgr = TextureManager::new(ctx.device(), ctx.queue(), GpuLimits::default());
+        let width = 2560;
+        let height = 1440;
+        let pixels = vec![[10, 20, 30, 255]; (width * height) as usize];
+        let png = png_bytes(width, height, &pixels);
+        let handle = mgr.request_asset_with_policy(
+            1,
+            AssetSource::EncodedPngBytes(Arc::from(png)),
+            AssetResizePolicy::Fit1080p,
+        );
+        wait_ready(&mut mgr, handle.index);
+        {
+            let view = mgr.resolve(&handle).expect("scaled PNG ready");
+            assert_eq!((view.width, view.height), (1920, 1080));
+        }
+
+        mgr.on_device_lost();
+        mgr.redecode_all_from_disk();
+        wait_ready(&mut mgr, handle.index);
+        let refreshed = mgr.current_handle(handle.index).expect("re-uploaded");
+        let view = mgr.resolve(&refreshed).expect("restored scaled PNG");
+        assert_eq!((view.width, view.height), (1920, 1080));
     }
 
     // ------------------------------------------------------------------
@@ -2079,5 +2707,38 @@ mod tests {
         std::fs::remove_file(&png_path).ok();
         std::fs::remove_file(&jpg_path).ok();
         std::fs::remove_file(&gif_path).ok();
+    }
+
+    #[test]
+    fn evict_checks_index_and_generation_and_decrements_vram() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let mut mgr = TextureManager::new(ctx.device(), ctx.queue(), GpuLimits::default());
+        let png = png_bytes(2, 2, &[[10, 20, 30, 255]; 4]);
+
+        let h1 = mgr.request_asset(1, AssetSource::EncodedPngBytes(Arc::from(png.as_slice())));
+        let h2 = mgr.request_asset(1, AssetSource::EncodedPngBytes(Arc::from(png)));
+        wait_ready(&mut mgr, h1.index);
+        wait_ready(&mut mgr, h2.index);
+        assert_eq!(mgr.total_vram_bytes(), 32);
+
+        let stale = TextureHandle {
+            index: h1.index,
+            generation: h1.generation + 1,
+        };
+        assert!(!mgr.evict(&stale), "stale generation must not evict");
+        assert!(
+            !mgr.evict(&TextureHandle {
+                index: 99,
+                generation: 1
+            }),
+            "out-of-bounds handle must not evict"
+        );
+        assert_eq!(mgr.total_vram_bytes(), 32);
+
+        assert!(mgr.evict(&h1), "matching index + generation evicts");
+        assert!(!mgr.evict(&h1), "double evict is a no-op");
+        assert!(mgr.resolve(&h1).is_none());
+        assert!(mgr.resolve(&h2).is_some());
+        assert_eq!(mgr.total_vram_bytes(), 16);
     }
 }

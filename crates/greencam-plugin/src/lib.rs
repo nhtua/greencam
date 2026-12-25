@@ -2,8 +2,10 @@
 //! manifest validation, and (Wave A) load-time WGSL lint and uniform packing.
 //! OS-blind: no target_os cfgs here; platform code lives only in `greencam-io`.
 
+pub mod catalog;
 pub mod host;
 pub mod lint;
+pub mod manager;
 pub mod manifest;
 pub mod state;
 pub mod uniform;

@@ -700,6 +700,12 @@ mod tests {
             ],
             wasm: None,
             limits: None,
+            name: None,
+            publisher: None,
+            description: None,
+            released_at: None,
+            icon: None,
+            homepage: None,
             trusted: false,
         }
     }

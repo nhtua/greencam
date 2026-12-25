@@ -3,6 +3,10 @@
 id = "green-backdrop"
 version = "1.0.0"
 api_version = 1
+name = "Green Backdrop"
+publisher = "GreenCam"
+description = "Replaces the camera background with a chroma key color and spill suppression."
+released_at = "2026-12-24"
 kind = "filter"
 requires = ["matting"]
 

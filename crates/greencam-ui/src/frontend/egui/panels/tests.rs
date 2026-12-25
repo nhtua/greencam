@@ -3,6 +3,7 @@
 //! built from real controller state — no inline user-facing string literals
 //! are produced by panel code (all copy flows through [`StringTable`]).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,7 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use egui::{pos2, vec2, Context, Event, Id, Key, Modifiers, RawInput, Rect};
 
 use greencam_core::{HostPlatform, LayerKind, StageId};
+use greencam_plugin::catalog::{PluginIconRef, PluginListing, PluginSource, VerificationBadge};
 use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
+use greencam_plugin::state::PluginTier;
 
 use crate::app::command::UiCommand;
 use crate::app::controller::AppController;
@@ -94,6 +97,12 @@ fn person_cutout_manifest() -> PluginManifest {
         assets: Vec::new(),
         wasm: None,
         limits: None,
+        name: None,
+        publisher: None,
+        description: None,
+        released_at: None,
+        icon: None,
+        homepage: None,
         trusted: false,
     }
 }
@@ -149,6 +158,12 @@ fn every_param_kind_manifest() -> PluginManifest {
         assets: Vec::new(),
         wasm: None,
         limits: None,
+        name: None,
+        publisher: None,
+        description: None,
+        released_at: None,
+        icon: None,
+        homepage: None,
         trusted: false,
     }
 }
@@ -239,8 +254,55 @@ fn accesskit_labels(output: &egui::FullOutput) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Every piece of text the frame actually paints with its color (monograms
+/// and other painted glyphs never reach AccessKit — inspect the clipped
+/// shapes).
+fn painted_text_colors(output: &egui::FullOutput) -> Vec<(String, egui::Color32)> {
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        collect_painted_text(&clipped.shape, &mut texts);
+    }
+    texts
+}
+
+fn collect_painted_text(shape: &egui::epaint::Shape, texts: &mut Vec<(String, egui::Color32)>) {
+    match shape {
+        egui::epaint::Shape::Text(text) => {
+            texts.push((text.galley.text().to_owned(), text.fallback_color));
+        }
+        egui::epaint::Shape::Vec(children) => {
+            for child in children {
+                collect_painted_text(child, texts);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Fill colors of every rect the frame paints (recursing into nested shape
+/// groups) — pins e.g. the monogram's white square.
+fn painted_rect_fills(output: &egui::FullOutput) -> Vec<egui::Color32> {
+    let mut fills = Vec::new();
+    for clipped in &output.shapes {
+        collect_painted_rects(&clipped.shape, &mut fills);
+    }
+    fills
+}
+
+fn collect_painted_rects(shape: &egui::epaint::Shape, fills: &mut Vec<egui::Color32>) {
+    match shape {
+        egui::epaint::Shape::Rect(rect) => fills.push(rect.fill),
+        egui::epaint::Shape::Vec(children) => {
+            for child in children {
+                collect_painted_rects(child, fills);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[test]
-fn layer_stack_empty_state_renders_starters() {
+fn layer_stack_empty_state_renders_caption_and_add_button() {
     let (mut ctrl, _tmp) = controller("empty");
     let vm = ctrl.build_view_model(0);
     assert!(vm.layers.is_empty());
@@ -252,10 +314,6 @@ fn layer_stack_empty_state_renders_starters() {
     let mut out: Vec<UiCommand> = Vec::new();
     let mut actions: Vec<LayerStackAction> = Vec::new();
     let folded = folded(0, &[]);
-    let manifests = vec![
-        fixture_manifest("tint-color"),
-        fixture_manifest("image-sticker"),
-    ];
 
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0))),
@@ -267,7 +325,6 @@ fn layer_stack_empty_state_renders_starters() {
             &vm,
             &strings,
             &ctrl,
-            &manifests,
             &folded,
             &mut state,
             &mut out,
@@ -278,14 +335,22 @@ fn layer_stack_empty_state_renders_starters() {
     assert!(actions.is_empty());
     let empty_labels = accesskit_labels(&empty_frame);
     assert!(
-        !empty_labels.iter().any(|l| l == "+ Add Layer"),
-        "Add Layer button must be removed: {empty_labels:?}"
+        empty_labels.iter().any(|l| l == "+ Add Layer"),
+        "count row must carry the + Add Layer button: {empty_labels:?}"
     );
     assert!(empty_labels
         .iter()
         .any(|l| l == &strings.empty_state_card(0.0)));
-    assert!(empty_labels.iter().any(|l| l == "Tint Color"));
-    assert!(empty_labels.iter().any(|l| l == "Image Sticker"));
+    // The Plugin Picker card is gone: no plugin rows, no `Manage Plugins`,
+    // no per-row `Details`.
+    assert!(!empty_labels.iter().any(|l| l == "Tint Color"));
+    assert!(!empty_labels.iter().any(|l| l == "Image Sticker"));
+    assert!(!empty_labels
+        .iter()
+        .any(|l| l == strings.get(StrKey::PluginActionManage)));
+    assert!(!empty_labels
+        .iter()
+        .any(|l| l == strings.get(StrKey::DetailsDisclosure)));
     assert!(!empty_labels
         .iter()
         .any(|l| l == strings.get(StrKey::BuiltinPersonCutout)));
@@ -303,7 +368,6 @@ fn layer_stack_empty_state_renders_starters() {
             &vm_nonempty,
             &strings,
             &ctrl,
-            &manifests,
             &folded,
             &mut state,
             &mut out,
@@ -318,46 +382,8 @@ fn layer_stack_empty_state_renders_starters() {
         "empty caption hides once a layer is enabled"
     );
     assert!(
-        nonempty_labels.iter().any(|l| l == "Image Sticker"),
-        "Plugin Picker remains visible after adding a layer: {nonempty_labels:?}"
-    );
-
-    // At MAX_LAYERS, the picker surfaces the cap notice and keeps buttons disabled.
-    for _ in 1..crate::app::controller::MAX_LAYERS {
-        let _ = ctrl.instantiate_layer("tint-color").expect("fill cap");
-    }
-    let vm_cap = ctrl.build_view_model(2);
-    let cap_frame = ctx.run_ui(input, |ui| {
-        super::layer_stack::render(
-            ui,
-            &vm_cap,
-            &strings,
-            &ctrl,
-            &manifests,
-            &folded,
-            &mut state,
-            &mut out,
-            &mut actions,
-        );
-    });
-    let cap_labels = accesskit_labels(&cap_frame);
-    assert!(cap_labels
-        .iter()
-        .any(|l| l == strings.get(StrKey::MaxLayersReached)));
-    let tint_disabled = cap_frame
-        .platform_output
-        .accesskit_update
-        .as_ref()
-        .is_some_and(|update| {
-            update.nodes.iter().any(|(_, node)| {
-                node.role() == egui::accesskit::Role::Button
-                    && node.label() == Some("Tint Color")
-                    && node.is_disabled()
-            })
-        });
-    assert!(
-        tint_disabled,
-        "plugin add button must disable at MAX_LAYERS"
+        !nonempty_labels.iter().any(|l| l == "Image Sticker"),
+        "Plugin Picker card stays removed after adding a layer: {nonempty_labels:?}"
     );
 }
 
@@ -386,10 +412,6 @@ fn layer_stack_multi_instance_rows_and_trapped_pills() {
         6_000_000,
         &[(tint, 2_000_000), (tint2, 1_500_000), (sticker, 500_000)],
     );
-    let manifests = vec![
-        fixture_manifest("tint-color"),
-        fixture_manifest("image-sticker"),
-    ];
 
     run_frame(&ctx, 320.0, RawInput::default(), |ui| {
         super::layer_stack::render(
@@ -397,7 +419,6 @@ fn layer_stack_multi_instance_rows_and_trapped_pills() {
             &vm,
             &strings,
             &ctrl,
-            &manifests,
             &folded,
             &mut state,
             &mut out,
@@ -425,7 +446,6 @@ fn layer_stack_rename_editor_commits_and_cancels() {
     let id = ctrl.instantiate_layer("tint-color").expect("layer");
     let vm = ctrl.build_view_model(3);
     let folded = folded(0, &[]);
-    let manifests = vec![fixture_manifest("tint-color")];
     let ctx = Context::default();
     let strings = StringTable::new();
 
@@ -447,7 +467,6 @@ fn layer_stack_rename_editor_commits_and_cancels() {
                 &vm,
                 &strings,
                 &ctrl,
-                &manifests,
                 &folded,
                 &mut state,
                 &mut out,
@@ -484,7 +503,6 @@ fn layer_stack_rename_editor_commits_and_cancels() {
                 &vm,
                 &strings,
                 &ctrl,
-                &manifests,
                 &folded,
                 &mut state,
                 &mut out,
@@ -512,7 +530,6 @@ fn layer_stack_rename_editor_commits_and_cancels() {
                 &vm,
                 &strings,
                 &ctrl,
-                &manifests,
                 &folded,
                 &mut state,
                 &mut out,
@@ -559,7 +576,6 @@ fn layer_stack_keyboard_space_toggles_and_grabs() {
                 &vm,
                 &strings,
                 &ctrl,
-                &[],
                 &folded(0, &[]),
                 &mut state,
                 &mut out,
@@ -588,7 +604,6 @@ fn layer_stack_keyboard_space_toggles_and_grabs() {
                 &vm,
                 &strings,
                 &ctrl,
-                &[],
                 &folded(0, &[]),
                 &mut state,
                 &mut out,
@@ -611,7 +626,6 @@ fn layer_stack_keyboard_space_toggles_and_grabs() {
                 &vm,
                 &strings,
                 &ctrl,
-                &[],
                 &folded(0, &[]),
                 &mut state,
                 &mut out,
@@ -659,7 +673,6 @@ fn layer_stack_keyboard_alt_arrows_move_and_announce() {
                 &vm,
                 &strings,
                 &ctrl,
-                &[],
                 &folded(0, &[]),
                 &mut state,
                 &mut out,
@@ -695,7 +708,6 @@ fn layer_stack_keyboard_alt_arrows_move_and_announce() {
                 &vm,
                 &strings,
                 &ctrl,
-                &[],
                 &folded(0, &[]),
                 &mut state,
                 &mut out,
@@ -719,10 +731,6 @@ fn layer_stack_clicking_row_title_selects_layer() {
     let second = ctrl.instantiate_layer("image-sticker").expect("second");
     let vm = ctrl.build_view_model(1);
     let folded = folded(0, &[]);
-    let manifests = vec![
-        fixture_manifest("tint-color"),
-        fixture_manifest("image-sticker"),
-    ];
     let ctx = Context::default();
     ctx.enable_accesskit();
     let strings = StringTable::new();
@@ -737,9 +745,7 @@ fn layer_stack_clicking_row_title_selects_layer() {
         let mut input = input;
         input.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0)));
         ctx.run_ui(input, |ui| {
-            super::layer_stack::render(
-                ui, &vm, &strings, &ctrl, &manifests, &folded, state, out, actions,
-            );
+            super::layer_stack::render(ui, &vm, &strings, &ctrl, &folded, state, out, actions);
         })
     };
 
@@ -1044,7 +1050,6 @@ fn diagnostics_drawer_tabbed_below_and_columns_at_or_above_breakpoint() {
         asset_budget_exceeded: true,
         ..Default::default()
     };
-    let manifests = vec![fixture_manifest("tint-color")];
 
     // Tabbed layout at < 1440 px: every tab renders.
     let mut state = DiagnosticsPanelState::default();
@@ -1058,7 +1063,7 @@ fn diagnostics_drawer_tabbed_below_and_columns_at_or_above_breakpoint() {
                 &vm,
                 &strings,
                 &ctrl,
-                &manifests,
+                &[],
                 &folded,
                 &data,
                 &mut state,
@@ -1077,7 +1082,7 @@ fn diagnostics_drawer_tabbed_below_and_columns_at_or_above_breakpoint() {
             &vm,
             &strings,
             &ctrl,
-            &manifests,
+            &[],
             &folded,
             &data,
             &mut state,
@@ -1210,7 +1215,6 @@ fn ux03_layer_rail_icon_controls_are_named_and_28px() {
     ctrl.instantiate_layer("tint-color").expect("layer");
     let vm = ctrl.build_view_model(10);
     let strings = StringTable::new();
-    let manifests = vec![fixture_manifest("tint-color")];
     let folded = folded(0, &[]);
 
     let ctx = Context::default();
@@ -1229,7 +1233,6 @@ fn ux03_layer_rail_icon_controls_are_named_and_28px() {
             &vm,
             &strings,
             &ctrl,
-            &manifests,
             &folded,
             &mut state,
             &mut out,
@@ -1388,7 +1391,6 @@ fn layer_row_menu_button_opens_on_left_click_and_hides_unverified() {
     let mut state = LayerStackState::default();
     let mut out = Vec::new();
     let folded = folded(1_000_000, &[]);
-    let manifests = vec![fixture_manifest("tint-color")];
 
     let render_once = |input: RawInput, state: &mut LayerStackState, out: &mut Vec<UiCommand>| {
         let mut local_actions = Vec::new();
@@ -1398,7 +1400,6 @@ fn layer_row_menu_button_opens_on_left_click_and_hides_unverified() {
                 &vm,
                 &strings,
                 &ctrl,
-                &manifests,
                 &folded,
                 state,
                 out,
@@ -1468,22 +1469,11 @@ fn look_name_editor_shows_label_and_save_cancel_buttons() {
     };
     let mut out = Vec::new();
     let folded = folded(0, &[]);
-    let manifests = vec![];
 
     let render_once = |input: RawInput, state: &mut LayerStackState, out: &mut Vec<UiCommand>| {
         let mut actions = Vec::new();
         ctx.run_ui(input, |ui| {
-            super::layer_stack::render(
-                ui,
-                &vm,
-                &strings,
-                &ctrl,
-                &manifests,
-                &folded,
-                state,
-                out,
-                &mut actions,
-            );
+            super::layer_stack::render(ui, &vm, &strings, &ctrl, &folded, state, out, &mut actions);
         })
     };
     let base_input = || RawInput {
@@ -1537,4 +1527,481 @@ fn look_name_editor_shows_label_and_save_cancel_buttons() {
         "clicking Save must emit SaveAs, got {out:?}"
     );
     assert!(state.look_edit.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Rail display name / truncation / badge placement / icons
+// ---------------------------------------------------------------------------
+
+/// Synthetic manifest carrying an author-defined `name` distinct from the
+/// humanized id (the namespaced-id display-name case).
+fn named_manifest(id: &str, name: &str) -> PluginManifest {
+    PluginManifest {
+        id: id.to_owned(),
+        version: "1.0.0".to_owned(),
+        api_version: greencam_core::HOST_API_VERSION,
+        kind: Some(LayerKind::Filter),
+        requires: Vec::new(),
+        shaders: Vec::new(),
+        params: Vec::new(),
+        assets: Vec::new(),
+        wasm: None,
+        limits: None,
+        name: Some(name.to_owned()),
+        publisher: None,
+        description: None,
+        released_at: None,
+        icon: None,
+        homepage: None,
+        trusted: false,
+    }
+}
+
+/// Installed-tab listing shape for the rail icon lookup (mirrors
+/// `build_installed_listings` output).
+fn listing_with_icon(id: &str, icon: Option<PluginIconRef>) -> PluginListing {
+    PluginListing {
+        id: id.to_owned(),
+        name: "Snowy".to_owned(),
+        publisher: "Liam Nguyen".to_owned(),
+        version: "1.0.0".to_owned(),
+        released_at: None,
+        description: String::new(),
+        icon,
+        homepage_url: None,
+        source: PluginSource::LocalPath {
+            path: PathBuf::from("/tmp/plugin"),
+        },
+        requires: Vec::new(),
+        tier: PluginTier::Tier1Declarative,
+        verification: VerificationBadge::Bundled,
+        sha256_prefix: None,
+    }
+}
+
+/// Render one layer-stack frame at 320 px and return the FullOutput.
+#[allow(clippy::too_many_arguments)]
+fn render_rail_frame(
+    ctx: &Context,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    ctrl: &AppController,
+    folded: &crate::app::diagnostics::FoldedDiagnostics,
+    state: &mut LayerStackState,
+    out: &mut Vec<UiCommand>,
+    actions: &mut Vec<LayerStackAction>,
+) -> egui::FullOutput {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0))),
+        ..Default::default()
+    };
+    ctx.run_ui(input, |ui| {
+        super::layer_stack::render(ui, vm, strings, ctrl, folded, state, out, actions);
+    })
+}
+
+/// Locate the row-title AccessKit node by its `#N ` label prefix.
+fn title_node(frame: &egui::FullOutput, instance: u64) -> Option<&egui::accesskit::Node> {
+    let prefix = format!("#{instance} ");
+    frame
+        .platform_output
+        .accesskit_update
+        .as_ref()?
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.label()
+                .or(node.value())
+                .is_some_and(|l| l.starts_with(prefix.as_str()))
+        })
+        .map(|(_, node)| node)
+}
+
+#[test]
+fn layer_row_displays_manifest_name_not_humanized_id() {
+    let (mut ctrl, _tmp) = controller("manifestname");
+    ctrl.register_manifest(named_manifest("acme-repo-snowy", "Snowy"));
+    let instance = ctrl
+        .instantiate_layer("acme-repo-snowy")
+        .expect("snowy layer");
+    let vm = ctrl.build_view_model(0);
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let frame = render_rail_frame(
+        &ctx,
+        &vm,
+        &strings,
+        &ctrl,
+        &folded(0, &[]),
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+
+    let labels = accesskit_labels(&frame);
+    let target = format!("#{instance} Snowy");
+    assert!(
+        labels.iter().any(|l| l == &target),
+        "row must show the manifest `name`, not the humanized id; saw {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| l.contains("Acme")),
+        "row must never humanize a namespaced id; saw {labels:?}"
+    );
+}
+
+#[test]
+fn layer_reorder_announcement_uses_manifest_name() {
+    let (mut ctrl, _tmp) = controller("announce");
+    ctrl.register_manifest(named_manifest("acme-repo-snowy", "Snowy"));
+    let snowy = ctrl.instantiate_layer("acme-repo-snowy").expect("snowy");
+    ctrl.instantiate_layer("tint-color").expect("tint");
+    let vm = ctrl.build_view_model(0);
+    // Foreground-first: the newest layer sits on top — snowy (instantiated
+    // first) is the bottom row, rail index 1.
+    assert_eq!(vm.layers[1].instance_id, snowy);
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState {
+        roving_index: Some(1),
+        ..Default::default()
+    };
+    let row_id = Id::new(("layer_row", snowy));
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+
+    ctx.memory_mut(|m| m.request_focus(row_id));
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::ArrowUp, alt(Modifiers::default())),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &folded(0, &[]),
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    let announcement = state
+        .last_announcement
+        .clone()
+        .expect("reorder must announce");
+    assert!(
+        announcement.contains("Snowy"),
+        "announcement must carry the manifest name; got {announcement:?}"
+    );
+    assert!(
+        !announcement.contains("Acme"),
+        "announcement must not humanize the namespaced id; got {announcement:?}"
+    );
+}
+
+#[test]
+fn layer_row_truncates_long_name_without_overlapping_menu() {
+    let (mut ctrl, _tmp) = controller("trunc");
+    // The id humanizes to the same long string, so the row is long-named
+    // before AND after the manifest-name fix — the test pins truncation,
+    // not name source.
+    let long = "Falling Snow With Fake Depth And Swaying Gusts";
+    let long_id = "falling-snow-with-fake-depth-and-swaying-gusts";
+    ctrl.register_manifest(named_manifest(long_id, long));
+    let instance = ctrl.instantiate_layer(long_id).expect("long-named layer");
+    let vm = ctrl.build_view_model(0);
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let frame = render_rail_frame(
+        &ctx,
+        &vm,
+        &strings,
+        &ctrl,
+        &folded(0, &[]),
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+
+    let title = title_node(&frame, instance).unwrap_or_else(|| {
+        let labels = accesskit_labels(&frame);
+        panic!("missing row title node; saw {labels:?}");
+    });
+    let menu = labeled_nodes(&frame, strings.get(StrKey::A11yLayerMenu))
+        .first()
+        .copied()
+        .expect("menu button node");
+    let tb = title.bounds().expect("title bounds");
+    let mb = menu.bounds().expect("menu bounds");
+    assert!(
+        tb.x1 <= mb.x0 + 0.5,
+        "truncated name must not overlap the ⋯ menu: title {tb:?}, menu {mb:?}"
+    );
+}
+
+#[test]
+fn layer_cost_badge_renders_on_second_line_right_aligned() {
+    let (mut ctrl, _tmp) = controller("badge");
+    ctrl.register_manifest(named_manifest("snowy", "Snowy"));
+    let instance = ctrl.instantiate_layer("snowy").expect("snowy");
+    let vm = ctrl.build_view_model(0);
+    let folded = folded(0, &[(instance, 900_000)]);
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let frame = render_rail_frame(
+        &ctx,
+        &vm,
+        &strings,
+        &ctrl,
+        &folded,
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+
+    let badge_text = strings.cost_badge(0.9, false);
+    let badge = frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .and_then(|update| {
+            update.nodes.iter().find_map(|(_, node)| {
+                if node.label() == Some(badge_text.as_str())
+                    || node.value() == Some(badge_text.as_str())
+                {
+                    Some(node)
+                } else {
+                    None
+                }
+            })
+        })
+        .expect("cost badge node");
+    let title = title_node(&frame, instance).unwrap_or_else(|| {
+        let labels = accesskit_labels(&frame);
+        panic!("missing row title node; saw {labels:?}");
+    });
+    let menu = labeled_nodes(&frame, strings.get(StrKey::A11yLayerMenu))
+        .first()
+        .copied()
+        .expect("menu button node");
+
+    let bb = badge.bounds().expect("badge bounds");
+    let tb = title.bounds().expect("title bounds");
+    let mb = menu.bounds().expect("menu bounds");
+    assert!(
+        bb.y0 >= tb.y1 - 0.5,
+        "cost badge must render below the name line: badge {bb:?}, title {tb:?}"
+    );
+    assert!(
+        bb.x1 >= mb.x1 - 2.0,
+        "cost badge must sit right-aligned under the ⋯ menu: badge {bb:?}, menu {mb:?}"
+    );
+}
+
+#[test]
+fn layer_row_names_left_align_to_the_same_edge() {
+    let (mut ctrl, _tmp) = controller("align");
+    ctrl.register_manifest(named_manifest("snowy", "Snowy"));
+    ctrl.register_manifest(named_manifest(
+        "falling-snow-with-fake-depth-and-swaying-gusts",
+        "Falling Snow With Fake Depth And Swaying Gusts",
+    ));
+    let short = ctrl.instantiate_layer("snowy").expect("short layer");
+    let long = ctrl
+        .instantiate_layer("falling-snow-with-fake-depth-and-swaying-gusts")
+        .expect("long layer");
+    let vm = ctrl.build_view_model(0);
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let frame = render_rail_frame(
+        &ctx,
+        &vm,
+        &strings,
+        &ctrl,
+        &folded(0, &[]),
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+
+    let short_title = title_node(&frame, short).expect("short title node");
+    let long_title = title_node(&frame, long).expect("long title node");
+    let sb = short_title.bounds().expect("short bounds");
+    let lb = long_title.bounds().expect("long bounds");
+    assert!(
+        (sb.x0 - lb.x0).abs() <= 0.5,
+        "short and long names must start at the same left edge (never centered \
+         in their slot): short {sb:?}, long {lb:?}"
+    );
+    assert!(
+        (sb.x1 - sb.x0) < (lb.x1 - lb.x0) - 1.0,
+        "a short name's rect must hug its text, not be stretched across the \
+         whole slot (centered/justified layouts do that): short {sb:?}, long {lb:?}"
+    );
+}
+
+#[test]
+fn rail_icon_resolves_listing_icon_and_caches_texture() {
+    let png = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins")
+        .join("image-sticker.gcplug/assets/badge.png");
+    assert!(png.exists(), "bundled icon fixture must exist");
+
+    let mut vm = UiViewModel::default();
+    vm.plugin_manager.installed_listings.push(listing_with_icon(
+        "snowy",
+        Some(PluginIconRef::LocalFile(png)),
+    ));
+
+    let listing = super::layer_stack::rail_listing(&vm, "snowy").expect("listing lookup");
+    let ctx = Context::default();
+    let mut cache = HashMap::new();
+    let tex = super::modals::resolve_plugin_icon(&mut cache, &ctx, listing)
+        .expect("local icon must decode");
+    let tex2 = super::modals::resolve_plugin_icon(&mut cache, &ctx, listing)
+        .expect("cached icon must resolve");
+    assert_eq!(tex.id(), tex2.id(), "second resolve must hit the cache");
+
+    assert!(super::layer_stack::rail_listing(&vm, "nope").is_none());
+    let no_icon = listing_with_icon("bare", None);
+    assert!(
+        super::modals::resolve_plugin_icon(&mut cache, &ctx, &no_icon).is_none(),
+        "plugins without an icon resolve to no texture"
+    );
+}
+
+#[test]
+fn monogram_takes_first_chars_of_first_two_words() {
+    assert_eq!(
+        super::modals::monogram_for_name("Virtual Background").as_deref(),
+        Some("VB")
+    );
+    assert_eq!(
+        super::modals::monogram_for_name("Super Rentina Virtual Pet Friend").as_deref(),
+        Some("SR")
+    );
+    assert_eq!(
+        super::modals::monogram_for_name("Snowy").as_deref(),
+        Some("S")
+    );
+    assert_eq!(
+        super::modals::monogram_for_name("  spaced out   ").as_deref(),
+        Some("SO")
+    );
+    assert!(super::modals::monogram_for_name("").is_none());
+}
+
+/// Rail row for a plugin with no icon paints a grey monogram on a white
+/// square, using the plugin's display name (`plugin_display_name`: manifest
+/// name, humanized id last). The row label keeps the full display name.
+#[test]
+fn layer_row_no_icon_falls_back_to_monogram() {
+    let (mut ctrl, _tmp) = controller("monogram");
+    let instance = ctrl.instantiate_layer("tint-color").expect("tint layer");
+    let vm = ctrl.build_view_model(0);
+
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let frame = render_rail_frame(
+        &ctx,
+        &vm,
+        &strings,
+        &ctrl,
+        &folded(0, &[]),
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+
+    let labels = accesskit_labels(&frame);
+    assert!(
+        labels
+            .iter()
+            .any(|l| l == &format!("#{instance} Tint Color")),
+        "row label must keep the full display name; saw {labels:?}"
+    );
+    assert!(
+        painted_text_colors(&frame)
+            .iter()
+            .any(|(t, c)| t == "TC" && *c == crate::frontend::egui::theme::TEXT_MUTED),
+        "icon-less plugin must fall back to a grey monogram of the display \
+         name (\"Tint Color\" → TC); painted {:#?}",
+        painted_text_colors(&frame)
+    );
+    assert!(
+        painted_rect_fills(&frame).contains(&egui::Color32::WHITE),
+        "the monogram square must be white; fills {:#?}",
+        painted_rect_fills(&frame)
+    );
+}
+
+/// The monogram follows the plugin's display name (`plugin_display_name`:
+/// manifest name, humanized id last) — not the per-row rename label —
+/// matching the Plugin Manager list fallback.
+#[test]
+fn layer_row_monogram_follows_plugin_display_name() {
+    let (mut ctrl, _tmp) = controller("monogram-rename");
+    ctrl.register_manifest(named_manifest("acme-repo-snowy", "Snowy"));
+    let instance = ctrl.instantiate_layer("acme-repo-snowy").expect("snowy");
+    assert!(ctrl.rename_layer(instance, "Blue Frost"));
+    let vm = ctrl.build_view_model(0);
+
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let frame = render_rail_frame(
+        &ctx,
+        &vm,
+        &strings,
+        &ctrl,
+        &folded(0, &[]),
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+
+    let painted = painted_text_colors(&frame);
+    assert!(
+        painted.iter().any(|(t, _)| t == "S"),
+        "monogram must come from the manifest display name (\"Snowy\" → S); \
+         saw {painted:?}"
+    );
+    assert!(
+        !painted.iter().any(|(t, _)| t == "BF"),
+        "the row rename label must not drive the monogram; saw {painted:?}"
+    );
 }

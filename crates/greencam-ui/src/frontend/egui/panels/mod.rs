@@ -18,7 +18,7 @@ pub mod io_bar;
 pub mod modals;
 pub mod viewport;
 
-use crate::app::command::UiCommand;
+use crate::app::command::{PluginManagerTab, UiCommand};
 
 /// One user intent that the frozen [`UiCommand`] enum cannot express
 /// (Task 1 froze its variant set before the panels landed). The Task 11
@@ -66,6 +66,12 @@ pub enum PanelIntent {
     OpenModelManager(Option<String>),
     /// Close the guided AI Model Manager modal.
     CloseModelManager,
+    /// Open the 3-tab Plugin Manager modal, optionally selecting a specific tab.
+    OpenPluginManager(Option<PluginManagerTab>),
+    /// Close the 3-tab Plugin Manager modal (never cancels in-flight downloads).
+    ClosePluginManager,
+    /// Instantiate a newly installed or listed plugin as a layer from the Plugin Manager modal.
+    AddPluginLayer(String),
     /// Two-phase `GpuDeviceLost` banner `"Re-enable all"` (shell calls
     /// [`crate::app::controller::AppController::re_enable_all`]).
     ReEnableAll,
@@ -594,15 +600,14 @@ const SPLIT_RATIO_MAX: f32 = 0.8;
 const DRAWER_MIN_PANE_H: f32 = 120.0;
 
 // UX-07: calibrated Layers-content model — headless measurement at 300 px
-// rail width, scale 1.0, 2 discovered manifests. Re-measured after removing
-// the Person Cutout / Background Blur starter row from the always-open Plugin
-// Picker (n=0 reduced 206→178 px, chrome reduced 241→213 px, ≈ 55 px per row,
-// +15 px cap notice at MAX_LAYERS). Drives the content-aware default split so
-// a 1-layer rail never claims half the column (UX-07 blank-area finding).
-const LAYERS_CHROME_H: f32 = 213.0;
+// rail width, scale 1.0. Re-measured after the M5b rail cleanup removed the
+// Plugin Picker card (the count row gained the `+ Add Layer` button; the
+// unchanged-camera caption is now a plain line): chrome 233→151 px, empty
+// 181→122 px, ≈ 55 px per layer row. Drives the content-aware default split
+// so a 1-layer rail never claims half the column (UX-07 blank-area finding).
+const LAYERS_CHROME_H: f32 = 151.0;
 const LAYER_ROW_H: f32 = 55.0;
-const LAYERS_EMPTY_H: f32 = 178.0;
-const LAYERS_CAP_NOTICE_H: f32 = 15.0;
+const LAYERS_EMPTY_H: f32 = 122.0;
 
 // UX-07: stable ScrollArea ids — the Layers/Inspector panes keep scroll
 // position across tiers and window resizes (same logical pane everywhere).
@@ -748,6 +753,8 @@ pub struct StudioShell {
     pub setup_modal: modals::SystemSetupModalState,
     /// Guided AI Model Manager modal state.
     pub model_manager_modal: modals::ModelManagerModalState,
+    /// 3-tab Plugin Manager modal state.
+    pub plugin_manager_modal: modals::PluginManagerModalState,
     /// Queued `(StartSystemSetup, ReprobeSystemSetup)` requests for the window shell.
     pending_setup_password: Option<String>,
     want_setup_reprobe: bool,
@@ -807,6 +814,7 @@ impl StudioShell {
             setup_notice_until: None,
             setup_modal: modals::SystemSetupModalState::default(),
             model_manager_modal: modals::ModelManagerModalState::default(),
+            plugin_manager_modal: modals::PluginManagerModalState::default(),
             pending_setup_password: None,
             want_setup_reprobe: false,
         }
@@ -1154,7 +1162,6 @@ impl StudioShell {
             vm,
             strings,
             data,
-            manifests,
             folded,
             mid,
             layout,
@@ -1205,6 +1212,20 @@ impl StudioShell {
                 &mut pass.out,
             );
         }
+        // --- 3-tab Plugin Manager modal (always sync unread status & cache) ---
+        self.plugin_manager_modal
+            .sync_view(&ctx, &vm.plugin_manager, strings);
+        if self.plugin_manager_modal.open {
+            modals::plugin_manager_modal(
+                ui,
+                vm,
+                strings,
+                ctrl,
+                manifests,
+                &mut self.plugin_manager_modal,
+                &mut pass.out,
+            );
+        }
 
         // --- [6] Transient toast overlay (UX-10 / Task 11): bottom-right,
         // OUT of the banner flow — appearance and dismissal never resize
@@ -1247,6 +1268,9 @@ impl StudioShell {
         if let Some(text) = layer_stack.last_announcement.take() {
             self.status_text = Some(text);
         }
+        if let Some((text, _assertive)) = self.plugin_manager_modal.take_announcement() {
+            self.status_text = Some(text);
+        }
         ctx.accesskit_node_builder(status_node_id(), |node| {
             node.set_role(egui::accesskit::Role::Status);
             // Polite: the only in-scope producer is the informational layer
@@ -1283,7 +1307,6 @@ impl StudioShell {
         vm: &UiViewModel,
         strings: &StringTable,
         data: &ShellData,
-        manifests: &[PluginManifest],
         folded: &FoldedDiagnostics,
         mid: Rect,
         layout: ShellLayout,
@@ -1313,7 +1336,7 @@ impl StudioShell {
                     Vec2::new((right.min.x - left.max.x).max(0.0), mid.height()),
                 );
                 pass.viewport_pane_rect = Some(center);
-                Self::render_layers(ui, ctrl, vm, strings, manifests, folded, left, stack, pass);
+                Self::render_layers(ui, ctrl, vm, strings, folded, left, stack, pass);
                 Self::render_viewport(
                     ui,
                     vm,
@@ -1363,17 +1386,7 @@ impl StudioShell {
                 let live_ratio = split_drag.unwrap_or(start_ratio);
                 let (layers_rect, band_rect, inspector_rect) =
                     Self::compact_split(right, live_ratio);
-                Self::render_layers(
-                    ui,
-                    ctrl,
-                    vm,
-                    strings,
-                    manifests,
-                    folded,
-                    layers_rect,
-                    stack,
-                    pass,
-                );
+                Self::render_layers(ui, ctrl, vm, strings, folded, layers_rect, stack, pass);
                 Self::render_split_band(
                     ui,
                     band_rect,
@@ -1488,9 +1501,7 @@ impl StudioShell {
                         .id_salt(LAYERS_SCROLL_SALT)
                         .auto_shrink([false, false])
                         .show(&mut layers_ui, |content| {
-                            Self::layers_content(
-                                content, ctrl, vm, strings, manifests, folded, stack, pass,
-                            );
+                            Self::layers_content(content, ctrl, vm, strings, folded, stack, pass);
                         });
                     pass.layers_scroll_offset = layers_out.state.offset.y;
                     let mut inspector_ui = ui.new_child(UiBuilder::new().max_rect(inspector_rect));
@@ -1519,7 +1530,6 @@ impl StudioShell {
         ctrl: &AppController,
         vm: &UiViewModel,
         strings: &StringTable,
-        manifests: &[PluginManifest],
         folded: &FoldedDiagnostics,
         rect: Rect,
         stack: &mut layer_stack::LayerStackState,
@@ -1534,7 +1544,7 @@ impl StudioShell {
             .id_salt(LAYERS_SCROLL_SALT)
             .auto_shrink([false, false])
             .show(&mut rail, |content| {
-                Self::layers_content(content, ctrl, vm, strings, manifests, folded, stack, pass);
+                Self::layers_content(content, ctrl, vm, strings, folded, stack, pass);
             });
         pass.layers_scroll_offset = out.state.offset.y;
     }
@@ -1545,7 +1555,6 @@ impl StudioShell {
         ctrl: &AppController,
         vm: &UiViewModel,
         strings: &StringTable,
-        manifests: &[PluginManifest],
         folded: &FoldedDiagnostics,
         stack: &mut layer_stack::LayerStackState,
         pass: &mut ShellPass,
@@ -1560,7 +1569,6 @@ impl StudioShell {
                     vm,
                     strings,
                     ctrl,
-                    manifests,
                     folded,
                     stack,
                     &mut pass.layer_commands,
@@ -1605,12 +1613,7 @@ impl StudioShell {
         if layer_count == 0 {
             LAYERS_EMPTY_H
         } else {
-            let cap_notice = if layer_count >= crate::app::controller::MAX_LAYERS {
-                LAYERS_CAP_NOTICE_H
-            } else {
-                0.0
-            };
-            LAYERS_CHROME_H + cap_notice + LAYER_ROW_H * layer_count as f32
+            LAYERS_CHROME_H + LAYER_ROW_H * layer_count as f32
         }
     }
 
@@ -1837,7 +1840,7 @@ impl StudioShell {
         // UI-scale) are suppressed so none can make the draft clean behind
         // the modal. A clean draft self-resolves: quit_modal emits exactly
         // one Quit(Cancel) and the shell clears `close_requested`.
-        if self.close_requested && ctrl.is_dirty() {
+        if (self.close_requested && ctrl.is_dirty()) || self.plugin_manager_modal.open {
             return;
         }
         let events = ctx.input(|i| i.events.clone());
@@ -2188,6 +2191,19 @@ impl StudioShell {
             PanelIntent::CloseModelManager => {
                 self.model_manager_modal.close();
             }
+            PanelIntent::OpenPluginManager(tab) => {
+                self.plugin_manager_modal.open_on(tab);
+            }
+            PanelIntent::ClosePluginManager => {
+                self.plugin_manager_modal.close();
+            }
+            PanelIntent::AddPluginLayer(plugin_id) => {
+                self.dispatch_layer_action(
+                    ctrl,
+                    layer_stack::LayerStackAction::AddLayer { plugin_id },
+                    effects,
+                );
+            }
             PanelIntent::ReEnableAll => {
                 effects.extend(ctrl.re_enable_all());
             }
@@ -2274,6 +2290,10 @@ impl StudioShell {
             layer_stack::LayerStackAction::FocusInspector => {
                 self.region = StudioRegion::Inspector;
             }
+            layer_stack::LayerStackAction::OpenPluginManager => {
+                self.plugin_manager_modal
+                    .open_on(Some(PluginManagerTab::Installed));
+            }
         }
     }
 
@@ -2342,6 +2362,10 @@ impl StudioShell {
                 // geometry reads the NEW drawer state. No arm for the compact
                 // split: that splitter is vertical, never horizontal chrome.
                 self.pending_window_lock = self.current_window_fit(ctrl);
+            }
+            diagnostics::DiagnosticsAction::OpenPluginManager => {
+                self.plugin_manager_modal
+                    .open_on(Some(PluginManagerTab::Installed));
             }
         }
     }
@@ -3327,10 +3351,6 @@ mod shell_tests {
     /// drifts and the default split goes stale).
     #[test]
     fn ux07_layers_content_estimate_matches_rendered_height() {
-        let manifests = [
-            fixture_manifest("tint-color"),
-            fixture_manifest("image-sticker"),
-        ];
         for n in [0usize, 1, 8, 32] {
             let (_dir, mut ctrl) = controller_with_manifests();
             for i in 0..n {
@@ -3362,7 +3382,6 @@ mod shell_tests {
                     &ctrl,
                     &vm,
                     ctrl.strings(),
-                    &manifests,
                     folded,
                     &mut shell.layer_stack,
                     &mut pass,

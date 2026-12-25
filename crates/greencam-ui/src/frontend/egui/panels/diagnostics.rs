@@ -27,8 +27,6 @@ use crate::app::keys::StrKey;
 use crate::app::view_model::UiViewModel;
 use crate::frontend::egui::theme;
 
-use super::layer_stack::humanize;
-
 /// Compact status-strip height (`ui-ux` §4.6).
 pub const BAR_HEIGHT: f32 = 28.0;
 /// Expanded drawer height (`ui-ux` §4.6 + 3 extra rows of text).
@@ -81,6 +79,8 @@ pub enum DiagnosticsAction {
     /// Expand chevron / `Cmd/Ctrl+5`: persist the drawer open state
     /// (`DeviceViewPrefs::diagnostics_open`).
     SetDrawerOpen { open: bool },
+    /// Open the Plugin Manager modal on the `Installed` tab.
+    OpenPluginManager,
 }
 
 /// Persistent UI state for the Diagnostics panel (owned by the Task 11
@@ -118,6 +118,7 @@ pub fn render(
         ui,
         vm,
         strings,
+        ctrl,
         folded,
         data,
         drawer_open,
@@ -126,7 +127,9 @@ pub fn render(
         actions,
     );
     if drawer_open {
-        render_drawer(ui, vm, strings, ctrl, manifests, folded, data, state);
+        render_drawer(
+            ui, vm, strings, ctrl, manifests, folded, data, state, actions,
+        );
     }
 }
 
@@ -139,6 +142,7 @@ fn render_bar(
     ui: &mut Ui,
     vm: &UiViewModel,
     strings: &StringTable,
+    ctrl: &AppController,
     folded: &FoldedDiagnostics,
     data: &DiagnosticsBarData,
     drawer_open: bool,
@@ -198,7 +202,7 @@ fn render_bar(
 
     // Heaviest-layer detail under the bar (revealed by clicking `Over`).
     if state.gate_pill_expanded {
-        heaviest_detail(ui, vm, strings, folded, actions);
+        heaviest_detail(ui, vm, strings, ctrl, folded, actions);
     }
 }
 
@@ -264,6 +268,7 @@ fn heaviest_detail(
     ui: &mut Ui,
     vm: &UiViewModel,
     strings: &StringTable,
+    ctrl: &AppController,
     folded: &FoldedDiagnostics,
     actions: &mut Vec<DiagnosticsAction>,
 ) {
@@ -279,7 +284,7 @@ fn heaviest_detail(
             .iter()
             .find(|r| r.instance_id == badge.instance_id)
         {
-            let name = humanize(&row.plugin_id);
+            let name = ctrl.plugin_display_name(&row.plugin_id);
             let ms = badge.median_ns as f32 / 1_000_000.0;
             ui.horizontal(|ui| {
                 ui.weak(strings.heaviest_label(&name, ms));
@@ -313,6 +318,7 @@ fn render_drawer(
     folded: &FoldedDiagnostics,
     data: &DiagnosticsBarData,
     state: &mut DiagnosticsPanelState,
+    actions: &mut Vec<DiagnosticsAction>,
 ) {
     let wide = ui.available_width() >= WIDE_BREAKPOINT;
     ScrollArea::vertical()
@@ -326,7 +332,7 @@ fn render_drawer(
                         ui.columns(3, |columns| {
                             timing_tab(&mut columns[0], vm, strings, folded, data);
                             engine_tab(&mut columns[1], vm, strings, ctrl, data);
-                            plugins_tab(&mut columns[2], strings, ctrl, manifests);
+                            plugins_tab(&mut columns[2], strings, ctrl, manifests, actions);
                         });
                     } else {
                         ui.horizontal(|ui| {
@@ -347,7 +353,7 @@ fn render_drawer(
                         match state.tab {
                             DiagTab::Timing => timing_tab(ui, vm, strings, folded, data),
                             DiagTab::Engine => engine_tab(ui, vm, strings, ctrl, data),
-                            DiagTab::Plugins => plugins_tab(ui, strings, ctrl, manifests),
+                            DiagTab::Plugins => plugins_tab(ui, strings, ctrl, manifests, actions),
                         }
                     }
                 });
@@ -557,7 +563,16 @@ fn plugins_tab(
     strings: &StringTable,
     ctrl: &AppController,
     manifests: &[PluginManifest],
+    actions: &mut Vec<DiagnosticsAction>,
 ) {
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .small_button(strings.get(StrKey::PluginActionManage))
+            .clicked()
+        {
+            actions.push(DiagnosticsAction::OpenPluginManager);
+        }
+    });
     for manifest in manifests {
         ui.horizontal(|ui| {
             ui.monospace(manifest.id.as_str());

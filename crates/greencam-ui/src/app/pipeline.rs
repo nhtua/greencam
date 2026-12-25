@@ -69,7 +69,9 @@ use greencam_gpu::compositor::{CompositorError, LayerFrameInput, OverlayInstance
 use greencam_gpu::limits::GpuLimits;
 use greencam_gpu::output::{OutputReadbackReader, RingConfig};
 use greencam_gpu::recovery::RenderEngine;
-use greencam_gpu::texture::{select_gif_slice, AssetSource, TextureHandle, TextureManager};
+use greencam_gpu::texture::{
+    select_gif_slice, AssetResizePolicy, AssetSource, TextureHandle, TextureManager,
+};
 use greencam_gpu::{
     CaptureIngestWriter, FilterPluginShaderDesc, GpuContext, GpuInitError, IngestError,
     IngestPipeline,
@@ -79,17 +81,27 @@ use greencam_io::{
     create_output_sink, open_capture, probe_capture_permission, RawCaptureFormat, MOCK_DEVICE_ID,
     PREVIEW_SINK_ID,
 };
+use greencam_plugin::catalog::{
+    PluginIconRef, PluginListing, PluginSource, UpdateStatus, VerificationBadge,
+};
 use greencam_plugin::host::{PluginHost, PluginRegistry, PreparedLayer};
+use greencam_plugin::manager::{PluginManager, PluginManagerEvent};
 use greencam_plugin::manifest::PluginManifest;
+use greencam_plugin::state::PluginTier;
 use greencam_plugin::uniform::{eval_overlay_layer, OverlayAssetRef, OverlayEval};
 
 use crate::app::port::{
-    ActiveSink, AiTelemetryView, LayerAssetWarning, ModelDownloadState, ModelManagerAction,
-    OutputCmd, PipelinePort, RenderError, RenderTickOutcome, StatusSnapshot,
+    ActiveSink, AiTelemetryView, InstalledPluginSummaryView, LayerAssetWarning, ModelDownloadState,
+    ModelManagerAction, OutputCmd, PipelinePort, PluginInstallPhase, PluginManagerAction,
+    PluginManagerView, PluginUpdateView, RenderError, RenderTickOutcome, RepoPluginCandidateView,
+    StatusSnapshot,
 };
 
 /// Stack-local layer stack capacity — [`GpuLimits::max_layers`] (spec §6.5).
 const MAX_LAYERS: usize = 32;
+
+/// Maximum retained log lines in [`PluginManagerView::logs`].
+const MAX_PLUGIN_LOGS: usize = 400;
 
 /// Poll interval for both worker threads' command `recv_timeout` loops: short
 /// enough to observe shutdown/commands within milliseconds, long enough to keep
@@ -422,6 +434,13 @@ impl AiUiState {
     }
 }
 
+/// A user-uninstalled plugin awaiting at least one render frame boundary
+/// without config references before GPU/asset/registry teardown and disk removal.
+struct PendingUninstall {
+    plugin_id: String,
+    drain_frames_remaining: u8,
+}
+
 /// The live [`PipelinePort`]: Capture Thread, Output Thread, AI Inference
 /// Thread, UI-thread render ticks, the off-hot-path overlay/filter asset cache,
 /// and the Preview-only readback skip (M5 spec §6.5, M6 spec §6.6).
@@ -430,6 +449,18 @@ pub struct PipelineSession {
     engine: RenderEngine,
     host: PluginHost,
     registry: PluginRegistry,
+    plugin_manager: PluginManager,
+    bundled_ids: BTreeSet<String>,
+    plugin_view: PluginManagerView,
+    pending_batch_installed: Vec<InstalledPluginSummaryView>,
+    pending_uninstalls: Vec<PendingUninstall>,
+    /// Last-seen `instance_id -> plugin_id` mapping so uninstall/upgrade can
+    /// locate and evict cached texture handles even after `publish_config`
+    /// removes the layer from `self.config.layers`.
+    instance_plugin: BTreeMap<u64, String>,
+    /// Registered `TextureHandle`s recorded per `plugin_id` for safe eviction
+    /// on upgrade and post-drain hot-uninstall.
+    plugin_asset_handles: BTreeMap<String, Vec<TextureHandle>>,
     /// Latest published config snapshot (AM-6). `tick_render` reads it by ref.
     config: Arc<PipelineConfig>,
     /// Dedicated background AI inference engine (`0.0 ms` when idle).
@@ -520,7 +551,7 @@ pub struct PipelineSession {
     /// every publish; `resolve_overlay` validates the cache against it.
     custom_selection: BTreeMap<u64, PathBuf>,
     /// Requested assets awaiting async decode (texture slot index + kind).
-    pending_assets: Vec<(u32, PendingKind)>,
+    pending_assets: Vec<(TextureHandle, PendingKind)>,
     /// Finding F14: latched once an asset decode exceeds a VRAM budget
     /// (`PipelineError::AssetBudgetExceeded`) — the diagnostics strip's
     /// budget-exceeded cell. Latched per session (a budget overrun is a
@@ -539,6 +570,26 @@ impl PipelineSession {
     /// over `plugin_dirs` (pass the repo `plugins/` dir in tests).
     pub fn new_headless_mock(plugin_dirs: &[&Path], req: CaptureReq) -> Result<Self, SessionError> {
         Self::new(plugin_dirs, req, None)
+    }
+
+    /// Headless mock constructor accepting an explicit `user_plugins_dir` and
+    /// optional loopback `base_url_override` so offline tests never touch the
+    /// OS user data directory (`spec.md` §6.5).
+    pub fn new_headless_mock_with_user_plugins(
+        plugin_dirs: &[&Path],
+        req: CaptureReq,
+        user_plugins_dir: PathBuf,
+        base_url_override: Option<String>,
+    ) -> Result<Self, SessionError> {
+        let ctx = GpuContext::new_headless().map_err(SessionError::Gpu)?;
+        Self::with_context_and_user_plugins(
+            plugin_dirs,
+            req,
+            None,
+            ctx,
+            user_plugins_dir,
+            base_url_override,
+        )
     }
 
     /// Full constructor (spec §6.6): opens the capture, builds the headless GPU
@@ -565,6 +616,21 @@ impl PipelineSession {
         wake: Option<Box<dyn Fn() + Send + Sync>>,
         ctx: GpuContext,
     ) -> Result<Self, SessionError> {
+        let user_plugins_dir = PluginManager::default_plugins_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("greencam-plugins"));
+        Self::with_context_and_user_plugins(plugin_dirs, req, wake, ctx, user_plugins_dir, None)
+    }
+
+    /// Full constructor with an explicit `user_plugins_dir` and optional
+    /// loopback HTTP `base_url_override` for offline installer tests.
+    pub fn with_context_and_user_plugins(
+        plugin_dirs: &[&Path],
+        req: CaptureReq,
+        wake: Option<Box<dyn Fn() + Send + Sync>>,
+        ctx: GpuContext,
+        user_plugins_dir: PathBuf,
+        base_url_override: Option<String>,
+    ) -> Result<Self, SessionError> {
         // Finding 18: probe permission BEFORE opening (06 §6 / §9.1) — a
         // denial surfaces the named PermissionDenied state instead of an open
         // attempt that aborts startup.
@@ -580,6 +646,40 @@ impl PipelineSession {
         let mut engine =
             RenderEngine::new(ctx, ingest, textures).map_err(SessionError::Compositor)?;
         let registry = PluginRegistry::discover_from_dirs(plugin_dirs);
+        // Any loaded plugin outside `user_plugins_dir` is treated as read-only
+        // bundled so community installs cannot shadow it and previously
+        // user-installed plugins loaded on startup remain updatable/removable.
+        let canonical_user_dir =
+            std::fs::canonicalize(&user_plugins_dir).unwrap_or_else(|_| user_plugins_dir.clone());
+        let bundled_ids: BTreeSet<String> = registry
+            .plugins()
+            .iter()
+            .filter_map(|diag| {
+                let pkg_dir = registry.package_dir(&diag.plugin_id)?;
+                (!pkg_dir.starts_with(&canonical_user_dir)).then(|| diag.plugin_id.clone())
+            })
+            .collect();
+        let plugin_manager = match base_url_override {
+            Some(base_url) => PluginManager::new_for_test(
+                user_plugins_dir.clone(),
+                bundled_ids.iter().cloned(),
+                base_url,
+            ),
+            None => PluginManager::new(user_plugins_dir.clone(), bundled_ids.iter().cloned()),
+        };
+        let initial_listings = build_installed_listings(&registry, &plugin_manager, &bundled_ids);
+        let plugin_view = PluginManagerView {
+            revision: 0,
+            install_phase: PluginInstallPhase::Idle,
+            logs: Vec::new(),
+            installed_listings: initial_listings,
+            update_states: BTreeMap::new(),
+            update_check_in_flight: None,
+            update_rate_limited: false,
+            user_plugins_dir,
+            marketplace_enabled: false,
+            bundled_ids: bundled_ids.iter().cloned().collect(),
+        };
         // Finding 2: register every discovered plugin's lint-passed filter
         // shader BEFORE any config publishes — the compositor skips filters
         // with no registered shader, so production wiring must not depend on
@@ -690,6 +790,13 @@ impl PipelineSession {
             engine,
             host,
             registry,
+            plugin_manager,
+            bundled_ids,
+            plugin_view,
+            pending_batch_installed: Vec::new(),
+            pending_uninstalls: Vec::new(),
+            instance_plugin: BTreeMap::new(),
+            plugin_asset_handles: BTreeMap::new(),
             config: Arc::new(PipelineConfig::default()),
             ai_engine: Some(ai_engine),
             ai_ui: std::sync::Mutex::new(ai_ui),
@@ -1042,11 +1149,18 @@ impl PipelinePort for PipelineSession {
             self.warned.clear();
             self.warnings_revision = self.warnings_revision.wrapping_add(1);
         }
-        // Off-hot-path asset requests (spec §6.5, M6 spec §6.6): bundled +
-        // custom files for both `Overlay` and asset-backed `Filter` layers are
-        // requested here; async decode + registration happens in `refresh_assets`.
+        // Off-hot-path asset requests (spec §6.5, M6 spec §6.6): compute the
+        // new selection first, evict stale textures/slots to reclaim VRAM BEFORE
+        // requesting replacements (preventing A+B from double-counting against the
+        // 32 MiB per-plugin budget), then enqueue any newly needed decodes.
         self.custom_selection.clear();
         let mut wanted_bundled: BTreeSet<(u64, usize)> = BTreeSet::new();
+        let mut pending_bundled_reqs: Vec<(u64, usize, Option<PathBuf>)> = Vec::new();
+        let mut pending_custom_reqs: Vec<(u64, PathBuf)> = Vec::new();
+        for layer in &cfg.layers {
+            self.instance_plugin
+                .insert(layer.instance_id, layer.plugin_id.clone());
+        }
         for layer in cfg.layers.iter().filter(|layer| layer.enabled) {
             let (asset_index, bundled_path, needs_assets) = match layer.kind {
                 LayerKind::Overlay => self
@@ -1075,7 +1189,7 @@ impl PipelinePort for PipelineSession {
                 continue;
             }
             wanted_bundled.insert((layer.instance_id, asset_index));
-            self.request_bundled(layer.instance_id, asset_index, bundled_path.as_deref());
+            pending_bundled_reqs.push((layer.instance_id, asset_index, bundled_path));
             for (_, value) in &layer.params {
                 if let ParamValue::File(Some(path)) = value {
                     // First file param wins (mirrors the evaluator's resolution
@@ -1083,32 +1197,58 @@ impl PipelinePort for PipelineSession {
                     self.custom_selection
                         .entry(layer.instance_id)
                         .or_insert_with(|| path.clone());
-                    self.request_custom(layer.instance_id, path);
+                    pending_custom_reqs.push((layer.instance_id, path.clone()));
                 }
             }
         }
-        // Invalidate stale entries (finding 20): drop cached assets and
-        // in-flight decodes that no longer match the current selection
-        // (A→B switch, removed layer, cleared file param).
+        // Invalidate and evict stale entries (finding 20): drop cached assets,
+        // compositor bind groups, recovery refs, and in-flight decodes that no
+        // longer match the current selection (A→B switch, removed layer, cleared
+        // file param) so TextureManager frees VRAM immediately.
+        let mut stale_handles: Vec<TextureHandle> = Vec::new();
         for (instance_id, inner) in self.custom_slot.iter_mut() {
-            match self.custom_selection.get(instance_id) {
-                Some(path) => inner.retain(|cached_path, _| cached_path == path),
-                None => inner.clear(),
-            }
+            let selected = self.custom_selection.get(instance_id);
+            inner.retain(|cached_path, asset| {
+                let keep = selected.is_some_and(|path| cached_path == path);
+                if !keep {
+                    stale_handles.push(asset.handle);
+                }
+                keep
+            });
         }
         self.custom_slot.retain(|_, inner| !inner.is_empty());
-        self.bundled_slot
-            .retain(|key, _| wanted_bundled.contains(key));
-        self.pending_assets.retain(|(_, kind)| match kind {
-            PendingKind::Bundled {
-                instance_id,
-                asset_index,
-            } => wanted_bundled.contains(&(*instance_id, *asset_index)),
-            PendingKind::Custom { instance_id, path } => self
-                .custom_selection
-                .get(instance_id)
-                .is_some_and(|selected| selected == path),
+        self.bundled_slot.retain(|key, asset| {
+            let keep = wanted_bundled.contains(key);
+            if !keep {
+                stale_handles.push(asset.handle);
+            }
+            keep
         });
+        self.pending_assets.retain(|(handle, kind)| {
+            let keep = match kind {
+                PendingKind::Bundled {
+                    instance_id,
+                    asset_index,
+                } => wanted_bundled.contains(&(*instance_id, *asset_index)),
+                PendingKind::Custom { instance_id, path } => self
+                    .custom_selection
+                    .get(instance_id)
+                    .is_some_and(|selected| selected == path),
+            };
+            if !keep {
+                stale_handles.push(*handle);
+            }
+            keep
+        });
+        for handle in stale_handles {
+            self.evict_asset_handle(handle);
+        }
+        for (instance_id, asset_index, bundled_path) in pending_bundled_reqs {
+            self.request_bundled(instance_id, asset_index, bundled_path.as_deref());
+        }
+        for (instance_id, path) in pending_custom_reqs {
+            self.request_custom(instance_id, &path);
+        }
     }
 
     fn reconfigure_capture(&mut self, req: CaptureReq) {
@@ -1304,6 +1444,249 @@ impl PipelinePort for PipelineSession {
         }
     }
 
+    fn poll_plugin_manager_view(&mut self) -> PluginManagerView {
+        let events = self.plugin_manager.drain_events();
+        if !events.is_empty() {
+            let mut listings_dirty = false;
+            for event in events {
+                match event {
+                    PluginManagerEvent::Progress {
+                        job_id,
+                        downloaded_bytes,
+                        total_bytes,
+                    } => {
+                        self.plugin_view.install_phase = PluginInstallPhase::Downloading {
+                            job_id,
+                            downloaded_bytes,
+                            total_bytes,
+                        };
+                    }
+                    PluginManagerEvent::Validating { job_id } => {
+                        self.plugin_view.install_phase = PluginInstallPhase::Validating { job_id };
+                    }
+                    PluginManagerEvent::SelectRepoPlugins {
+                        job_id,
+                        repo,
+                        resolved_ref,
+                        candidates,
+                        ..
+                    } => {
+                        let mapped = candidates
+                            .into_iter()
+                            .map(|c| RepoPluginCandidateView {
+                                id: c.id,
+                                subpath: c.subpath,
+                                result: c.result,
+                                previous_version: c.previous_version,
+                            })
+                            .collect();
+                        self.plugin_view.install_phase = PluginInstallPhase::SelectingPlugins {
+                            job_id,
+                            repo,
+                            resolved_ref,
+                            candidates: mapped,
+                        };
+                    }
+                    PluginManagerEvent::Installing { job_id } => {
+                        self.plugin_view.install_phase = PluginInstallPhase::Installing { job_id };
+                    }
+                    PluginManagerEvent::Log { line, .. } => {
+                        self.push_plugin_log(line);
+                    }
+                    PluginManagerEvent::Installed {
+                        record,
+                        listing,
+                        package_dir,
+                        previous_version,
+                        remaining_in_batch,
+                        ..
+                    } => {
+                        let id = record.id;
+                        let is_upgrade = self.registry.get(&id).is_some();
+                        if is_upgrade {
+                            // Drop old GPU shader and cached overlay/filter handles FIRST so
+                            // upgraded WGSL shaders and uniform layouts take effect cleanly.
+                            self.engine.unregister_plugin_shader(&id);
+                            self.evict_plugin_assets(&id);
+                        }
+                        match self.registry.insert_package(&package_dir) {
+                            Ok(loaded) => {
+                                let has_shaders = !loaded.manifest.shaders.is_empty();
+                                let shader_res = if has_shaders {
+                                    // Call free helper directly so duplicate-id errors on upgrade
+                                    // are never silently swallowed.
+                                    register_filter_shader(&mut self.engine, &self.registry, &id)
+                                } else {
+                                    Ok(())
+                                };
+                                match shader_res {
+                                    Ok(()) => {
+                                        self.pending_batch_installed.push(
+                                            InstalledPluginSummaryView {
+                                                listing,
+                                                previous_version,
+                                            },
+                                        );
+                                        listings_dirty = true;
+                                        if remaining_in_batch == 0 {
+                                            let items =
+                                                std::mem::take(&mut self.pending_batch_installed);
+                                            self.plugin_view.install_phase =
+                                                PluginInstallPhase::Installed { items };
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let msg =
+                                            format!("failed to register shader for '{id}': {err}");
+                                        self.push_plugin_log(msg.clone());
+                                        self.pending_batch_installed.clear();
+                                        self.plugin_view.install_phase =
+                                            PluginInstallPhase::Failed { error: msg };
+                                    }
+                                }
+                            }
+                            Err(reason) => {
+                                let msg = format!("failed to hot-load '{id}': {reason}");
+                                self.push_plugin_log(msg.clone());
+                                self.pending_batch_installed.clear();
+                                self.plugin_view.install_phase =
+                                    PluginInstallPhase::Failed { error: msg };
+                            }
+                        }
+                    }
+                    PluginManagerEvent::Cancelled { .. } => {
+                        self.pending_batch_installed.clear();
+                        self.plugin_view.install_phase = PluginInstallPhase::Cancelled;
+                    }
+                    PluginManagerEvent::Failed { error, .. } => {
+                        self.pending_batch_installed.clear();
+                        self.plugin_view.install_phase = PluginInstallPhase::Failed { error };
+                    }
+                    PluginManagerEvent::UpdateCheckProgress { completed, total } => {
+                        self.plugin_view.update_check_in_flight = Some((completed, total));
+                    }
+                    PluginManagerEvent::UpdateCheckItem { plugin_id, result } => {
+                        let status = match result {
+                            Ok(UpdateStatus::UpToDate) => PluginUpdateView::UpToDate,
+                            Ok(UpdateStatus::UpdateAvailable { latest_commit, .. }) => {
+                                PluginUpdateView::UpdateAvailable { latest_commit }
+                            }
+                            Err(msg) => PluginUpdateView::Failed(msg),
+                        };
+                        self.plugin_view.update_states.insert(plugin_id, status);
+                    }
+                    PluginManagerEvent::UpdateCheckFinished { rate_limited } => {
+                        self.plugin_view.update_check_in_flight = None;
+                        self.plugin_view.update_rate_limited = rate_limited;
+                    }
+                }
+            }
+            if listings_dirty {
+                self.refresh_plugin_listings();
+            }
+            self.plugin_view.revision = self.plugin_view.revision.wrapping_add(1);
+        }
+        self.plugin_view.clone()
+    }
+
+    fn plugin_manager_action(&mut self, action: PluginManagerAction) {
+        match action {
+            PluginManagerAction::StartInstall {
+                url,
+                target_subpath,
+            } => {
+                self.plugin_view.logs.clear();
+                self.pending_batch_installed.clear();
+                match self
+                    .plugin_manager
+                    .start_install_from_url(url, target_subpath)
+                {
+                    Ok(job_id) => {
+                        self.plugin_view.install_phase = PluginInstallPhase::Downloading {
+                            job_id,
+                            downloaded_bytes: 0,
+                            total_bytes: 0,
+                        };
+                    }
+                    Err(err) => {
+                        self.plugin_view.install_phase = PluginInstallPhase::Failed {
+                            error: err.to_string(),
+                        };
+                    }
+                }
+            }
+            PluginManagerAction::ConfirmRepoSelection {
+                job_id,
+                selected_ids,
+            } => {
+                self.pending_batch_installed.clear();
+                if let Err(err) = self
+                    .plugin_manager
+                    .confirm_repo_selection(job_id, selected_ids)
+                {
+                    self.plugin_view.install_phase = PluginInstallPhase::Failed {
+                        error: err.to_string(),
+                    };
+                }
+            }
+            PluginManagerAction::DiscardRepoSelection { job_id } => {
+                self.pending_batch_installed.clear();
+                self.plugin_manager.discard_repo_selection(job_id);
+            }
+            PluginManagerAction::CancelInstall { job_id } => {
+                self.plugin_manager.cancel_install(job_id);
+            }
+            PluginManagerAction::Uninstall { plugin_id } => {
+                if self.bundled_ids.contains(&plugin_id) {
+                    return;
+                }
+                if !self
+                    .pending_uninstalls
+                    .iter()
+                    .any(|p| p.plugin_id == plugin_id)
+                {
+                    self.pending_uninstalls.push(PendingUninstall {
+                        plugin_id,
+                        drain_frames_remaining: 1,
+                    });
+                }
+            }
+            PluginManagerAction::CheckUpdates => {
+                self.plugin_view.update_rate_limited = false;
+                match self.plugin_manager.start_check_updates() {
+                    Ok(0) => {
+                        self.plugin_view.update_check_in_flight = None;
+                    }
+                    Ok(total) => {
+                        self.plugin_view.update_check_in_flight = Some((0, total));
+                        for rec in &self.plugin_manager.lockfile().plugins {
+                            if !self.bundled_ids.contains(&rec.id)
+                                && matches!(rec.source, PluginSource::GitHost { .. })
+                            {
+                                self.plugin_view
+                                    .update_states
+                                    .insert(rec.id.clone(), PluginUpdateView::Checking);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.plugin_view.update_check_in_flight = None;
+                        self.push_plugin_log(err.to_string());
+                    }
+                }
+            }
+            PluginManagerAction::CancelUpdateCheck => {
+                self.plugin_manager.cancel_check_updates();
+                self.plugin_view.update_check_in_flight = None;
+            }
+        }
+        self.plugin_view.revision = self.plugin_view.revision.wrapping_add(1);
+    }
+
+    fn manifests(&self) -> Vec<PluginManifest> {
+        self.manifests()
+    }
+
     fn tick_render(&mut self) -> Result<RenderTickOutcome, RenderError> {
         // 1 — apply Output Thread attach/detach requests at the tick boundary
         // (the engine is UI-thread owned; single GPU submitter, AM-29).
@@ -1435,7 +1818,16 @@ impl PipelinePort for PipelineSession {
                 };
                 filter_assets[index] = self
                     .resolve_overlay(layer.instance_id, synth_eval, elapsed_ms)
-                    .map(|(slot, _)| slot);
+                    .map(|(slot, array_slice)| {
+                        if let Some(uniform_slot) = layer.uniform_slot {
+                            self.host.set_filter_asset_slice(
+                                uniform_slot,
+                                layer.uniform_len,
+                                array_slice,
+                            );
+                        }
+                        slot
+                    });
             }
         }
 
@@ -1495,6 +1887,9 @@ impl PipelinePort for PipelineSession {
             target_generation,
         };
         self.last_tick = Instant::now();
+        if !self.pending_uninstalls.is_empty() {
+            self.process_pending_uninstalls();
+        }
         Ok(outcome)
     }
 }
@@ -1593,6 +1988,16 @@ impl PipelineSession {
                 .sum::<usize>()
     }
 
+    /// Cached compositor overlay slot for an active layer instance's bundled
+    /// asset (test observability for tombstone slot preservation across
+    /// hot-uninstall and TDR rebuild).
+    #[must_use]
+    pub fn overlay_slot(&self, instance_id: u64, asset_index: usize) -> Option<u32> {
+        self.bundled_slot
+            .get(&(instance_id, asset_index))
+            .map(|asset| asset.slot)
+    }
+
     /// Registers a loaded plugin's lint-passed WGSL as a Tier-1 filter shader
     /// (spec §5.6B). The source comes from the registry's loaded plugin — never
     /// a retyped copy (m4 QA pattern). Construction registers every discovered
@@ -1622,6 +2027,144 @@ impl PipelineSession {
             .collect()
     }
 
+    /// Completes guarded 1-frame-drain hot-uninstalls once the published config
+    /// no longer references `plugin_id` and at least one render frame boundary
+    /// has drained (`spec.md` §6.5). Retries on the next tick on transient
+    /// filesystem errors (e.g. Windows sharing violation).
+    fn process_pending_uninstalls(&mut self) {
+        let mut completed_any = false;
+        let mut i = 0;
+        while i < self.pending_uninstalls.len() {
+            let still_referenced = {
+                let id = &self.pending_uninstalls[i].plugin_id;
+                self.config.layers.iter().any(|l| l.plugin_id == *id)
+            };
+            if still_referenced {
+                i += 1;
+                continue;
+            }
+            if self.pending_uninstalls[i].drain_frames_remaining > 0 {
+                self.pending_uninstalls[i].drain_frames_remaining -= 1;
+                i += 1;
+                continue;
+            }
+            let id = self.pending_uninstalls[i].plugin_id.clone();
+            self.engine.unregister_plugin_shader(&id);
+            self.evict_plugin_assets(&id);
+            self.registry.remove(&id);
+            match self.plugin_manager.finalize_uninstall(&id) {
+                Ok(()) => {
+                    self.pending_uninstalls.swap_remove(i);
+                    self.plugin_view.update_states.remove(&id);
+                    completed_any = true;
+                }
+                Err(err) => {
+                    let msg = format!("uninstall retry pending for '{id}': {err}");
+                    if self.plugin_view.logs.last().map(String::as_str) != Some(&msg) {
+                        self.push_plugin_log(msg);
+                        self.plugin_view.revision = self.plugin_view.revision.wrapping_add(1);
+                    }
+                    i += 1;
+                }
+            }
+        }
+        if completed_any {
+            self.refresh_plugin_listings();
+            self.plugin_view.revision = self.plugin_view.revision.wrapping_add(1);
+        }
+    }
+
+    fn record_plugin_asset_handle(&mut self, instance_id: u64, handle: TextureHandle) {
+        let plugin_id = self.instance_plugin.get(&instance_id).cloned().or_else(|| {
+            self.config
+                .layers
+                .iter()
+                .find(|l| l.instance_id == instance_id)
+                .map(|l| l.plugin_id.clone())
+        });
+        let Some(plugin_id) = plugin_id else {
+            return;
+        };
+        let handles = self.plugin_asset_handles.entry(plugin_id).or_default();
+        if !handles.contains(&handle) {
+            handles.push(handle);
+        }
+    }
+
+    fn evict_asset_handle(&mut self, handle: TextureHandle) {
+        self.engine.evict_overlay_asset(&handle);
+        for handles in self.plugin_asset_handles.values_mut() {
+            handles.retain(|h| *h != handle);
+        }
+        self.plugin_asset_handles
+            .retain(|_, handles| !handles.is_empty());
+    }
+
+    fn evict_plugin_assets(&mut self, plugin_id: &str) {
+        let mut handles = self
+            .plugin_asset_handles
+            .remove(plugin_id)
+            .unwrap_or_default();
+        let instance_ids: BTreeSet<u64> = self
+            .instance_plugin
+            .iter()
+            .filter_map(|(&inst, pid)| (pid == plugin_id).then_some(inst))
+            .collect();
+        self.bundled_slot.retain(|(inst, _), asset| {
+            if instance_ids.contains(inst) {
+                if !handles.contains(&asset.handle) {
+                    handles.push(asset.handle);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.custom_slot.retain(|inst, inner| {
+            if instance_ids.contains(inst) {
+                for asset in inner.values() {
+                    if !handles.contains(&asset.handle) {
+                        handles.push(asset.handle);
+                    }
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.custom_selection
+            .retain(|inst, _| !instance_ids.contains(inst));
+        self.pending_assets.retain(|(handle, kind)| match kind {
+            PendingKind::Bundled { instance_id, .. } | PendingKind::Custom { instance_id, .. } => {
+                let keep = !instance_ids.contains(instance_id);
+                if !keep && !handles.contains(handle) {
+                    handles.push(*handle);
+                }
+                keep
+            }
+        });
+        for inst in &instance_ids {
+            if !self.config.layers.iter().any(|l| l.instance_id == *inst) {
+                self.instance_plugin.remove(inst);
+            }
+        }
+        for handle in handles {
+            self.engine.evict_overlay_asset(&handle);
+        }
+    }
+
+    fn push_plugin_log(&mut self, line: String) {
+        if self.plugin_view.logs.len() >= MAX_PLUGIN_LOGS {
+            self.plugin_view.logs.remove(0);
+        }
+        self.plugin_view.logs.push(line);
+    }
+
+    fn refresh_plugin_listings(&mut self) {
+        self.plugin_view.installed_listings =
+            build_installed_listings(&self.registry, &self.plugin_manager, &self.bundled_ids);
+    }
+
     /// Requests the bundled manifest asset for one overlay layer instance.
     /// Finding 20: dedup is keyed by the FULL source identity (instance +
     /// asset index) — a different bundled asset for the same instance is a
@@ -1643,7 +2186,7 @@ impl PipelineSession {
             .textures_mut()
             .request_asset(instance_hint(instance_id), source);
         self.pending_assets.push((
-            handle.index,
+            handle,
             PendingKind::Bundled {
                 instance_id,
                 asset_index,
@@ -1668,25 +2211,21 @@ impl PipelineSession {
         if cached || pending {
             return;
         }
-        let invalid = if !path.is_file() {
-            Some("file not found")
-        } else {
-            match asset_source_for(path) {
-                Some(_) => None,
-                None => Some("unsupported extension"),
-            }
-        };
-        if let Some(reason) = invalid {
-            self.warn_asset(instance_id, path, reason);
+        if !path.is_file() {
+            self.warn_asset(instance_id, path, "file not found");
             return;
         }
-        let source = asset_source_for(path).expect("validated above");
-        let handle = self
-            .engine
-            .textures_mut()
-            .request_asset(instance_hint(instance_id), source);
+        let Some(source) = asset_source_for(path) else {
+            self.warn_asset(instance_id, path, "unsupported extension");
+            return;
+        };
+        let handle = self.engine.textures_mut().request_asset_with_policy(
+            instance_hint(instance_id),
+            source,
+            AssetResizePolicy::Fit1080p,
+        );
         self.pending_assets.push((
-            handle.index,
+            handle,
             PendingKind::Custom {
                 instance_id,
                 path: path.to_path_buf(),
@@ -1761,19 +2300,22 @@ impl PipelineSession {
                 .retain(|(_, kind)| matches!(kind, PendingKind::Bundled { .. }));
             return;
         }
-        let mut ready: Vec<(u32, PendingKind)> = Vec::new();
+        let mut ready: Vec<(TextureHandle, PendingKind)> = Vec::new();
         self.pending_assets.retain(|entry| {
-            if self.engine.textures().current_handle(entry.0).is_some() {
+            if self.engine.textures().current_handle(entry.0.index) == Some(entry.0) {
                 ready.push((entry.0, entry.1.clone()));
                 false
             } else {
                 true
             }
         });
-        for (index, kind) in ready {
-            let Some(handle) = self.engine.textures().current_handle(index) else {
+        for (pending_handle, kind) in ready {
+            let Some(handle) = self.engine.textures().current_handle(pending_handle.index) else {
                 continue;
             };
+            if handle != pending_handle {
+                continue;
+            }
             let Some(slot) = self.engine.register_overlay_asset(&handle) else {
                 continue;
             };
@@ -1797,9 +2339,11 @@ impl PipelineSession {
                     instance_id,
                     asset_index,
                 } => {
+                    self.record_plugin_asset_handle(instance_id, handle);
                     self.bundled_slot.insert((instance_id, asset_index), asset);
                 }
                 PendingKind::Custom { instance_id, path } => {
+                    self.record_plugin_asset_handle(instance_id, handle);
                     self.custom_slot
                         .entry(instance_id)
                         .or_default()
@@ -1841,7 +2385,7 @@ impl PipelineSession {
         // 2 — generation validation (finding 20). A device recovery bumps the
         // texture generation; the cached handle is stale until re-registered.
         let current = self.engine.textures().current_handle(asset.handle.index);
-        if current != Some(asset.handle) {
+        let refreshed_handle = if current != Some(asset.handle) {
             // Slot gone or still re-decoding: skip the GPU pass (AM-32).
             let handle = current?;
             let slot = self.engine.register_overlay_asset(&handle)?;
@@ -1855,14 +2399,21 @@ impl PipelineSession {
                 .unwrap_or_default();
             asset.delays_ms = delays_ms;
             asset.animated = animated;
-        }
+            Some(handle)
+        } else {
+            None
+        };
         // 3 — GIF slice selection.
         let array_slice = if asset.animated && !asset.delays_ms.is_empty() {
             select_gif_slice(elapsed_ms, &asset.delays_ms)
         } else {
             0
         };
-        Some((asset.slot, array_slice))
+        let slot = asset.slot;
+        if let Some(handle) = refreshed_handle {
+            self.record_plugin_asset_handle(instance_id, handle);
+        }
+        Some((slot, array_slice))
     }
 
     fn frame_context(&self) -> FrameContext {
@@ -1939,12 +2490,15 @@ fn instance_hint(instance_id: u64) -> u32 {
 }
 
 fn asset_source_for(path: &Path) -> Option<AssetSource> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    match extension.as_str() {
-        "png" => Some(AssetSource::PngFile(path.to_path_buf())),
-        "jpg" | "jpeg" => Some(AssetSource::JpegFile(path.to_path_buf())),
-        "gif" => Some(AssetSource::GifFile(path.to_path_buf())),
-        _ => None,
+    let extension = path.extension()?.to_str()?;
+    if extension.eq_ignore_ascii_case("png") {
+        Some(AssetSource::PngFile(path.to_path_buf()))
+    } else if extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg") {
+        Some(AssetSource::JpegFile(path.to_path_buf()))
+    } else if extension.eq_ignore_ascii_case("gif") {
+        Some(AssetSource::GifFile(path.to_path_buf()))
+    } else {
+        None
     }
 }
 
@@ -1972,6 +2526,115 @@ fn publish_status(status_tx: &Sender<StatusSnapshot>, sink_state: SinkState) {
         sink_state,
         asset_warnings: Vec::new(),
     });
+}
+
+fn build_installed_listings(
+    registry: &PluginRegistry,
+    manager: &PluginManager,
+    bundled_ids: &BTreeSet<String>,
+) -> Vec<PluginListing> {
+    let lock = manager.lockfile();
+    let mut listings = Vec::new();
+    for diag in registry.plugins() {
+        let Some(plugin) = registry.get(&diag.plugin_id) else {
+            continue;
+        };
+        let manifest = &plugin.manifest;
+        let pkg_dir = registry
+            .package_dir(&diag.plugin_id)
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let is_bundled = bundled_ids.contains(&diag.plugin_id);
+        let record = (!is_bundled).then(|| lock.get(&diag.plugin_id)).flatten();
+        let (source, verification, sha256_prefix, default_publisher, default_homepage) =
+            if is_bundled {
+                (
+                    PluginSource::LocalPath {
+                        path: pkg_dir.clone(),
+                    },
+                    VerificationBadge::Bundled,
+                    None,
+                    "GreenCam".to_owned(),
+                    None,
+                )
+            } else if let Some(rec) = record {
+                let verification = match &rec.source {
+                    PluginSource::Marketplace { .. } => VerificationBadge::VerifiedMarketplace,
+                    PluginSource::GitHost { .. } => VerificationBadge::UnverifiedCommunity,
+                    PluginSource::LocalPath { .. } => VerificationBadge::Bundled,
+                };
+                let (owner, homepage) = match &rec.source {
+                    PluginSource::GitHost { repo, .. } => (
+                        repo.split('/').next().unwrap_or("Community").to_owned(),
+                        Some(format!("https://github.com/{repo}")),
+                    ),
+                    _ => ("Community".to_owned(), None),
+                };
+                let prefix = rec
+                    .sha256()
+                    .filter(|s| s.len() >= 8)
+                    .map(|s| s[..8].to_owned());
+                (rec.source.clone(), verification, prefix, owner, homepage)
+            } else {
+                (
+                    PluginSource::LocalPath {
+                        path: pkg_dir.clone(),
+                    },
+                    VerificationBadge::UnverifiedCommunity,
+                    None,
+                    "Community".to_owned(),
+                    None,
+                )
+            };
+        let icon = manifest
+            .icon
+            .as_deref()
+            .map(|rel| PluginIconRef::LocalFile(pkg_dir.join(rel)));
+        listings.push(PluginListing {
+            id: manifest.id.clone(),
+            name: manifest
+                .name
+                .clone()
+                .unwrap_or_else(|| humanize_plugin_id(&manifest.id)),
+            publisher: manifest.publisher.clone().unwrap_or(default_publisher),
+            version: manifest.version.clone(),
+            released_at: manifest.released_at.clone(),
+            description: manifest.description.clone().unwrap_or_default(),
+            icon,
+            homepage_url: manifest.homepage.clone().or(default_homepage),
+            source,
+            requires: manifest.requires.clone(),
+            tier: PluginTier::Tier1Declarative,
+            verification,
+            sha256_prefix,
+        });
+    }
+    listings.sort_by_key(|a| a.name.to_lowercase());
+    listings
+}
+
+fn humanize_plugin_id(id: &str) -> String {
+    let mut out = String::with_capacity(id.len());
+    for (idx, word) in id.split(['-', '_', '.']).enumerate() {
+        if word.is_empty() {
+            continue;
+        }
+        if idx > 0 && !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            for ch in first.to_uppercase() {
+                out.push(ch);
+            }
+            out.push_str(chars.as_str());
+        }
+    }
+    if out.is_empty() {
+        id.to_owned()
+    } else {
+        out
+    }
 }
 
 #[cfg(test)]
@@ -2556,8 +3219,17 @@ mod tests {
             .expect("custom A cached")
             .handle;
 
-        // Switch to B: the stale A entry is invalidated at publish.
+        // Switch to B: the stale A entry is invalidated and evicted from GPU/VRAM at publish.
+        let vram_with_a = session.engine.textures().total_vram_bytes();
         session.publish_config(layered_config(Some(asset_b.clone())));
+        assert!(
+            session.engine.textures().resolve(&handle_a).is_none(),
+            "stale A texture must be evicted from TextureManager on publish"
+        );
+        assert!(
+            session.engine.textures().total_vram_bytes() < vram_with_a,
+            "VRAM accounting must drop immediately when A is replaced by B"
+        );
         assert!(
             !session
                 .custom_slot
@@ -3009,5 +3681,307 @@ mod tests {
             left, right,
             "green-backdrop cutout must differ between masked bg ({left:?}) and fg ({right:?})"
         );
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let offset = out.len() as u32;
+            let crc = crc32(data);
+            let len = data.len() as u32;
+            let name_bytes = name.as_bytes();
+            let name_len = name_bytes.len() as u16;
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&len.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        out.extend_from_slice(&central);
+        let count = entries.len() as u16;
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn spawn_zip_server(archive: Arc<std::sync::Mutex<Vec<u8>>>) -> (String, Arc<AtomicBool>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        thread::spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("info/refs") {
+                    let pkt = "0000";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pkt}",
+                        pkt.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let body = archive.lock().expect("archive lock").clone();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+            }
+        });
+        (format!("http://{addr}"), stop)
+    }
+
+    fn filter_plugin_zip(version: &str, tint_g: f32) -> Vec<u8> {
+        let manifest = format!(
+            "api_version = 1\n\
+             id = \"hot-demo\"\n\
+             version = \"{version}\"\n\
+             name = \"Hot Demo\"\n\
+             publisher = \"Test\"\n\
+             description = \"Hot-load test filter\"\n\
+             kind = \"filter\"\n\
+             requires = []\n\
+             [[shaders]]\n\
+             name = \"demo\"\n\
+             path = \"shaders/filter.wgsl\"\n\
+             entry = \"fs_main\"\n\
+             vertex_entry = \"vs_main\"\n\
+             scale = 1.0\n\
+             scope = \"All\"\n\
+             blend = \"Replace\"\n\
+             [[params]]\n\
+             name = \"amount\"\n\
+             kind = \"slider\"\n\
+             index = 0\n\
+             default = 1.0\n\
+             min = 0.0\n\
+             max = 1.0\n"
+        );
+        let wgsl = format!(
+            "struct Uniforms {{\n\
+                 dt_sec: f32,\n\
+                 time_sec: f32,\n\
+                 width: f32,\n\
+                 height: f32,\n\
+                 opacity: f32,\n\
+                 scope: u32,\n\
+                 matte_threshold: f32,\n\
+                 _pad: u32,\n\
+                 amount: f32,\n\
+             }}\n\
+             @group(0) @binding(0) var<uniform> uniforms: Uniforms;\n\
+             @group(0) @binding(1) var src_tex: texture_2d<f32>;\n\
+             @group(0) @binding(2) var cam_tex: texture_2d<f32>;\n\
+             @group(0) @binding(3) var mask_tex: texture_2d<f32>;\n\
+             @group(0) @binding(4) var linear_sampler: sampler;\n\
+             struct VertexOut {{\n\
+                 @builtin(position) position: vec4<f32>,\n\
+                 @location(0) uv: vec2<f32>,\n\
+             }}\n\
+             const TRI: array<vec2<f32>, 3> = array<vec2<f32>, 3>(\n\
+                 vec2<f32>(0.0, 0.0), vec2<f32>(2.0, 0.0), vec2<f32>(0.0, 2.0));\n\
+             @vertex fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOut {{\n\
+                 let xy = TRI[idx];\n\
+                 var out: VertexOut;\n\
+                 out.position = vec4<f32>(xy * 2.0 - 1.0, 0.0, 1.0);\n\
+                 out.uv = xy;\n\
+                 return out;\n\
+             }}\n\
+             @fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {{\n\
+                 let uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);\n\
+                 let c = textureSample(src_tex, linear_sampler, uv);\n\
+                 return vec4<f32>(c.r, {tint_g:.2} * uniforms.amount, c.b, c.a);\n\
+             }}\n"
+        );
+        build_stored_zip(&[
+            ("demo-main/manifest.toml", manifest.as_bytes()),
+            ("demo-main/shaders/filter.wgsl", wgsl.as_bytes()),
+        ])
+    }
+
+    fn wait_installed_version(session: &mut PipelineSession, expected: &str) -> PluginManagerView {
+        for _ in 0..400 {
+            let view = session.poll_plugin_manager_view();
+            if let PluginInstallPhase::Installed { items } = &view.install_phase {
+                if items.iter().any(|i| i.listing.version == expected) {
+                    return view;
+                }
+            }
+            if let PluginInstallPhase::Failed { error } = &view.install_phase {
+                panic!("install failed unexpectedly: {error}");
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("plugin install for version {expected} timed out");
+    }
+
+    #[test]
+    fn hot_load_upgrade_and_guarded_uninstall_filter_plugin() {
+        let user_dir =
+            std::env::temp_dir().join(format!("greencam-pipeline-m5b-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&user_dir);
+        std::fs::create_dir_all(&user_dir).expect("create user plugins dir");
+
+        let archive = Arc::new(std::sync::Mutex::new(filter_plugin_zip("1.0.0", 0.25)));
+        let (base_url, stop) = spawn_zip_server(Arc::clone(&archive));
+        let dir = plugins_dir();
+
+        let mut session = PipelineSession::new_headless_mock_with_user_plugins(
+            &[dir.as_path()],
+            mock_req(160, 120, 60),
+            user_dir.clone(),
+            Some(base_url),
+        )
+        .expect("headless session with temp user plugins dir");
+
+        // 1. Bundled plugins are classified as bundled; user dir starts empty.
+        assert!(session.bundled_ids.contains("tint-color"));
+        assert!(!session.bundled_ids.contains("acme-demo-hot-demo"));
+
+        // 2. Install v1.0.0 -> hot-loads into registry + manifests without restart.
+        session.plugin_manager_action(PluginManagerAction::StartInstall {
+            url: "https://github.com/acme/demo".to_owned(),
+            target_subpath: None,
+        });
+        let view_v1 = wait_installed_version(&mut session, "1.0.0");
+        assert!(view_v1
+            .installed_listings
+            .iter()
+            .any(|l| l.id == "acme-demo-hot-demo"));
+        assert_eq!(
+            session
+                .registry
+                .get("acme-demo-hot-demo")
+                .unwrap()
+                .manifest
+                .version,
+            "1.0.0"
+        );
+        assert!(session
+            .manifests()
+            .iter()
+            .any(|m| m.id == "acme-demo-hot-demo"));
+
+        // Activate layer and render frames.
+        let mut layer = session
+            .registry
+            .instantiate_layer("acme-demo-hot-demo", 99)
+            .expect("instantiate hot-demo");
+        layer.enabled = true;
+        session.publish_config(Arc::new(PipelineConfig {
+            layers: vec![layer],
+            ..PipelineConfig::default()
+        }));
+        tick_n(&mut session, 2);
+
+        // 3. Upgrade to v2.0.0 -> unregisters old shader + reloads + replaces shader.
+        *archive.lock().expect("archive lock") = filter_plugin_zip("2.0.0", 0.9);
+        session.plugin_manager_action(PluginManagerAction::StartInstall {
+            url: "https://github.com/acme/demo".to_owned(),
+            target_subpath: None,
+        });
+        let _view_v2 = wait_installed_version(&mut session, "2.0.0");
+        assert_eq!(
+            session
+                .registry
+                .get("acme-demo-hot-demo")
+                .unwrap()
+                .manifest
+                .version,
+            "2.0.0"
+        );
+        tick_n(&mut session, 2);
+
+        // 4. Guarded uninstall: stays queued while config still references hot-demo.
+        let pkg_dir = user_dir.join("acme-demo-hot-demo.gcplug");
+        assert!(pkg_dir.is_dir());
+        session.plugin_manager_action(PluginManagerAction::Uninstall {
+            plugin_id: "acme-demo-hot-demo".to_owned(),
+        });
+        session.tick_render().expect("tick while referenced");
+        assert!(pkg_dir.is_dir(), "must not uninstall while layer is active");
+        assert!(session.registry.get("acme-demo-hot-demo").is_some());
+
+        // Publish config without hot-demo: tick 1 drains 1->0, tick 2 finalizes.
+        session.publish_config(Arc::new(PipelineConfig::default()));
+        session.tick_render().expect("drain tick 1");
+        assert!(
+            pkg_dir.is_dir(),
+            "must wait 1 full frame boundary before delete"
+        );
+        session.tick_render().expect("drain tick 2");
+        assert!(
+            !pkg_dir.exists(),
+            "plugin directory must be removed after drain"
+        );
+        assert!(session.registry.get("acme-demo-hot-demo").is_none());
+        let final_view = session.poll_plugin_manager_view();
+        assert!(!final_view
+            .installed_listings
+            .iter()
+            .any(|l| l.id == "acme-demo-hot-demo"));
+
+        stop.store(true, Ordering::Release);
+        let _ = std::fs::remove_dir_all(&user_dir);
     }
 }
