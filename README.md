@@ -119,6 +119,8 @@ as the source of truth for the distro matrix — keep both in sync.
 | Architecture, decisions, and what research verified | [`docs/greencam_architecture_design_document.md`](docs/greencam_architecture_design_document.md) |
 | The docs process: metadata block, status vocabulary, the doc gate | [`docs/README.md`](docs/README.md) |
 | The v2 design stack: component map, five plane specs, roadmap | [`docs/design/README.md`](docs/design/README.md) |
+| Plugin developer guide: repo layouts, `manifest.toml`, starters, publishing | [`docs/plugin-developer-guide.md`](docs/plugin-developer-guide.md) |
+| Plugin framework SDK: pipeline flow, data channels, Tier-1/Tier-2 ABI, limits | [`docs/plugin-framework-sdk.md`](docs/plugin-framework-sdk.md) |
 | Host-OS boundary: capture, virtual cameras, install and permission states (design doc §9) | same document, §9 |
 | contributor and coding-agent workflow | [`AGENTS.md`](AGENTS.md) |
 | Frozen v1 app (bug fixes only) | [`boneyard/README.md`](boneyard/README.md) |

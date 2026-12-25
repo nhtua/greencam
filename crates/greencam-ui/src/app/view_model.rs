@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 
 use greencam_core::{BlendMode, LayerScope, PassScale, StageSummary};
+use greencam_plugin::state::PluginDiagnostics;
 
 use crate::app::command::RightRailTab;
 use crate::app::persistence::LoadIssue;
@@ -61,6 +62,12 @@ pub struct LayerRowView {
     pub scope: LayerScope,
     pub blend: BlendMode,
     pub scale: PassScale,
+    /// M7: `true` when the backing plugin is in `PluginState::Trapped`.
+    pub is_trapped: bool,
+    /// M7: `true` when an enabled interactive layer ran with zero GPU passes.
+    pub is_idle_zero_gpu: bool,
+    /// M7: last recorded trap reason from `PluginDiagnostics`, if any.
+    pub last_trap_reason: Option<String>,
 }
 
 /// Viewport stage state carried in [`UiViewModel::viewport`] (spec §6.3).
@@ -151,6 +158,10 @@ pub struct DiagnosticsView {
     pub ai_decoupled_30hz: bool,
     pub ai_cpu_ep_fallback: bool,
     pub gpu_gate_applicable: bool,
+    /// M7: folded `StageId::Control` (`wasmi`) timing summary.
+    pub control_stage: Option<StageSummary>,
+    /// M7: latest per-plugin lifecycle and trap diagnostics.
+    pub plugin_diagnostics: Vec<PluginDiagnostics>,
 }
 
 /// Host remediation banner state (spec §6.4, `01` §6). Task 6 fills this in

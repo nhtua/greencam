@@ -524,6 +524,16 @@ impl StringTable {
             StrKey::PluginErrorBundledCollision => {
                 "This plugin ID matches a bundled GreenCam plugin. The bundled plugin was left unchanged."
             }
+            // ---- M7 Tier-2 Interactive Plugins (additive; see keys.rs) ----
+            StrKey::Tier2WasmBadge => "Wasm",
+            StrKey::Tier2IdleZeroGpu => "Idle (0 ms GPU)",
+            StrKey::Tier2TrappedClickReset => "Trapped — Click to reset",
+            StrKey::PluginTrappedBannerTitle => "Plugin paused after a runtime fault",
+            StrKey::PluginResetAndReenable => "Reset & Re-enable",
+            StrKey::StageControlWasm => "Control (Wasm)",
+            StrKey::PluginDiagTraps => "Traps",
+            StrKey::PluginDiagOverruns => "Overruns",
+            StrKey::BlendFixedByShader => "fixed by shader",
         }
     }
 

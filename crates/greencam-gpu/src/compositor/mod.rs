@@ -142,6 +142,26 @@ pub struct FilterPluginShaderDesc<'a> {
     pub has_asset_binding: bool,
 }
 
+/// Tier-2 interactive plugin shader registration request (M7 spec §6.4).
+/// `Additive` and `SrcOver` blend in place onto `targets[*current].srgb_view`
+/// (`LoadOp::Load`, 0 ping-pong swaps) using the 4-binding
+/// `interactive_blend_bgl`. `Replace` reuses the 5-binding `filter_plugin_bgl`
+/// and writes `targets[1 - *current].view` (`LoadOp::Clear`, 1 swap).
+#[derive(Clone, Copy, Debug)]
+pub struct InteractivePluginShaderDesc<'a> {
+    /// Plugin identifier matched against `LayerInstance::plugin_id`.
+    pub plugin_id: &'a str,
+    /// WGSL source, validated at registration (never on the hot path).
+    pub wgsl: &'a str,
+    /// Vertex entry point name.
+    pub vertex_entry: &'a str,
+    /// Fragment entry point name.
+    pub fragment_entry: &'a str,
+    /// Registered hardware blend mode (`encode_interactive` dispatches on this
+    /// baked mode, never on mutable `LayerInstance::blend`).
+    pub blend: BlendMode,
+}
+
 /// Which dispatch a registered plugin shader serves (spec §5.6B):
 /// `Interactive` plugins bind the single M2 uniform (group 0 binding 0 only);
 /// `Filter` plugins bind the full 5-binding Tier-1 filter layout and run
@@ -243,14 +263,22 @@ struct PluginEntry {
     bind_group: Option<wgpu::BindGroup>,
     /// Which dispatch serves this plugin (spec §5.6B).
     kind: PluginShaderKind,
+    /// Baked hardware blend mode (M7 spec §6.4). `encode_interactive` dispatches
+    /// on this registered mode, never on mutable `LayerInstance::blend`.
+    blend: BlendMode,
     /// `true` when this Tier-1 filter pipeline includes `@group(1)` asset
     /// bindings (reusing `overlay_bgl`).
     has_asset_binding: bool,
-    /// `Filter` plugins only: the two ping-pong-state bind groups over the
-    /// plugin's ring and the shared 5-binding filter layout (`src_tex` = the
-    /// active target, `cam_tex`, `mask_tex`, `linear_sampler`). `None` until
-    /// [`Self::sync_pipelines`] builds the pair; the frame loop skips cleanly
-    /// while it is `None` (never a built-in fallback).
+    /// Tier-2 `Interactive` plugins with `Additive`/`SrcOver` only: 4-binding
+    /// bind group over this plugin's own uniform ring, `cam_tex`, `mask_tex`,
+    /// and `linear_sampler`. `None` until [`Self::sync_pipelines`] builds it.
+    interactive_blend_bg: Option<wgpu::BindGroup>,
+    /// `Filter` plugins (and Tier-2 `Interactive` `Replace` plugins) only: the
+    /// two ping-pong-state bind groups over the plugin's ring and the shared
+    /// 5-binding filter layout (`src_tex` = the active target, `cam_tex`,
+    /// `mask_tex`, `linear_sampler`). `None` until [`Self::sync_pipelines`]
+    /// builds the pair; the frame loop skips cleanly while it is `None` (never
+    /// a built-in fallback).
     filter_bind_groups: Option<[wgpu::BindGroup; 2]>,
 }
 
@@ -507,9 +535,15 @@ pub struct LayerCompositor<'m> {
     /// Shared Tier-1 filter plugin layout (spec §5.6B): uniform
     /// (`VERTEX | FRAGMENT`, dynamic offset) + `src_tex` + `cam_tex` +
     /// `mask_tex` + `linear_sampler`. Created once in `build`; every
-    /// `Filter`-kind plugin binds it (rebuilt per ping-pong state in
-    /// `sync_pipelines`).
+    /// `Filter`-kind plugin (and Tier-2 `Interactive` `Replace` plugin) binds
+    /// it (rebuilt per ping-pong state in `sync_pipelines`).
     filter_plugin_bgl: wgpu::BindGroupLayout,
+    /// Shared Tier-2 interactive blend layout (M7 spec §6.4): dynamic uniform
+    /// (`VERTEX | FRAGMENT`, `MAX_UNIFORM_BYTES`) + `cam_tex` + `mask_tex` +
+    /// `linear_sampler`. Created once in `build`; every `Additive`/`SrcOver`
+    /// interactive plugin builds its own per-`PluginEntry` bind group over its
+    /// distinct `uniform_ring` in `sync_pipelines`.
+    interactive_blend_bgl: wgpu::BindGroupLayout,
     overlay_bgl: wgpu::BindGroupLayout,
     blit_layout: wgpu::PipelineLayout,
     cutout_layout: wgpu::PipelineLayout,
@@ -659,6 +693,27 @@ impl<'m> LayerCompositor<'m> {
                 sampler_entry(4),
             ],
         });
+        // Tier-2 interactive blend layout (M7 spec §6.4): dynamic uniform
+        // (visible to VERTEX | FRAGMENT), `cam_tex`, `mask_tex`, `linear_sampler`.
+        let interactive_blend_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("greencam-compositor-interactive-blend-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    texture_entry(1, wgpu::TextureViewDimension::D2),
+                    texture_entry(2, wgpu::TextureViewDimension::D2),
+                    sampler_entry(3),
+                ],
+            });
         let overlay_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("greencam-compositor-overlay-bgl"),
             entries: &[
@@ -809,6 +864,7 @@ impl<'m> LayerCompositor<'m> {
             cutout_bgl,
             filter_bgl,
             filter_plugin_bgl,
+            interactive_blend_bgl,
             overlay_bgl,
             blit_layout,
             cutout_layout,
@@ -970,6 +1026,47 @@ fn filter_plugin_bg(
             },
             wgpu::BindGroupEntry {
                 binding: 4,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+/// One Tier-2 interactive blend bind group (M7 spec §6.4): the plugin's own
+/// uniform ring at offset 0 sized one `MAX_UNIFORM_BYTES` slot (dynamic
+/// offset), then `cam_tex`, `mask_tex`, `linear_sampler` — binding order of
+/// the shared `interactive_blend_bgl`.
+fn interactive_blend_plugin_bg(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    ring: &wgpu::Buffer,
+    cam_view: &wgpu::TextureView,
+    mask_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    label: &str,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: ring,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(MAX_UNIFORM_BYTES as u64),
+                }),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(cam_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(mask_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
                 resource: wgpu::BindingResource::Sampler(sampler),
             },
         ],
@@ -1382,38 +1479,79 @@ impl<'m> LayerCompositor<'m> {
         self.cutout_bind_groups = Some([cutout_a, cutout_b]);
         self.filter_bind_groups = Some([filter_a, filter_b]);
 
-        // Tier-1 filter plugin bind groups (spec §5.6B): one pair per registered
-        // `Filter`-kind plugin over the plugin's own uniform ring and the shared
-        // 5-binding layout (`src_tex` = each ping-pong state's source). Rebuilt
-        // with the targets and mask view on every sync, exactly like the
-        // built-in filter pairs; the frame loop skips a plugin cleanly while a
-        // pair is still `None`.
+        // Tier-1 filter and Tier-2 interactive plugin bind groups (spec §5.6B,
+        // M7 spec §6.4): rebuilt with the targets, camera view, and mask view
+        // on every sync. Legacy M2 `PluginShaderDesc` entries carry
+        // `bind_group: Some(_)` and keep their single uniform bind group.
         for entry in self.plugins.iter_mut() {
-            if entry.kind != PluginShaderKind::Filter {
-                continue;
+            match entry.kind {
+                PluginShaderKind::Filter => {
+                    entry.filter_bind_groups = Some([
+                        filter_plugin_bg(
+                            &self.device,
+                            &self.filter_plugin_bgl,
+                            &entry.uniform_ring,
+                            &self.targets[0].view,
+                            &cam_view,
+                            mask_view,
+                            &self.linear_sampler,
+                            "greencam-compositor-filter-plugin-bg-a",
+                        ),
+                        filter_plugin_bg(
+                            &self.device,
+                            &self.filter_plugin_bgl,
+                            &entry.uniform_ring,
+                            &self.targets[1].view,
+                            &cam_view,
+                            mask_view,
+                            &self.linear_sampler,
+                            "greencam-compositor-filter-plugin-bg-b",
+                        ),
+                    ]);
+                }
+                PluginShaderKind::Interactive => {
+                    if entry.bind_group.is_some() {
+                        continue;
+                    }
+                    match entry.blend {
+                        BlendMode::Additive | BlendMode::SrcOver => {
+                            entry.interactive_blend_bg = Some(interactive_blend_plugin_bg(
+                                &self.device,
+                                &self.interactive_blend_bgl,
+                                &entry.uniform_ring,
+                                &cam_view,
+                                mask_view,
+                                &self.linear_sampler,
+                                "greencam-compositor-interactive-blend-bg",
+                            ));
+                        }
+                        BlendMode::Replace => {
+                            entry.filter_bind_groups = Some([
+                                filter_plugin_bg(
+                                    &self.device,
+                                    &self.filter_plugin_bgl,
+                                    &entry.uniform_ring,
+                                    &self.targets[0].view,
+                                    &cam_view,
+                                    mask_view,
+                                    &self.linear_sampler,
+                                    "greencam-compositor-interactive-replace-bg-a",
+                                ),
+                                filter_plugin_bg(
+                                    &self.device,
+                                    &self.filter_plugin_bgl,
+                                    &entry.uniform_ring,
+                                    &self.targets[1].view,
+                                    &cam_view,
+                                    mask_view,
+                                    &self.linear_sampler,
+                                    "greencam-compositor-interactive-replace-bg-b",
+                                ),
+                            ]);
+                        }
+                    }
+                }
             }
-            entry.filter_bind_groups = Some([
-                filter_plugin_bg(
-                    &self.device,
-                    &self.filter_plugin_bgl,
-                    &entry.uniform_ring,
-                    &self.targets[0].view,
-                    &cam_view,
-                    mask_view,
-                    &self.linear_sampler,
-                    "greencam-compositor-filter-plugin-bg-a",
-                ),
-                filter_plugin_bg(
-                    &self.device,
-                    &self.filter_plugin_bgl,
-                    &entry.uniform_ring,
-                    &self.targets[1].view,
-                    &cam_view,
-                    mask_view,
-                    &self.linear_sampler,
-                    "greencam-compositor-filter-plugin-bg-b",
-                ),
-            ]);
         }
 
         // Blur-chain / scaled-filter bind groups (AM-28): same binding shape as
@@ -1944,7 +2082,154 @@ impl<'m> LayerCompositor<'m> {
             uniform_ring,
             bind_group: Some(bind_group),
             kind: PluginShaderKind::Interactive,
+            blend: BlendMode::Replace,
             has_asset_binding: false,
+            interactive_blend_bg: None,
+            filter_bind_groups: None,
+        });
+        Ok(())
+    }
+
+    /// Register one Tier-2 interactive plugin shader (M7 spec §6.4):
+    /// `Additive` and `SrcOver` target `Rgba8UnormSrgb` with hardware blending
+    /// over `interactive_blend_bgl` (0 ping-pong swaps). `Replace` targets
+    /// `Rgba8Unorm` with `blend: None` over `filter_plugin_bgl` (1 swap).
+    /// Bind groups are built in [`Self::sync_pipelines`], never here.
+    pub fn register_interactive_plugin_shader(
+        &mut self,
+        desc: InteractivePluginShaderDesc<'_>,
+    ) -> Result<(), CompositorError> {
+        if self
+            .plugins
+            .iter()
+            .any(|entry| entry.plugin_id == desc.plugin_id)
+        {
+            return Err(CompositorError::ShaderRejected(Cow::Borrowed(
+                "duplicate plugin_id",
+            )));
+        }
+        if self.plugins.len() >= self.limits.max_plugin_shaders {
+            return Err(CompositorError::ShaderRejected(Cow::Borrowed(
+                "plugin shader registration cap exceeded (GpuLimits::max_plugin_shaders)",
+            )));
+        }
+        let validated = validate_plugin_wgsl(desc.wgsl, &self.limits).map_err(plugin_error)?;
+        let has_vertex = validated
+            .entry_points()
+            .iter()
+            .any(|ep| ep.name == desc.vertex_entry && ep.stage == naga::ShaderStage::Vertex);
+        let has_fragment = validated
+            .entry_points()
+            .iter()
+            .any(|ep| ep.name == desc.fragment_entry && ep.stage == naga::ShaderStage::Fragment);
+        if !has_vertex || !has_fragment {
+            return Err(CompositorError::ShaderRejected(Cow::Borrowed(
+                "plugin WGSL is missing the declared vertex/fragment entry points",
+            )));
+        }
+
+        let module = self
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("greencam-compositor-interactive-plugin"),
+                source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(desc.wgsl)),
+            });
+        let (layout, target_format, blend_state) = match desc.blend {
+            BlendMode::Additive => (
+                pipeline_layout(
+                    &self.device,
+                    "greencam-compositor-interactive-blend-pl",
+                    &self.interactive_blend_bgl,
+                ),
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::Zero,
+                        dst_factor: wgpu::BlendFactor::One,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+            ),
+            BlendMode::SrcOver => (
+                pipeline_layout(
+                    &self.device,
+                    "greencam-compositor-interactive-blend-pl",
+                    &self.interactive_blend_bgl,
+                ),
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                Some(wgpu::BlendState {
+                    color: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                    alpha: wgpu::BlendComponent {
+                        src_factor: wgpu::BlendFactor::One,
+                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                        operation: wgpu::BlendOperation::Add,
+                    },
+                }),
+            ),
+            BlendMode::Replace => (
+                pipeline_layout(
+                    &self.device,
+                    "greencam-compositor-interactive-replace-pl",
+                    &self.filter_plugin_bgl,
+                ),
+                wgpu::TextureFormat::Rgba8Unorm,
+                None,
+            ),
+        };
+        let pipeline = self
+            .device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("greencam-compositor-interactive-plugin-pipeline"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some(desc.vertex_entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(desc.fragment_entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: blend_state,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+        let uniform_ring = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("greencam-compositor-interactive-plugin-ring"),
+            size: self.limits.max_layers as u64 * MAX_UNIFORM_BYTES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.plugins.push(PluginEntry {
+            plugin_id: desc.plugin_id.to_owned(),
+            pipeline,
+            uniform_ring,
+            bind_group: None,
+            kind: PluginShaderKind::Interactive,
+            blend: desc.blend,
+            has_asset_binding: false,
+            interactive_blend_bg: None,
             filter_bind_groups: None,
         });
         Ok(())
@@ -2058,7 +2343,9 @@ impl<'m> LayerCompositor<'m> {
             uniform_ring,
             bind_group: None,
             kind: PluginShaderKind::Filter,
+            blend: BlendMode::Replace,
             has_asset_binding: desc.has_asset_binding,
+            interactive_blend_bg: None,
             // Built in `sync_pipelines` (needs the camera/mask views); the
             // frame loop skips cleanly while `None`.
             filter_bind_groups: None,

@@ -26,12 +26,15 @@ use std::time::Duration;
 
 use greencam_core::{
     layer::{
-        BlendMode, LayerInstance, LayerKind, LayerScope, OutputPreset, PassScale, PipelineConfig,
+        BlendMode, LayerInstance, LayerKind, LayerScope, MatteEdge, OutputPreset, PassScale,
+        PipelineConfig,
     },
     Capture, CaptureReq, FrameFormat, HostError, MockCapture,
 };
 use greencam_gpu::{
-    compositor::{LayerFrameInput, OverlayInstanceInput, PluginShaderDesc},
+    compositor::{
+        InteractivePluginShaderDesc, LayerFrameInput, OverlayInstanceInput, PluginShaderDesc,
+    },
     ingest::{GpuContext, IngestPipeline},
     limits::{GpuLimits, ShaderHealth},
     matte::MASK_SIZE,
@@ -597,4 +600,145 @@ fn unquarantine_failure_keeps_shader_quarantined() {
 #[test]
 fn hardware_device_lost_recovery_amdgpu_gpu_recover() {
     run_seven_step_recovery();
+}
+
+const INTERACTIVE_BLEND_WGSL: &str = r#"
+@group(0) @binding(0) var<uniform> tint: vec4<f32>;
+@group(0) @binding(1) var cam_tex: texture_2d<f32>;
+@group(0) @binding(2) var mask_tex: texture_2d<f32>;
+@group(0) @binding(3) var lin_sampler: sampler;
+
+const TRIANGLE_XY: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
+    vec2<f32>(0.0, 0.0),
+    vec2<f32>(2.0, 0.0),
+    vec2<f32>(0.0, 2.0),
+);
+
+struct VOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> VOut {
+    let xy = TRIANGLE_XY[index];
+    var out: VOut;
+    out.position = vec4<f32>(xy * 2.0 - 1.0, 0.0, 1.0);
+    out.uv = xy;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+    let uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
+    let m = textureSample(mask_tex, lin_sampler, uv).r;
+    return tint * m;
+}
+"#;
+
+fn vec4_uniform(values: [f32; 4]) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    for (i, v) in values.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+    }
+    bytes
+}
+
+/// M7 §6.4: TDR quarantines a Tier-2 interactive shader and
+/// `unquarantine_shader` re-registers it via `register_interactive_plugin_shader`
+/// with its exact baked `BlendMode` and triggers `need_sync` to rebuild its
+/// bind group.
+#[test]
+fn interactive_tier2_tdr_quarantines_and_unquarantine_restores_blend_and_bg() {
+    const ID: &str = "interactive-blend-tdr";
+    let (mut engine, mut capture) = build_engine();
+    let device = engine.ctx().device().clone();
+    let queue = engine.ctx().queue().clone();
+    let mask = half_mask(255);
+    engine.upload_matte_mask(&mask);
+    feed(&mut engine, &mut capture);
+
+    // Deliberately set mutable layer.blend = Replace; baked mode is Additive.
+    let mut interactive = layer(1, LayerKind::Interactive, ID);
+    interactive.blend = BlendMode::Replace;
+    let mut cfg = config(vec![interactive]);
+    cfg.matte_edge = MatteEdge {
+        feather_px: 0,
+        threshold: 0.5,
+    };
+    let red_boost = vec4_uniform([0.5, 0.0, 0.0, 0.5]);
+    let inputs = [rt_plugin(1, &red_boost)];
+
+    // Baseline frame before registration establishes the raw capture pixel and
+    // clears need_sync so registration must set it itself.
+    let base_left = {
+        let frame = engine.render_frame(&cfg, &inputs).expect("baseline frame");
+        assert_eq!(frame.render_passes_executed, 1);
+        pixel(&device, &queue, frame.texture, 160, 180)
+    };
+
+    engine
+        .register_interactive_plugin_shader(InteractivePluginShaderDesc {
+            plugin_id: ID,
+            wgsl: INTERACTIVE_BLEND_WGSL,
+            vertex_entry: "vs_main",
+            fragment_entry: "fs_main",
+            blend: BlendMode::Additive,
+        })
+        .expect("register interactive shader");
+
+    // Pre-loss frame: Additive in place (0 swaps), red lifted on mask half.
+    {
+        let frame = engine.render_frame(&cfg, &inputs).expect("pre-loss frame");
+        assert_eq!(frame.render_passes_executed, 2);
+        assert_eq!(frame.ping_pong_swaps, 0);
+        let px = pixel(&device, &queue, frame.texture, 160, 180);
+        assert!(
+            px[0] > base_left[0],
+            "pre-loss additive pass must lift red: base={base_left:?}, got={px:?}"
+        );
+    }
+
+    // Trigger TDR recovery: shader quarantines.
+    engine.ctx().simulate_device_lost();
+    let err = engine.render_frame(&cfg, &inputs).unwrap_err();
+    assert!(matches!(
+        err,
+        RenderError::DeviceLost(HostError::GpuDeviceLost)
+    ));
+    assert_eq!(engine.shader_health(ID), ShaderHealth::Quarantined);
+
+    let device = engine.ctx().device().clone();
+    let queue = engine.ctx().queue().clone();
+    engine.upload_matte_mask(&mask);
+    feed(&mut engine, &mut capture);
+
+    // Quarantined: skipped cleanly (1 pass, 0 swaps).
+    {
+        let frame = engine
+            .render_frame(&cfg, &inputs)
+            .expect("quarantined frame");
+        assert_eq!(frame.render_passes_executed, 1);
+        assert_eq!(frame.ping_pong_swaps, 0);
+    }
+
+    // Unquarantine: restores exact Additive blend mode and rebuilds bind group.
+    engine.unquarantine_shader(ID).expect("unquarantine");
+    assert_eq!(engine.shader_health(ID), ShaderHealth::Active);
+    {
+        let frame = engine
+            .render_frame(&cfg, &inputs)
+            .expect("restored interactive frame");
+        assert_eq!(frame.render_passes_executed, 2);
+        assert_eq!(
+            frame.ping_pong_swaps, 0,
+            "restored interactive shader must keep baked Additive mode (0 swaps)"
+        );
+        let px = pixel(&device, &queue, frame.texture, 160, 180);
+        let right = pixel(&device, &queue, frame.texture, 480, 180);
+        assert!(
+            px[0] > right[0],
+            "restored bind group must sample mask_tex: left={px:?}, right={right:?}"
+        );
+    }
 }

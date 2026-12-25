@@ -123,6 +123,9 @@ pub enum UiCommand {
     CheckPluginUpdates,
     /// Cancel an in-flight update-check run.
     CancelPluginUpdateCheck,
+    // ---- M7 Tier-2 Interactive Plugins (additive) ----
+    /// Reset a trapped Tier-2 Wasm plugin and re-enable it.
+    ResetTrappedPlugin(String),
 }
 
 /// Look lifecycle action carried by [`UiCommand::Look`].

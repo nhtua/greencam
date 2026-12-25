@@ -1108,9 +1108,13 @@ impl<'m> LayerCompositor<'m> {
         state.swaps += 1;
     }
 
-    /// `Interactive` plugin layer (AM-32 skip, AM-27 overrun rejection):
-    /// writes the validated uniform into the plugin's ring slot, then its own
-    /// fullscreen-triangle pass on the opposite target + swap.
+    /// `Interactive` plugin layer (AM-32 skip, AM-27 overrun rejection,
+    /// M7 spec §6.4): dispatches strictly on the registered `entry.blend`
+    /// (never mutable `layer.blend`). Tier-2 `Additive`/`SrcOver` render in
+    /// place onto `targets[*current].srgb_view` (`LoadOp::Load`, 0 swaps);
+    /// Tier-2 `Replace` renders onto `targets[1 - *current].view` with swap.
+    /// Legacy M2 `PluginShaderDesc` entries (`bind_group: Some(_)`) retain
+    /// their exact M2 path.
     fn encode_interactive(
         &mut self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1124,58 +1128,136 @@ impl<'m> LayerCompositor<'m> {
             self.counters.uniform_overruns += 1;
             return;
         }
+        if input.uniform_bytes.is_empty() || !input.uniform_bytes.len().is_multiple_of(4) {
+            return;
+        }
         let plugin = match self
             .plugins
             .iter()
             .find(|entry| entry.plugin_id == layer.plugin_id)
         {
             Some(plugin) if plugin.kind == PluginShaderKind::Interactive => plugin,
-            // Unregistered plugin: skip (quarantine is Task 9). A `Filter`-kind
-            // plugin reached from an `Interactive` layer skips too — its single
-            // uniform bind group does not exist.
+            // Unregistered plugin or `Filter`-kind plugin reached from an
+            // `Interactive` layer: skip cleanly.
             _ => return,
         };
-        self.queue.write_buffer(
-            &plugin.uniform_ring,
-            pos as u64 * MAX_UNIFORM_BYTES as u64,
-            input.uniform_bytes,
-        );
-        let dst = 1 - *current;
-        let ts = self.timestamp_writes(state);
-        let has_timestamps = ts.is_some();
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("greencam-compositor-interactive"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.targets[dst].view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: ts,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&plugin.pipeline);
-        pass.set_bind_group(
-            0,
-            plugin
-                .bind_group
-                .as_ref()
-                .expect("Interactive plugins always carry a uniform bind group"),
-            &[pos as u32 * MAX_UNIFORM_BYTES as u32],
-        );
-        pass.draw(0..3, 0..1);
-        drop(pass);
-        state.passes += 1;
-        if has_timestamps {
-            self.end_timestamped_pass(state, Some(layer.instance_id));
+        let offset = pos as u32 * MAX_UNIFORM_BYTES as u32;
+        if let Some(bind_group) = plugin.bind_group.as_ref() {
+            // Legacy M2 `PluginShaderDesc` entry (single uniform binding).
+            self.queue.write_buffer(
+                &plugin.uniform_ring,
+                pos as u64 * MAX_UNIFORM_BYTES as u64,
+                input.uniform_bytes,
+            );
+            let dst = 1 - *current;
+            let ts = self.timestamp_writes(state);
+            let has_timestamps = ts.is_some();
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("greencam-compositor-interactive"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.targets[dst].view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: ts,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&plugin.pipeline);
+            pass.set_bind_group(0, bind_group, &[offset]);
+            pass.draw(0..3, 0..1);
+            drop(pass);
+            state.passes += 1;
+            if has_timestamps {
+                self.end_timestamped_pass(state, Some(layer.instance_id));
+            }
+            *current = dst;
+            state.swaps += 1;
+            return;
         }
-        *current = dst;
-        state.swaps += 1;
+
+        match plugin.blend {
+            BlendMode::Additive | BlendMode::SrcOver => {
+                let Some(bind_group) = plugin.interactive_blend_bg.as_ref() else {
+                    return;
+                };
+                self.queue.write_buffer(
+                    &plugin.uniform_ring,
+                    pos as u64 * MAX_UNIFORM_BYTES as u64,
+                    input.uniform_bytes,
+                );
+                let ts = self.timestamp_writes(state);
+                let has_timestamps = ts.is_some();
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("greencam-compositor-interactive-blend"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets[*current].srgb_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: ts,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&plugin.pipeline);
+                pass.set_bind_group(0, bind_group, &[offset]);
+                pass.draw(0..3, 0..1);
+                drop(pass);
+                state.passes += 1;
+                if has_timestamps {
+                    self.end_timestamped_pass(state, Some(layer.instance_id));
+                }
+            }
+            BlendMode::Replace => {
+                let Some(bind_groups) = plugin.filter_bind_groups.as_ref() else {
+                    return;
+                };
+                self.queue.write_buffer(
+                    &plugin.uniform_ring,
+                    pos as u64 * MAX_UNIFORM_BYTES as u64,
+                    input.uniform_bytes,
+                );
+                let dst = 1 - *current;
+                let ts = self.timestamp_writes(state);
+                let has_timestamps = ts.is_some();
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("greencam-compositor-interactive-replace"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets[dst].view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: ts,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&plugin.pipeline);
+                pass.set_bind_group(0, &bind_groups[*current], &[offset]);
+                pass.draw(0..3, 0..1);
+                drop(pass);
+                state.passes += 1;
+                if has_timestamps {
+                    self.end_timestamped_pass(state, Some(layer.instance_id));
+                }
+                *current = dst;
+                state.swaps += 1;
+            }
+        }
     }
 
     /// One contiguous overlay run -> one `LoadOp::Load` batch pass drawn

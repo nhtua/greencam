@@ -34,7 +34,7 @@ use crate::app::i18n::StringTable;
 use crate::app::keys::StrKey;
 use crate::app::persistence::DeviceViewPrefs;
 use crate::app::port::ModelDownloadState;
-use crate::app::view_model::{UiViewModel, WidgetSpec};
+use crate::app::view_model::{LayerRowView, UiViewModel, WidgetSpec};
 use crate::frontend::egui::theme;
 
 /// Inspector operations the frozen `UiCommand` set cannot express. The
@@ -241,6 +241,11 @@ fn layer_section(
     });
     ui.separator();
 
+    if row.is_trapped {
+        trapped_plugin_banner(ui, vm, strings, &name, row, out);
+        ui.separator();
+    }
+
     let model_not_loaded = ctrl.prefs().model_id.is_empty()
         && vm.ai_telemetry.active_model_id.is_none()
         && !vm.ai_telemetry.model_loading;
@@ -348,23 +353,42 @@ fn layer_section(
         });
         // Blend mode: technical identifiers as they appear in manifest TOML
         // (`blend = "Replace"`), not localized copy — sourced from the
-        // StringTable (finding 47), never inline literals.
-        let mut current_blend = row.blend;
-        ui.horizontal(|ui| {
-            for blend in [BlendMode::SrcOver, BlendMode::Additive, BlendMode::Replace] {
-                let label = match blend {
-                    BlendMode::SrcOver => strings.get(StrKey::BlendSrcOver),
-                    BlendMode::Additive => strings.get(StrKey::BlendAdditive),
-                    BlendMode::Replace => strings.get(StrKey::BlendReplace),
-                };
-                if ui.radio_value(&mut current_blend, blend, label).changed() {
-                    actions.push(InspectorAction::SetBlendMode {
-                        instance_id,
-                        blend: current_blend,
-                    });
+        // StringTable (finding 47), never inline literals. For interactive
+        // shaders the blend state and binding layout are fixed at load time.
+        let is_interactive =
+            manifest.is_some_and(|m| m.kind == Some(LayerKind::Interactive) || m.wasm.is_some());
+        let blend_label = |blend: BlendMode| match blend {
+            BlendMode::SrcOver => strings.get(StrKey::BlendSrcOver),
+            BlendMode::Additive => strings.get(StrKey::BlendAdditive),
+            BlendMode::Replace => strings.get(StrKey::BlendReplace),
+        };
+        if is_interactive {
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    theme::TEXT_SECONDARY,
+                    format!(
+                        "{} ({})",
+                        blend_label(row.blend),
+                        strings.get(StrKey::BlendFixedByShader)
+                    ),
+                );
+            });
+        } else {
+            let mut current_blend = row.blend;
+            ui.horizontal(|ui| {
+                for blend in [BlendMode::SrcOver, BlendMode::Additive, BlendMode::Replace] {
+                    if ui
+                        .radio_value(&mut current_blend, blend, blend_label(blend))
+                        .changed()
+                    {
+                        actions.push(InspectorAction::SetBlendMode {
+                            instance_id,
+                            blend: current_blend,
+                        });
+                    }
                 }
-            }
-        });
+            });
+        }
     });
 
     // --- Section 2: manifest params (zero plugin_id hardcoding — every
@@ -421,6 +445,64 @@ fn layer_section(
             .wrap_mode(egui::TextWrapMode::Wrap),
         );
     }
+}
+
+fn trapped_plugin_banner(
+    ui: &mut Ui,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    plugin_name: &str,
+    row: &LayerRowView,
+    out: &mut Vec<UiCommand>,
+) {
+    let trap_count = vm
+        .diagnostics
+        .plugin_diagnostics
+        .iter()
+        .find(|d| d.plugin_id == row.plugin_id)
+        .map(|d| d.trapped_count)
+        .unwrap_or(0);
+    egui::Frame::new()
+        .fill(theme::BG_SURFACE)
+        .stroke(Stroke::new(1.0, theme::STATE_ERROR))
+        .corner_radius(theme::spacing::XS)
+        .inner_margin(theme::spacing::SM)
+        .show(ui, |ui| {
+            ui.colored_label(
+                theme::STATE_ERROR_TEXT,
+                strings.get(StrKey::PluginTrappedBannerTitle),
+            );
+            if let Some(reason) = row.last_trap_reason.as_deref() {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(reason).weak())
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            }
+            if trap_count > 0 {
+                ui.weak(format!(
+                    "{}: {trap_count}",
+                    strings.get(StrKey::PluginDiagTraps)
+                ));
+            }
+            let btn_text = strings.get(StrKey::PluginResetAndReenable);
+            let btn = ui.add(egui::Button::new(btn_text).small());
+            let a11y_label = format!("{btn_text} {plugin_name}");
+            let btn_enabled = btn.enabled();
+            btn.widget_info(move || egui::WidgetInfo {
+                typ: egui::WidgetType::Button,
+                enabled: btn_enabled,
+                label: Some(a11y_label.clone()),
+                current_text_value: None,
+                prev_text_value: None,
+                selected: None,
+                value: None,
+                text_selection: None,
+                hint_text: None,
+            });
+            if btn.clicked() {
+                out.push(UiCommand::ResetTrappedPlugin(row.plugin_id.clone()));
+            }
+        });
 }
 
 // ---------------------------------------------------------------------------

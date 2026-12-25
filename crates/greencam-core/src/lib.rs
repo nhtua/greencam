@@ -15,7 +15,10 @@ pub mod mock;
 pub mod seam;
 
 pub use abi::{
-    FrameContext, UpdateResult, HOST_API_VERSION, MAX_UNIFORM_BYTES, UPDATE_RESULT_MAGIC,
+    FrameContext, SilhouetteFrame, SilhouetteSummary, UpdateResult, WasmTrackingInput,
+    WasmUpdateInputHeader, HOST_API_VERSION, MAX_UNIFORM_BYTES, SILHOUETTE_GRID_H,
+    SILHOUETTE_GRID_LEN, SILHOUETTE_GRID_W, UPDATE_RESULT_MAGIC, WASM_INPUT_HEADER_BYTES,
+    WASM_OUTPUT_HEADER_BYTES,
 };
 pub use frame::{
     FrameFormat, FrameLayout, FrameSeq, LetterboxUv, YuvColorSpace, YuvMatrix, YuvRange,

@@ -409,7 +409,7 @@ fn rejects_bad_layouts_manifests_wgsl_tier2_api_version_and_bundled_collision() 
                 ("repo-main/plugin.wasm", b"\0asm\x01\0\0\0", None),
             ],
             Vec::new(),
-            "wasmi",
+            "interactive kind requires exactly 1 shader",
         ),
         (
             "api-mismatch",

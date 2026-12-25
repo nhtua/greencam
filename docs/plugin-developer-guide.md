@@ -1,6 +1,6 @@
 ---
 type: spec
-summary: First developer guide for creating GreenCam .gcplug plugins — standalone and multi-plugin GitHub repository layouts, manifest.toml reference, Tier-1 WGSL shader & asset contracts, local testing, and publishing checklist
+summary: Developer guide for creating GreenCam .gcplug plugins — standalone and multi-plugin GitHub repository layouts, manifest.toml reference, Tier-1 WGSL shader & asset contracts, Tier-2 interactive wasmi plugins, local testing, and publishing checklist
 status: approved
 date: 2026-12-25
 ---
@@ -8,7 +8,7 @@ date: 2026-12-25
 # GreenCam Plugin Developer Guide & Repository Specification
 
 **Audience:** Developers, shader authors, and creators building `.gcplug` plugins for GreenCam v2.
-**Status:** First developer guide for **Tier-1 declarative `.gcplug` plugins** (WGSL filters, asset-backed filters, AI-matted backdrops, and PNG/JPEG/GIF overlays). Tier-2 interactive `wasmi` plugins (`wasm = "plugin.wasm"`) land in M7 (v2.1).
+**Status:** Developer guide for **Tier-1 declarative `.gcplug` plugins** (WGSL filters, asset-backed filters, AI-matted backdrops, and PNG/JPEG/GIF overlays) and **Tier-2 interactive `wasmi` plugins** (`kind = "interactive"`, `wasm = "plugin.wasm"`).
 **Companion M5b docs:** [`modules/m5b-plugin-manager/ui-ux.md`](modules/m5b-plugin-manager/ui-ux.md) (Plugin Manager UX), [`modules/m5b-plugin-manager/spec.md`](modules/m5b-plugin-manager/spec.md) (installer & provider architecture), [`modules/m5b-plugin-manager/plan.md`](modules/m5b-plugin-manager/plan.md) (implementation plan).
 **Upstream contracts:** [`design/03-control-plane.md`](design/03-control-plane.md) (§2, §4, §6, §7, §12), [`../plugins/`](../plugins/) (first-party reference plugins).
 
@@ -112,7 +112,7 @@ GreenCam enforces strict, deterministic discovery rules when extracting a GitHub
 | :--- | :--- | :--- |
 | Allowed `manifest.toml` locations | Root (`manifest.toml`), depth-1 folder (`<id>.gcplug/manifest.toml` or `<id>/manifest.toml`), or depth-2 under `plugins/` (`plugins/<id>.gcplug/manifest.toml` or `plugins/<id>/manifest.toml`). Do **not** mix a root `manifest.toml` with nested manifests. | Zero ambiguity; prevents hidden or accidental manifests in `docs/` or `examples/` from breaking install. |
 | Directory name match | Every non-root plugin folder must be named `<id>` or `<id>.gcplug` matching `manifest.id` verbatim. (Root-level standalone repos are re-rooted automatically to `<id>.gcplug/` at install time.) | Matches `PluginRegistry` discovery rules (`manifest.rs`). |
-| Unique IDs | Every plugin `id` in a multi-plugin repository must be unique, and must not collide with GreenCam's bundled first-party IDs (`tint-color`, `image-sticker`, `green-backdrop`, `virtual-background`). Cross-repository collisions are resolved automatically: at install time GreenCam namespaces every GitHub-direct id as `<owner>-<repo>-<internal_id>` (§3.1), so the same internal id from two different repositories installs side-by-side. | Prevents shadowing bundled plugins, overwriting siblings, or overwriting another developer's plugin. |
+| Unique IDs | Every plugin `id` in a multi-plugin repository must be unique, and must not collide with GreenCam's bundled first-party IDs (`tint-color`, `image-sticker`, `green-backdrop`, `virtual-background`, `golden-aura`, `soap-bubble-play`). Cross-repository collisions are resolved automatically: at install time GreenCam namespaces every GitHub-direct id as `<owner>-<repo>-<internal_id>` (§3.1), so the same internal id from two different repositories installs side-by-side. | Prevents shadowing bundled plugins, overwriting siblings, or overwriting another developer's plugin. |
 | Plugins per repository | `1..=32` (`MAX_REPO_PLUGINS = 32`). | Keeps staging validation fast and checkbox lists scannable. |
 | Repository archive caps | Compressed `.zip` `<= 32 MiB`, total uncompressed `<= 64 MiB`, total archive entries `<= 512`. | Protects users from zip bombs and huge downloads. |
 | Forbidden archive contents | No symlinks, FIFOs, sockets, device files, SUID/SGID bits, `..` traversal, absolute paths, backslashes (`\`), colons (`:`), NUL bytes, Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), or case-colliding paths (`Icon.png` + `icon.png`). | Cross-OS safety (Linux, macOS, Windows). |
@@ -161,10 +161,10 @@ GreenCam parses `manifest.toml` with **strict schema validation (`deny_unknown_f
 | `released_at` | Optional | Exact Gregorian `YYYY-MM-DD` (e.g., `"2026-12-24"`) | Release date displayed in Plugin Manager header. |
 | `icon` | Optional | Relative `/`-separated path inside package (`.png`, `.jpg`, or `.jpeg`), `<= 64 KiB` | `40×40` card icon in Plugin Manager (square `128×128` PNG recommended; falls back to 2-letter monogram). |
 | `homepage` | Optional | `"https://..."` URL, `1..=256` chars | Optional docs/repository link. |
-| `kind` | Optional | `"filter"` \| `"overlay"` (inferred from `shaders`/`assets` if omitted) | `"filter"` requires exactly 1 shader (and optional assets); `"overlay"` requires `>= 1` asset and 0 shaders. |
+| `kind` | Optional | `"filter"` \| `"overlay"` \| `"interactive"` (inferred from `wasm`/`shaders`/`assets` if omitted) | `"filter"` requires exactly 1 shader (and optional assets); `"overlay"` requires `>= 1` asset and 0 shaders; `"interactive"` requires `wasm`, exactly 1 shader, and `assets = []` in M7 (§7). |
 | `requires` | Optional | Array of capability names: `[]` or `["matting"]` (future: `"hands"`, `"face"`, `"pose"`) | Activates GreenCam's AI Inference Plane on demand (**0 ms** when your layer is disabled). |
-| `wasm` | Reserved | Optional relative path (`"plugin.wasm"`) | **Do not set in v2.0** — Tier-2 interactive `wasmi` plugins land in M7 (v2.1); setting `wasm` rejects with `Tier2Unavailable` today. |
-| `limits` | Optional | `[limits]` table (`max_uniform_bytes`, `max_shader_passes`, `max_assets`, `max_asset_bytes`) | Optional tighter self-imposed caps (must be `<=` host untrusted ceilings). |
+| `wasm` | Optional | Package-relative `/`-separated `.wasm` path (lowercase extension, `8 B..=4 MiB` untrusted) | Enables **Tier-2 interactive `wasmi` execution** (§7). Required for `kind = "interactive"` (inferred if `kind` is omitted); rejected on `"filter"` and `"overlay"`. |
+| `limits` | Optional | `[limits]` table (`wasmi_fuel`, `linear_memory_bytes`, `max_uniform_bytes`, `max_shader_passes`, `max_assets`, `max_asset_bytes`) | Optional tighter self-imposed caps (must be within host untrusted ceilings; see §7.1 for Tier-2 bounds). |
 
 > **Never write `trusted = true` in `manifest.toml`.** Trust is strictly host-derived (`#[serde(skip)]`); writing `trusted` in TOML fails parsing immediately.
 
@@ -178,7 +178,7 @@ GreenCam parses `manifest.toml` with **strict schema validation (`deny_unknown_f
 | `vertex_entry` | Optional | Vertex entry point name (default `"vs_main"`) | Must exist as `@vertex` in the WGSL file. |
 | `scale` | Optional | `0.25` \| `0.5` \| `1.0` (default `1.0`) | Pass resolution multiplier (lower scale saves GPU time on heavy blur/glow passes). |
 | `scope` | Optional | `"All"` \| `"BackgroundOnly"` \| `"ForegroundOnly"` (default `"All"`) | Default mask scope (`0 = All`, `1 = BackgroundOnly`, `2 = ForegroundOnly`). |
-| `blend` | Optional | `"Replace"` (default for `filter`) | Tier-1 filters always composite with `Replace` in linear sRGB round-trip space. |
+| `blend` | Optional | `"Replace"` for `filter`; `"Additive"` \| `"SrcOver"` \| `"Replace"` (default `"SrcOver"`) for `interactive` | Tier-1 filters always composite with `Replace`. Tier-2 `Additive`/`SrcOver` render in-place with **0 swaps** (§7.3). |
 
 * Untrusted host ceiling: **`1` shader** for Tier-1 `filter` (host untrusted ceiling `<= 2` passes).
 
@@ -443,6 +443,7 @@ extensions = ["png", "jpg", "jpeg", "gif"]
 * **AI matting chroma backdrop:** [`plugins/green-backdrop.gcplug/manifest.toml`](../plugins/green-backdrop.gcplug/manifest.toml) + [`green_backdrop.wgsl`](../plugins/green-backdrop.gcplug/shaders/green_backdrop.wgsl)
 * **AI matting + `@group(1)` image/GIF virtual background:** [`plugins/virtual-background.gcplug/manifest.toml`](../plugins/virtual-background.gcplug/manifest.toml) + [`virtual_background.wgsl`](../plugins/virtual-background.gcplug/shaders/virtual_background.wgsl)
 * **Overlay sticker pack with GIF & custom file:** [`plugins/image-sticker.gcplug/manifest.toml`](../plugins/image-sticker.gcplug/manifest.toml)
+* **Tier-2 interactive `wasmi` proof plugins (§7):** [`plugins/golden-aura.gcplug/`](../plugins/golden-aura.gcplug/manifest.toml) (`Additive`, 0 swaps) and [`plugins/soap-bubble-play.gcplug/`](../plugins/soap-bubble-play.gcplug/manifest.toml) (`SrcOver`, 0 swaps)
 
 ---
 
@@ -477,3 +478,85 @@ Open the **Diagnostics** drawer → **`Plugins`** tab to confirm your plugin sho
 2. **Standalone repo:** GreenCam downloads, validates, and installs your plugin automatically.
 3. **Multi-plugin repo:** GreenCam validates all plugins in the repo and displays a checkbox list so the user can tick and install only the plugins they want.
 4. **Updates:** When you push a new commit to `main`/`master`, users clicking **`[ Check Updates ]`** in the **`Installed`** tab see **`● Update available`** and can update individual plugins cleanly.
+
+---
+
+## 7. Tier-2 Interactive (`wasmi`) Plugins
+
+Tier-2 plugins execute a stateful, deterministic, sandboxed WebAssembly module via pure-Rust `wasmi` once per active frame to drive dynamic shader uniforms from live matting silhouettes. Disabled or unloaded layers drop their `wasmi::Store` immediately (**0 CPU, 0 RAM, 0 GPU, 0 AI**), and returning `active = 0` skips the GPU pass completely (**0.0 ms GPU bandwidth**).
+
+### 7.1 `manifest.toml` Tier-2 Fields & Ceilings
+
+Set `kind = "interactive"` (also inferred when `wasm` is set and `kind` is omitted) and `wasm = "plugin.wasm"`. Combining `wasm` with `kind = "filter"` or `kind = "overlay"` rejects at load time.
+
+| Field / Limit | Requirement / Bounds | Notes |
+| :--- | :--- | :--- |
+| `kind` | `"interactive"` (optional if `wasm` is set) | Requires `wasm`, exactly `1` `[[shaders]]` entry, and `assets = []` in M7 (`@group(1)` textures are deferred). |
+| `wasm` | Package-relative `/`-separated path | Must use lowercase `.wasm` extension; binary size `8 B..=4 MiB` untrusted (`8 MiB` trusted). |
+| `[[shaders]].blend` | `"Additive"` \| `"SrcOver"` \| `"Replace"` | Defaults to `"SrcOver"` when omitted. Baked at shader registration (read-only in Inspector). |
+| `assets` | `[]` (must be empty in M7) | Non-empty `[[assets]]` on interactive plugins is rejected cleanly at load time. |
+| `[limits].wasmi_fuel` | `1..=150_000` (untrusted; `500_000` trusted) | Per-call fuel budget reset before `gc_init` and each `gc_update`. |
+| `[limits].linear_memory_bytes` | `65_536..=4_194_304` (`4 MiB` untrusted; `8 MiB` trusted) | Enforced against initial pages and `wasmi::StoreLimits` growth. |
+| `[limits].max_uniform_bytes` | `16..=65_536`, multiple of `16` | Caps the Wasm **output** shader uniform block (decoupled from `[[params]]` layout size). |
+
+### 7.2 Frozen Wasm Guest ABI & Sandbox Guarantees
+
+* **Zero-import sandbox:** Any module declaring `>= 1` host import is rejected at load time (`RejectionReason::WasmInvalid`). Guest code has no filesystem, network, clock, thread, or WASI access.
+* **Isolation & recovery:** Each enabled `LayerInstance` owns an isolated `wasmi::Store` backed by a shared 64-entry LRU compiled-module cache. Fuel exhaustion, traps, non-zero return codes, invalid `UpdateResult` headers, or uniform overruns transition the plugin to `PluginState::Trapped` without affecting sibling layers; users recover via **`[Reset & Re-enable]`**.
+
+Required guest exports validated once at load time:
+
+| Export | Exact Signature | Host Validation & Contract |
+| :--- | :--- | :--- |
+| `memory` | `Memory` | Initial pages `× 65,536 <= linear_memory_bytes`; growth capped by `StoreLimits`. |
+| `gc_input_ptr` | `() -> u32` | Byte offset of static input buffer in guest linear memory. |
+| `gc_input_cap` | `() -> u32` | Must satisfy `cap >= 2_928 + param_layout.total_bytes`. |
+| `gc_output_ptr` | `() -> u32` | Byte offset of static output buffer (`UpdateResult` + pad + uniform payload). |
+| `gc_output_cap` | `() -> u32` | Must satisfy `cap >= 16`. |
+| `gc_init` | `() -> i32` | Called once per `LayerInstance` with fresh fuel; `0` = ok, non-zero = trap. |
+| `gc_update` | `(params_len: u32) -> i32` | Called once per active frame with fresh fuel; `0` = ok, non-zero = trap. |
+
+#### Input & Output Memory Layouts (`#[repr(C)]`, Little-Endian, y-Down UVs)
+
+All normalized UVs use **y-down** coordinates (`v = 0.0` at top, `v = 1.0` at bottom) in output-preset space, matching `mask_tex`.
+
+* **Input buffer at `gc_input_ptr()`:**
+  * `0..2928` — `WasmUpdateInputHeader` (`2,928 B`, align `8`):
+    * `0..24`: `frame: FrameContext` (`24 B`).
+    * `24..32`: `instance_seed: u64` (stable `LayerInstance::instance_id` for deterministic PRNG seeding).
+    * `32..2392`: `silhouette: SilhouetteFrame` (`2,360 B`, align `8`) — `summary: SilhouetteSummary` (`56 B`, offsets `0..56` relative: `valid: u32`, `coverage: f32`, `bbox_uv: [f32; 4]`, `centroid_uv: [f32; 2]`, `motion_energy: f32`, `grid_width: u32 = 64`, `grid_height: u32 = 36`, `_pad: u32`, `pts_ns: u64`) followed by `grid: [u8; 2_304]` (`56..2360` relative, row-major `64×36`, row `0` = top, soft alpha `0..=255`).
+    * `2392..2928`: `tracking: WasmTrackingInput` (`536 B`, reserved and zero-filled in M7).
+  * `2928..2960` — `Tier1UniformHeader` (`32 B`, identical to §4.2: `dt_sec`, `time_sec`, `width`, `height`, `opacity`, `scope`, `matte_threshold`, `asset_slice`).
+  * `2960..(2928 + params_len)` — Validated/clamped `[[params]]` in `index` order at `std140` offsets (`2928 + slot.offset`); `params_len` equals `ParamLayout::total_bytes` (`>= 32`, multiple of `16`).
+* **Output buffer at `gc_output_ptr()`:**
+  * `0..12` — `UpdateResult { magic, abi_version, active, uniform_len }` (`12 B`; `magic = 0x5255_4347`, `abi_version = 1`).
+  * `12..16` — `4 B` padding (`WASM_OUTPUT_HEADER_BYTES = 16`).
+  * `16..(16 + uniform_len)` — Shader uniform payload (when `active != 0`, `uniform_len` must be non-zero; host zero-pads up to the next `16 B` multiple and verifies it fits within `output_cap` and `max_uniform_bytes`). Returning `active == 0` skips the GPU pass (**0.0 ms**).
+
+### 7.3 Interactive WGSL Shader Contracts
+
+Tier-2 shaders enforce the same Stage A/B `naga` lint rules as §4.3 (no `while`, constant-bounded loops `<= 1024`, no storage buffers/textures, no comparison samplers) and allow **`@group(0)` only** (`@group(1)` rejects with `BINDING_OUTSIDE_GROUP_0`). Fullscreen triangle fragment shaders must flip Y:
+
+```wgsl
+let uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
+```
+
+| `blend` Mode | Target & Swaps | `@group(0)` Bindings | Hardware `BlendState` |
+| :--- | :--- | :--- | :--- |
+| `"Additive"` | `targets[*current].srgb_view` (`LoadOp::Load`, **0 swaps**) | **4 bindings max:** `0: uniform` (req), `1: cam_tex` (opt), `2: mask_tex` (opt), `3: linear_sampler` (opt). **No `src_tex`.** | Color `(One, One, Add)`, Alpha `(Zero, One, Add)` |
+| `"SrcOver"` | `targets[*current].srgb_view` (`LoadOp::Load`, **0 swaps**) | **4 bindings max:** `0: uniform` (req), `1: cam_tex` (opt), `2: mask_tex` (opt), `3: linear_sampler` (opt). **No `src_tex`.** | Premultiplied Color `(One, OneMinusSrcAlpha, Add)`, Alpha `(One, OneMinusSrcAlpha, Add)` |
+| `"Replace"` | `targets[1 - *current].view` (`LoadOp::Clear(BLACK)`, **1 swap**) | **5 bindings** (identical to Tier-1 §4.1): `uniforms`, `src_tex`, `cam_tex`, `mask_tex`, `linear_sampler`. | `None` (replace) |
+
+### 7.4 `wasm32-unknown-unknown` Build Checklist
+
+* [ ] Install the target once: `rustup target add wasm32-unknown-unknown`.
+* [ ] Keep guest crates inside the standalone [`plugins/wasm-src/`](../plugins/wasm-src/) workspace (excluded from root `Cargo.toml`, `no_std`, zero external deps, sharing `greencam-wasm-abi` and `Cargo.lock`).
+* [ ] Run native guest unit tests (no `wasm32` target needed): `cargo test --manifest-path plugins/wasm-src/Cargo.toml`.
+* [ ] Build reproducibly with [`scripts/build-wasm-plugins.sh`](../scripts/build-wasm-plugins.sh) (`--locked --target wasm32-unknown-unknown --release`, `opt-level = "s"`, `lto = true`, `panic = "abort"`) and copy each `.wasm` to `plugins/<id>.gcplug/plugin.wasm` (`<= 64 KiB` recommended; host ceiling `4 MiB` untrusted).
+* [ ] Confirm zero host imports, sufficient `gc_input_cap` / `gc_output_cap`, and `Control (Wasm)` timing well within budget (benchmark gate: `median <= 0.5 ms` and `p95 <= 0.5 ms` across 8 active plugins).
+* [ ] Launch with `--mock --plugins-dir ...` and verify **Diagnostics → `Plugins`** shows `Tier 2 Wasm` enabled with zero traps (`Idle (0 ms GPU)` when inactive).
+
+### 7.5 Tier-2 Reference Plugins
+
+* **Golden Aura (`Additive`, 0 swaps, contour glow):** [`plugins/golden-aura.gcplug/manifest.toml`](../plugins/golden-aura.gcplug/manifest.toml) · [`golden_aura.wgsl`](../plugins/golden-aura.gcplug/shaders/golden_aura.wgsl) · [`src/lib.rs`](../plugins/wasm-src/golden-aura/src/lib.rs)
+* **Soap Bubble Play (`SrcOver`, 0 swaps, silhouette bounce/pop physics):** [`plugins/soap-bubble-play.gcplug/manifest.toml`](../plugins/soap-bubble-play.gcplug/manifest.toml) · [`soap_bubbles.wgsl`](../plugins/soap-bubble-play.gcplug/shaders/soap_bubbles.wgsl) · [`src/lib.rs`](../plugins/wasm-src/soap-bubble-play/src/lib.rs)

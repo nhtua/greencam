@@ -12,3 +12,4 @@ pub mod ep;
 pub mod manager;
 pub mod preprocess;
 pub mod scheduler;
+pub mod silhouette;

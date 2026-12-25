@@ -169,6 +169,17 @@ pub fn effective_max_uniform_bytes(manifest: &PluginManifest) -> usize {
 /// Load-time schema/budget violations are [`RejectionReason`]s — never
 /// `PipelineError` (manifest.rs convention, spec.md §5.2 line 277).
 pub fn compile_param_layout(manifest: &PluginManifest) -> Result<ParamLayout, RejectionReason> {
+    compile_param_layout_with_ceiling(manifest, effective_max_uniform_bytes(manifest))
+}
+
+/// Same as [`compile_param_layout`], checking `total_bytes <= ceiling` instead
+/// of `manifest.limits.max_uniform_bytes`. Used for Tier-2 interactive plugins,
+/// where `manifest.limits.max_uniform_bytes` caps the Wasm *output* shader
+/// uniform block rather than the *input* inspector params block (M7 spec §6.3A).
+pub fn compile_param_layout_with_ceiling(
+    manifest: &PluginManifest,
+    ceiling: usize,
+) -> Result<ParamLayout, RejectionReason> {
     // `validate_params` guarantees unique indices in `0..params.len()`
     // (⇒ contiguous `0..len`); sort defensively and re-verify so a
     // hand-constructed manifest cannot produce a gappy layout.
@@ -208,7 +219,7 @@ pub fn compile_param_layout(manifest: &PluginManifest) -> Result<ParamLayout, Re
         .next_multiple_of(16)
         .max(core::mem::size_of::<Tier1UniformHeader>());
 
-    let ceiling = effective_max_uniform_bytes(manifest);
+    let ceiling = ceiling.min(MAX_UNIFORM_BYTES);
     if total_bytes > ceiling {
         return Err(RejectionReason::AssetBudget(format!(
             "uniform payload {total_bytes} B exceeds manifest ceiling {ceiling} B (AM-27)"
@@ -253,6 +264,55 @@ pub fn pack_tier1_uniforms_with_slice(
     dst: &mut [u8],
 ) -> Result<usize, PipelineError> {
     let ceiling = effective_max_uniform_bytes(manifest);
+    pack_header_and_params(
+        manifest,
+        layout,
+        ctx,
+        layer,
+        matte_threshold,
+        asset_slice,
+        ceiling,
+        dst,
+    )
+}
+
+/// Packs [`Tier1UniformHeader`] (32 B) + validated/clamped `std140` manifest
+/// params for a Tier-2 interactive Wasm guest input buffer (M7 spec §6.3A).
+///
+/// Validates `layout.total_bytes <= MAX_UNIFORM_BYTES` (decoupled from
+/// `manifest.limits.max_uniform_bytes`, which caps the Wasm *output* shader
+/// uniform block). Zero heap allocation on the success path.
+pub fn pack_tier2_params(
+    manifest: &PluginManifest,
+    layout: &ParamLayout,
+    ctx: &FrameContext,
+    layer: &LayerInstance,
+    matte_threshold: f32,
+    dst: &mut [u8],
+) -> Result<usize, PipelineError> {
+    pack_header_and_params(
+        manifest,
+        layout,
+        ctx,
+        layer,
+        matte_threshold,
+        0,
+        MAX_UNIFORM_BYTES,
+        dst,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_header_and_params(
+    manifest: &PluginManifest,
+    layout: &ParamLayout,
+    ctx: &FrameContext,
+    layer: &LayerInstance,
+    matte_threshold: f32,
+    asset_slice: u32,
+    ceiling: usize,
+    dst: &mut [u8],
+) -> Result<usize, PipelineError> {
     if layout.total_bytes > ceiling || dst.len() < layout.total_bytes {
         // Trap path only: a diagnostic format! here is off the hot path.
         return Err(PipelineError::PluginTrapped(Cow::Owned(format!(

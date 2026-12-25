@@ -39,7 +39,7 @@
 
 use std::borrow::Cow;
 
-use greencam_core::{PipelineError, MAX_UNIFORM_BYTES};
+use greencam_core::{BlendMode, PipelineError, MAX_UNIFORM_BYTES};
 use naga::{
     AddressSpace, ArraySize, BinaryOperator, Block, Expression, Function, Handle, ImageClass,
     ImageDimension, Literal, LocalVariable, Module, ScalarKind, Statement, TypeInner,
@@ -129,6 +129,51 @@ pub fn validate_tier1_filter_wgsl_with_assets(
     limits: &LintLimits,
     has_assets: bool,
 ) -> Result<LintedShader, PipelineError> {
+    let module = parse_and_lint_wgsl(source, limits)?;
+    check_binding_contract(
+        &module,
+        vertex_entry,
+        fragment_entry,
+        max_uniform_bytes,
+        BindingContract::FiveBinding { has_assets },
+    )?;
+    Ok(linted_shader_from_module(source, &module))
+}
+
+/// Validates one Tier-2 interactive WGSL shader at load time (M7 spec §6.3B).
+///
+/// Reuses Stage A (`WHILE_NOT_ALLOWED`) and Stage B (`ARRAY_OVER_LIMIT`,
+/// `LOOP_UNBOUNDED`, `UNIFORM_BOUND`), rejects bindings outside `@group(0)`
+/// (`BINDING_OUTSIDE_GROUP_0`), and enforces:
+/// * `BlendMode::Additive | BlendMode::SrcOver`: 4-binding in-place `@group(0)`
+///   (`@binding(0)` uniform required, optional `@binding(1..=2)`
+///   `texture_2d<f32>`, optional `@binding(3)` filtering `sampler`).
+/// * `BlendMode::Replace`: identical 5-binding `@group(0)` contract as Tier-1
+///   filters.
+pub fn validate_tier2_interactive_wgsl(
+    source: &str,
+    vertex_entry: &str,
+    fragment_entry: &str,
+    max_uniform_bytes: usize,
+    blend: BlendMode,
+    limits: &LintLimits,
+) -> Result<LintedShader, PipelineError> {
+    let module = parse_and_lint_wgsl(source, limits)?;
+    let contract = match blend {
+        BlendMode::Additive | BlendMode::SrcOver => BindingContract::FourBindingInPlace,
+        BlendMode::Replace => BindingContract::FiveBinding { has_assets: false },
+    };
+    check_binding_contract(
+        &module,
+        vertex_entry,
+        fragment_entry,
+        max_uniform_bytes,
+        contract,
+    )?;
+    Ok(linted_shader_from_module(source, &module))
+}
+
+fn parse_and_lint_wgsl(source: &str, limits: &LintLimits) -> Result<Module, PipelineError> {
     // Stage A — lexical pre-pass. naga 31 lowers `while` into
     // `Statement::Loop`, so the keyword must be caught before parsing.
     if contains_bare_while(source) {
@@ -158,17 +203,11 @@ pub fn validate_tier1_filter_wgsl_with_assets(
     for (_, function) in module.functions.iter() {
         check_function(&module, function, limits)?;
     }
+    Ok(module)
+}
 
-    // Stage C — Tier-1 filter binding & entry-point contract.
-    check_tier1_filter_contract(
-        &module,
-        vertex_entry,
-        fragment_entry,
-        max_uniform_bytes,
-        has_assets,
-    )?;
-
-    Ok(LintedShader {
+fn linted_shader_from_module(source: &str, module: &Module) -> LintedShader {
+    LintedShader {
         source: source.to_owned(),
         entry_points: module
             .entry_points
@@ -178,7 +217,7 @@ pub fn validate_tier1_filter_wgsl_with_assets(
                 stage: entry.stage,
             })
             .collect(),
-    })
+    }
 }
 
 fn rejected(msg: String) -> PipelineError {
@@ -1026,20 +1065,27 @@ fn references_runtime(
 // Stage C — Tier-1 filter binding & entry-point contract
 // ---------------------------------------------------------------------------
 
-/// Enforces the Tier-1 5-binding filter contract on the validated module
-/// (spec.md §5.3, M6 spec §6.4): both entry points present, no storage
-/// globals/textures, binding(0) the single uniform whose byte span fits
-/// `max_uniform_bytes` and [`MAX_UNIFORM_BYTES`], bindings 1..=3
-/// `texture_2d<f32>`, binding 4 a non-comparison sampler. When `has_assets` is
-/// `true`, optional `@group(1) @binding(0) texture_2d_array<f32>` and
-/// `@group(1) @binding(1) sampler` are also permitted.
-fn check_tier1_filter_contract(
+#[derive(Clone, Copy)]
+enum BindingContract {
+    FiveBinding { has_assets: bool },
+    FourBindingInPlace,
+}
+
+/// Enforces the binding and entry-point contract on a validated module
+/// (spec.md §5.3, M6 spec §6.4, M7 spec §6.3B).
+fn check_binding_contract(
     module: &Module,
     vertex_entry: &str,
     fragment_entry: &str,
     max_uniform_bytes: usize,
-    has_assets: bool,
+    contract: BindingContract,
 ) -> Result<(), PipelineError> {
+    let (has_assets, tex_range, sampler_binding) = match contract {
+        BindingContract::FiveBinding { has_assets } => (has_assets, 1..=3, 4),
+        BindingContract::FourBindingInPlace => (false, 1..=2, 3),
+    };
+    let tex_min = *tex_range.start();
+    let tex_max = *tex_range.end();
     // Entry points: exact name + stage match.
     if !module
         .entry_points
@@ -1166,9 +1212,9 @@ fn check_tier1_filter_contract(
                                 multi: false
                             }
                         );
-                    if !is_texture_2d_f32 || !(1..=3).contains(&binding.binding) {
+                    if !is_texture_2d_f32 || !tex_range.contains(&binding.binding) {
                         return Err(rejected(format!(
-                            "UNEXPECTED_BINDING: texture bound to @group(0) @binding({}); bindings 1..=3 must be texture_2d<f32>",
+                            "UNEXPECTED_BINDING: texture bound to @group(0) @binding({}); bindings {tex_min}..={tex_max} must be texture_2d<f32>",
                             binding.binding
                         )));
                     }
@@ -1180,9 +1226,9 @@ fn check_tier1_filter_contract(
                                 .to_owned(),
                         ));
                     }
-                    if binding.binding != 4 {
+                    if binding.binding != sampler_binding {
                         return Err(rejected(format!(
-                            "UNEXPECTED_BINDING: sampler bound to @group(0) @binding({}); the sampler must be at binding 4",
+                            "UNEXPECTED_BINDING: sampler bound to @group(0) @binding({}); the sampler must be at binding {sampler_binding}",
                             binding.binding
                         )));
                     }
@@ -1410,6 +1456,216 @@ fn fs_main() -> @location(0) vec4f {{
         assert!(
             err.to_string().contains("BINDING_OUTSIDE_GROUP_0"),
             "@group(2) must reject even when has_assets=true: {err}"
+        );
+    }
+
+    #[test]
+    fn tier2_interactive_accepts_valid_four_binding_additive_and_src_over() {
+        let full_4 = r#"
+struct Uniforms { color: vec4f }
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var cam_tex: texture_2d<f32>;
+@group(0) @binding(2) var mask_tex: texture_2d<f32>;
+@group(0) @binding(3) var linear_sampler: sampler;
+@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }
+@fragment fn fs_main() -> @location(0) vec4f {
+    let c = textureSample(cam_tex, linear_sampler, vec2f(0.5));
+    let m = textureSample(mask_tex, linear_sampler, vec2f(0.5));
+    return u.color + c * m;
+}
+"#;
+        for blend in [BlendMode::Additive, BlendMode::SrcOver] {
+            validate_tier2_interactive_wgsl(
+                full_4,
+                "vs_main",
+                "fs_main",
+                64,
+                blend,
+                &LintLimits::default(),
+            )
+            .unwrap_or_else(|e| panic!("4-binding {blend:?} must pass: {e}"));
+        }
+
+        // Minimal: uniform only (bindings 1..=3 are optional).
+        let uniform_only = r#"
+struct Uniforms { color: vec4f }
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }
+@fragment fn fs_main() -> @location(0) vec4f { return u.color; }
+"#;
+        validate_tier2_interactive_wgsl(
+            uniform_only,
+            "vs_main",
+            "fs_main",
+            16,
+            BlendMode::SrcOver,
+            &LintLimits::default(),
+        )
+        .expect("uniform-only SrcOver must pass");
+    }
+
+    #[test]
+    fn tier2_interactive_replace_accepts_five_binding_contract() {
+        let src = filter_wgsl_with_group1("", "vec4f(params.opacity)");
+        validate_tier2_interactive_wgsl(
+            &src,
+            "vs_main",
+            "fs_main",
+            32,
+            BlendMode::Replace,
+            &LintLimits::default(),
+        )
+        .expect("5-binding Replace must pass");
+    }
+
+    #[test]
+    fn tier2_interactive_rejects_src_tex_on_four_binding_blend_modes() {
+        let five_binding = filter_wgsl_with_group1("", "vec4f(params.opacity)");
+        for blend in [BlendMode::Additive, BlendMode::SrcOver] {
+            let err = validate_tier2_interactive_wgsl(
+                &five_binding,
+                "vs_main",
+                "fs_main",
+                32,
+                blend,
+                &LintLimits::default(),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("UNEXPECTED_BINDING"),
+                "5-binding shader on {blend:?} must reject with UNEXPECTED_BINDING: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn tier2_interactive_rejects_group1_loops_storage_comparison_sampler_and_oversized_uniform() {
+        let group1 = filter_wgsl_with_group1(
+            "@group(1) @binding(0) var asset_tex: texture_2d_array<f32>;",
+            "textureSample(asset_tex, linear_sampler, vec2f(0.5), 0)",
+        );
+        let err = validate_tier2_interactive_wgsl(
+            &group1,
+            "vs_main",
+            "fs_main",
+            32,
+            BlendMode::Replace,
+            &LintLimits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("BINDING_OUTSIDE_GROUP_0"),
+            "expected BINDING_OUTSIDE_GROUP_0: {err}"
+        );
+
+        let with_while = r#"
+struct Uniforms { color: vec4f }
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }
+@fragment fn fs_main() -> @location(0) vec4f {
+    var i = 0;
+    while i < 4 { i = i + 1; }
+    return u.color;
+}
+"#;
+        let err = validate_tier2_interactive_wgsl(
+            with_while,
+            "vs_main",
+            "fs_main",
+            16,
+            BlendMode::Additive,
+            &LintLimits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("WHILE_NOT_ALLOWED"),
+            "expected WHILE_NOT_ALLOWED: {err}"
+        );
+
+        let unbounded_loop = r#"
+struct Uniforms { count: u32, _p0: u32, _p1: u32, _p2: u32 }
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }
+@fragment fn fs_main() -> @location(0) vec4f {
+    var acc = 0.0;
+    for (var i = 0u; i < u.count; i = i + 1u) { acc = acc + 1.0; }
+    return vec4f(acc);
+}
+"#;
+        let err = validate_tier2_interactive_wgsl(
+            unbounded_loop,
+            "vs_main",
+            "fs_main",
+            16,
+            BlendMode::SrcOver,
+            &LintLimits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("UNIFORM_BOUND"),
+            "expected UNIFORM_BOUND: {err}"
+        );
+
+        let storage_buf = r#"
+struct Uniforms { color: vec4f }
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<storage, read> buf: array<vec4f, 4>;
+@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }
+@fragment fn fs_main() -> @location(0) vec4f { return u.color + buf[0]; }
+"#;
+        let err = validate_tier2_interactive_wgsl(
+            storage_buf,
+            "vs_main",
+            "fs_main",
+            16,
+            BlendMode::Additive,
+            &LintLimits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("STORAGE_FORBIDDEN"),
+            "expected STORAGE_FORBIDDEN: {err}"
+        );
+
+        let cmp_sampler = r#"
+struct Uniforms { color: vec4f }
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(3) var s: sampler_comparison;
+@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }
+@fragment fn fs_main() -> @location(0) vec4f { return u.color; }
+"#;
+        let err = validate_tier2_interactive_wgsl(
+            cmp_sampler,
+            "vs_main",
+            "fs_main",
+            16,
+            BlendMode::Additive,
+            &LintLimits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("COMPARISON_SAMPLER_FORBIDDEN"),
+            "expected COMPARISON_SAMPLER_FORBIDDEN: {err}"
+        );
+
+        let oversized_uniform = r#"
+struct Uniforms { a: vec4f, b: vec4f }
+@group(0) @binding(0) var<uniform> u: Uniforms;
+@vertex fn vs_main() -> @builtin(position) vec4f { return vec4f(0.0); }
+@fragment fn fs_main() -> @location(0) vec4f { return u.a + u.b; }
+"#;
+        let err = validate_tier2_interactive_wgsl(
+            oversized_uniform,
+            "vs_main",
+            "fs_main",
+            16,
+            BlendMode::Additive,
+            &LintLimits::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("UNIFORM_SPAN_OVER_LIMIT"),
+            "expected UNIFORM_SPAN_OVER_LIMIT: {err}"
         );
     }
 }

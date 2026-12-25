@@ -343,6 +343,8 @@ pub struct FrameDiag {
     pub ui_cpu_delta_ns: Option<u32>,
     /// GPU time not attributable to a layer (GPU-timestamp mode only).
     pub unattributed_gpu_ns: u32,
+    /// M7: Tier-2 `Control` (`wasmi`) stage duration (ns) for this frame.
+    pub control_ns: u32,
     /// Per-layer GPU timing samples (GPU-timestamp mode only).
     pub layers: Vec<LayerCostSample>,
     /// `true` when layer timings come from GPU timestamp queries.
@@ -585,6 +587,9 @@ impl EguiFrontend {
             layers: &diag.layers,
             timing_source: source,
         });
+        if diag.control_ns > 0 {
+            self.controller.record_control_stage(diag.control_ns);
+        }
         // Finding 15: the running Measure Δ measurement consumes this
         // frame's REAL total-active time — BaselineComplete re-enables the
         // layer, Complete restores the pre-measurement state.
@@ -1841,6 +1846,7 @@ impl Studio {
                 Some(GpuLimits::default().max_texture_bytes_process as f32 / (1024.0 * 1024.0));
         });
         diag.asset_budget_exceeded = port.with(|p| p.asset_budget_exceeded());
+        diag.control_ns = port.with(|p| p.poll_control_timing_ns());
 
         // Capture summary cell — rebuilt only when dims/fps/codec change.
         // Finding 17: the codec half follows the device's ACTUAL negotiated
@@ -1897,6 +1903,9 @@ impl Studio {
             match effect {
                 AppEffect::UnquarantineShader(plugin_id) => {
                     self.port.with(|p| p.unquarantine_shader(&plugin_id));
+                }
+                AppEffect::ResetTrappedPlugin(plugin_id) => {
+                    self.port.with(|p| p.reset_trapped_plugin(&plugin_id));
                 }
                 AppEffect::ReconfigureCapture(req) => {
                     self.port.with(|p| p.reconfigure_capture(req));

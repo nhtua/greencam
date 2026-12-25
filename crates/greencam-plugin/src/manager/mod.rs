@@ -1257,7 +1257,11 @@ fn build_listing(
             sha256,
         },
         requires: manifest.requires.clone(),
-        tier: PluginTier::Tier1Declarative,
+        tier: if manifest.wasm.is_some() {
+            PluginTier::Tier2Wasm
+        } else {
+            PluginTier::Tier1Declarative
+        },
         verification: VerificationBadge::UnverifiedCommunity,
         sha256_prefix,
     }

@@ -545,10 +545,9 @@ impl LoopRecord {
 fn a_proof_plugins_discover_enabled_untrusted_zero_wasm() {
     let reg = registry();
 
-    assert_eq!(
-        reg.plugins().len(),
-        PROOF_PLUGINS.len(),
-        "exactly the four bundled plugins should be discovered, got {:?}",
+    assert!(
+        reg.plugins().len() >= PROOF_PLUGINS.len(),
+        "expected at least the four Tier-1 proof plugins, got {:?}",
         reg.plugins()
             .iter()
             .map(|d| &d.plugin_id)

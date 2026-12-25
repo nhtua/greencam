@@ -37,6 +37,18 @@ pub const PARAM_SCHEMA_LIMIT: usize = 64;
 /// Untrusted trust-tier ceilings (`03` §6); every v2.0 package is untrusted.
 pub const UNTRUSTED_SHADER_LIMIT: usize = 2;
 pub const UNTRUSTED_ASSET_LIMIT: usize = 16;
+/// Untrusted and trusted Tier-2 `wasmi` fuel ceilings (`03` §6, M7 spec §6.3A).
+pub const UNTRUSTED_WASMI_FUEL: u64 = 150_000;
+pub const TRUSTED_WASMI_FUEL: u64 = 500_000;
+/// Untrusted and trusted Tier-2 linear memory ceilings (`03` §6, M7 spec §6.3A).
+pub const UNTRUSTED_LINEAR_MEMORY_BYTES: u64 = 4 * 1024 * 1024;
+pub const TRUSTED_LINEAR_MEMORY_BYTES: u64 = 8 * 1024 * 1024;
+/// Minimum Tier-2 linear memory size (1 Wasm page = 64 KiB).
+const MIN_LINEAR_MEMORY_BYTES: u64 = 65_536;
+/// Minimum declared `limits.max_uniform_bytes` (std140 alignment unit).
+const MIN_UNIFORM_BYTES: u64 = 16;
+/// Tier-2 `.wasm` binary size ceiling (M7 spec §6.3A): 4 MiB.
+pub const MAX_WASM_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Frozen plugin manifest (`plugins/<id>.gcplug/manifest.toml`).
 ///
@@ -65,7 +77,7 @@ pub struct PluginManifest {
     pub params: Vec<ParamDescriptor>,
     #[serde(default)]
     pub assets: Vec<AssetEntry>,
-    /// Any `Some(_)` rejects with [`RejectionReason::Tier2Unavailable`] in M4 (Tier 1 only).
+    /// Optional package-relative lowercase `.wasm` path for Tier-2 interactive plugins (M7 spec §6.3A).
     #[serde(default)]
     pub wasm: Option<String>,
     #[serde(default)]
@@ -113,7 +125,7 @@ pub struct ShaderEntry {
     )]
     pub scope: LayerScope,
     /// Default is kind-dependent: `Replace` for `Filter`, `SrcOver` for `Overlay`
-    /// (resolved in [`validate_manifest`]; `None` means "use the kind default").
+    /// and `Interactive` (resolved in [`validate_manifest`]; `None` means "use the kind default").
     #[serde(default, deserialize_with = "deserialize_blend_mode")]
     pub blend: Option<BlendMode>,
 }
@@ -326,10 +338,9 @@ pub fn validate_manifest(
     validate_id(&manifest.id)?;
     validate_directory_name(package_root, &manifest.id)?;
     validate_version(&manifest.version)?;
-    // Path-checked first; then any `wasm = "..."` rejects Tier 2 in M4 (line 282).
+    // M7 spec §6.3A: validate package containment and lowercase `.wasm` extension.
     if let Some(wasm) = &manifest.wasm {
-        resolve_package_path(package_root, wasm)?;
-        return Err(RejectionReason::Tier2Unavailable);
+        validate_wasm_path(wasm, package_root)?;
     }
     // spec.md §5.5: `requires[]` resolution and the trust ceilings run before
     // any schema-presence/layout/lint/asset-presence stage — a manifest that
@@ -547,12 +558,13 @@ fn validate_shader_count(manifest: &PluginManifest) -> Result<(), RejectionReaso
     Ok(())
 }
 
-/// Explicit kind consistency + inference (spec.md §5.2 line 283).
+/// Explicit kind consistency + inference (spec.md §5.2 line 283, M7 spec §6.3A).
 fn resolve_kind(manifest: &PluginManifest) -> Result<LayerKind, RejectionReason> {
     match manifest.kind {
-        Some(LayerKind::Interactive) => Err(RejectionReason::ManifestInvalid(
-            "kind = \"interactive\" requires wasm = \"...\" (Tier 2, M7)".into(),
-        )),
+        Some(LayerKind::Interactive) => {
+            validate_interactive_shape(manifest)?;
+            Ok(LayerKind::Interactive)
+        }
         Some(LayerKind::Background) => Err(RejectionReason::ManifestInvalid(
             "background plugins are not supported in M4".into(),
         )),
@@ -560,6 +572,11 @@ fn resolve_kind(manifest: &PluginManifest) -> Result<LayerKind, RejectionReason>
             "kind = \"person-cutout\" is not a manifest kind".into(),
         )),
         Some(LayerKind::Filter) => {
+            if manifest.wasm.is_some() {
+                return Err(RejectionReason::ManifestInvalid(
+                    "wasm requires kind = \"interactive\"".into(),
+                ));
+            }
             if manifest.shaders.len() != 1 {
                 return Err(RejectionReason::ManifestInvalid(format!(
                     "filter kind requires exactly 1 shader in M4 (single-pass Tier-1), found {}",
@@ -569,6 +586,11 @@ fn resolve_kind(manifest: &PluginManifest) -> Result<LayerKind, RejectionReason>
             Ok(LayerKind::Filter)
         }
         Some(LayerKind::Overlay) => {
+            if manifest.wasm.is_some() {
+                return Err(RejectionReason::ManifestInvalid(
+                    "wasm requires kind = \"interactive\"".into(),
+                ));
+            }
             if manifest.assets.is_empty() || !manifest.shaders.is_empty() {
                 return Err(RejectionReason::ManifestInvalid(
                     "overlay kind requires >= 1 asset and no shaders".into(),
@@ -577,7 +599,10 @@ fn resolve_kind(manifest: &PluginManifest) -> Result<LayerKind, RejectionReason>
             Ok(LayerKind::Overlay)
         }
         None => {
-            if !manifest.shaders.is_empty() {
+            if manifest.wasm.is_some() {
+                validate_interactive_shape(manifest)?;
+                Ok(LayerKind::Interactive)
+            } else if !manifest.shaders.is_empty() {
                 if manifest.shaders.len() != 1 {
                     return Err(RejectionReason::ManifestInvalid(format!(
                         "inferred filter kind requires exactly 1 shader in M4, found {}",
@@ -596,6 +621,26 @@ fn resolve_kind(manifest: &PluginManifest) -> Result<LayerKind, RejectionReason>
     }
 }
 
+fn validate_interactive_shape(manifest: &PluginManifest) -> Result<(), RejectionReason> {
+    if manifest.wasm.is_none() {
+        return Err(RejectionReason::ManifestInvalid(
+            "kind = \"interactive\" requires wasm = \"...\"".into(),
+        ));
+    }
+    if manifest.shaders.len() != 1 {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "interactive kind requires exactly 1 shader, found {}",
+            manifest.shaders.len()
+        )));
+    }
+    if !manifest.assets.is_empty() {
+        return Err(RejectionReason::ManifestInvalid(
+            "interactive kind does not support assets[] in M7 (@group(0)-only scope)".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_shaders(
     manifest: &PluginManifest,
     package_root: &Path,
@@ -610,16 +655,33 @@ fn validate_shaders(
             )));
         }
         // M4 Tier-1 Filter shaders require Replace (AM-33 Rgba8Unorm targets);
+        // Interactive shaders allow {Additive, SrcOver, Replace} (default SrcOver);
         // overlay default is SrcOver.
-        if kind == LayerKind::Filter {
-            if let Some(blend) = entry.blend {
-                if blend != BlendMode::Replace {
-                    return Err(RejectionReason::ManifestInvalid(format!(
-                        "filter shader \"{}\" must use blend = \"Replace\", found {blend:?}",
-                        entry.name
-                    )));
+        match kind {
+            LayerKind::Filter => {
+                if let Some(blend) = entry.blend {
+                    if blend != BlendMode::Replace {
+                        return Err(RejectionReason::ManifestInvalid(format!(
+                            "filter shader \"{}\" must use blend = \"Replace\", found {blend:?}",
+                            entry.name
+                        )));
+                    }
                 }
             }
+            LayerKind::Interactive => {
+                if let Some(blend) = entry.blend {
+                    if !matches!(
+                        blend,
+                        BlendMode::Additive | BlendMode::SrcOver | BlendMode::Replace
+                    ) {
+                        return Err(RejectionReason::ManifestInvalid(format!(
+                            "interactive shader \"{}\" blend {blend:?} not in {{Additive, SrcOver, Replace}}",
+                            entry.name
+                        )));
+                    }
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -876,10 +938,15 @@ fn validate_limits(manifest: &PluginManifest) -> Result<(), RejectionReason> {
                     "limits.max_uniform_bytes {max_uniform_bytes} exceeds host ceiling {MAX_UNIFORM_BYTES}"
                 )));
             }
+            if max_uniform_bytes < MIN_UNIFORM_BYTES
+                || !max_uniform_bytes.is_multiple_of(MIN_UNIFORM_BYTES)
+            {
+                return Err(RejectionReason::ManifestInvalid(format!(
+                    "limits.max_uniform_bytes {max_uniform_bytes} must be {MIN_UNIFORM_BYTES}..={MAX_UNIFORM_BYTES} and a multiple of {MIN_UNIFORM_BYTES}"
+                )));
+            }
         }
-        // Untrusted trust-tier ceilings (`03` §6): every v2.0 package is untrusted.
-        // `wasmi_fuel` / `linear_memory_bytes` are Tier-2 fields, intentionally not
-        // checked here (any `wasm` manifest already rejects with `Tier2Unavailable`).
+        // Untrusted trust-tier ceilings (`03` §6): every v2.0/v2.1 package is untrusted.
         if let Some(max_shader_passes) = limits.max_shader_passes {
             if max_shader_passes > UNTRUSTED_SHADER_LIMIT as u64 {
                 return Err(RejectionReason::AssetBudget(format!(
@@ -898,6 +965,30 @@ fn validate_limits(manifest: &PluginManifest) -> Result<(), RejectionReason> {
             if max_asset_bytes > MAX_ASSET_BYTES {
                 return Err(RejectionReason::AssetBudget(format!(
                     "limits.max_asset_bytes {max_asset_bytes} exceeds host ceiling {MAX_ASSET_BYTES}"
+                )));
+            }
+        }
+        if let Some(wasmi_fuel) = limits.wasmi_fuel {
+            if wasmi_fuel > UNTRUSTED_WASMI_FUEL {
+                return Err(RejectionReason::AssetBudget(format!(
+                    "limits.wasmi_fuel {wasmi_fuel} exceeds host ceiling {UNTRUSTED_WASMI_FUEL}"
+                )));
+            }
+            if wasmi_fuel == 0 {
+                return Err(RejectionReason::ManifestInvalid(
+                    "limits.wasmi_fuel must be >= 1".into(),
+                ));
+            }
+        }
+        if let Some(linear_memory_bytes) = limits.linear_memory_bytes {
+            if linear_memory_bytes > UNTRUSTED_LINEAR_MEMORY_BYTES {
+                return Err(RejectionReason::AssetBudget(format!(
+                    "limits.linear_memory_bytes {linear_memory_bytes} exceeds host ceiling {UNTRUSTED_LINEAR_MEMORY_BYTES}"
+                )));
+            }
+            if linear_memory_bytes < MIN_LINEAR_MEMORY_BYTES {
+                return Err(RejectionReason::ManifestInvalid(format!(
+                    "limits.linear_memory_bytes {linear_memory_bytes} must be >= {MIN_LINEAR_MEMORY_BYTES}"
                 )));
             }
         }
@@ -987,6 +1078,20 @@ fn validate_released_at(value: &str) -> Result<(), RejectionReason> {
             "invalid released_at \"{value}\": invalid Gregorian calendar date"
         )));
     }
+    Ok(())
+}
+
+fn validate_wasm_path(rel: &str, package_root: &Path) -> Result<(), RejectionReason> {
+    let has_valid_ext = Path::new(rel)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext == "wasm");
+    if !has_valid_ext {
+        return Err(RejectionReason::ManifestInvalid(format!(
+            "invalid wasm path \"{rel}\": must use lowercase .wasm extension"
+        )));
+    }
+    resolve_package_path(package_root, rel)?;
     Ok(())
 }
 
@@ -1268,24 +1373,225 @@ min = 0.0
         );
     }
 
+    fn interactive_toml(id: &str) -> String {
+        format!(
+            r#"
+id = "{id}"
+version = "1.0.0"
+api_version = 1
+kind = "interactive"
+wasm = "plugin.wasm"
+
+[[shaders]]
+name = "fx"
+path = "shaders/fx.wgsl"
+entry = "fs_main"
+
+[[params]]
+name = "intensity"
+kind = "slider"
+index = 0
+default = 0.5
+min = 0.0
+max = 1.0
+"#
+        )
+    }
+
     #[test]
-    fn wasm_field_rejects_tier2_after_path_check() {
+    fn valid_tier2_interactive_manifest_passes_explicit_and_inferred() {
+        let pkg = TempPackage::new("spark");
+        pkg.write("plugin.wasm", b"\0asm\x01\0\0\0");
+        pkg.write("shaders/fx.wgsl", b"// fx");
+
+        // Explicit kind = "interactive", default blend omitted (SrcOver at load).
+        let manifest = parse_manifest_toml(&interactive_toml("spark")).unwrap();
+        assert_eq!(manifest.kind, Some(LayerKind::Interactive));
+        assert_eq!(manifest.shaders[0].blend, None);
+        validate_manifest(&manifest, pkg.path()).unwrap();
+
+        // Explicit blend modes in {Additive, SrcOver, Replace}.
+        for blend in ["Additive", "SrcOver", "Replace"] {
+            let raw = interactive_toml("spark").replace(
+                "entry = \"fs_main\"",
+                &format!("entry = \"fs_main\"\nblend = \"{blend}\""),
+            );
+            let manifest = parse_manifest_toml(&raw).unwrap();
+            validate_manifest(&manifest, pkg.path())
+                .unwrap_or_else(|e| panic!("blend {blend} must pass: {e}"));
+        }
+
+        // Inferred kind when `kind` is omitted and `wasm` is Some.
+        let inferred_raw = interactive_toml("spark").replace("kind = \"interactive\"\n", "");
+        let inferred = parse_manifest_toml(&inferred_raw).unwrap();
+        assert_eq!(inferred.kind, None);
+        validate_manifest(&inferred, pkg.path()).unwrap();
+        assert_eq!(resolve_kind(&inferred).unwrap(), LayerKind::Interactive);
+
+        // Exact boundary limits pass.
+        let limits_raw = format!(
+            "{}\n[limits]\nwasmi_fuel = {UNTRUSTED_WASMI_FUEL}\nlinear_memory_bytes = {UNTRUSTED_LINEAR_MEMORY_BYTES}\nmax_uniform_bytes = {MAX_UNIFORM_BYTES}\n",
+            interactive_toml("spark")
+        );
+        validate_manifest(&parse_manifest_toml(&limits_raw).unwrap(), pkg.path()).unwrap();
+
+        let min_limits_raw = format!(
+            "{}\n[limits]\nwasmi_fuel = 1\nlinear_memory_bytes = 65536\nmax_uniform_bytes = 16\n",
+            interactive_toml("spark")
+        );
+        validate_manifest(&parse_manifest_toml(&min_limits_raw).unwrap(), pkg.path()).unwrap();
+    }
+
+    #[test]
+    fn wasm_with_filter_or_overlay_kind_is_rejected() {
         let pkg = TempPackage::new("tint-color");
         pkg.write("shaders/tint.wgsl", b"// tint");
-        pkg.write("plugin.wasm", b"\0asm");
+        pkg.write("assets/orb.png", b"\x89PNG");
+        pkg.write("plugin.wasm", b"\0asm\x01\0\0\0");
+
         let raw = add_root_key(&filter_toml("tint-color"), "wasm = \"plugin.wasm\"");
         let manifest = parse_manifest_toml(&raw).unwrap();
         assert_eq!(
             validate_manifest(&manifest, pkg.path()).unwrap_err(),
-            RejectionReason::Tier2Unavailable
+            RejectionReason::ManifestInvalid("wasm requires kind = \"interactive\"".into())
         );
-        // Path check comes first: escaping wasm path is ManifestInvalid.
-        let raw = add_root_key(&filter_toml("tint-color"), "wasm = \"../escape.wasm\"");
+
+        let raw = add_root_key(&overlay_toml("tint-color"), "wasm = \"plugin.wasm\"");
         let manifest = parse_manifest_toml(&raw).unwrap();
-        assert!(matches!(
+        assert_eq!(
             validate_manifest(&manifest, pkg.path()).unwrap_err(),
+            RejectionReason::ManifestInvalid("wasm requires kind = \"interactive\"".into())
+        );
+    }
+
+    #[test]
+    fn wasm_path_traversal_and_non_wasm_extensions_are_rejected() {
+        let pkg = TempPackage::new("spark");
+        pkg.write("shaders/fx.wgsl", b"// fx");
+        pkg.write("plugin.wasm", b"\0asm\x01\0\0\0");
+        pkg.write("plugin.WASM", b"\0asm\x01\0\0\0");
+        pkg.write("plugin.bin", b"\0asm\x01\0\0\0");
+
+        for bad in [
+            "../escape.wasm",
+            "/abs/plugin.wasm",
+            "plugin.WASM",
+            "plugin.bin",
+            ".wasm",
+            "sub\\plugin.wasm",
+        ] {
+            let raw = interactive_toml("spark").replace(
+                "wasm = \"plugin.wasm\"",
+                &format!("wasm = {}", toml::Value::String(bad.into())),
+            );
+            let manifest = parse_manifest_toml(&raw).unwrap();
+            let err = validate_manifest(&manifest, pkg.path()).unwrap_err();
+            assert!(
+                matches!(err, RejectionReason::ManifestInvalid(_)),
+                "wasm path {bad:?} must reject: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn interactive_manifest_rejects_assets_and_wrong_shader_count() {
+        let pkg = TempPackage::new("spark");
+        pkg.write("plugin.wasm", b"\0asm\x01\0\0\0");
+        pkg.write("shaders/fx.wgsl", b"// fx");
+        pkg.write("shaders/fx2.wgsl", b"// fx2");
+        pkg.write("assets/tex.png", b"\x89PNG");
+
+        // assets[] forbidden on interactive in M7.
+        let with_asset = format!(
+            "{}\n[[assets]]\nname = \"tex\"\nkind = \"png\"\npath = \"assets/tex.png\"\n",
+            interactive_toml("spark")
+        );
+        let err =
+            validate_manifest(&parse_manifest_toml(&with_asset).unwrap(), pkg.path()).unwrap_err();
+        assert!(matches!(err, RejectionReason::ManifestInvalid(_)), "{err}");
+
+        // Inferred interactive also rejects assets[].
+        let inferred_with_asset = with_asset.replace("kind = \"interactive\"\n", "");
+        let err = validate_manifest(
+            &parse_manifest_toml(&inferred_with_asset).unwrap(),
+            pkg.path(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, RejectionReason::ManifestInvalid(_)), "{err}");
+
+        // 2 shaders rejected on interactive.
+        let two_shaders = format!(
+            "{}\n[[shaders]]\nname = \"fx2\"\npath = \"shaders/fx2.wgsl\"\nentry = \"fs_main\"\n",
+            interactive_toml("spark")
+        );
+        let err =
+            validate_manifest(&parse_manifest_toml(&two_shaders).unwrap(), pkg.path()).unwrap_err();
+        assert!(matches!(err, RejectionReason::ManifestInvalid(_)), "{err}");
+
+        // 0 shaders rejected on interactive.
+        let zero_shaders = "id = \"spark\"\nversion = \"1.0.0\"\napi_version = 1\nkind = \"interactive\"\nwasm = \"plugin.wasm\"\n";
+        let err =
+            validate_manifest(&parse_manifest_toml(zero_shaders).unwrap(), pkg.path()).unwrap_err();
+        assert!(matches!(err, RejectionReason::ManifestInvalid(_)), "{err}");
+    }
+
+    #[test]
+    fn tier2_limits_bounds_and_alignment_are_enforced() {
+        let pkg = TempPackage::new("spark");
+        pkg.write("plugin.wasm", b"\0asm\x01\0\0\0");
+        pkg.write("shaders/fx.wgsl", b"// fx");
+
+        // wasmi_fuel == 0
+        let raw = format!("{}\n[limits]\nwasmi_fuel = 0\n", interactive_toml("spark"));
+        assert!(matches!(
+            validate_manifest(&parse_manifest_toml(&raw).unwrap(), pkg.path()).unwrap_err(),
             RejectionReason::ManifestInvalid(_)
         ));
+        // wasmi_fuel > UNTRUSTED_WASMI_FUEL
+        let raw = format!(
+            "{}\n[limits]\nwasmi_fuel = {}\n",
+            interactive_toml("spark"),
+            UNTRUSTED_WASMI_FUEL + 1
+        );
+        assert!(matches!(
+            validate_manifest(&parse_manifest_toml(&raw).unwrap(), pkg.path()).unwrap_err(),
+            RejectionReason::AssetBudget(_)
+        ));
+
+        // linear_memory_bytes < 65_536
+        let raw = format!(
+            "{}\n[limits]\nlinear_memory_bytes = 65535\n",
+            interactive_toml("spark")
+        );
+        assert!(matches!(
+            validate_manifest(&parse_manifest_toml(&raw).unwrap(), pkg.path()).unwrap_err(),
+            RejectionReason::ManifestInvalid(_)
+        ));
+        // linear_memory_bytes > UNTRUSTED_LINEAR_MEMORY_BYTES (4 MiB)
+        let raw = format!(
+            "{}\n[limits]\nlinear_memory_bytes = {}\n",
+            interactive_toml("spark"),
+            UNTRUSTED_LINEAR_MEMORY_BYTES + 1
+        );
+        assert!(matches!(
+            validate_manifest(&parse_manifest_toml(&raw).unwrap(), pkg.path()).unwrap_err(),
+            RejectionReason::AssetBudget(_)
+        ));
+
+        // max_uniform_bytes < 16 or not a multiple of 16
+        for bad in [0u64, 8, 24, 30, 65_520 + 4] {
+            let raw = format!(
+                "{}\n[limits]\nmax_uniform_bytes = {bad}\n",
+                interactive_toml("spark")
+            );
+            assert!(
+                matches!(
+                    validate_manifest(&parse_manifest_toml(&raw).unwrap(), pkg.path()).unwrap_err(),
+                    RejectionReason::ManifestInvalid(_)
+                ),
+                "max_uniform_bytes = {bad} must reject as ManifestInvalid"
+            );
+        }
     }
 
     #[test]

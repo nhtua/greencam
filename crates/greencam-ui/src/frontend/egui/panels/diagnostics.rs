@@ -13,11 +13,14 @@
 //! heavier-layer detail) + collapsible 248 px drawer (`Timing | Engine |
 //! Plugins` tabs at `< 1440 px`, 3 columns at `≥ 1440 px`).
 
-use egui::{vec2, Align, Frame, Id, Label, Layout, Margin, ScrollArea, Sense, Ui};
+use egui::{
+    vec2, Align, Button, Frame, Id, Label, Layout, Margin, RichText, ScrollArea, Sense, Ui,
+};
 
 use greencam_core::budget::SYSTEM_GATE_RAW_YUV_P95_NS;
 use greencam_core::{StageId, StageSummary};
 use greencam_plugin::manifest::PluginManifest;
+use greencam_plugin::state::{PluginState, PluginTier};
 
 use crate::app::command::UiCommand;
 use crate::app::controller::AppController;
@@ -128,7 +131,7 @@ pub fn render(
     );
     if drawer_open {
         render_drawer(
-            ui, vm, strings, ctrl, manifests, folded, data, state, actions,
+            ui, vm, strings, ctrl, manifests, folded, data, state, out, actions,
         );
     }
 }
@@ -318,6 +321,7 @@ fn render_drawer(
     folded: &FoldedDiagnostics,
     data: &DiagnosticsBarData,
     state: &mut DiagnosticsPanelState,
+    out: &mut Vec<UiCommand>,
     actions: &mut Vec<DiagnosticsAction>,
 ) {
     let wide = ui.available_width() >= WIDE_BREAKPOINT;
@@ -332,7 +336,15 @@ fn render_drawer(
                         ui.columns(3, |columns| {
                             timing_tab(&mut columns[0], vm, strings, folded, data);
                             engine_tab(&mut columns[1], vm, strings, ctrl, data);
-                            plugins_tab(&mut columns[2], strings, ctrl, manifests, actions);
+                            plugins_tab(
+                                &mut columns[2],
+                                vm,
+                                strings,
+                                ctrl,
+                                manifests,
+                                out,
+                                actions,
+                            );
                         });
                     } else {
                         ui.horizontal(|ui| {
@@ -353,7 +365,9 @@ fn render_drawer(
                         match state.tab {
                             DiagTab::Timing => timing_tab(ui, vm, strings, folded, data),
                             DiagTab::Engine => engine_tab(ui, vm, strings, ctrl, data),
-                            DiagTab::Plugins => plugins_tab(ui, strings, ctrl, manifests, actions),
+                            DiagTab::Plugins => {
+                                plugins_tab(ui, vm, strings, ctrl, manifests, out, actions)
+                            }
                         }
                     }
                 });
@@ -374,18 +388,37 @@ fn timing_tab(
         (StageId::Unpack, StrKey::StageUnpack),
         (StageId::Preprocess, StrKey::StagePreprocess),
         (StageId::Inference, StrKey::StageInference),
-        (StageId::Control, StrKey::StageControl),
+        (StageId::Control, StrKey::StageControlWasm),
         (StageId::Composite, StrKey::StageComposite),
         (StageId::Pack, StrKey::StagePack),
         (StageId::Output, StrKey::StageOutput),
     ];
+    let has_tier2 = vm
+        .diagnostics
+        .plugin_diagnostics
+        .iter()
+        .any(|d| d.tier == PluginTier::Tier2Wasm);
     for (stage, key) in STAGES {
-        if let Some(summary) = folded.stage(stage) {
-            timing_row(ui, strings, strings.get(key), summary);
+        let summary = if stage == StageId::Control {
+            folded.stage(stage).or(vm.diagnostics.control_stage)
+        } else {
+            folded.stage(stage)
+        };
+        if let Some(summary) = summary {
+            let warn = stage == StageId::Control && summary.p95_ns > 500_000;
+            timing_row(ui, strings, strings.get(key), summary, warn);
+        } else if stage == StageId::Control && has_tier2 {
+            timing_cells_row(ui, strings, strings.get(key), 0.0, 0.0, false);
         }
     }
     if let Some(summary) = folded.postprocess().or(vm.diagnostics.ai_postprocess) {
-        timing_row(ui, strings, strings.get(StrKey::StagePostprocess), summary);
+        timing_row(
+            ui,
+            strings,
+            strings.get(StrKey::StagePostprocess),
+            summary,
+            false,
+        );
     }
     if folded.ai_cpu_ep_fallback() || vm.diagnostics.ai_cpu_ep_fallback {
         ui.colored_label(
@@ -400,10 +433,22 @@ fn timing_tab(
     }
     ui.separator();
     if let Some(summary) = folded.total_active() {
-        timing_row(ui, strings, strings.get(StrKey::TotalActiveLabel), summary);
+        timing_row(
+            ui,
+            strings,
+            strings.get(StrKey::TotalActiveLabel),
+            summary,
+            false,
+        );
     }
     if let Some(summary) = folded.ui_cpu_delta() {
-        timing_row(ui, strings, strings.get(StrKey::UiCpuDeltaLabel), summary);
+        timing_row(
+            ui,
+            strings,
+            strings.get(StrKey::UiCpuDeltaLabel),
+            summary,
+            false,
+        );
     }
     if let Some(summary) = folded.unattributed_gpu() {
         timing_row(
@@ -411,6 +456,7 @@ fn timing_tab(
             strings,
             strings.get(StrKey::UnattributedGpuLabel),
             summary,
+            false,
         );
     }
     // Timestamp-source pill (OPEN-UI-10).
@@ -422,14 +468,34 @@ fn timing_tab(
     ui.weak(strings.get(pill));
 }
 
-fn timing_row(ui: &mut Ui, strings: &StringTable, label: &str, summary: StageSummary) {
+fn timing_row(ui: &mut Ui, strings: &StringTable, label: &str, summary: StageSummary, warn: bool) {
+    timing_cells_row(
+        ui,
+        strings,
+        label,
+        summary.median_ns as f32 / 1_000_000.0,
+        summary.p95_ns as f32 / 1_000_000.0,
+        warn,
+    );
+}
+
+fn timing_cells_row(
+    ui: &mut Ui,
+    strings: &StringTable,
+    label: &str,
+    median_ms: f32,
+    p95_ms: f32,
+    warn: bool,
+) {
     ui.horizontal(|ui| {
         ui.label(label);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.monospace(strings.timing_cells(
-                summary.median_ns as f32 / 1_000_000.0,
-                summary.p95_ns as f32 / 1_000_000.0,
-            ));
+            let text = strings.timing_cells(median_ms, p95_ms);
+            if warn {
+                ui.monospace(RichText::new(text).color(theme::STATE_WARN_TEXT));
+            } else {
+                ui.monospace(text);
+            }
         });
     });
 }
@@ -555,14 +621,17 @@ fn engine_row(ui: &mut Ui, label: &str, value: &str) {
     });
 }
 
-/// Plugins tab: all discovered plugins with `plugin_id`, `Tier`,
-/// `Bundled`/`Unverified`, and trapped count. (`uniform_overruns` /
-/// `active==0 skips` have no data source yet — residual for T12.)
+/// Plugins tab: Tier-1/Tier-2 health rows from `vm.diagnostics.plugin_diagnostics`
+/// (with `manifests` fallback for any plugin not yet polled), displaying tier,
+/// trust badge, runtime state (`Active` / `Idle (0 ms GPU)` / `Trapped`),
+/// trap & overrun counters, `last_trap_reason`, and `[Reset & Re-enable]`.
 fn plugins_tab(
     ui: &mut Ui,
+    vm: &UiViewModel,
     strings: &StringTable,
     ctrl: &AppController,
     manifests: &[PluginManifest],
+    out: &mut Vec<UiCommand>,
     actions: &mut Vec<DiagnosticsAction>,
 ) {
     ui.horizontal_wrapped(|ui| {
@@ -573,10 +642,108 @@ fn plugins_tab(
             actions.push(DiagnosticsAction::OpenPluginManager);
         }
     });
+    for diag in &vm.diagnostics.plugin_diagnostics {
+        let tier_key = match diag.tier {
+            PluginTier::Tier1Declarative => StrKey::PluginTier1Wgsl,
+            PluginTier::Tier2Wasm => StrKey::PluginTier2Wasm,
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.monospace(diag.plugin_id.as_str());
+            ui.weak(strings.get(tier_key));
+            if diag.trusted {
+                ui.colored_label(theme::ACCENT_SIGNAL_TEXT, strings.get(StrKey::BadgeBundled));
+            } else {
+                ui.weak(strings.get(StrKey::BadgeUnverified));
+            }
+            match &diag.state {
+                PluginState::Enabled => {
+                    let is_idle = vm
+                        .layers
+                        .iter()
+                        .any(|r| r.plugin_id == diag.plugin_id && r.enabled && r.is_idle_zero_gpu);
+                    if is_idle {
+                        ui.colored_label(theme::TEXT_MUTED, strings.get(StrKey::Tier2IdleZeroGpu));
+                    } else {
+                        ui.colored_label(
+                            theme::ACCENT_SIGNAL_TEXT,
+                            strings.get(StrKey::ModelStateActive),
+                        );
+                    }
+                }
+                PluginState::Disabled => {
+                    ui.weak(strings.get(StrKey::ToggleOff));
+                }
+                PluginState::Trapped => {
+                    ui.colored_label(
+                        theme::STATE_ERROR_TEXT,
+                        strings.get(StrKey::PluginBadgeTrapped),
+                    );
+                }
+                PluginState::Rejected(reason) => {
+                    ui.colored_label(
+                        theme::STATE_ERROR_TEXT,
+                        format!("{}: {reason}", strings.get(StrKey::PluginBadgeRejected)),
+                    );
+                }
+            }
+            if diag.tier == PluginTier::Tier2Wasm
+                || diag.trapped_count > 0
+                || diag.uniform_overrun_count > 0
+            {
+                ui.weak(format!(
+                    "{}: {} · {}: {}",
+                    strings.get(StrKey::PluginDiagTraps),
+                    diag.trapped_count,
+                    strings.get(StrKey::PluginDiagOverruns),
+                    diag.uniform_overrun_count,
+                ));
+            }
+            if diag.state == PluginState::Trapped {
+                let btn_text = strings.get(StrKey::PluginResetAndReenable);
+                let btn = ui.add(Button::new(btn_text).small());
+                let plugin_name = ctrl.plugin_display_name(&diag.plugin_id);
+                let a11y_label = format!("{btn_text} {plugin_name}");
+                let btn_enabled = btn.enabled();
+                btn.widget_info(move || egui::WidgetInfo {
+                    typ: egui::WidgetType::Button,
+                    enabled: btn_enabled,
+                    label: Some(a11y_label.clone()),
+                    current_text_value: None,
+                    prev_text_value: None,
+                    selected: None,
+                    value: None,
+                    text_selection: None,
+                    hint_text: None,
+                });
+                if btn.clicked() {
+                    out.push(UiCommand::ResetTrappedPlugin(diag.plugin_id.clone()));
+                }
+            }
+        });
+        if let Some(reason) = diag.last_trap_reason.as_deref() {
+            ui.add(
+                Label::new(RichText::new(reason).color(theme::STATE_ERROR_TEXT))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        }
+    }
     for manifest in manifests {
+        if vm
+            .diagnostics
+            .plugin_diagnostics
+            .iter()
+            .any(|d| d.plugin_id == manifest.id)
+        {
+            continue;
+        }
+        let tier_key = if manifest.wasm.is_some() {
+            StrKey::PluginTier2Wasm
+        } else {
+            StrKey::Tier1Wgsl
+        };
         ui.horizontal(|ui| {
             ui.monospace(manifest.id.as_str());
-            ui.weak(strings.get(StrKey::Tier1Wgsl));
+            ui.weak(strings.get(tier_key));
             if manifest.trusted {
                 ui.colored_label(theme::ACCENT_SIGNAL_TEXT, strings.get(StrKey::BadgeBundled));
             }

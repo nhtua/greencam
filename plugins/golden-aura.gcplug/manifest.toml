@@ -1,0 +1,59 @@
+# First-party Tier-2 interactive proof plugin (M7 spec.md §6.5).
+# Field names mirror the frozen `PluginManifest` schema in manifest.rs.
+id = "golden-aura"
+version = "1.0.0"
+api_version = 1
+name = "Golden Aura"
+publisher = "GreenCam"
+description = "Radiant golden energy emitting from your silhouette."
+released_at = "2026-12-25"
+kind = "interactive"
+requires = ["matting"]
+wasm = "plugin.wasm"
+
+[[shaders]]
+name = "aura"
+path = "shaders/golden_aura.wgsl"
+entry = "fs_main"
+vertex_entry = "vs_main"
+scale = 1.0
+scope = "All"
+blend = "Additive"
+
+[[params]]
+name = "color"
+kind = "color"
+index = 0
+default = [1.0, 0.78, 0.22, 1.0]
+
+[[params]]
+name = "intensity"
+kind = "slider"
+index = 1
+default = 1.0
+min = 0.0
+max = 2.0
+
+[[params]]
+name = "radius"
+kind = "slider"
+index = 2
+default = 0.30
+min = 0.05
+max = 0.50
+
+[[params]]
+name = "pulse_speed"
+kind = "slider"
+index = 3
+default = 1.4
+min = 0.0
+max = 4.0
+
+[[params]]
+name = "motion_boost"
+kind = "slider"
+index = 4
+default = 1.0
+min = 0.0
+max = 2.0

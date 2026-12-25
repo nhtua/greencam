@@ -48,8 +48,8 @@ use greencam_core::{
 };
 use greencam_gpu::{
     compositor::{
-        CompositorError, FilterPluginShaderDesc, LayerCompositor, LayerFrameInput,
-        OverlayInstanceInput, PluginShaderDesc,
+        CompositorError, FilterPluginShaderDesc, InteractivePluginShaderDesc, LayerCompositor,
+        LayerFrameInput, OverlayInstanceInput, PluginShaderDesc,
     },
     ingest::{create_camera_base_texture, GpuContext, IngestPipeline},
     limits::{GpuLimits, ShaderHealth},
@@ -1480,4 +1480,278 @@ fn m_duplicate_plugin_ids_rejected_before_cap_on_both_kinds() {
         fragment_entry: "fs_main",
         has_asset_binding: false,
     }));
+}
+
+// ---------------------------------------------------------------------------
+// M7 Tier-2 interactive blend plugins (spec §6.4, plan Task 5)
+// ---------------------------------------------------------------------------
+
+const INTERACTIVE_BLEND_WGSL: &str = r#"
+@group(0) @binding(0) var<uniform> tint: vec4<f32>;
+@group(0) @binding(1) var cam_tex: texture_2d<f32>;
+@group(0) @binding(2) var mask_tex: texture_2d<f32>;
+@group(0) @binding(3) var lin_sampler: sampler;
+
+const TRIANGLE_XY: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
+    vec2<f32>(0.0, 0.0),
+    vec2<f32>(2.0, 0.0),
+    vec2<f32>(0.0, 2.0),
+);
+
+struct VOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> VOut {
+    let xy = TRIANGLE_XY[index];
+    var out: VOut;
+    out.position = vec4<f32>(xy * 2.0 - 1.0, 0.0, 1.0);
+    out.uv = xy;
+    return out;
+}
+
+@fragment
+fn fs_main(in: VOut) -> @location(0) vec4<f32> {
+    let uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
+    let m = textureSample(mask_tex, lin_sampler, uv).r;
+    return tint * m;
+}
+"#;
+
+fn vec4_uniform(values: [f32; 4]) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    for (i, v) in values.iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_bits().to_le_bytes());
+    }
+    bytes
+}
+
+fn linear_byte(v: f32) -> u8 {
+    (linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8
+}
+
+/// (n) M7 §6.4: `Additive` and `SrcOver` interactive shaders render in place on
+/// `targets[*current].srgb_view` with 0 ping-pong swaps, sample `mask_tex`
+/// without hazard, dispatch on baked `entry.blend` (ignoring mutable
+/// `layer.blend`), and skip cleanly when inactive or when `uniform_bytes` is
+/// empty or not 4-byte aligned. `Replace` interactive shaders swap once.
+#[test]
+fn n_interactive_blend_in_place_zero_swaps_and_baked_dispatch() {
+    let ctx = headless();
+    let matte = MattePipeline::new(ctx.device(), ctx.queue());
+    matte.upload_mask_r8(ctx.queue(), &half_mask(255));
+    let mut comp = compositor(&ctx, &matte);
+
+    comp.register_interactive_plugin_shader(InteractivePluginShaderDesc {
+        plugin_id: "test.interactive.add",
+        wgsl: INTERACTIVE_BLEND_WGSL,
+        vertex_entry: "vs_main",
+        fragment_entry: "fs_main",
+        blend: BlendMode::Additive,
+    })
+    .expect("register additive interactive plugin");
+    comp.register_interactive_plugin_shader(InteractivePluginShaderDesc {
+        plugin_id: "test.interactive.over",
+        wgsl: INTERACTIVE_BLEND_WGSL,
+        vertex_entry: "vs_main",
+        fragment_entry: "fs_main",
+        blend: BlendMode::SrcOver,
+    })
+    .expect("register src_over interactive plugin");
+    comp.register_interactive_plugin_shader(InteractivePluginShaderDesc {
+        plugin_id: "test.interactive.replace",
+        wgsl: FILTER_PLUGIN_WGSL,
+        vertex_entry: "vs_main",
+        fragment_entry: "fs_main",
+        blend: BlendMode::Replace,
+    })
+    .expect("register replace interactive plugin");
+
+    let cam = create_camera_base_texture(ctx.device(), W, H);
+    let green_half = vec4_uniform([0.0, 0.5, 0.0, 0.5]);
+    let expected_half_srgb = linear_byte(0.5);
+
+    // Additive: deliberately set mutable layer.blend = Replace to prove dispatch
+    // uses the registered baked BlendMode::Additive (0 swaps).
+    fill_texture(ctx.device(), ctx.queue(), &cam, |_, _| [128, 0, 0, 255]);
+    let mut add_layer = layer(1, LayerKind::Interactive);
+    add_layer.plugin_id = "test.interactive.add".to_owned();
+    add_layer.blend = BlendMode::Replace;
+    let mut cfg_add = config(vec![add_layer]);
+    cfg_add.matte_edge = MatteEdge {
+        feather_px: 0,
+        threshold: 0.5,
+    };
+    comp.sync_pipelines(&cam, &cfg_add);
+
+    // Inactive skip: 1 pass (base blit only), skipped_inactive_passes == 1.
+    let mut enc = encoder(ctx.device(), "test-n-inactive");
+    let frame = comp.encode_frame(
+        &mut enc,
+        &cam,
+        &cfg_add,
+        &[LayerFrameInput {
+            instance_id: 1,
+            active: false,
+            uniform_bytes: &green_half,
+            overlay: None,
+            filter_asset: None,
+        }],
+    );
+    ctx.queue().submit([enc.finish()]);
+    assert_eq!(frame.render_passes_executed, 1);
+    assert_eq!(frame.ping_pong_swaps, 0);
+    assert_eq!(comp.counters().skipped_inactive_passes, 1);
+
+    // Empty and non-multiple-of-4 uniform payloads skip cleanly.
+    for bad in [&[][..], &[1u8, 2, 3][..]] {
+        let mut enc = encoder(ctx.device(), "test-n-bad-uniform");
+        let frame = comp.encode_frame(
+            &mut enc,
+            &cam,
+            &cfg_add,
+            &[LayerFrameInput {
+                instance_id: 1,
+                active: true,
+                uniform_bytes: bad,
+                overlay: None,
+                filter_asset: None,
+            }],
+        );
+        ctx.queue().submit([enc.finish()]);
+        assert_eq!(frame.render_passes_executed, 1);
+        assert_eq!(frame.ping_pong_swaps, 0);
+    }
+
+    // Active Additive: 2 passes, 0 swaps, left half adds green, right untouched.
+    let mut enc = encoder(ctx.device(), "test-n-add");
+    let frame = comp.encode_frame(&mut enc, &cam, &cfg_add, &[tier1_input(1, &green_half)]);
+    ctx.queue().submit([enc.finish()]);
+    assert_eq!(frame.render_passes_executed, 2);
+    assert_eq!(frame.ping_pong_swaps, 0);
+    assert_solid(
+        pixel(ctx.device(), ctx.queue(), frame.texture, 160, 180),
+        [128, expected_half_srgb, 0, 255],
+        3,
+        "Additive mask half adds green and preserves red + alpha",
+    );
+    assert_solid(
+        pixel(ctx.device(), ctx.queue(), frame.texture, 480, 180),
+        [128, 0, 0, 255],
+        2,
+        "Additive outside mask leaves camera untouched",
+    );
+
+    // Active SrcOver (premultiplied): deliberately set mutable layer.blend =
+    // Replace; baked SrcOver blends in place with 0 swaps.
+    fill_texture(ctx.device(), ctx.queue(), &cam, |_, _| [255, 0, 0, 255]);
+    let mut over_layer = layer(2, LayerKind::Interactive);
+    over_layer.plugin_id = "test.interactive.over".to_owned();
+    over_layer.blend = BlendMode::Replace;
+    let mut cfg_over = config(vec![over_layer]);
+    cfg_over.matte_edge = MatteEdge {
+        feather_px: 0,
+        threshold: 0.5,
+    };
+    comp.sync_pipelines(&cam, &cfg_over);
+    let mut enc = encoder(ctx.device(), "test-n-over");
+    let frame = comp.encode_frame(&mut enc, &cam, &cfg_over, &[tier1_input(2, &green_half)]);
+    ctx.queue().submit([enc.finish()]);
+    assert_eq!(frame.render_passes_executed, 2);
+    assert_eq!(frame.ping_pong_swaps, 0);
+    assert_solid(
+        pixel(ctx.device(), ctx.queue(), frame.texture, 160, 180),
+        [expected_half_srgb, expected_half_srgb, 0, 255],
+        3,
+        "SrcOver mask half premultiplied-blends green over red in linear space",
+    );
+    assert_solid(
+        pixel(ctx.device(), ctx.queue(), frame.texture, 480, 180),
+        [255, 0, 0, 255],
+        2,
+        "SrcOver outside mask leaves camera untouched",
+    );
+
+    // Active Replace: deliberately set mutable layer.blend = Additive; baked
+    // Replace reuses filter_plugin_bgl and swaps once.
+    let magenta = plugin_magenta_uniform();
+    let mut rep_layer = layer(3, LayerKind::Interactive);
+    rep_layer.plugin_id = "test.interactive.replace".to_owned();
+    rep_layer.blend = BlendMode::Additive;
+    let mut cfg_rep = config(vec![rep_layer]);
+    cfg_rep.matte_edge = MatteEdge {
+        feather_px: 0,
+        threshold: 0.5,
+    };
+    comp.sync_pipelines(&cam, &cfg_rep);
+    let mut enc = encoder(ctx.device(), "test-n-replace");
+    let frame = comp.encode_frame(&mut enc, &cam, &cfg_rep, &[tier1_input(3, &magenta)]);
+    ctx.queue().submit([enc.finish()]);
+    assert_eq!(frame.render_passes_executed, 2);
+    assert_eq!(frame.ping_pong_swaps, 1);
+    assert_solid(
+        pixel(ctx.device(), ctx.queue(), frame.texture, 160, 180),
+        [255, 0, 255, 255],
+        2,
+        "Replace mask half writes magenta",
+    );
+    assert_solid(
+        pixel(ctx.device(), ctx.queue(), frame.texture, 480, 180),
+        [255, 0, 0, 255],
+        2,
+        "Replace outside mask keeps source",
+    );
+}
+
+/// (o) M7 §6.4: `RenderEngine::register_interactive_plugin_shader` sets
+/// `need_sync = true`, so a plugin registered after the initial sync renders
+/// immediately without an unrelated `PipelineConfig` mutation.
+#[test]
+fn o_register_interactive_plugin_sets_need_sync_without_config_mutation() {
+    let (mut engine, mut capture) = build_engine();
+    engine.upload_matte_mask(&half_mask(255));
+    feed(&mut engine, &mut capture);
+
+    let mut interactive = layer(1, LayerKind::Interactive);
+    interactive.plugin_id = "test.interactive.sync".to_owned();
+    let mut cfg = config(vec![interactive]);
+    cfg.matte_edge = MatteEdge {
+        feather_px: 0,
+        threshold: 0.5,
+    };
+    let green_half = vec4_uniform([0.0, 0.5, 0.0, 0.5]);
+    let inputs = [tier1_input(1, &green_half)];
+
+    // Initial render before registration populates structure_key and clears
+    // need_sync (only the base blit runs).
+    {
+        let frame = engine
+            .render_frame(&cfg, &inputs)
+            .expect("pre-register frame");
+        assert_eq!(frame.render_passes_executed, 1);
+        assert_eq!(frame.ping_pong_swaps, 0);
+    }
+
+    // Register without mutating `cfg`.
+    engine
+        .register_interactive_plugin_shader(InteractivePluginShaderDesc {
+            plugin_id: "test.interactive.sync",
+            wgsl: INTERACTIVE_BLEND_WGSL,
+            vertex_entry: "vs_main",
+            fragment_entry: "fs_main",
+            blend: BlendMode::Additive,
+        })
+        .expect("register interactive plugin");
+
+    // Same `cfg`: must sync automatically, build interactive_blend_bg, and run
+    // the in-place pass with 0 swaps.
+    {
+        let frame = engine
+            .render_frame(&cfg, &inputs)
+            .expect("post-register frame");
+        assert_eq!(frame.render_passes_executed, 2);
+        assert_eq!(frame.ping_pong_swaps, 0);
+    }
 }

@@ -860,4 +860,24 @@ pub enum StrKey {
     PluginErrorTitle,
     /// Standalone bundled-ID collision error copy.
     PluginErrorBundledCollision,
+
+    // ---- M7 Tier-2 Interactive Plugins (additive; never reorder) ----
+    /// Tier-2 layer row badge: `"Wasm"`.
+    Tier2WasmBadge,
+    /// Tier-2 idle layer metadata: `"Idle (0 ms GPU)"`.
+    Tier2IdleZeroGpu,
+    /// Tier-2 trapped layer metadata: `"Trapped — Click to reset"`.
+    Tier2TrappedClickReset,
+    /// Inspector trapped-plugin banner title.
+    PluginTrappedBannerTitle,
+    /// Recovery button: `"Reset & Re-enable"`.
+    PluginResetAndReenable,
+    /// Diagnostics timing row label: `"Control (Wasm)"`.
+    StageControlWasm,
+    /// Diagnostics plugin table counter label: `"Traps"`.
+    PluginDiagTraps,
+    /// Diagnostics plugin table counter label: `"Overruns"`.
+    PluginDiagOverruns,
+    /// Read-only blend mode suffix for interactive shaders: `"fixed by shader"`.
+    BlendFixedByShader,
 }
