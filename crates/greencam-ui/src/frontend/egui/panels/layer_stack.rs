@@ -785,7 +785,7 @@ fn layer_row(
         ))
         .corner_radius(theme::spacing::XS)
         .inner_margin(Margin::symmetric(
-            theme::spacing::SM as i8,
+            theme::spacing::XS as i8,
             theme::spacing::XS as i8,
         ))
         .show(ui, |ui| {
@@ -795,6 +795,11 @@ fn layer_row(
             let rows_h = 2.0 * line_h + ui.spacing().item_spacing.y;
 
             ui.horizontal(|ui| {
+                // Tighter row spacing: the grip glyph sits centered in its
+                // 28 px hit target, so the default 8 px item spacing leaves a
+                // visibly large dead gap before the icon column. Scoped to
+                // this row (child Uis inherit the copy).
+                ui.spacing_mut().item_spacing.x = theme::spacing::XS;
                 // UX-03: drag handle — painted grip dots (the `⠿` glyph was a
                 // fallback box), a ≥28×28 response rect, visible tooltip and
                 // AccessKit name (frozen `A11yDrag`). Pointer reorder keeps
