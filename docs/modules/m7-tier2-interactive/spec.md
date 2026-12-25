@@ -1,7 +1,7 @@
 ---
 type: spec
 summary: Complete M7 architecture and contract specification for Tier-2 wasmi interactive plugins, SilhouetteFrame matting field, zero-swap interactive GPU passes, Golden Aura and Soap Bubble Play proof plugins, and exit gates
-status: drafting
+status: approved
 date: 2026-12-25
 ---
 

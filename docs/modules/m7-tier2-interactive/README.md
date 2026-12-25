@@ -1,7 +1,7 @@
 ---
 type: process
 summary: Index and agent handoff guide for M7 (Tier-2 interactive wasmi plugin runtime, compact silhouette channel, and Golden Aura & Soap Bubble Play proof plugins)
-status: drafting
+status: approved
 date: 2026-12-25
 ---
 

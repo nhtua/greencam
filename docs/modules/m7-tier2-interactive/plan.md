@@ -1,7 +1,7 @@
 ---
 type: plan
 summary: Dependency-ordered TDD implementation plan for AI agents team — 14 atomic tasks across 6 waves (Wave 0 + A–E), checkpoints, risk mitigations, and M7 exit-gate checklist
-status: drafting
+status: approved
 date: 2026-12-25
 ---
 

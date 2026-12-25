@@ -1,7 +1,7 @@
 ---
 type: spec
 summary: Technical reference for the GreenCam Plugin Framework SDK — pipeline architecture, data channels, Tier-1 declarative and Tier-2 interactive wasmi capabilities, ABI memory layouts, host limits, and fault lifecycle
-status: drafting
+status: approved
 date: 2026-12-25
 ---
 

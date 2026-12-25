@@ -1,7 +1,7 @@
 ---
 type: ui-ux
 summary: Studio Dark UI/UX specification for M7 Tier-2 interactive wasmi layers, Golden Aura & Soap Bubble Play controls, trapped-plugin recovery, and Control (Wasm) diagnostics
-status: drafting
+status: approved
 date: 2026-12-25
 ---
 
