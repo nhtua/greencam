@@ -254,22 +254,47 @@ fn accesskit_labels(output: &egui::FullOutput) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Every piece of text the frame actually paints (monograms and other
-/// painted glyphs never reach AccessKit — inspect the clipped shapes).
-fn painted_text(output: &egui::FullOutput) -> Vec<String> {
+/// Every piece of text the frame actually paints with its color (monograms
+/// and other painted glyphs never reach AccessKit — inspect the clipped
+/// shapes).
+fn painted_text_colors(output: &egui::FullOutput) -> Vec<(String, egui::Color32)> {
     let mut texts = Vec::new();
     for clipped in &output.shapes {
-        collect_painted(&clipped.shape, &mut texts);
+        collect_painted_text(&clipped.shape, &mut texts);
     }
     texts
 }
 
-fn collect_painted(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+fn collect_painted_text(shape: &egui::epaint::Shape, texts: &mut Vec<(String, egui::Color32)>) {
     match shape {
-        egui::epaint::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+        egui::epaint::Shape::Text(text) => {
+            texts.push((text.galley.text().to_owned(), text.fallback_color));
+        }
         egui::epaint::Shape::Vec(children) => {
             for child in children {
-                collect_painted(child, texts);
+                collect_painted_text(child, texts);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Fill colors of every rect the frame paints (recursing into nested shape
+/// groups) — pins e.g. the monogram's white square.
+fn painted_rect_fills(output: &egui::FullOutput) -> Vec<egui::Color32> {
+    let mut fills = Vec::new();
+    for clipped in &output.shapes {
+        collect_painted_rects(&clipped.shape, &mut fills);
+    }
+    fills
+}
+
+fn collect_painted_rects(shape: &egui::epaint::Shape, fills: &mut Vec<egui::Color32>) {
+    match shape {
+        egui::epaint::Shape::Rect(rect) => fills.push(rect.fill),
+        egui::epaint::Shape::Vec(children) => {
+            for child in children {
+                collect_painted_rects(child, fills);
             }
         }
         _ => {}
@@ -1891,10 +1916,9 @@ fn monogram_takes_first_chars_of_first_two_words() {
     assert!(super::modals::monogram_for_name("").is_none());
 }
 
-/// Rail row for a plugin with no icon paints a grey monogram of the plugin's
-/// display name (`plugin_display_name`: manifest name, humanized id last),
-/// matching the Plugin Manager's list fallback. The row label keeps the full
-/// display name.
+/// Rail row for a plugin with no icon paints a grey monogram on a white
+/// square, using the plugin's display name (`plugin_display_name`: manifest
+/// name, humanized id last). The row label keeps the full display name.
 #[test]
 fn layer_row_no_icon_falls_back_to_monogram() {
     let (mut ctrl, _tmp) = controller("monogram");
@@ -1927,14 +1951,20 @@ fn layer_row_no_icon_falls_back_to_monogram() {
         "row label must keep the full display name; saw {labels:?}"
     );
     assert!(
-        painted_text(&frame).iter().any(|t| t == "TC"),
-        "icon-less plugin must fall back to a monogram of the display name \
-         (\"Tint Color\" → TC); painted {:#?}",
-        painted_text(&frame)
+        painted_text_colors(&frame)
+            .iter()
+            .any(|(t, c)| t == "TC" && *c == crate::frontend::egui::theme::TEXT_MUTED),
+        "icon-less plugin must fall back to a grey monogram of the display \
+         name (\"Tint Color\" → TC); painted {:#?}",
+        painted_text_colors(&frame)
+    );
+    assert!(
+        painted_rect_fills(&frame).contains(&egui::Color32::WHITE),
+        "the monogram square must be white; fills {:#?}",
+        painted_rect_fills(&frame)
     );
 }
 
-/// The user's rename wins over the manifest name for the monogram (same
 /// The monogram follows the plugin's display name (`plugin_display_name`:
 /// manifest name, humanized id last) — not the per-row rename label —
 /// matching the Plugin Manager list fallback.
@@ -1964,14 +1994,14 @@ fn layer_row_monogram_follows_plugin_display_name() {
         &mut actions,
     );
 
-    let painted = painted_text(&frame);
+    let painted = painted_text_colors(&frame);
     assert!(
-        painted.iter().any(|t| t == "S"),
+        painted.iter().any(|(t, _)| t == "S"),
         "monogram must come from the manifest display name (\"Snowy\" → S); \
          saw {painted:?}"
     );
     assert!(
-        !painted.iter().any(|t| t == "BF"),
+        !painted.iter().any(|(t, _)| t == "BF"),
         "the row rename label must not drive the monogram; saw {painted:?}"
     );
 }

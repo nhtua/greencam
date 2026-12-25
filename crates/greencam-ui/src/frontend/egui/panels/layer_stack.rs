@@ -905,7 +905,8 @@ fn layer_row(
                     }
                 }
                 if !icon_drawn {
-                    painter.rect_filled(icon_rect, 0.0, theme::BG_SURFACE_ACTIVE);
+                    // White square, grey monogram (user spec).
+                    painter.rect_filled(icon_rect, 0.0, Color32::WHITE);
                     painter.rect_stroke(
                         icon_rect,
                         4.0,
