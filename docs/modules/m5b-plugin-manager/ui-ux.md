@@ -1,8 +1,8 @@
 ---
 type: ui-ux
 summary: Lean UX and visual UI/UX design spec for M5b — 3-tab Plugin Manager popup modal (Marketplace, GitHub, Installed), detailed plugin list cards, Verified/Unverified badges, pre-download risk gate with standalone auto-install and multi-plugin checkbox selection, and WCAG 2.1 AA rules
-status: drafting
-date: 2026-12-24
+status: approved
+date: 2026-12-25
 ---
 
 # UI/UX Design Spec: M5b — Plugin Manager Modal (`greencam-ui`)

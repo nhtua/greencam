@@ -1,7 +1,7 @@
 ---
 type: spec
 summary: First developer guide for creating GreenCam .gcplug plugins — standalone and multi-plugin GitHub repository layouts, manifest.toml reference, Tier-1 WGSL shader & asset contracts, local testing, and publishing checklist
-status: drafting
+status: approved
 date: 2026-12-25
 ---
 

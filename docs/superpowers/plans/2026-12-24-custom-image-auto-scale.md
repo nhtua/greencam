@@ -1,8 +1,8 @@
 ---
 type: plan
 summary: Implementation plan for shared custom-image auto-scaling in Image Sticker and Virtual Background
-status: drafting
-date: 2026-12-24
+status: approved
+date: 2026-12-25
 ---
 
 # Custom Image Auto-Scale Implementation Plan

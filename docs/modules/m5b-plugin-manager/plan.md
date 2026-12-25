@@ -1,8 +1,8 @@
 ---
 type: plan
 summary: Dependency-ordered TDD implementation plan, 10 atomic tasks across 4 parallel waves, checkpoints, and M5b exit-gate checklist for Plugin Manager and extensible catalog architecture
-status: drafting
-date: 2026-12-24
+status: approved
+date: 2026-12-25
 ---
 
 # Implementation Plan: M5b — Plugin Manager & Extensible Catalog Architecture

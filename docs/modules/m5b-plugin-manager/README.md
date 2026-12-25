@@ -1,8 +1,8 @@
 ---
 type: process
 summary: Index and agent handoff guide for M5b (Plugin Manager modal, public GitHub URL installer, safe hot-uninstall, and extensible multi-source catalog architecture)
-status: drafting
-date: 2026-12-24
+status: approved
+date: 2026-12-25
 ---
 
 # M5b — Plugin Manager & Extensible Catalog Architecture (`greencam-plugin`, `greencam-ui`)

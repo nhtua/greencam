@@ -1,8 +1,8 @@
 ---
 type: spec
 summary: Implementation specification for M5b — Plugin Manager modal (Marketplace, GitHub, Installed), standalone and multi-plugin GitHub main/master installer with checkbox selection, archive safety and .staging/ lint gate, safe hot-uninstall, and extensible PluginCatalogProvider architecture for future Marketplace API
-status: drafting
-date: 2026-12-24
+status: approved
+date: 2026-12-25
 ---
 
 # Spec: M5b — Plugin Manager & Extensible Catalog Architecture (`greencam-plugin`, `greencam-ui`)

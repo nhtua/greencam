@@ -1,8 +1,8 @@
 ---
 type: spec
 summary: Auto-scale user-selected sticker and virtual-background images before texture upload
-status: drafting
-date: 2026-12-24
+status: approved
+date: 2026-12-25
 ---
 
 # Design: Custom Image Auto-Scale
