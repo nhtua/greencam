@@ -2,7 +2,7 @@
 type: spec
 summary: First developer guide for creating GreenCam .gcplug plugins — standalone and multi-plugin GitHub repository layouts, manifest.toml reference, Tier-1 WGSL shader & asset contracts, local testing, and publishing checklist
 status: drafting
-date: 2026-12-24
+date: 2026-12-25
 ---
 
 # GreenCam Plugin Developer Guide & Repository Specification
@@ -119,6 +119,28 @@ GreenCam enforces strict, deterministic discovery rules when extracting a GitHub
 | Default branch (M5b) | Publish on public **`main`** or **`master`** branch (`main` is tried first, then `master`). | M5b downloads branch archives without requiring GitHub Releases yet. |
 
 > **Tip for repo size:** Keep large raw design files (`.psd`, `.xcf`, `.blend`, uncompressed video) out of your plugin repository so the archive stays well under the `32 MiB` compressed / `64 MiB` uncompressed ceilings.
+
+### 2.4 Official Example Repository
+
+For a tested, working repository you can paste directly into **Plugin Manager → `GitHub`**, see [`https://github.com/nhtua/greencam-plugins`](https://github.com/nhtua/greencam-plugins). It uses **Shape B1** (`plugins/<id>.gcplug/`) with an AI-matted Tier-1 filter plugin (`snowy.gcplug`):
+
+```text
+greencam-plugins/                    # https://github.com/nhtua/greencam-plugins (main)
+├── plugins/
+│   └── snowy.gcplug/                # id = "snowy", kind = "filter", requires = ["matting"]
+│       ├── manifest.toml
+│       ├── shaders/
+│       │   └── snowy.wgsl
+│       └── assets/
+│           └── icon.png
+├── docs/                            # Optional design notes (ignored by installer)
+├── AGENTS.md                        # Optional contributor rules (ignored by installer)
+├── README.md                        # Explains effects & install steps for users
+└── LICENSE                          # MIT
+```
+
+* Because it currently holds 1 plugin under `plugins/snowy.gcplug/`, Plugin Manager validates and installs it automatically after the unverified-plugin acknowledgement. Adding a second `plugins/<other-id>.gcplug/` folder switches it automatically to the multi-plugin checkbox picker (§2.2).
+* Installed IDs are namespaced by the host to `nhtua-greencam-plugins-snowy` (§3.1).
 
 ---
 
@@ -414,8 +436,9 @@ index = 5
 extensions = ["png", "jpg", "jpeg", "gif"]
 ```
 
-### 5.3 More Reference Plugins in This Repo
+### 5.3 More Reference Plugins
 
+* **Official external plugin repository (tested with Plugin Manager):** [`nhtua/greencam-plugins`](https://github.com/nhtua/greencam-plugins) — `plugins/snowy.gcplug/` (AI-matted 3-layer snow WGSL filter with `assets/icon.png`)
 * **Color filter (no AI):** [`plugins/tint-color.gcplug/manifest.toml`](../plugins/tint-color.gcplug/manifest.toml) + [`tint.wgsl`](../plugins/tint-color.gcplug/shaders/tint.wgsl)
 * **AI matting chroma backdrop:** [`plugins/green-backdrop.gcplug/manifest.toml`](../plugins/green-backdrop.gcplug/manifest.toml) + [`green_backdrop.wgsl`](../plugins/green-backdrop.gcplug/shaders/green_backdrop.wgsl)
 * **AI matting + `@group(1)` image/GIF virtual background:** [`plugins/virtual-background.gcplug/manifest.toml`](../plugins/virtual-background.gcplug/manifest.toml) + [`virtual_background.wgsl`](../plugins/virtual-background.gcplug/shaders/virtual_background.wgsl)
@@ -441,7 +464,7 @@ Open the **Diagnostics** drawer → **`Plugins`** tab to confirm your plugin sho
 
 ### 6.2 Pre-Publish Checklist (GitHub)
 
-* [ ] Repository is **public** on `github.com` and pushes to **`main`** or **`master`**.
+* [ ] Repository is **public** on `github.com`, pushes to **`main`** or **`master`**, and sets the GitHub repository topic **`greencam-plugin`** so users can discover it easily on GitHub.
 * [ ] Layout follows §2.1 (standalone) or §2.2 (multi-plugin pack, `<= 32` plugins, no mixed root + nested manifests).
 * [ ] Every `manifest.toml` sets `api_version = 1`, valid SemVer `version`, unique short `[a-z0-9_.-]` `id` (no collision with bundled IDs; the `<owner>-<repo>-` prefix is added at install time and the composite must stay `<= 128` chars), and no `trusted` field.
 * [ ] Optional `icon` is PNG/JPEG `<= 64 KiB`; each asset `<= 32 MiB` (`<= 16` assets per plugin); entire repo archive `<= 32 MiB` compressed / `<= 64 MiB` uncompressed / `<= 512` files.
