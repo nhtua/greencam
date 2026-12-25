@@ -2125,7 +2125,7 @@ impl AppController {
             };
             gizmos.push(ViewportGizmo {
                 instance_id: layer.instance_id,
-                label: humanize(&layer.plugin_id),
+                label: self.plugin_display_name(&layer.plugin_id),
                 selected: self.selected == Some(layer.instance_id),
                 rect: [px, py, sx, sy],
                 min_pos: *pos_min,
@@ -2445,10 +2445,22 @@ impl AppController {
     }
 
     /// The user label for a layer, if it was renamed (`None` until then —
-    /// the rail humanizes `plugin_id` for display).
+    /// [`Self::plugin_display_name`] supplies the fallback).
     #[must_use]
     pub fn layer_label(&self, instance_id: u64) -> Option<&str> {
         self.layer_labels.get(&instance_id).map(String::as_str)
+    }
+
+    /// Display name for a plugin: the manifest's author-defined `name` when
+    /// registered, else the humanized id as a last resort. Namespaced ids
+    /// (`owner-repo-internal`) must never be humanized into display text —
+    /// the author-defined name is the display contract.
+    #[must_use]
+    pub fn plugin_display_name(&self, plugin_id: &str) -> String {
+        self.manifests
+            .get(plugin_id)
+            .and_then(|m| m.name.clone())
+            .unwrap_or_else(|| humanize(plugin_id))
     }
 
     /// Kick off the 30-off/30-on `Measure Δ` flow (ui-ux §4.3) for a layer:

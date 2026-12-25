@@ -1288,9 +1288,19 @@ enum PluginModalFocus {
     UninstallCancel,
 }
 
-struct CachedPluginIcon {
-    cache_key: String,
-    texture: Option<egui::TextureHandle>,
+#[derive(Clone)]
+pub(crate) struct CachedPluginIcon {
+    pub(crate) cache_key: String,
+    pub(crate) texture: Option<egui::TextureHandle>,
+}
+
+impl std::fmt::Debug for CachedPluginIcon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedPluginIcon")
+            .field("cache_key", &self.cache_key)
+            .field("texture", &self.texture.as_ref().map(|t| t.id()))
+            .finish()
+    }
 }
 
 /// Persistent UI state for the 3-tab `Plugin Manager` modal (`ui-ux.md` §§2–6).
@@ -1580,25 +1590,37 @@ impl PluginManagerModalState {
         ctx: &egui::Context,
         listing: &PluginListing,
     ) -> Option<egui::TextureHandle> {
-        let Some(PluginIconRef::LocalFile(path)) = &listing.icon else {
-            return None;
-        };
-        let key = icon_cache_key(listing);
-        if let Some(entry) = self.icon_cache.get(&listing.id) {
-            if entry.cache_key == key {
-                return entry.texture.clone();
-            }
-        }
-        let texture = decode_cached_icon(ctx, &listing.id, path);
-        self.icon_cache.insert(
-            listing.id.clone(),
-            CachedPluginIcon {
-                cache_key: key,
-                texture: texture.clone(),
-            },
-        );
-        texture
+        resolve_plugin_icon(&mut self.icon_cache, ctx, listing)
     }
+}
+
+/// Decode + cache a listing's icon texture — shared by the Plugin Manager
+/// modal and the Layers & Look rail rows. The cache is keyed by plugin id
+/// and invalidated when the listing's version/sha cache key changes; a
+/// failed decode is cached too (no per-frame disk retry).
+pub(crate) fn resolve_plugin_icon(
+    cache: &mut HashMap<String, CachedPluginIcon>,
+    ctx: &egui::Context,
+    listing: &PluginListing,
+) -> Option<egui::TextureHandle> {
+    let Some(PluginIconRef::LocalFile(path)) = &listing.icon else {
+        return None;
+    };
+    let key = icon_cache_key(listing);
+    if let Some(entry) = cache.get(&listing.id) {
+        if entry.cache_key == key {
+            return entry.texture.clone();
+        }
+    }
+    let texture = decode_cached_icon(ctx, &listing.id, path);
+    cache.insert(
+        listing.id.clone(),
+        CachedPluginIcon {
+            cache_key: key,
+            texture: texture.clone(),
+        },
+    );
+    texture
 }
 
 fn phase_discriminant(phase: &PluginInstallPhase) -> u8 {

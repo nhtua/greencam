@@ -3,6 +3,7 @@
 //! built from real controller state — no inline user-facing string literals
 //! are produced by panel code (all copy flows through [`StringTable`]).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,7 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use egui::{pos2, vec2, Context, Event, Id, Key, Modifiers, RawInput, Rect};
 
 use greencam_core::{HostPlatform, LayerKind, StageId};
+use greencam_plugin::catalog::{PluginIconRef, PluginListing, PluginSource, VerificationBadge};
 use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
+use greencam_plugin::state::PluginTier;
 
 use crate::app::command::UiCommand;
 use crate::app::controller::AppController;
@@ -1477,4 +1480,323 @@ fn look_name_editor_shows_label_and_save_cancel_buttons() {
         "clicking Save must emit SaveAs, got {out:?}"
     );
     assert!(state.look_edit.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Rail display name / truncation / badge placement / icons
+// ---------------------------------------------------------------------------
+
+/// Synthetic manifest carrying an author-defined `name` distinct from the
+/// humanized id (the namespaced-id display-name case).
+fn named_manifest(id: &str, name: &str) -> PluginManifest {
+    PluginManifest {
+        id: id.to_owned(),
+        version: "1.0.0".to_owned(),
+        api_version: greencam_core::HOST_API_VERSION,
+        kind: Some(LayerKind::Filter),
+        requires: Vec::new(),
+        shaders: Vec::new(),
+        params: Vec::new(),
+        assets: Vec::new(),
+        wasm: None,
+        limits: None,
+        name: Some(name.to_owned()),
+        publisher: None,
+        description: None,
+        released_at: None,
+        icon: None,
+        homepage: None,
+        trusted: false,
+    }
+}
+
+/// Installed-tab listing shape for the rail icon lookup (mirrors
+/// `build_installed_listings` output).
+fn listing_with_icon(id: &str, icon: Option<PluginIconRef>) -> PluginListing {
+    PluginListing {
+        id: id.to_owned(),
+        name: "Snowy".to_owned(),
+        publisher: "Liam Nguyen".to_owned(),
+        version: "1.0.0".to_owned(),
+        released_at: None,
+        description: String::new(),
+        icon,
+        homepage_url: None,
+        source: PluginSource::LocalPath {
+            path: PathBuf::from("/tmp/plugin"),
+        },
+        requires: Vec::new(),
+        tier: PluginTier::Tier1Declarative,
+        verification: VerificationBadge::Bundled,
+        sha256_prefix: None,
+    }
+}
+
+/// Render one layer-stack frame at 320 px and return the FullOutput.
+#[allow(clippy::too_many_arguments)]
+fn render_rail_frame(
+    ctx: &Context,
+    vm: &UiViewModel,
+    strings: &StringTable,
+    ctrl: &AppController,
+    folded: &crate::app::diagnostics::FoldedDiagnostics,
+    state: &mut LayerStackState,
+    out: &mut Vec<UiCommand>,
+    actions: &mut Vec<LayerStackAction>,
+) -> egui::FullOutput {
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0))),
+        ..Default::default()
+    };
+    ctx.run_ui(input, |ui| {
+        super::layer_stack::render(ui, vm, strings, ctrl, folded, state, out, actions);
+    })
+}
+
+/// Locate the row-title AccessKit node by its `#N ` label prefix.
+fn title_node(frame: &egui::FullOutput, instance: u64) -> Option<&egui::accesskit::Node> {
+    let prefix = format!("#{instance} ");
+    frame
+        .platform_output
+        .accesskit_update
+        .as_ref()?
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.label()
+                .or(node.value())
+                .is_some_and(|l| l.starts_with(prefix.as_str()))
+        })
+        .map(|(_, node)| node)
+}
+
+#[test]
+fn layer_row_displays_manifest_name_not_humanized_id() {
+    let (mut ctrl, _tmp) = controller("manifestname");
+    ctrl.register_manifest(named_manifest("acme-repo-snowy", "Snowy"));
+    let instance = ctrl
+        .instantiate_layer("acme-repo-snowy")
+        .expect("snowy layer");
+    let vm = ctrl.build_view_model(0);
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let frame = render_rail_frame(
+        &ctx,
+        &vm,
+        &strings,
+        &ctrl,
+        &folded(0, &[]),
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+
+    let labels = accesskit_labels(&frame);
+    let target = format!("#{instance} Snowy");
+    assert!(
+        labels.iter().any(|l| l == &target),
+        "row must show the manifest `name`, not the humanized id; saw {labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|l| l.contains("Acme")),
+        "row must never humanize a namespaced id; saw {labels:?}"
+    );
+}
+
+#[test]
+fn layer_reorder_announcement_uses_manifest_name() {
+    let (mut ctrl, _tmp) = controller("announce");
+    ctrl.register_manifest(named_manifest("acme-repo-snowy", "Snowy"));
+    let snowy = ctrl.instantiate_layer("acme-repo-snowy").expect("snowy");
+    ctrl.instantiate_layer("tint-color").expect("tint");
+    let vm = ctrl.build_view_model(0);
+    // Foreground-first: the newest layer sits on top — snowy (instantiated
+    // first) is the bottom row, rail index 1.
+    assert_eq!(vm.layers[1].instance_id, snowy);
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState {
+        roving_index: Some(1),
+        ..Default::default()
+    };
+    let row_id = Id::new(("layer_row", snowy));
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+
+    ctx.memory_mut(|m| m.request_focus(row_id));
+    run_frame(
+        &ctx,
+        320.0,
+        key_event(Key::ArrowUp, alt(Modifiers::default())),
+        |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &folded(0, &[]),
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        },
+    );
+    let announcement = state
+        .last_announcement
+        .clone()
+        .expect("reorder must announce");
+    assert!(
+        announcement.contains("Snowy"),
+        "announcement must carry the manifest name; got {announcement:?}"
+    );
+    assert!(
+        !announcement.contains("Acme"),
+        "announcement must not humanize the namespaced id; got {announcement:?}"
+    );
+}
+
+#[test]
+fn layer_row_truncates_long_name_without_overlapping_menu() {
+    let (mut ctrl, _tmp) = controller("trunc");
+    // The id humanizes to the same long string, so the row is long-named
+    // before AND after the manifest-name fix — the test pins truncation,
+    // not name source.
+    let long = "Falling Snow With Fake Depth And Swaying Gusts";
+    let long_id = "falling-snow-with-fake-depth-and-swaying-gusts";
+    ctrl.register_manifest(named_manifest(long_id, long));
+    let instance = ctrl.instantiate_layer(long_id).expect("long-named layer");
+    let vm = ctrl.build_view_model(0);
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let frame = render_rail_frame(
+        &ctx,
+        &vm,
+        &strings,
+        &ctrl,
+        &folded(0, &[]),
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+
+    let title = title_node(&frame, instance).unwrap_or_else(|| {
+        let labels = accesskit_labels(&frame);
+        panic!("missing row title node; saw {labels:?}");
+    });
+    let menu = labeled_nodes(&frame, strings.get(StrKey::A11yLayerMenu))
+        .first()
+        .copied()
+        .expect("menu button node");
+    let tb = title.bounds().expect("title bounds");
+    let mb = menu.bounds().expect("menu bounds");
+    assert!(
+        tb.x1 <= mb.x0 + 0.5,
+        "truncated name must not overlap the ⋯ menu: title {tb:?}, menu {mb:?}"
+    );
+}
+
+#[test]
+fn layer_cost_badge_renders_on_second_line_right_aligned() {
+    let (mut ctrl, _tmp) = controller("badge");
+    ctrl.register_manifest(named_manifest("snowy", "Snowy"));
+    let instance = ctrl.instantiate_layer("snowy").expect("snowy");
+    let vm = ctrl.build_view_model(0);
+    let folded = folded(0, &[(instance, 900_000)]);
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let frame = render_rail_frame(
+        &ctx,
+        &vm,
+        &strings,
+        &ctrl,
+        &folded,
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+
+    let badge_text = strings.cost_badge(0.9, false);
+    let badge = frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .and_then(|update| {
+            update.nodes.iter().find_map(|(_, node)| {
+                if node.label() == Some(badge_text.as_str())
+                    || node.value() == Some(badge_text.as_str())
+                {
+                    Some(node)
+                } else {
+                    None
+                }
+            })
+        })
+        .expect("cost badge node");
+    let title = title_node(&frame, instance).unwrap_or_else(|| {
+        let labels = accesskit_labels(&frame);
+        panic!("missing row title node; saw {labels:?}");
+    });
+    let menu = labeled_nodes(&frame, strings.get(StrKey::A11yLayerMenu))
+        .first()
+        .copied()
+        .expect("menu button node");
+
+    let bb = badge.bounds().expect("badge bounds");
+    let tb = title.bounds().expect("title bounds");
+    let mb = menu.bounds().expect("menu bounds");
+    assert!(
+        bb.y0 >= tb.y1 - 0.5,
+        "cost badge must render below the name line: badge {bb:?}, title {tb:?}"
+    );
+    assert!(
+        bb.x1 >= mb.x1 - 2.0,
+        "cost badge must sit right-aligned under the ⋯ menu: badge {bb:?}, menu {mb:?}"
+    );
+}
+
+#[test]
+fn rail_icon_resolves_listing_icon_and_caches_texture() {
+    let png = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins")
+        .join("image-sticker.gcplug/assets/badge.png");
+    assert!(png.exists(), "bundled icon fixture must exist");
+
+    let mut vm = UiViewModel::default();
+    vm.plugin_manager.installed_listings.push(listing_with_icon(
+        "snowy",
+        Some(PluginIconRef::LocalFile(png)),
+    ));
+
+    let listing = super::layer_stack::rail_listing(&vm, "snowy").expect("listing lookup");
+    let ctx = Context::default();
+    let mut cache = HashMap::new();
+    let tex = super::modals::resolve_plugin_icon(&mut cache, &ctx, listing)
+        .expect("local icon must decode");
+    let tex2 = super::modals::resolve_plugin_icon(&mut cache, &ctx, listing)
+        .expect("cached icon must resolve");
+    assert_eq!(tex.id(), tex2.id(), "second resolve must hit the cache");
+
+    assert!(super::layer_stack::rail_listing(&vm, "nope").is_none());
+    let no_icon = listing_with_icon("bare", None);
+    assert!(
+        super::modals::resolve_plugin_icon(&mut cache, &ctx, &no_icon).is_none(),
+        "plugins without an icon resolve to no texture"
+    );
 }

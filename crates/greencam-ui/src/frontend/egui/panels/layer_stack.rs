@@ -5,18 +5,24 @@
 //! [`LayerStackAction`]s for the layer-stack operations the frozen `UiCommand`
 //! set cannot express (the Task 11 shell dispatches those to `AppController`
 //! mutators). Zero inline user-facing string literals (all copy via
-//! [`StrKey`]/[`StringTable`]); zero pipeline or `std::fs` calls.
+//! [`StrKey`]/[`StringTable`]); zero pipeline calls and no direct `std::fs`
+//! (plugin icons decode through the Plugin Manager modal's cached resolver).
 //!
 //! Layout: Look header (dropdown + `*` dirty + Save/SaveAs/Revert/Rename/
 //! Delete) → `"3 layers (2 on)"` count + `+ Add Layer` → unchanged-camera
 //! caption (0 enabled) → compact 2-line rows (top = foreground) → `Σ layers`
 //! footer.
 
+use std::collections::HashMap;
+
 use egui::{
-    pos2, vec2, Align, Button, ComboBox, Event, Frame, Id, Key, Label, Layout, Margin, Popup,
-    PopupAnchor, PopupCloseBehavior, Rect, RichText, Sense, Stroke, TextEdit, Ui,
+    pos2, vec2, Align, Button, Color32, ComboBox, Event, Frame, Id, Key, Label, Layout, Margin,
+    Popup, PopupAnchor, PopupCloseBehavior, Rect, RichText, Sense, Stroke, TextEdit, Ui,
 };
 
+use greencam_plugin::catalog::PluginListing;
+
+use super::modals::CachedPluginIcon;
 use crate::app::command::{LookAction, RightRailTab, UiCommand};
 use crate::app::controller::{AppController, MAX_LAYERS};
 use crate::app::diagnostics::{BadgeSource, FoldedDiagnostics};
@@ -97,6 +103,9 @@ pub struct LayerStackState {
     pub last_row_rects: Vec<(u64, Rect)>,
     /// AccessKit announcement text for the shell (reorder announcements).
     pub last_announcement: Option<String>,
+    /// Decoded plugin-icon textures for the rail rows (shared cache type
+    /// with the Plugin Manager modal; bounded by the installed plugin set).
+    pub(crate) icon_cache: HashMap<String, CachedPluginIcon>,
 }
 
 /// Pictographic glyph kept as text: `*` (dirty marker) — ASCII, renders in
@@ -107,9 +116,9 @@ pub struct LayerStackState {
 const GLYPH_DIRTY: &str = "*";
 
 /// Humanize a plugin slug for display (`tint-color` → `Tint Color`). The
-/// controller's humanizer is private and `PluginManifest` carries no title
-/// field, so panels do it locally (pure string transform, no I/O). Shared
-/// by the layer-stack and inspector panels.
+/// controller's humanizer is private, so panels do it locally (pure string
+/// transform, no I/O). Last-resort fallback only — the manifest's
+/// author-defined `name` wins via [`AppController::plugin_display_name`].
 pub(crate) fn humanize(slug: &str) -> String {
     slug.split(['-', '_', '.'])
         .filter(|word| !word.is_empty())
@@ -124,6 +133,30 @@ pub(crate) fn humanize(slug: &str) -> String {
         .join(" ")
 }
 
+/// Fixed icon slot width on rail rows (blank when a plugin ships no icon,
+/// so rows stay aligned).
+const RAIL_ICON_SIZE: f32 = 20.0;
+
+/// The installed-plugin listing for `plugin_id` — the rail's icon source
+/// (absolute `PluginIconRef::LocalFile` paths come from the plugin manager
+/// view). `None` for unknown/uninstalled ids.
+#[must_use]
+pub(crate) fn rail_listing<'a>(vm: &'a UiViewModel, plugin_id: &str) -> Option<&'a PluginListing> {
+    vm.plugin_manager
+        .installed_listings
+        .iter()
+        .find(|listing| listing.id == plugin_id)
+}
+
+/// The display name a rail row shows: the user's rename if set, else the
+/// manifest's author-defined `name` (humanized id only as last resort).
+/// Feeds the row label, its tooltip, and every announcement.
+fn row_display_name(ctrl: &AppController, row: &LayerRowView) -> String {
+    ctrl.layer_label(row.instance_id)
+        .map(str::to_owned)
+        .unwrap_or_else(|| ctrl.plugin_display_name(&row.plugin_id))
+}
+
 /// Render the Layers & Look rail content into `ui` (`ui-ux` §4.3).
 #[allow(clippy::too_many_arguments)]
 pub fn render(
@@ -136,7 +169,7 @@ pub fn render(
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<LayerStackAction>,
 ) {
-    handle_keyboard(ui, vm, strings, state, out, actions);
+    handle_keyboard(ui, vm, strings, ctrl, state, out, actions);
     ui.vertical(|ui| {
         // UX-05: 8 px section gaps on the 4 px scale (egui's 3 px default
         // packed the header, the count row, and the list together).
@@ -174,6 +207,7 @@ fn handle_keyboard(
     ui: &mut Ui,
     vm: &UiViewModel,
     strings: &StringTable,
+    ctrl: &AppController,
     state: &mut LayerStackState,
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<LayerStackAction>,
@@ -204,9 +238,9 @@ fn handle_keyboard(
         match key {
             Key::ArrowUp => {
                 if modifiers.alt {
-                    reorder(vm, strings, state, actions, idx, -1);
+                    reorder(vm, strings, ctrl, state, actions, idx, -1);
                 } else if state.grabbed.is_some() {
-                    reorder(vm, strings, state, actions, idx, -1);
+                    reorder(vm, strings, ctrl, state, actions, idx, -1);
                     state.grabbed = Some(clamp_index(idx as isize - 1, vm.layers.len()));
                 } else {
                     move_roving(vm, state, out, -1);
@@ -214,9 +248,9 @@ fn handle_keyboard(
             }
             Key::ArrowDown => {
                 if modifiers.alt {
-                    reorder(vm, strings, state, actions, idx, 1);
+                    reorder(vm, strings, ctrl, state, actions, idx, 1);
                 } else if state.grabbed.is_some() {
-                    reorder(vm, strings, state, actions, idx, 1);
+                    reorder(vm, strings, ctrl, state, actions, idx, 1);
                     state.grabbed = Some(clamp_index(idx as isize + 1, vm.layers.len()));
                 } else {
                     move_roving(vm, state, out, 1);
@@ -277,6 +311,7 @@ fn move_roving(
 fn reorder(
     vm: &UiViewModel,
     strings: &StringTable,
+    ctrl: &AppController,
     state: &mut LayerStackState,
     actions: &mut Vec<LayerStackAction>,
     from: usize,
@@ -293,7 +328,7 @@ fn reorder(
             target,
         });
         state.last_announcement =
-            Some(strings.moved_to_position(&humanize(&row.plugin_id), target + 1, total));
+            Some(strings.moved_to_position(&row_display_name(ctrl, row), target + 1, total));
         state.roving_index = Some(target);
     }
 }
@@ -698,12 +733,11 @@ fn layer_row(
     let is_builtin = matches!(row.plugin_id.as_str(), "person-cutout" | "background-blur");
     let missing = !is_builtin && ctrl.manifest(&row.plugin_id).is_none();
     let traps = ctrl.gpu_trap_count(&row.plugin_id);
-    // Finding 24: show the user's label when one exists, else the humanized
-    // plugin id. The same name feeds the row label, its tooltip, and the
-    // reorder announcement.
-    let name = ctrl
-        .layer_label(row.instance_id)
-        .map_or_else(|| humanize(&row.plugin_id), |l| l.to_owned());
+    // Finding 24: show the user's label when one exists, else the plugin's
+    // display name (manifest `name`, humanized id only as last resort). The
+    // same name feeds the row label, its tooltip, and the reorder
+    // announcement.
+    let name = row_display_name(ctrl, row);
     let total = vm.layers.len();
 
     // Register the row background click BEFORE painting child widgets so the
@@ -804,10 +838,7 @@ fn layer_row(
                                     target,
                                 });
                                 state.last_announcement = Some(strings.moved_to_position(
-                                    &ctrl.layer_label(dragged_row.instance_id).map_or_else(
-                                        || humanize(&dragged_row.plugin_id),
-                                        |l| l.to_owned(),
-                                    ),
+                                    &row_display_name(ctrl, dragged_row),
                                     target + 1,
                                     total,
                                 ));
@@ -825,9 +856,29 @@ fn layer_row(
                     });
                 }
 
+                // Plugin icon: a fixed slot between the switch and the name
+                // (blank when the plugin ships no icon, so rows stay
+                // aligned). Decode + cache shared with the Plugin Manager
+                // modal.
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(vec2(RAIL_ICON_SIZE, RAIL_ICON_SIZE), Sense::hover());
+                if let Some(listing) = rail_listing(vm, &row.plugin_id) {
+                    if let Some(tex) =
+                        super::modals::resolve_plugin_icon(&mut state.icon_cache, ui.ctx(), listing)
+                    {
+                        ui.painter_at(icon_rect).image(
+                            tex.id(),
+                            icon_rect,
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                }
+
                 // Truncated name with stable `#N` + full tooltip — or the
                 // inline rename editor (finding 24) when this row is the one
-                // being renamed.
+                // being renamed. The ⋯ menu's width is reserved so a long
+                // name truncates with "…" instead of painting over it.
                 if state
                     .renaming
                     .as_ref()
@@ -835,8 +886,11 @@ fn layer_row(
                 {
                     render_rename_editor(ui, state, out, actions, row.instance_id);
                 } else {
+                    let reserve = theme::MIN_HIT_TARGET + ui.spacing().item_spacing.x;
+                    let name_width = (ui.available_width() - reserve).max(theme::MIN_HIT_TARGET);
                     let title_resp = ui
-                        .add(
+                        .add_sized(
+                            vec2(name_width, ui.text_style_height(&egui::TextStyle::Body)),
                             Label::new(RichText::new(format!("#{} {name}", row.instance_id)))
                                 .truncate()
                                 .selectable(false)
@@ -850,9 +904,9 @@ fn layer_row(
                     }
                 }
 
-                // Right-aligned cost badge + menu button. UX-03: painted
-                // three-dot icon (the `⋯` glyph was a fallback box), ≥28×28
-                // target, frozen `A11yLayerMenu` name + visible tooltip.
+                // Right-aligned ⋯ menu. UX-03: painted three-dot icon (the
+                // `⋯` glyph was a fallback box), ≥28×28 target, frozen
+                // `A11yLayerMenu` name + visible tooltip.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let menu_name = strings.get(StrKey::A11yLayerMenu);
                     theme::icon_menu_button(
@@ -876,31 +930,11 @@ fn layer_row(
                             );
                         },
                     );
-                    if row.enabled && !missing {
-                        if let Some(badge) = folded.layer(row.instance_id) {
-                            let ms = badge.median_ns as f32 / 1_000_000.0;
-                            let approximate = badge.source == BadgeSource::CpuFallbackApprox;
-                            let text = strings.cost_badge(ms, approximate);
-                            if approximate {
-                                // CPU-fallback approximation: "~" pill with a
-                                // subtle stroke (dashed styling is cosmetic).
-                                Frame::new()
-                                    .fill(theme::BG_CHROME)
-                                    .stroke(Stroke::new(1.0, theme::TEXT_MUTED))
-                                    .corner_radius(theme::spacing::XS)
-                                    .inner_margin(Margin::symmetric(theme::spacing::XS as i8, 1))
-                                    .show(ui, |ui| {
-                                        ui.monospace(text);
-                                    });
-                            } else {
-                                ui.monospace(RichText::new(text).color(theme::ACCENT_SIGNAL_TEXT));
-                            }
-                        }
-                    }
                 });
             });
 
-            // --- Line 2: status pills (+ share bar drawn below the frame) ---
+            // --- Line 2: status pills + right-aligned cost badge (under the
+            // ⋯ menu); the share bar is drawn below the frame ---
             ui.horizontal(|ui| {
                 if missing {
                     ui.colored_label(
@@ -916,6 +950,29 @@ fn layer_row(
                     {
                         actions.push(LayerStackAction::ReEnableShader {
                             plugin_id: row.plugin_id.clone(),
+                        });
+                    }
+                }
+                if row.enabled && !missing {
+                    if let Some(badge) = folded.layer(row.instance_id) {
+                        let ms = badge.median_ns as f32 / 1_000_000.0;
+                        let approximate = badge.source == BadgeSource::CpuFallbackApprox;
+                        let text = strings.cost_badge(ms, approximate);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if approximate {
+                                // CPU-fallback approximation: "~" pill with a
+                                // subtle stroke (dashed styling is cosmetic).
+                                Frame::new()
+                                    .fill(theme::BG_CHROME)
+                                    .stroke(Stroke::new(1.0, theme::TEXT_MUTED))
+                                    .corner_radius(theme::spacing::XS)
+                                    .inner_margin(Margin::symmetric(theme::spacing::XS as i8, 1))
+                                    .show(ui, |ui| {
+                                        ui.monospace(text);
+                                    });
+                            } else {
+                                ui.monospace(RichText::new(text).color(theme::ACCENT_SIGNAL_TEXT));
+                            }
                         });
                     }
                 }

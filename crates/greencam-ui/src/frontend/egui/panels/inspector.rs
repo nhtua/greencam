@@ -227,7 +227,7 @@ fn layer_section(
         return;
     };
     let manifest = ctrl.manifest(&row.plugin_id);
-    let name = super::layer_stack::humanize(&row.plugin_id);
+    let name = ctrl.plugin_display_name(&row.plugin_id);
 
     // Header: stable `#N` badge + humanized name + version + trust pill.
     ui.horizontal(|ui| {
