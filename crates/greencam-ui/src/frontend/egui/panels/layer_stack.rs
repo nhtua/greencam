@@ -134,18 +134,21 @@ pub(crate) fn humanize(slug: &str) -> String {
 }
 
 /// Paint a plugin icon centered in `slot`, preserving its aspect ratio
-/// (fit inside the square; upscaled when the source is smaller).
+/// (fit inside the square; upscaled when the source is smaller). Drawn with
+/// the same 4 px corner radius as the monogram chip so both slots round alike.
 fn paint_rail_icon(painter: &egui::Painter, slot: Rect, tex: &egui::TextureHandle) {
     let [w, h] = tex.size();
     if w == 0 || h == 0 {
         return;
     }
     let scale = (slot.width() / w as f32).min(slot.height() / h as f32);
-    painter.image(
-        tex.id(),
-        Rect::from_center_size(slot.center(), vec2(w as f32 * scale, h as f32 * scale)),
-        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-        Color32::WHITE,
+    let icon_rect = Rect::from_center_size(slot.center(), vec2(w as f32 * scale, h as f32 * scale));
+    // A textured RectShape — how egui's Image widget draws corner_radius != 0
+    // (its rounded path is filled with the texture via fill_with_uv). The fill
+    // color is the texture tint: WHITE = untinted, matching Painter::image.
+    painter.add(
+        egui::epaint::RectShape::filled(icon_rect, 4.0, Color32::WHITE)
+            .with_texture(tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
     );
 }
 
