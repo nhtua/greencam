@@ -905,8 +905,9 @@ fn layer_row(
                     }
                 }
                 if !icon_drawn {
-                    // White square, grey monogram (user spec).
-                    painter.rect_filled(icon_rect, 0.0, Color32::WHITE);
+                    // White rounded square, grey monogram (user spec) — the
+                    // 4 px radius matches the Plugin Manager's icon chip.
+                    painter.rect_filled(icon_rect, 4.0, Color32::WHITE);
                     painter.rect_stroke(
                         icon_rect,
                         4.0,
