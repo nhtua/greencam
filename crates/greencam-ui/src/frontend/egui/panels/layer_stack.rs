@@ -906,11 +906,16 @@ fn layer_row(
                 }
                 if !icon_drawn {
                     // White rounded square, grey monogram (user spec) — the
-                    // 4 px radius matches the Plugin Manager's icon chip.
-                    painter.rect_filled(icon_rect, 4.0, Color32::WHITE);
-                    painter.rect_stroke(
+                    // 4 px radius matches the Plugin Manager's icon chip. One
+                    // shape carries fill + stroke so both share a single
+                    // tessellated path; drawing them as two rects (fill via
+                    // `rect_filled`, stroke via `rect_stroke`) tessellates the
+                    // rounded corners independently and the edges diverge at
+                    // the corners — visible as broken corners on the white chip.
+                    painter.rect(
                         icon_rect,
                         4.0,
+                        Color32::WHITE,
                         egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
                         egui::StrokeKind::Inside,
                     );
