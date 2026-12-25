@@ -795,27 +795,48 @@ fn layer_row(
             let rows_h = 2.0 * line_h + ui.spacing().item_spacing.y;
 
             ui.horizontal(|ui| {
-                // Tighter row spacing: the grip glyph sits centered in its
-                // 28 px hit target, so the default 8 px item spacing leaves a
-                // visibly large dead gap before the icon column. Scoped to
-                // this row (child Uis inherit the copy).
+                // Tighter row spacing (default is 8 px) so the icon column and
+                // text stack sit close to the drag handle. Scoped to this row
+                // (child Uis inherit the copy).
                 ui.spacing_mut().item_spacing.x = theme::spacing::XS;
                 // UX-03: drag handle — painted grip dots (the `⠿` glyph was a
-                // fallback box), a ≥28×28 response rect, visible tooltip and
-                // AccessKit name (frozen `A11yDrag`). Pointer reorder keeps
-                // the insertion bar.
-                let (handle_rect, drag_resp) = ui.allocate_exact_size(
+                // fallback box), a ≥28×28 hit target, visible tooltip and
+                // AccessKit name (frozen `A11yDrag`). The layout slot hugs the
+                // glyph so the icon column sits close; the hit target is an
+                // invisible interact rect anchored at the slot's left edge (a
+                // centered rect would be clipped by the frame). egui routes a
+                // drag to the only drag-sensing widget under the pointer, so
+                // the overlap with the hover-only icon column is harmless.
+                // Pointer reorder keeps the insertion bar.
+                const GRIP_SLOT_WIDTH: f32 = 16.0;
+                let (slot_rect, _) = ui.allocate_exact_size(
+                    vec2(GRIP_SLOT_WIDTH, theme::MIN_HIT_TARGET),
+                    Sense::hover(),
+                );
+                // Paint the grip at its natural size (paint_icon scales by the
+                // rect's short edge), centered in the slot.
+                let glyph_rect = Rect::from_center_size(
+                    slot_rect.center(),
                     vec2(theme::MIN_HIT_TARGET, theme::MIN_HIT_TARGET),
-                    Sense::drag(),
                 );
                 theme::paint_icon(
-                    &ui.painter_at(handle_rect),
-                    handle_rect,
+                    &ui.painter_at(glyph_rect),
+                    glyph_rect,
                     theme::Icon::DragGrip,
                     theme::TEXT_MUTED,
                 );
+                let hit_rect = Rect::from_min_size(
+                    slot_rect.left_top(),
+                    vec2(theme::MIN_HIT_TARGET, theme::MIN_HIT_TARGET),
+                );
                 let drag_name = strings.get(StrKey::A11yDrag);
-                let drag = drag_resp.on_hover_text(drag_name);
+                let drag = ui
+                    .interact(
+                        hit_rect,
+                        Id::new(("layer_drag", row.instance_id)),
+                        Sense::drag(),
+                    )
+                    .on_hover_text(drag_name);
                 let drag_enabled = drag.enabled();
                 drag.widget_info(|| egui::WidgetInfo {
                     typ: egui::WidgetType::Other,
