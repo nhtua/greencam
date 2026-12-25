@@ -1772,6 +1772,53 @@ fn layer_cost_badge_renders_on_second_line_right_aligned() {
 }
 
 #[test]
+fn layer_row_names_left_align_to_the_same_edge() {
+    let (mut ctrl, _tmp) = controller("align");
+    ctrl.register_manifest(named_manifest("snowy", "Snowy"));
+    ctrl.register_manifest(named_manifest(
+        "falling-snow-with-fake-depth-and-swaying-gusts",
+        "Falling Snow With Fake Depth And Swaying Gusts",
+    ));
+    let short = ctrl.instantiate_layer("snowy").expect("short layer");
+    let long = ctrl
+        .instantiate_layer("falling-snow-with-fake-depth-and-swaying-gusts")
+        .expect("long layer");
+    let vm = ctrl.build_view_model(0);
+
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let frame = render_rail_frame(
+        &ctx,
+        &vm,
+        &strings,
+        &ctrl,
+        &folded(0, &[]),
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+
+    let short_title = title_node(&frame, short).expect("short title node");
+    let long_title = title_node(&frame, long).expect("long title node");
+    let sb = short_title.bounds().expect("short bounds");
+    let lb = long_title.bounds().expect("long bounds");
+    assert!(
+        (sb.x0 - lb.x0).abs() <= 0.5,
+        "short and long names must start at the same left edge (never centered \
+         in their slot): short {sb:?}, long {lb:?}"
+    );
+    assert!(
+        (sb.x1 - sb.x0) < (lb.x1 - lb.x0) - 1.0,
+        "a short name's rect must hug its text, not be stretched across the \
+         whole slot (centered/justified layouts do that): short {sb:?}, long {lb:?}"
+    );
+}
+
+#[test]
 fn rail_icon_resolves_listing_icon_and_caches_texture() {
     let png = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../plugins")

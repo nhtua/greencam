@@ -133,9 +133,21 @@ pub(crate) fn humanize(slug: &str) -> String {
         .join(" ")
 }
 
-/// Fixed icon slot width on rail rows (blank when a plugin ships no icon,
-/// so rows stay aligned).
-const RAIL_ICON_SIZE: f32 = 20.0;
+/// Paint a plugin icon centered in `slot`, preserving its aspect ratio
+/// (fit inside the square; upscaled when the source is smaller).
+fn paint_rail_icon(painter: &egui::Painter, slot: Rect, tex: &egui::TextureHandle) {
+    let [w, h] = tex.size();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let scale = (slot.width() / w as f32).min(slot.height() / h as f32);
+    painter.image(
+        tex.id(),
+        Rect::from_center_size(slot.center(), vec2(w as f32 * scale, h as f32 * scale)),
+        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+}
 
 /// The installed-plugin listing for `plugin_id` — the rail's icon source
 /// (absolute `PluginIconRef::LocalFile` paths come from the plugin manager
@@ -777,7 +789,11 @@ fn layer_row(
             theme::spacing::XS as i8,
         ))
         .show(ui, |ui| {
-            // --- Line 1: handle, switch, name, cost badge, ⋯ menu ---
+            // The icon column spans two text lines; the 28 px ⋯ button grows
+            // line 1, so the two-line stack decides the final card height.
+            let line_h = ui.text_style_height(&egui::TextStyle::Body);
+            let rows_h = 2.0 * line_h + ui.spacing().item_spacing.y;
+
             ui.horizontal(|ui| {
                 // UX-03: drag handle — painted grip dots (the `⠿` glyph was a
                 // fallback box), a ≥28×28 response rect, visible tooltip and
@@ -847,135 +863,155 @@ fn layer_row(
                     }
                 }
 
-                // Enable switch — toggling emits SetLayerEnabled.
-                let mut enabled = row.enabled;
-                if ui.checkbox(&mut enabled, "").changed() {
-                    actions.push(LayerStackAction::SetLayerEnabled {
-                        instance_id: row.instance_id,
-                        enabled,
-                    });
-                }
-
-                // Plugin icon: a fixed slot between the switch and the name
-                // (blank when the plugin ships no icon, so rows stay
+                // Icon column: square, two text lines tall, spanning both
+                // rows (blank when the plugin ships no icon, so rows stay
                 // aligned). Decode + cache shared with the Plugin Manager
                 // modal.
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(vec2(RAIL_ICON_SIZE, RAIL_ICON_SIZE), Sense::hover());
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(rows_h, rows_h), Sense::hover());
                 if let Some(listing) = rail_listing(vm, &row.plugin_id) {
                     if let Some(tex) =
                         super::modals::resolve_plugin_icon(&mut state.icon_cache, ui.ctx(), listing)
                     {
-                        ui.painter_at(icon_rect).image(
-                            tex.id(),
-                            icon_rect,
-                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
+                        paint_rail_icon(&ui.painter_at(icon_rect), icon_rect, &tex);
                     }
                 }
 
-                // Truncated name with stable `#N` + full tooltip — or the
-                // inline rename editor (finding 24) when this row is the one
-                // being renamed. The ⋯ menu's width is reserved so a long
-                // name truncates with "…" instead of painting over it.
-                if state
-                    .renaming
-                    .as_ref()
-                    .is_some_and(|(id, _)| *id == row.instance_id)
-                {
-                    render_rename_editor(ui, state, out, actions, row.instance_id);
-                } else {
-                    let reserve = theme::MIN_HIT_TARGET + ui.spacing().item_spacing.x;
-                    let name_width = (ui.available_width() - reserve).max(theme::MIN_HIT_TARGET);
-                    let title_resp = ui
-                        .add_sized(
-                            vec2(name_width, ui.text_style_height(&egui::TextStyle::Body)),
-                            Label::new(RichText::new(format!("#{} {name}", row.instance_id)))
-                                .truncate()
-                                .selectable(false)
-                                .sense(Sense::click()),
-                        )
-                        .on_hover_text(name.as_str());
-                    if title_resp.clicked() {
-                        state.roving_index = Some(index);
-                        ui.ctx().memory_mut(|m| m.request_focus(row_id));
-                        out.push(UiCommand::SelectLayer(Some(row.instance_id)));
-                    }
-                }
+                ui.vertical(|ui| {
+                    // --- Line 1: switch, name, ⋯ menu ---
+                    ui.horizontal(|ui| {
+                        // Enable switch — toggling emits SetLayerEnabled.
+                        let mut enabled = row.enabled;
+                        if ui.checkbox(&mut enabled, "").changed() {
+                            actions.push(LayerStackAction::SetLayerEnabled {
+                                instance_id: row.instance_id,
+                                enabled,
+                            });
+                        }
 
-                // Right-aligned ⋯ menu. UX-03: painted three-dot icon (the
-                // `⋯` glyph was a fallback box), ≥28×28 target, frozen
-                // `A11yLayerMenu` name + visible tooltip.
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let menu_name = strings.get(StrKey::A11yLayerMenu);
-                    theme::icon_menu_button(
-                        ui,
-                        Id::new(("row_menu_button", row.instance_id)),
-                        theme::Icon::MenuDots,
-                        theme::TEXT_SECONDARY,
-                        menu_name,
-                        menu_name,
-                        |ui| {
-                            row_menu(
-                                ui,
-                                row,
-                                index,
-                                total,
-                                strings,
-                                state,
-                                name.as_str(),
-                                out,
-                                actions,
-                            );
-                        },
-                    );
-                });
-            });
-
-            // --- Line 2: status pills + right-aligned cost badge (under the
-            // ⋯ menu); the share bar is drawn below the frame ---
-            ui.horizontal(|ui| {
-                if missing {
-                    ui.colored_label(
-                        theme::STATE_WARN_TEXT,
-                        strings.get(StrKey::PillMissingPlugin),
-                    );
-                }
-                if traps >= 1 {
-                    ui.colored_label(theme::STATE_ERROR_TEXT, strings.get(StrKey::PillTrappedTdr));
-                    if ui
-                        .small_button(strings.get(ctrl.re_enable_key(&row.plugin_id)))
-                        .clicked()
-                    {
-                        actions.push(LayerStackAction::ReEnableShader {
-                            plugin_id: row.plugin_id.clone(),
-                        });
-                    }
-                }
-                if row.enabled && !missing {
-                    if let Some(badge) = folded.layer(row.instance_id) {
-                        let ms = badge.median_ns as f32 / 1_000_000.0;
-                        let approximate = badge.source == BadgeSource::CpuFallbackApprox;
-                        let text = strings.cost_badge(ms, approximate);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if approximate {
-                                // CPU-fallback approximation: "~" pill with a
-                                // subtle stroke (dashed styling is cosmetic).
-                                Frame::new()
-                                    .fill(theme::BG_CHROME)
-                                    .stroke(Stroke::new(1.0, theme::TEXT_MUTED))
-                                    .corner_radius(theme::spacing::XS)
-                                    .inner_margin(Margin::symmetric(theme::spacing::XS as i8, 1))
-                                    .show(ui, |ui| {
-                                        ui.monospace(text);
-                                    });
-                            } else {
-                                ui.monospace(RichText::new(text).color(theme::ACCENT_SIGNAL_TEXT));
+                        // Truncated name with stable `#N` + full tooltip — or the
+                        // inline rename editor (finding 24) when this row is the one
+                        // being renamed. The ⋯ menu's width is reserved so a long
+                        // name truncates with "…" instead of painting over it.
+                        if state
+                            .renaming
+                            .as_ref()
+                            .is_some_and(|(id, _)| *id == row.instance_id)
+                        {
+                            render_rename_editor(ui, state, out, actions, row.instance_id);
+                        } else {
+                            let reserve = theme::MIN_HIT_TARGET + ui.spacing().item_spacing.x;
+                            let name_width =
+                                (ui.available_width() - reserve).max(theme::MIN_HIT_TARGET);
+                            // Explicit left-aligned slot: `add_sized` wraps the label
+                            // in a centered-and-justified layout, which centers short
+                            // names and stretches them across the whole slot.
+                            let title_resp = ui
+                                .allocate_ui_with_layout(
+                                    vec2(name_width, line_h),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            Label::new(RichText::new(format!(
+                                                "#{} {name}",
+                                                row.instance_id
+                                            )))
+                                            .truncate()
+                                            .selectable(false)
+                                            .sense(Sense::click()),
+                                        )
+                                    },
+                                )
+                                .inner
+                                .on_hover_text(name.as_str());
+                            if title_resp.clicked() {
+                                state.roving_index = Some(index);
+                                ui.ctx().memory_mut(|m| m.request_focus(row_id));
+                                out.push(UiCommand::SelectLayer(Some(row.instance_id)));
                             }
+                        }
+
+                        // Right-aligned ⋯ menu. UX-03: painted three-dot icon (the
+                        // `⋯` glyph was a fallback box), ≥28×28 target, frozen
+                        // `A11yLayerMenu` name + visible tooltip.
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let menu_name = strings.get(StrKey::A11yLayerMenu);
+                            theme::icon_menu_button(
+                                ui,
+                                Id::new(("row_menu_button", row.instance_id)),
+                                theme::Icon::MenuDots,
+                                theme::TEXT_SECONDARY,
+                                menu_name,
+                                menu_name,
+                                |ui| {
+                                    row_menu(
+                                        ui,
+                                        row,
+                                        index,
+                                        total,
+                                        strings,
+                                        state,
+                                        name.as_str(),
+                                        out,
+                                        actions,
+                                    );
+                                },
+                            );
                         });
-                    }
-                }
+                    });
+
+                    // --- Line 2: status pills + right-aligned cost badge (under the
+                    // ⋯ menu); the share bar is drawn below the frame ---
+                    ui.horizontal(|ui| {
+                        if missing {
+                            ui.colored_label(
+                                theme::STATE_WARN_TEXT,
+                                strings.get(StrKey::PillMissingPlugin),
+                            );
+                        }
+                        if traps >= 1 {
+                            ui.colored_label(
+                                theme::STATE_ERROR_TEXT,
+                                strings.get(StrKey::PillTrappedTdr),
+                            );
+                            if ui
+                                .small_button(strings.get(ctrl.re_enable_key(&row.plugin_id)))
+                                .clicked()
+                            {
+                                actions.push(LayerStackAction::ReEnableShader {
+                                    plugin_id: row.plugin_id.clone(),
+                                });
+                            }
+                        }
+                        if row.enabled && !missing {
+                            if let Some(badge) = folded.layer(row.instance_id) {
+                                let ms = badge.median_ns as f32 / 1_000_000.0;
+                                let approximate = badge.source == BadgeSource::CpuFallbackApprox;
+                                let text = strings.cost_badge(ms, approximate);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if approximate {
+                                        // CPU-fallback approximation: "~" pill with a
+                                        // subtle stroke (dashed styling is cosmetic).
+                                        Frame::new()
+                                            .fill(theme::BG_CHROME)
+                                            .stroke(Stroke::new(1.0, theme::TEXT_MUTED))
+                                            .corner_radius(theme::spacing::XS)
+                                            .inner_margin(Margin::symmetric(
+                                                theme::spacing::XS as i8,
+                                                1,
+                                            ))
+                                            .show(ui, |ui| {
+                                                ui.monospace(text);
+                                            });
+                                    } else {
+                                        ui.monospace(
+                                            RichText::new(text).color(theme::ACCENT_SIGNAL_TEXT),
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                    });
+                });
             });
         });
 
