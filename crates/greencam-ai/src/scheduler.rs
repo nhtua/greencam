@@ -9,6 +9,7 @@ use greencam_core::{
 
 use crate::channel::{capability_mask_contains, AiChannelProducers};
 use crate::ep::is_cpu_ep;
+use crate::silhouette::SilhouetteExtractor;
 
 /// GPU-EP decouple threshold (`02` §5, §7: `> 8.0 ms` decouples to `<= 30 Hz`).
 pub const GPU_DECOUPLE_THRESHOLD_NS: u64 = 8_000_000;
@@ -49,6 +50,7 @@ pub struct MattingRunner {
     model: Box<dyn VisionModel>,
     active_ep: EpName,
     scratch_out: ModelOutput,
+    silhouette: SilhouetteExtractor,
     warmup_done: bool,
 }
 
@@ -69,6 +71,7 @@ impl MattingRunner {
                 },
                 pts_ns: 0,
             },
+            silhouette: SilhouetteExtractor::new(),
             warmup_done: false,
         }
     }
@@ -132,6 +135,19 @@ impl CapabilityRunner for MattingRunner {
         });
         out.matting.publish();
 
+        out.silhouette.write_with(|slot| {
+            self.silhouette.extract_into(
+                mask_bytes,
+                out_layout.width,
+                out_layout.height,
+                format,
+                frame.uv_rect,
+                frame.pts_ns,
+                slot,
+            );
+        });
+        out.silhouette.publish();
+
         let t2 = Instant::now();
         let inference_ns = saturating_duration_ns(t1.duration_since(t0));
         let postprocess_ns = saturating_duration_ns(t2.duration_since(t1));
@@ -160,6 +176,7 @@ impl CapabilityRunner for MattingRunner {
 
     fn reset_state(&mut self) {
         self.model.reset_state();
+        self.silhouette.reset();
     }
 }
 
@@ -339,7 +356,7 @@ mod tests {
             ModelInputPreset::M512
         );
 
-        let (mut tx, _rx) = ai_channel_bus(64);
+        let (mut tx, mut rx) = ai_channel_bus(64);
         let frame = ModelInputFrame {
             rgb8: vec![0u8; 4 * 4 * 3],
             width: 4,
@@ -349,6 +366,7 @@ mod tests {
         let mut ran = 0;
         scheduler.run_active_with(0, &frame, &mut tx, Instant::now(), |_, _| ran += 1);
         assert_eq!(ran, 0);
+        assert_eq!(rx.silhouette.try_read_with(|_| ()), None);
 
         scheduler.run_active_with(
             capability_bit(CapabilityId::Matting),
@@ -361,6 +379,7 @@ mod tests {
             },
         );
         assert_eq!(ran, 1);
+        assert_eq!(rx.silhouette.try_read_with(|s| s.summary.valid), Some(1));
     }
 
     #[test]

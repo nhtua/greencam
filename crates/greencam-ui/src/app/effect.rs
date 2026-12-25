@@ -77,4 +77,7 @@ pub enum AppEffect {
     CheckPluginUpdates,
     /// Cancel an in-flight plugin update-check run.
     CancelPluginUpdateCheck,
+    // ---- M7 Tier-2 Interactive Plugins (additive) ----
+    /// Discard a trapped Tier-2 plugin's `wasmi::Store` and re-enable it.
+    ResetTrappedPlugin(String),
 }

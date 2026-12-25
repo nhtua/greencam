@@ -17,7 +17,8 @@ use std::path::{Path, PathBuf};
 
 use greencam_core::{
     BlendMode, CapabilityId, FrameContext, LayerInstance, LayerKind, LayerScope, ParamValue,
-    PassScale, PipelineConfig, PipelineError, MAX_UNIFORM_BYTES,
+    PassScale, PipelineConfig, PipelineError, SilhouetteFrame, TrackingFrame, WasmTrackingInput,
+    WasmUpdateInputHeader, MAX_UNIFORM_BYTES, WASM_INPUT_HEADER_BYTES,
 };
 
 use crate::lint::{self, LintLimits, LintedShader};
@@ -26,23 +27,29 @@ use crate::state::{
     capability_from_name, PluginDiagnostics, PluginState, PluginTier, RejectionReason,
 };
 use crate::uniform::{self, OverlayAssetRef, OverlayEval, ParamLayout};
+use crate::wasm_runtime::{
+    self, CompiledWasmModule, WasmModuleCache, WasmPluginInstance, WasmTrapReason, WasmUpdateOutput,
+};
 
-/// One successfully loaded Tier-1 plugin package: the validated manifest,
-/// lint-passed shader sources, canonicalized asset paths, and the pre-compiled
-/// `std140` [`ParamLayout`] (spec.md §5.5 `get()` payload).
+/// One successfully loaded plugin package: the validated manifest, lint-passed
+/// shader sources, canonicalized asset paths, pre-compiled `std140`
+/// [`ParamLayout`], and optional compiled Tier-2 Wasm module (spec.md §5.5,
+/// M7 spec §6.3D).
 #[derive(Clone, Debug)]
 pub struct LoadedPlugin {
     /// Strictly validated manifest (`trusted` is host-derived: always `false`).
     pub manifest: PluginManifest,
     /// Resolved layer kind (explicit `kind` when declared, inferred otherwise).
     pub kind: LayerKind,
-    /// Lint-passed WGSL shaders — one entry for `Filter` kind, empty for
-    /// `Overlay` kind (which ships no shaders).
+    /// Lint-passed WGSL shaders — one entry for `Filter`/`Interactive` kind,
+    /// empty for `Overlay` kind (which ships no shaders).
     pub shaders: Vec<LintedShader>,
     /// Canonicalized, package-contained asset paths in manifest order.
     pub asset_paths: Vec<PathBuf>,
     /// Pre-compiled `std140` uniform layout for the manifest params.
     pub layout: ParamLayout,
+    /// Compiled and validated Tier-2 `wasmi` module when `kind == Interactive`.
+    pub wasm_module: Option<CompiledWasmModule>,
 }
 
 /// Lifetime-free `Copy` per-frame descriptor (spec.md §5.5): avoids mutable
@@ -79,14 +86,15 @@ struct RegistryEntry {
     package_dir: Option<PathBuf>,
 }
 
-/// Discovery, load, and diagnostics provider for Tier-1 `.gcplug` packages
-/// (spec.md §5.5). Every discovered package is visible — accepted or rejected
-/// with its exact [`PluginState::Rejected`] reason — so UI Diagnostics can
-/// display the full table without crashing (`03` §2, `05` §3).
+/// Discovery, load, and diagnostics provider for Tier-1 and Tier-2 `.gcplug`
+/// packages (spec.md §5.5, M7 spec §6.3D). Every discovered package is visible
+/// — accepted or rejected with its exact [`PluginState::Rejected`] reason — so
+/// UI Diagnostics can display the full table without crashing (`03` §2, `05` §3).
 #[derive(Default)]
 pub struct PluginRegistry {
     entries: Vec<RegistryEntry>,
     diagnostics: Vec<PluginDiagnostics>,
+    wasm_cache: WasmModuleCache,
 }
 
 impl PluginRegistry {
@@ -119,7 +127,7 @@ impl PluginRegistry {
     /// (`ShaderRejected` / `ProviderUnavailable` / `AssetBudgetExceeded`) for
     /// callers and unit tests. Rejection details are preserved in the message.
     pub fn load_package(pkg_dir: &Path) -> Result<LoadedPlugin, PipelineError> {
-        run_load_pipeline(pkg_dir).map_err(rejection_to_pipeline_error)
+        run_load_pipeline(pkg_dir, None).map_err(rejection_to_pipeline_error)
     }
 
     /// Complete status table for the M5 UI Diagnostics panel (spec.md §5.5).
@@ -152,11 +160,12 @@ impl PluginRegistry {
     /// both the [`RegistryEntry`] and its [`PluginDiagnostics`] row in place
     /// without pushing duplicate diagnostics rows.
     pub fn insert_package(&mut self, pkg_dir: &Path) -> Result<&LoadedPlugin, RejectionReason> {
-        let plugin = run_load_pipeline(pkg_dir)?;
+        let plugin = run_load_pipeline(pkg_dir, Some(&mut self.wasm_cache))?;
         let canonical_dir = fs::canonicalize(pkg_dir).map_err(|e| {
             RejectionReason::ManifestInvalid(format!("canonicalize package dir: {e}"))
         })?;
         let plugin_id = plugin.manifest.id.clone();
+        let tier = tier_for_manifest(&plugin.manifest);
         let new_entry = RegistryEntry {
             plugin_id: plugin_id.clone(),
             state: PluginState::Enabled,
@@ -166,10 +175,11 @@ impl PluginRegistry {
         let new_diag = PluginDiagnostics {
             plugin_id: plugin_id.clone(),
             state: PluginState::Enabled,
-            tier: PluginTier::Tier1Declarative,
+            tier,
             trusted: false,
             trapped_count: 0,
             uniform_overrun_count: 0,
+            last_trap_reason: None,
         };
         let idx = if let Some(idx) = self
             .entries
@@ -251,15 +261,68 @@ impl PluginRegistry {
             .any(|entry| entry.plugin_id == plugin_id && entry.state == PluginState::Enabled)
     }
 
+    /// Records a runtime trap on a loaded plugin: transitions its state to
+    /// [`PluginState::Trapped`], increments `trapped_count` (and
+    /// `uniform_overrun_count` when `is_uniform_overrun` is true), and stores
+    /// `last_trap_reason`. Rejected entries keep their exact
+    /// [`PluginState::Rejected`] reason forever.
+    pub fn record_trap(&mut self, plugin_id: &str, reason: &str, is_uniform_overrun: bool) {
+        for entry in &mut self.entries {
+            if entry.plugin_id == plugin_id && entry.loaded.is_some() {
+                entry.state = PluginState::Trapped;
+            }
+        }
+        for diagnostic in &mut self.diagnostics {
+            if diagnostic.plugin_id == plugin_id
+                && !matches!(diagnostic.state, PluginState::Rejected(_))
+            {
+                diagnostic.state = PluginState::Trapped;
+                diagnostic.trapped_count = diagnostic.trapped_count.saturating_add(1);
+                if is_uniform_overrun {
+                    diagnostic.uniform_overrun_count =
+                        diagnostic.uniform_overrun_count.saturating_add(1);
+                }
+                diagnostic.last_trap_reason = Some(reason.to_owned());
+            }
+        }
+    }
+
+    /// Transitions a [`PluginState::Trapped`] plugin back to
+    /// [`PluginState::Enabled`] and clears `last_trap_reason` (preserving
+    /// cumulative trap/overrun counters). Returns `false` if no loaded entry
+    /// for `plugin_id` was in the `Trapped` state.
+    pub fn reset_trapped(&mut self, plugin_id: &str) -> bool {
+        let mut reset_any = false;
+        for entry in &mut self.entries {
+            if entry.plugin_id == plugin_id
+                && entry.loaded.is_some()
+                && entry.state == PluginState::Trapped
+            {
+                entry.state = PluginState::Enabled;
+                reset_any = true;
+            }
+        }
+        if reset_any {
+            for diagnostic in &mut self.diagnostics {
+                if diagnostic.plugin_id == plugin_id && diagnostic.state == PluginState::Trapped {
+                    diagnostic.state = PluginState::Enabled;
+                    diagnostic.last_trap_reason = None;
+                }
+            }
+        }
+        reset_any
+    }
+
     fn load_candidate(&mut self, pkg_dir: &Path) {
         let dir_name = pkg_dir
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default()
             .to_string();
-        match run_load_pipeline(pkg_dir) {
+        match run_load_pipeline(pkg_dir, Some(&mut self.wasm_cache)) {
             Ok(plugin) => {
                 let plugin_id = plugin.manifest.id.clone();
+                let tier = tier_for_manifest(&plugin.manifest);
                 // Only loaded entries collide: a rejected duplicate does not
                 // block a valid package with the same id.
                 if self
@@ -270,7 +333,7 @@ impl PluginRegistry {
                     let reason = RejectionReason::ManifestInvalid(format!(
                         "duplicate plugin id \"{plugin_id}\""
                     ));
-                    self.push_rejected(plugin_id, reason);
+                    self.push_rejected(plugin_id, tier, reason);
                     return;
                 }
                 let canonical_dir = fs::canonicalize(pkg_dir).ok();
@@ -283,20 +346,32 @@ impl PluginRegistry {
                 self.diagnostics.push(PluginDiagnostics {
                     plugin_id,
                     state: PluginState::Enabled,
-                    tier: PluginTier::Tier1Declarative,
+                    tier,
                     trusted: false,
                     trapped_count: 0,
                     uniform_overrun_count: 0,
+                    last_trap_reason: None,
                 });
             }
-            Err(reason) => self.push_rejected(dir_name, reason),
+            Err(reason) => {
+                let tier = match reason {
+                    RejectionReason::Tier2Unavailable | RejectionReason::WasmInvalid(_) => {
+                        PluginTier::Tier2Wasm
+                    }
+                    _ if manifest_declares_wasm(pkg_dir) => PluginTier::Tier2Wasm,
+                    _ => PluginTier::Tier1Declarative,
+                };
+                self.push_rejected(dir_name, tier, reason);
+            }
         }
     }
 
-    fn push_rejected(&mut self, plugin_id: String, reason: RejectionReason) {
+    fn push_rejected(&mut self, plugin_id: String, tier: PluginTier, reason: RejectionReason) {
         let tier = match reason {
-            RejectionReason::Tier2Unavailable => PluginTier::Tier2Wasm,
-            _ => PluginTier::Tier1Declarative,
+            RejectionReason::Tier2Unavailable | RejectionReason::WasmInvalid(_) => {
+                PluginTier::Tier2Wasm
+            }
+            _ => tier,
         };
         let state = PluginState::Rejected(reason);
         self.entries.push(RegistryEntry {
@@ -312,6 +387,7 @@ impl PluginRegistry {
             trusted: false,
             trapped_count: 0,
             uniform_overrun_count: 0,
+            last_trap_reason: None,
         });
     }
 }
@@ -348,17 +424,48 @@ fn is_package_candidate(path: &Path) -> bool {
 /// final stage (below), after lint. Every failure is a [`RejectionReason`];
 /// the lint stage's [`PipelineError`] collapses into
 /// [`RejectionReason::ShaderLint`].
-fn run_load_pipeline(pkg_dir: &Path) -> Result<LoadedPlugin, RejectionReason> {
+fn tier_for_manifest(manifest: &PluginManifest) -> PluginTier {
+    if manifest.wasm.is_some() {
+        PluginTier::Tier2Wasm
+    } else {
+        PluginTier::Tier1Declarative
+    }
+}
+
+/// Best-effort check used only on the rejection path so diagnostics rows for
+/// invalid Tier-2 packages (e.g. `kind = "filter"` with `wasm = "..."`) still
+/// report [`PluginTier::Tier2Wasm`].
+fn manifest_declares_wasm(pkg_dir: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct WasmProbe {
+        #[serde(default)]
+        wasm: Option<toml::Value>,
+    }
+    let Ok(raw) = fs::read_to_string(pkg_dir.join("manifest.toml")) else {
+        return false;
+    };
+    toml::from_str::<WasmProbe>(&raw).is_ok_and(|probe| probe.wasm.is_some())
+}
+
+fn run_load_pipeline(
+    pkg_dir: &Path,
+    wasm_cache: Option<&mut WasmModuleCache>,
+) -> Result<LoadedPlugin, RejectionReason> {
     let manifest = manifest::load_plugin_manifest(pkg_dir)?;
     let kind = resolved_kind(&manifest)?;
 
-    // Pre-compiled std140 layout; enforces the manifest uniform ceiling (AM-27).
-    let layout = uniform::compile_param_layout(&manifest)?;
+    // Pre-compiled std140 layout. For Tier-2 interactive plugins, the input
+    // param block is bounded by MAX_UNIFORM_BYTES (manifest.limits.max_uniform_bytes
+    // caps the Wasm *output* shader uniform block instead; M7 spec §6.3A).
+    let layout = if kind == LayerKind::Interactive {
+        uniform::compile_param_layout_with_ceiling(&manifest, MAX_UNIFORM_BYTES)?
+    } else {
+        uniform::compile_param_layout(&manifest)?
+    };
 
-    // Tier-1 WGSL lint for Filter kind (Overlay packages ship no shaders).
-    // Ceiling: layout.total_bytes.min(effective_max_uniform_bytes(...)) — the
-    // free function in uniform.rs (approved deviation, module docs above).
+    // WGSL lint + optional Tier-2 Wasm compilation.
     let mut shaders = Vec::new();
+    let mut wasm_module = None;
     if kind == LayerKind::Filter {
         let entry = &manifest.shaders[0];
         let shader_path = manifest::resolve_package_path(pkg_dir, &entry.path)?;
@@ -377,6 +484,68 @@ fn run_load_pipeline(pkg_dir: &Path) -> Result<LoadedPlugin, RejectionReason> {
         )
         .map_err(lint_error_to_rejection)?;
         shaders.push(linted);
+    } else if kind == LayerKind::Interactive {
+        let entry = &manifest.shaders[0];
+        let shader_path = manifest::resolve_package_path(pkg_dir, &entry.path)?;
+        let source = fs::read_to_string(&shader_path).map_err(|e| {
+            RejectionReason::ManifestInvalid(format!("read shader \"{}\": {e}", entry.path))
+        })?;
+        let blend = entry.blend.unwrap_or(BlendMode::SrcOver);
+        let linted = lint::validate_tier2_interactive_wgsl(
+            &source,
+            &entry.vertex_entry,
+            &entry.entry,
+            uniform::effective_max_uniform_bytes(&manifest),
+            blend,
+            &LintLimits::default(),
+        )
+        .map_err(lint_error_to_rejection)?;
+        shaders.push(linted);
+
+        let wasm_rel = manifest.wasm.as_deref().ok_or_else(|| {
+            RejectionReason::ManifestInvalid("interactive plugin requires wasm field".into())
+        })?;
+        let wasm_path = manifest::resolve_package_path(pkg_dir, wasm_rel)?;
+        let wasm_size = fs::metadata(&wasm_path)
+            .map_err(|e| RejectionReason::WasmInvalid(format!("stat wasm \"{wasm_rel}\": {e}")))?
+            .len();
+        if !(8..=manifest::MAX_WASM_BYTES).contains(&wasm_size) {
+            return Err(RejectionReason::WasmInvalid(format!(
+                "wasm \"{wasm_rel}\" is {wasm_size} B, allowed range is 8..={} B",
+                manifest::MAX_WASM_BYTES
+            )));
+        }
+        let wasm_bytes = fs::read(&wasm_path)
+            .map_err(|e| RejectionReason::WasmInvalid(format!("read wasm \"{wasm_rel}\": {e}")))?;
+        let fuel_budget = manifest
+            .limits
+            .and_then(|l| l.wasmi_fuel)
+            .unwrap_or(manifest::UNTRUSTED_WASMI_FUEL);
+        let linear_memory_bytes = usize::try_from(
+            manifest
+                .limits
+                .and_then(|l| l.linear_memory_bytes)
+                .unwrap_or(manifest::UNTRUSTED_LINEAR_MEMORY_BYTES),
+        )
+        .map_err(|_| RejectionReason::WasmInvalid("linear memory limit overflows usize".into()))?;
+        let min_input_bytes = WASM_INPUT_HEADER_BYTES
+            .checked_add(layout.total_bytes)
+            .ok_or_else(|| RejectionReason::WasmInvalid("input buffer size overflows".into()))?;
+        let compiled = match wasm_cache {
+            Some(cache) => cache.validate_and_compile(
+                &wasm_bytes,
+                fuel_budget,
+                linear_memory_bytes,
+                min_input_bytes,
+            )?,
+            None => wasm_runtime::validate_and_compile_with_shared_engine(
+                &wasm_bytes,
+                fuel_budget,
+                linear_memory_bytes,
+                min_input_bytes,
+            )?,
+        };
+        wasm_module = Some(compiled);
     }
 
     // Asset presence/size checks with canonicalized paths — the §5.5 final
@@ -427,14 +596,16 @@ fn run_load_pipeline(pkg_dir: &Path) -> Result<LoadedPlugin, RejectionReason> {
         shaders,
         asset_paths,
         layout,
+        wasm_module,
     })
 }
 
 /// Resolved layer kind: explicit `kind` when declared, inferred from
-/// `shaders[]`/`assets[]` otherwise (mirrors `manifest.rs` inference rules).
+/// `wasm` / `shaders[]` / `assets[]` otherwise (mirrors `manifest.rs` rules).
 fn resolved_kind(manifest: &PluginManifest) -> Result<LayerKind, RejectionReason> {
     match manifest.kind {
         Some(kind) => Ok(kind),
+        None if manifest.wasm.is_some() => Ok(LayerKind::Interactive),
         None if !manifest.shaders.is_empty() => Ok(LayerKind::Filter),
         None if !manifest.assets.is_empty() => Ok(LayerKind::Overlay),
         None => Err(RejectionReason::ManifestInvalid(
@@ -481,6 +652,14 @@ fn default_layer(plugin: &LoadedPlugin, instance_id: u64) -> LayerInstance {
             (
                 entry.scope,
                 entry.blend.unwrap_or(BlendMode::Replace),
+                pass_scale_of(entry.scale),
+            )
+        }
+        LayerKind::Interactive => {
+            let entry = &manifest.shaders[0];
+            (
+                entry.scope,
+                entry.blend.unwrap_or(BlendMode::SrcOver),
                 pass_scale_of(entry.scale),
             )
         }
@@ -539,54 +718,184 @@ fn default_param_value(param: &ParamDescriptor) -> ParamValue {
 }
 
 // ---------------------------------------------------------------------------
-// PluginHost — per-frame Tier-1 runtime (0 Wasm instances, 0 render-loop
-// allocations).
+// PluginHost — per-frame Tier-1 + Tier-2 runtime (0 render-loop allocations).
 // ---------------------------------------------------------------------------
 
-/// Per-frame Tier-1 runtime: ONE flat heap-allocated [`Box<[u8]>`] uniform
-/// scratch pool of `max_layers * MAX_UNIFORM_BYTES` (e.g. `32 × 65,536 = 2 MiB`),
-/// allocated once in [`PluginHost::new`] and never resized on the frame loop.
+/// Trap record buffered inside [`PluginHost::prepare_frame_with_ai`] so the
+/// frame path borrows `&PluginRegistry` immutably with zero allocations; drained
+/// by [`PluginHost::apply_traps_to_registry`] outside the frame borrow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WasmTrapRecord {
+    pub instance_id: u64,
+    pub reason: WasmTrapReason,
+    pub is_uniform_overrun: bool,
+}
+
+struct WasmInstanceSlot {
+    instance_id: u64,
+    plugin_id: String,
+    instance: WasmPluginInstance,
+    trapped: bool,
+}
+
+/// Per-frame Tier-1 and Tier-2 plugin runtime: pre-allocates ONE flat uniform
+/// scratch pool (`max_layers * MAX_UNIFORM_BYTES`), ONE Tier-2 Wasm input
+/// scratch buffer (`WASM_INPUT_HEADER_BYTES + MAX_UNIFORM_BYTES`), a fixed-cap
+/// instance table, and a trap buffer in [`PluginHost::new`]. Never allocates
+/// on the steady-state frame loop.
 pub struct PluginHost {
     /// Flat uniform scratch pool; slot `i` owns
     /// `[i * MAX_UNIFORM_BYTES, (i + 1) * MAX_UNIFORM_BYTES)`.
     uniform_pool: Box<[u8]>,
+    /// Reusable `WasmUpdateInputHeader` + packed params scratch buffer.
+    wasm_input_scratch: Box<[u8]>,
+    /// Fixed-capacity table of live Tier-2 `wasmi` instances.
+    wasm_instances: Vec<WasmInstanceSlot>,
+    /// Pre-allocated trap queue drained by [`Self::apply_traps_to_registry`].
+    pending_traps: Vec<WasmTrapRecord>,
     max_layers: usize,
 }
 
 impl PluginHost {
-    /// Pre-sizes the flat pool once: `max_layers * MAX_UNIFORM_BYTES` bytes,
-    /// zero-filled and heap-owned. Never called from the render loop.
+    /// Pre-sizes the flat pools once. Never called from the render loop.
     pub fn new(max_layers: usize) -> Self {
         let size = max_layers
             .checked_mul(MAX_UNIFORM_BYTES)
             .expect("uniform pool size overflows usize");
+        let input_size = WASM_INPUT_HEADER_BYTES
+            .checked_add(MAX_UNIFORM_BYTES)
+            .expect("wasm input scratch size overflows usize");
         Self {
             uniform_pool: vec![0u8; size].into_boxed_slice(),
+            wasm_input_scratch: vec![0u8; input_size].into_boxed_slice(),
+            wasm_instances: Vec::with_capacity(max_layers),
+            pending_traps: Vec::with_capacity(max_layers),
             max_layers,
         }
     }
 
-    /// Always `0` in M4 (AM-32): no Wasm instances exist; `wasmi` lands in M7.
+    /// Returns the number of live instantiated Tier-2 `wasmi` plugin stores
+    /// (`0` when only Tier-1 plugins or disabled Tier-2 layers exist).
     pub fn wasm_instance_count(&self) -> usize {
-        0
+        self.wasm_instances
+            .iter()
+            .filter(|slot| !slot.trapped)
+            .count()
+    }
+
+    /// Off-hot-path reconciliation of live Tier-2 Wasm instances against
+    /// `config.layers` and `registry`: drops stores for disabled, removed,
+    /// unloaded, or trapped layers, and instantiates missing enabled Tier-2
+    /// layers (recording any `gc_init` trap immediately on `registry`).
+    pub fn sync_tier2_instances(&mut self, registry: &mut PluginRegistry, config: &PipelineConfig) {
+        self.wasm_instances.retain(|slot| {
+            if slot.trapped {
+                return false;
+            }
+            let still_active_layer = config.layers.iter().any(|layer| {
+                layer.enabled
+                    && layer.instance_id == slot.instance_id
+                    && layer.plugin_id == slot.plugin_id
+            });
+            still_active_layer
+                && registry.is_enabled(&slot.plugin_id)
+                && registry
+                    .get(&slot.plugin_id)
+                    .is_some_and(|p| p.kind == LayerKind::Interactive && p.wasm_module.is_some())
+        });
+
+        for layer in &config.layers {
+            if self.wasm_instances.len() >= self.max_layers {
+                break;
+            }
+            if !layer.enabled
+                || layer.plugin_id.is_empty()
+                || !registry.is_enabled(&layer.plugin_id)
+            {
+                continue;
+            }
+            if self.wasm_instances.iter().any(|slot| {
+                slot.instance_id == layer.instance_id
+                    && slot.plugin_id == layer.plugin_id
+                    && !slot.trapped
+            }) {
+                continue;
+            }
+            let init_spec = registry.get(&layer.plugin_id).and_then(|plugin| {
+                if plugin.kind != LayerKind::Interactive {
+                    return None;
+                }
+                let compiled = plugin.wasm_module.clone()?;
+                let min_input_bytes =
+                    WASM_INPUT_HEADER_BYTES.checked_add(plugin.layout.total_bytes)?;
+                Some((layer.plugin_id.clone(), compiled, min_input_bytes))
+            });
+            let Some((plugin_id, compiled, min_input_bytes)) = init_spec else {
+                continue;
+            };
+            match WasmPluginInstance::instantiate(&compiled, min_input_bytes) {
+                Ok(instance) => {
+                    self.wasm_instances.push(WasmInstanceSlot {
+                        instance_id: layer.instance_id,
+                        plugin_id,
+                        instance,
+                        trapped: false,
+                    });
+                }
+                Err(reason) => {
+                    registry.record_trap(&plugin_id, reason.as_str(), false);
+                }
+            }
+        }
+    }
+
+    /// Drops all live Tier-2 `wasmi` instances belonging to `plugin_id` (used
+    /// on hot-upgrade, post-drain hot-uninstall, and `[Reset & Re-enable]`).
+    pub fn drop_plugin_instances(&mut self, plugin_id: &str) {
+        self.wasm_instances
+            .retain(|slot| slot.plugin_id != plugin_id);
+        self.pending_traps.retain(|trap| {
+            self.wasm_instances
+                .iter()
+                .any(|slot| slot.instance_id == trap.instance_id)
+        });
+    }
+
+    /// Drains any traps recorded during the last [`Self::prepare_frame_with_ai`]
+    /// call onto `registry` and drops trapped stores. Zero allocations when
+    /// `pending_traps` is empty.
+    pub fn apply_traps_to_registry(
+        &mut self,
+        registry: &mut PluginRegistry,
+        config: &PipelineConfig,
+    ) {
+        if self.pending_traps.is_empty() {
+            return;
+        }
+        for trap in self.pending_traps.drain(..) {
+            let plugin_id = self
+                .wasm_instances
+                .iter()
+                .find(|slot| slot.instance_id == trap.instance_id)
+                .map(|slot| slot.plugin_id.as_str())
+                .or_else(|| {
+                    config
+                        .layers
+                        .iter()
+                        .find(|layer| layer.instance_id == trap.instance_id)
+                        .map(|layer| layer.plugin_id.as_str())
+                });
+            if let Some(plugin_id) = plugin_id {
+                registry.record_trap(plugin_id, trap.reason.as_str(), trap.is_uniform_overrun);
+            }
+        }
+        self.wasm_instances.retain(|slot| !slot.trapped);
     }
 
     /// Walks `config.layers` (up to `out.len().min(max_layers)`) with ZERO heap
     /// allocation, writing one [`PreparedLayer`] per layer into `out`; returns
-    /// the number of entries written.
-    ///
-    /// * Built-in layers (`plugin_id.is_empty()`) pass through `active =
-    ///   layer.enabled` untouched.
-    /// * Plugin layers that are disabled at the layer level (`layer.enabled ==
-    ///   false` — gated FIRST, before any plugin lookup or uniform packing, so
-    ///   they never consume a slot), missing, rejected, or not
-    ///   [`PluginState::Enabled`] emit `active = false`.
-    /// * Tier-1 `Filter` plugin layers pack uniforms into
-    ///   `self.uniform_pool[pos * MAX_UNIFORM_BYTES .. (pos + 1) * MAX_UNIFORM_BYTES]`
-    ///   (`0.0 ms` Wasm — pure byte packing) and record `uniform_slot = Some(pos)`,
-    ///   `uniform_len`.
-    /// * Tier-1 `Overlay` plugin layers evaluate [`OverlayEval`] (`asset_index`,
-    ///   `asset_source`, `rect`, `uv_rect`, `opacity`, `active`).
+    /// the number of entries written. Delegates to [`Self::prepare_frame_with_ai`]
+    /// with `silhouette = None` and `tracking = None`.
     pub fn prepare_frame(
         &mut self,
         registry: &PluginRegistry,
@@ -594,9 +903,55 @@ impl PluginHost {
         config: &PipelineConfig,
         out: &mut [PreparedLayer],
     ) -> usize {
+        self.prepare_frame_with_ai(registry, ctx, config, None, None, out)
+    }
+
+    /// AI-aware zero-allocation frame preparation (M7 spec §6.3D).
+    ///
+    /// Borrows `&PluginRegistry` immutably so all M4/M5/M6 callers stay
+    /// unchanged. When at least one enabled Tier-2 instance is present,
+    /// serializes [`WasmUpdateInputHeader`] into `wasm_input_scratch` once per
+    /// frame before invoking guests, overwriting only `instance_seed` (`24..32`)
+    /// and packed params (`2928..`) per Tier-2 layer. Runtime traps are pushed
+    /// into pre-allocated `pending_traps` (applied outside this borrow via
+    /// [`Self::apply_traps_to_registry`]).
+    pub fn prepare_frame_with_ai(
+        &mut self,
+        registry: &PluginRegistry,
+        ctx: &FrameContext,
+        config: &PipelineConfig,
+        silhouette: Option<&SilhouetteFrame>,
+        tracking: Option<&TrackingFrame>,
+        out: &mut [PreparedLayer],
+    ) -> usize {
+        self.pending_traps.clear();
         let limit = out.len().min(self.max_layers).min(config.layers.len());
         let mut written = 0usize;
         let mut slot = 0usize;
+        let mut header_written = false;
+
+        let has_active_tier2 = !self.wasm_instances.is_empty()
+            && config.layers[..limit].iter().any(|layer| {
+                layer.enabled
+                    && !layer.plugin_id.is_empty()
+                    && registry.is_enabled(&layer.plugin_id)
+                    && self.wasm_instances.iter().any(|inst| {
+                        inst.instance_id == layer.instance_id
+                            && inst.plugin_id == layer.plugin_id
+                            && !inst.trapped
+                    })
+            });
+        if has_active_tier2 {
+            let header = WasmUpdateInputHeader {
+                frame: *ctx,
+                instance_seed: 0,
+                silhouette: silhouette.copied().unwrap_or_default(),
+                tracking: tracking_input_from_frame(tracking),
+            };
+            header.write_le_bytes(&mut self.wasm_input_scratch[..WASM_INPUT_HEADER_BYTES]);
+            header_written = true;
+        }
+
         for layer in &config.layers[..limit] {
             let prepared = &mut out[written];
             prepared.instance_id = layer.instance_id;
@@ -658,8 +1013,88 @@ impl PluginHost {
                             Err(_) => prepared.active = false,
                         }
                     }
-                    // Only Filter/Overlay load in M4; anything else passes
-                    // through on layer.enabled.
+                    LayerKind::Interactive => {
+                        let Some(inst_idx) = self.wasm_instances.iter().position(|inst| {
+                            inst.instance_id == layer.instance_id
+                                && inst.plugin_id == layer.plugin_id
+                                && !inst.trapped
+                        }) else {
+                            prepared.active = false;
+                            written += 1;
+                            continue;
+                        };
+                        if !header_written {
+                            let header = WasmUpdateInputHeader {
+                                frame: *ctx,
+                                instance_seed: 0,
+                                silhouette: silhouette.copied().unwrap_or_default(),
+                                tracking: tracking_input_from_frame(tracking),
+                            };
+                            header.write_le_bytes(
+                                &mut self.wasm_input_scratch[..WASM_INPUT_HEADER_BYTES],
+                            );
+                            header_written = true;
+                        }
+                        self.wasm_input_scratch[24..32]
+                            .copy_from_slice(&layer.instance_id.to_le_bytes());
+                        let params_len = match uniform::pack_tier2_params(
+                            &plugin.manifest,
+                            &plugin.layout,
+                            ctx,
+                            layer,
+                            config.matte_edge.threshold,
+                            &mut self.wasm_input_scratch[WASM_INPUT_HEADER_BYTES..],
+                        ) {
+                            Ok(len) => len,
+                            Err(_) => {
+                                self.wasm_instances[inst_idx].trapped = true;
+                                if self.pending_traps.len() < self.max_layers {
+                                    self.pending_traps.push(WasmTrapRecord {
+                                        instance_id: layer.instance_id,
+                                        reason: WasmTrapReason::UniformOverrun,
+                                        is_uniform_overrun: true,
+                                    });
+                                }
+                                prepared.active = false;
+                                written += 1;
+                                continue;
+                            }
+                        };
+                        let input_end = WASM_INPUT_HEADER_BYTES + params_len;
+                        let max_uniform = uniform::effective_max_uniform_bytes(&plugin.manifest);
+                        let uniform_dst = &mut self.uniform_pool
+                            [slot * MAX_UNIFORM_BYTES..(slot + 1) * MAX_UNIFORM_BYTES];
+                        match self.wasm_instances[inst_idx].instance.update(
+                            &self.wasm_input_scratch[..input_end],
+                            params_len as u32,
+                            max_uniform,
+                            uniform_dst,
+                        ) {
+                            Ok(WasmUpdateOutput::Inactive) => {
+                                prepared.active = false;
+                            }
+                            Ok(WasmUpdateOutput::Active(aligned_len)) => {
+                                prepared.active = true;
+                                prepared.uniform_slot = Some(slot);
+                                prepared.uniform_len = aligned_len;
+                                slot += 1;
+                            }
+                            Err(reason) => {
+                                self.wasm_instances[inst_idx].trapped = true;
+                                if self.pending_traps.len() < self.max_layers {
+                                    self.pending_traps.push(WasmTrapRecord {
+                                        instance_id: layer.instance_id,
+                                        reason,
+                                        is_uniform_overrun: matches!(
+                                            reason,
+                                            WasmTrapReason::UniformOverrun
+                                        ),
+                                    });
+                                }
+                                prepared.active = false;
+                            }
+                        }
+                    }
                     _ => prepared.active = layer.enabled,
                 }
             }
@@ -694,6 +1129,25 @@ impl PluginHost {
         let start = slot * MAX_UNIFORM_BYTES;
         self.uniform_pool[start + 28..start + 32].copy_from_slice(&asset_slice.to_le_bytes());
     }
+}
+
+fn tracking_input_from_frame(tracking: Option<&TrackingFrame>) -> WasmTrackingInput {
+    let Some(tf) = tracking else {
+        return WasmTrackingInput::default();
+    };
+    let mut out = WasmTrackingInput {
+        hand_mask: 0,
+        gestures: tf.gestures.0,
+        pts_ns: tf.pts_ns,
+        hands: [greencam_core::HandLandmarks::default(); 2],
+    };
+    for (idx, hand) in tf.hands.iter().enumerate() {
+        if let Some(landmarks) = hand {
+            out.hand_mask |= 1u32 << idx;
+            out.hands[idx] = *landmarks;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -905,15 +1359,15 @@ max = 1.0
         );
         env.write(&bad_api, "assets/orb.png", b"\x89PNG\r\n\x1a\n");
 
-        // Tier-2 wasm declaration: path resolves, then rejects.
+        // Tier-2 wasm declaration on a non-interactive kind rejects cleanly.
         let tier2 = env.package("scan/tier2");
         env.write(
             &tier2,
             "manifest.toml",
-            add_root_key(&overlay_toml("tier2"), "wasm = \"plugin.wasm\"").as_bytes(),
+            add_root_key(&filter_toml("tier2"), "wasm = \"plugin.wasm\"").as_bytes(),
         );
-        env.write(&tier2, "assets/orb.png", b"\x89PNG\r\n\x1a\n");
-        env.write(&tier2, "plugin.wasm", b"\0asm");
+        env.write(&tier2, "shaders/tint.wgsl", VALID_FILTER_WGSL.as_bytes());
+        env.write(&tier2, "plugin.wasm", b"\0asm\x01\x00\x00\x00");
 
         let registry = PluginRegistry::discover_from_dirs(&[&scan]);
         let diagnostics = registry.plugins();
@@ -927,7 +1381,9 @@ max = 1.0
         );
         assert_eq!(
             diagnostics[1].state,
-            PluginState::Rejected(RejectionReason::Tier2Unavailable)
+            PluginState::Rejected(RejectionReason::ManifestInvalid(
+                "wasm requires kind = \"interactive\"".into()
+            ))
         );
         assert_eq!(diagnostics[1].tier, PluginTier::Tier2Wasm);
 

@@ -44,7 +44,7 @@ use greencam_core::{
 };
 use greencam_io::RawCaptureFormat;
 use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
-use greencam_plugin::state::capability_from_name;
+use greencam_plugin::state::{capability_from_name, PluginDiagnostics, PluginState};
 
 use crate::app::command::{LookAction, ModelPickerTarget, QuitChoice, RightRailTab, UiCommand};
 use crate::app::diagnostics::{AiStageSample, CaptureClass, DiagnosticsAggregator};
@@ -281,6 +281,8 @@ pub struct AppController {
     model_error: Option<String>,
     // ---- M5b Plugin Manager state (Device/View scope — never dirty) ----
     plugin_manager: PluginManagerView,
+    // ---- M7 Tier-2 Interactive Plugin diagnostics ----
+    plugin_diagnostics: Vec<PluginDiagnostics>,
 }
 impl AppController {
     /// A controller over `pipeline` + `store` for `platform`. Loads
@@ -340,6 +342,7 @@ impl AppController {
             diagnostics_agg: DiagnosticsAggregator::new(),
             model_error: None,
             plugin_manager: PluginManagerView::default(),
+            plugin_diagnostics: Vec::new(),
         };
         controller.publish();
         controller
@@ -809,6 +812,17 @@ impl AppController {
         &self.plugin_manager
     }
 
+    /// Latest polled per-plugin lifecycle and trap diagnostics.
+    #[must_use]
+    pub fn plugin_diagnostics(&self) -> &[PluginDiagnostics] {
+        &self.plugin_diagnostics
+    }
+
+    /// Record one Tier-2 `Control` (`wasmi`) stage duration (ns).
+    pub fn record_control_stage(&mut self, control_ns: u32) {
+        self.diagnostics_agg.record_control_stage(control_ns);
+    }
+
     /// Most recent model import/validation error (e.g., `.pth` rejection).
     #[must_use]
     pub fn model_error(&self) -> Option<&str> {
@@ -1089,6 +1103,10 @@ impl AppController {
             }
             UiCommand::CheckPluginUpdates => vec![AppEffect::CheckPluginUpdates],
             UiCommand::CancelPluginUpdateCheck => vec![AppEffect::CancelPluginUpdateCheck],
+            UiCommand::ResetTrappedPlugin(plugin_id) => {
+                self.bump_revision();
+                vec![AppEffect::ResetTrappedPlugin(plugin_id)]
+            }
         }
     }
 
@@ -1956,6 +1974,12 @@ impl AppController {
             self.plugin_manager = pm_snap;
             self.bump_revision();
         }
+        // M7: poll per-plugin lifecycle & trap diagnostics.
+        let plugin_diag = self.pipeline.poll_plugin_diagnostics();
+        if plugin_diag != self.plugin_diagnostics {
+            self.plugin_diagnostics = plugin_diag;
+            self.bump_revision();
+        }
         // Finding 12: dispatch due retries through the one cancelable path —
         // `StopRetrying` cancels the timer, so a stopped ladder never fires.
         // Only the backoff class (DeviceBusy/DeviceLost) rebuilds an output
@@ -2029,28 +2053,6 @@ impl AppController {
             return self.built.clone().expect("checked is_some above");
         }
         self.next_telemetry_ms = now_ms.saturating_add(TELEMETRY_INTERVAL_MS);
-        // Finding 22 (ui-ux §Layer Order Convention): the rail is
-        // FOREGROUND-first — `vm.layers[0]` is the highest config index
-        // (drawn last / frontmost), the last row is config index 0
-        // (background). `self.layers` stays background-first (the order the
-        // GPU walks forward and the gizmo hit-test scans in reverse); the
-        // projection reverses it for display.
-        let layers: Vec<LayerRowView> = self
-            .layers
-            .iter()
-            .rev()
-            .map(|layer| LayerRowView {
-                instance_id: layer.instance_id,
-                plugin_id: layer.plugin_id.clone(),
-                enabled: layer.enabled,
-                // Finding 40: project the real state so consumers never
-                // render stale panel-local values.
-                opacity: layer.opacity,
-                scope: layer.scope,
-                blend: layer.blend,
-                scale: layer.scale,
-            })
-            .collect();
         let gizmos = self.build_gizmos();
         let inspector = self.build_inspector(&snap);
         let capture_class = if self.prefs.capture_mjpg {
@@ -2061,6 +2063,44 @@ impl AppController {
         let folded = self
             .diagnostics_agg
             .fold(std::time::Instant::now(), capture_class);
+        // Finding 22 (ui-ux §Layer Order Convention): the rail is
+        // FOREGROUND-first — `vm.layers[0]` is the highest config index
+        // (drawn last / frontmost), the last row is config index 0
+        // (background). `self.layers` stays background-first (the order the
+        // GPU walks forward and the gizmo hit-test scans in reverse); the
+        // projection reverses it for display.
+        let layers: Vec<LayerRowView> = self
+            .layers
+            .iter()
+            .rev()
+            .map(|layer| {
+                let diag = self
+                    .plugin_diagnostics
+                    .iter()
+                    .find(|d| d.plugin_id == layer.plugin_id);
+                let is_trapped = diag.is_some_and(|d| matches!(d.state, PluginState::Trapped));
+                let is_idle_zero_gpu = layer.enabled
+                    && layer.kind == LayerKind::Interactive
+                    && !is_trapped
+                    && folded
+                        .layer(layer.instance_id)
+                        .is_some_and(|badge| badge.passes == 0);
+                LayerRowView {
+                    instance_id: layer.instance_id,
+                    plugin_id: layer.plugin_id.clone(),
+                    enabled: layer.enabled,
+                    // Finding 40: project the real state so consumers never
+                    // render stale panel-local values.
+                    opacity: layer.opacity,
+                    scope: layer.scope,
+                    blend: layer.blend,
+                    scale: layer.scale,
+                    is_trapped,
+                    is_idle_zero_gpu,
+                    last_trap_reason: diag.and_then(|d| d.last_trap_reason.clone()),
+                }
+            })
+            .collect();
         let diagnostics = DiagnosticsView {
             ai_preprocess: folded.stage(greencam_core::StageId::Preprocess),
             ai_inference: folded.stage(greencam_core::StageId::Inference),
@@ -2068,6 +2108,8 @@ impl AppController {
             ai_decoupled_30hz: self.ai_telemetry.decoupled_30hz,
             ai_cpu_ep_fallback: folded.ai_cpu_ep_fallback(),
             gpu_gate_applicable: folded.gpu_gate_applicable(),
+            control_stage: folded.stage(greencam_core::StageId::Control),
+            plugin_diagnostics: self.plugin_diagnostics.clone(),
         };
         let vm = Arc::new(UiViewModel {
             vm_revision: self.vm_revision,
@@ -2939,11 +2981,23 @@ fn clamp_vec2_pair(
 /// (mirrors `PluginRegistry`'s default-layer rules: explicit manifest kind,
 /// inferred when omitted; filter scope/blend from `shaders[0]`).
 fn layer_defaults(manifest: &PluginManifest) -> (LayerKind, LayerScope, BlendMode, PassScale) {
-    let kind = manifest.kind.unwrap_or(if manifest.shaders.is_empty() {
+    let kind = manifest.kind.unwrap_or(if manifest.wasm.is_some() {
+        LayerKind::Interactive
+    } else if manifest.shaders.is_empty() {
         LayerKind::Overlay
     } else {
         LayerKind::Filter
     });
+    if kind == LayerKind::Interactive {
+        if let Some(entry) = manifest.shaders.first() {
+            return (
+                kind,
+                entry.scope,
+                entry.blend.unwrap_or(BlendMode::SrcOver),
+                pass_scale_of(entry.scale),
+            );
+        }
+    }
     if kind == LayerKind::Filter {
         if let Some(entry) = manifest.shaders.first() {
             return (
@@ -5454,6 +5508,18 @@ mod tests {
         fn manifests(&self) -> Vec<PluginManifest> {
             self.0.lock().unwrap().manifests()
         }
+
+        fn reset_trapped_plugin(&mut self, plugin_id: &str) {
+            self.0.lock().unwrap().reset_trapped_plugin(plugin_id);
+        }
+
+        fn poll_plugin_diagnostics(&self) -> Vec<PluginDiagnostics> {
+            self.0.lock().unwrap().poll_plugin_diagnostics()
+        }
+
+        fn poll_control_timing_ns(&self) -> u32 {
+            self.0.lock().unwrap().poll_control_timing_ns()
+        }
     }
 
     #[test]
@@ -5596,5 +5662,108 @@ mod tests {
         assert_eq!(vm.plugin_manager.revision, 3);
         assert!(vm.plugin_manager.update_rate_limited);
         assert!(!vm.plugin_manager.marketplace_enabled);
+    }
+
+    #[test]
+    fn interactive_manifest_defaults_and_preset_round_trip() {
+        let tmp = TempDir::new("tier2-defaults");
+        let (port, shared) = RecordingPort::new();
+        let mut c = AppController::new(
+            Box::new(port),
+            SettingsStore::with_root(tmp.path()),
+            HostPlatform::Linux,
+        );
+        let mut aura = fixture_manifest("tint-color");
+        aura.id = "golden-aura".to_owned();
+        aura.kind = None;
+        aura.wasm = Some("plugin.wasm".to_owned());
+        aura.shaders = vec![greencam_plugin::manifest::ShaderEntry {
+            name: "aura".to_owned(),
+            path: "shaders/golden_aura.wgsl".to_owned(),
+            entry: "fs_main".to_owned(),
+            vertex_entry: "vs_main".to_owned(),
+            scale: 1.0,
+            scope: LayerScope::All,
+            blend: Some(BlendMode::Additive),
+        }];
+        let mut bubbles = fixture_manifest("tint-color");
+        bubbles.id = "soap-bubble-play".to_owned();
+        bubbles.kind = None;
+        bubbles.wasm = Some("plugin.wasm".to_owned());
+        bubbles.shaders = vec![greencam_plugin::manifest::ShaderEntry {
+            name: "bubbles".to_owned(),
+            path: "shaders/soap_bubbles.wgsl".to_owned(),
+            entry: "fs_main".to_owned(),
+            vertex_entry: "vs_main".to_owned(),
+            scale: 1.0,
+            scope: LayerScope::All,
+            blend: None,
+        }];
+        c.register_manifest(aura);
+        c.register_manifest(bubbles);
+
+        let aura_id = c.instantiate_layer("golden-aura").expect("aura layer");
+        let bubble_id = c
+            .instantiate_layer("soap-bubble-play")
+            .expect("bubble layer");
+        let cfg = c.current_config_arc();
+        assert_eq!(cfg.layers[0].kind, LayerKind::Interactive);
+        assert_eq!(cfg.layers[0].blend, BlendMode::Additive);
+        assert_eq!(cfg.layers[1].kind, LayerKind::Interactive);
+        assert_eq!(cfg.layers[1].blend, BlendMode::SrcOver);
+
+        // Save and reload preset LookFile; layer_defaults preserves kind + blend.
+        let _ = c.apply(UiCommand::Look(LookAction::SaveAs {
+            name: "AuraLook".to_owned(),
+        }));
+        let _ = c.remove_layer(aura_id);
+        let _ = c.remove_layer(bubble_id);
+        assert!(c.current_config_arc().layers.is_empty());
+        let _ = c.apply(UiCommand::Look(LookAction::Load {
+            name: "AuraLook".to_owned(),
+        }));
+        let reloaded = c.current_config_arc();
+        assert_eq!(reloaded.layers.len(), 2);
+        assert_eq!(reloaded.layers[0].kind, LayerKind::Interactive);
+        assert_eq!(reloaded.layers[0].blend, BlendMode::Additive);
+        assert_eq!(reloaded.layers[1].kind, LayerKind::Interactive);
+        assert_eq!(reloaded.layers[1].blend, BlendMode::SrcOver);
+
+        // Diagnostics + trapped row projection + ResetTrappedPlugin command.
+        shared.lock().unwrap().plugin_diagnostics = vec![PluginDiagnostics {
+            plugin_id: "golden-aura".to_owned(),
+            state: PluginState::Trapped,
+            tier: greencam_plugin::state::PluginTier::Tier2Wasm,
+            trusted: false,
+            trapped_count: 1,
+            uniform_overrun_count: 0,
+            last_trap_reason: Some("fuel limit exceeded".to_owned()),
+        }];
+        c.record_control_stage(120_000);
+        let vm = c.build_view_model(500);
+        let aura_row = vm
+            .layers
+            .iter()
+            .find(|r| r.plugin_id == "golden-aura")
+            .expect("aura row");
+        assert!(aura_row.is_trapped);
+        assert_eq!(
+            aura_row.last_trap_reason.as_deref(),
+            Some("fuel limit exceeded")
+        );
+        assert_eq!(vm.diagnostics.plugin_diagnostics.len(), 1);
+        assert_eq!(
+            vm.diagnostics
+                .control_stage
+                .expect("control stage summary")
+                .median_ns,
+            120_000
+        );
+
+        let effects = c.apply(UiCommand::ResetTrappedPlugin("golden-aura".to_owned()));
+        assert!(matches!(
+            effects.as_slice(),
+            [AppEffect::ResetTrappedPlugin(id)] if id == "golden-aura"
+        ));
     }
 }

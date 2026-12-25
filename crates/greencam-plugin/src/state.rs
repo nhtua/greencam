@@ -20,7 +20,7 @@ pub enum PluginState {
 /// Why a plugin was rejected at load time. Every variant renders a concise
 /// machine-stable `Display` prefix (`api_version`, `shader_lint`,
 /// `capability_unavailable`, `asset_budget`, `manifest_invalid`,
-/// `tier2_unavailable`) so UI and tests match `03` §2/§6–§7 cleanly.
+/// `tier2_unavailable`, `wasm_invalid`) so UI and tests match `03` §2/§6–§7 cleanly.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RejectionReason {
     /// Exact `api_version != HOST_API_VERSION` mismatch (`03` §2, AM-4 — no conversion).
@@ -35,6 +35,8 @@ pub enum RejectionReason {
     ManifestInvalid(String),
     /// Package declares `wasm = "..."` (Tier 2 interactive `wasmi`), which lands in M7 (v2.1).
     Tier2Unavailable,
+    /// Invalid Tier-2 `.wasm` binary, forbidden import, missing/mismatched export, or cap violation.
+    WasmInvalid(String),
 }
 
 impl fmt::Display for RejectionReason {
@@ -50,6 +52,7 @@ impl fmt::Display for RejectionReason {
             Self::AssetBudget(msg) => write!(f, "asset_budget: {msg}"),
             Self::ManifestInvalid(msg) => write!(f, "manifest_invalid: {msg}"),
             Self::Tier2Unavailable => write!(f, "tier2_unavailable"),
+            Self::WasmInvalid(msg) => write!(f, "wasm_invalid: {msg}"),
         }
     }
 }
@@ -70,6 +73,7 @@ pub struct PluginDiagnostics {
     pub trusted: bool,
     pub trapped_count: u64,
     pub uniform_overrun_count: u64,
+    pub last_trap_reason: Option<String>,
 }
 
 /// Frozen capability table for `requires[]` strings (spec.md §5.2, line 287).
@@ -137,6 +141,10 @@ mod tests {
         assert_eq!(
             RejectionReason::Tier2Unavailable.to_string(),
             "tier2_unavailable"
+        );
+        assert_eq!(
+            RejectionReason::WasmInvalid("host import forbidden".into()).to_string(),
+            "wasm_invalid: host import forbidden"
         );
     }
 

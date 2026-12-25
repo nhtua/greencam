@@ -1,0 +1,10 @@
+[package]
+name = "greencam-wasm-abi"
+description = "Zero-dependency no_std wire ABI shared by GreenCam Tier-2 Wasm guest plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["rlib"]

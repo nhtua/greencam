@@ -20,6 +20,7 @@ use egui::{
     Popup, PopupAnchor, PopupCloseBehavior, Rect, RichText, Sense, Stroke, TextEdit, Ui,
 };
 
+use greencam_core::LayerKind;
 use greencam_plugin::catalog::PluginListing;
 
 use super::modals::CachedPluginIcon;
@@ -1025,13 +1026,29 @@ fn layer_row(
                     // --- Line 2: status pills + right-aligned cost badge (under the
                     // ⋯ menu); the share bar is drawn below the frame ---
                     ui.horizontal(|ui| {
+                        let is_interactive = ctrl.manifest(&row.plugin_id).is_some_and(|m| {
+                            m.kind == Some(LayerKind::Interactive) || m.wasm.is_some()
+                        });
                         if missing {
                             ui.colored_label(
                                 theme::STATE_WARN_TEXT,
                                 strings.get(StrKey::PillMissingPlugin),
                             );
                         }
-                        if traps >= 1 {
+                        if row.is_trapped {
+                            let label = strings.get(StrKey::Tier2TrappedClickReset);
+                            let btn =
+                                Button::new(RichText::new(label).color(theme::STATE_ERROR_TEXT))
+                                    .fill(theme::BG_SURFACE)
+                                    .stroke(Stroke::new(1.0, theme::STATE_ERROR))
+                                    .small();
+                            let resp = ui
+                                .add(btn)
+                                .on_hover_text(row.last_trap_reason.as_deref().unwrap_or(label));
+                            if resp.clicked() {
+                                out.push(UiCommand::ResetTrappedPlugin(row.plugin_id.clone()));
+                            }
+                        } else if traps >= 1 {
                             ui.colored_label(
                                 theme::STATE_ERROR_TEXT,
                                 strings.get(StrKey::PillTrappedTdr),
@@ -1044,8 +1061,22 @@ fn layer_row(
                                     plugin_id: row.plugin_id.clone(),
                                 });
                             }
+                        } else if row.enabled && !missing && row.is_idle_zero_gpu {
+                            ui.colored_label(
+                                theme::TEXT_MUTED,
+                                format!(
+                                    "{} · {}",
+                                    strings.get(StrKey::Tier2WasmBadge),
+                                    strings.get(StrKey::Tier2IdleZeroGpu),
+                                ),
+                            );
+                        } else if is_interactive && row.enabled && !missing {
+                            ui.colored_label(
+                                theme::TEXT_SECONDARY,
+                                strings.get(StrKey::Tier2WasmBadge),
+                            );
                         }
-                        if row.enabled && !missing {
+                        if row.enabled && !missing && !row.is_trapped && !row.is_idle_zero_gpu {
                             if let Some(badge) = folded.layer(row.instance_id) {
                                 let ms = badge.median_ns as f32 / 1_000_000.0;
                                 let approximate = badge.source == BadgeSource::CpuFallbackApprox;

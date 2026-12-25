@@ -2005,3 +2005,441 @@ fn layer_row_monogram_follows_plugin_display_name() {
         "the row rename label must not drive the monogram; saw {painted:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// M7 Tier-2 Interactive Plugins (ui-ux §2–§5)
+// ---------------------------------------------------------------------------
+
+fn interactive_manifest(id: &str, name: &str) -> PluginManifest {
+    PluginManifest {
+        id: id.to_owned(),
+        version: "1.0.0".to_owned(),
+        api_version: greencam_core::HOST_API_VERSION,
+        kind: Some(LayerKind::Interactive),
+        requires: vec!["matting".to_owned()],
+        shaders: Vec::new(),
+        params: Vec::new(),
+        assets: Vec::new(),
+        wasm: Some("plugin.wasm".to_owned()),
+        limits: None,
+        name: Some(name.to_owned()),
+        publisher: None,
+        description: None,
+        released_at: None,
+        icon: None,
+        homepage: None,
+        trusted: true,
+    }
+}
+
+fn node_center(
+    frame: &egui::FullOutput,
+    pred: impl Fn(&egui::accesskit::Node) -> bool,
+) -> egui::Pos2 {
+    frame
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .and_then(|update| {
+            update.nodes.iter().find_map(|(_, node)| {
+                if pred(node) {
+                    node.bounds()
+                        .map(|b| pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32))
+                } else {
+                    None
+                }
+            })
+        })
+        .expect("matching AccessKit node with bounds")
+}
+
+fn click_pos(pos: egui::Pos2, pressed: bool, width: f32) -> RawInput {
+    RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 900.0))),
+        events: vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::default(),
+            },
+        ],
+        ..RawInput::default()
+    }
+}
+
+#[test]
+fn layer_stack_tier2_idle_badge_and_trapped_reset_command() {
+    let (mut ctrl, _tmp) = controller("tier2-rail");
+    ctrl.register_manifest(interactive_manifest("golden-aura", "Golden Aura"));
+    let _id = ctrl.instantiate_layer("golden-aura").expect("golden-aura");
+    let mut vm = (*ctrl.build_view_model(1)).clone();
+    vm.layers[0].is_idle_zero_gpu = true;
+
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out = Vec::new();
+    let mut actions = Vec::new();
+    let folded = folded(0, &[]);
+
+    let idle_frame = render_rail_frame(
+        &ctx,
+        &vm,
+        &strings,
+        &ctrl,
+        &folded,
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+    let expected_idle = format!(
+        "{} · {}",
+        strings.get(StrKey::Tier2WasmBadge),
+        strings.get(StrKey::Tier2IdleZeroGpu)
+    );
+    let idle_labels = accesskit_labels(&idle_frame);
+    assert!(
+        idle_labels.iter().any(|l| l == &expected_idle),
+        "expected Tier-2 idle badge {expected_idle:?}; saw {idle_labels:?}"
+    );
+
+    // Flip to trapped and click the pill button -> emits ResetTrappedPlugin.
+    vm.layers[0].is_idle_zero_gpu = false;
+    vm.layers[0].is_trapped = true;
+    vm.layers[0].last_trap_reason = Some("fuel limit exceeded".to_owned());
+    let trapped_frame = render_rail_frame(
+        &ctx,
+        &vm,
+        &strings,
+        &ctrl,
+        &folded,
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+    let trapped_text = strings.get(StrKey::Tier2TrappedClickReset);
+    let pill_center = node_center(&trapped_frame, |n| {
+        n.label() == Some(trapped_text) || n.value() == Some(trapped_text)
+    });
+
+    out.clear();
+    let _ = ctx.run_ui(click_pos(pill_center, true, 320.0), |ui| {
+        super::layer_stack::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &folded,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    let _ = ctx.run_ui(click_pos(pill_center, false, 320.0), |ui| {
+        super::layer_stack::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &folded,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    assert!(
+        out.iter()
+            .any(|cmd| matches!(cmd, UiCommand::ResetTrappedPlugin(id) if id == "golden-aura")),
+        "clicking trapped pill must emit ResetTrappedPlugin; got {out:?}"
+    );
+}
+
+#[test]
+fn inspector_interactive_blend_mode_is_read_only() {
+    let (mut ctrl, _tmp) = controller("tier2-blend");
+    ctrl.register_manifest(interactive_manifest("golden-aura", "Golden Aura"));
+    let _id = ctrl.instantiate_layer("golden-aura").expect("golden-aura");
+    let mut vm = (*ctrl.build_view_model(1)).clone();
+    vm.layers[0].blend = greencam_core::BlendMode::Additive;
+
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = InspectorState::default();
+    let mut out = Vec::new();
+    let mut actions = Vec::new();
+
+    let render_once = |input: RawInput,
+                       state: &mut InspectorState,
+                       out: &mut Vec<UiCommand>,
+                       actions: &mut Vec<InspectorAction>| {
+        ctx.run_ui(input, |ui| {
+            super::inspector::render(ui, &vm, &strings, &ctrl, state, out, actions);
+        })
+    };
+
+    let base = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0))),
+        ..Default::default()
+    };
+    let frame1 = render_once(base.clone(), &mut state, &mut out, &mut actions);
+    let adv_label = strings.get(StrKey::AdvancedDisclosure);
+    let adv_center = node_center(&frame1, |n| {
+        n.label()
+            .or(n.value())
+            .is_some_and(|l| l.contains(adv_label))
+    });
+
+    // Expand Advanced disclosure.
+    let _ = render_once(
+        click_pos(adv_center, true, 320.0),
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+    let frame_open = render_once(
+        click_pos(adv_center, false, 320.0),
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+    let labels = accesskit_labels(&frame_open);
+    let expected = format!(
+        "{} ({})",
+        strings.get(StrKey::BlendAdditive),
+        strings.get(StrKey::BlendFixedByShader)
+    );
+    assert!(
+        labels.iter().any(|l| l == &expected),
+        "interactive layer must display read-only blend label {expected:?}; saw {labels:?}"
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|l| l == strings.get(StrKey::BlendSrcOver)),
+        "interactive layer must not render SrcOver radio button; saw {labels:?}"
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|l| l == strings.get(StrKey::BlendReplace)),
+        "interactive layer must not render Replace radio button; saw {labels:?}"
+    );
+}
+
+#[test]
+fn inspector_trapped_banner_emits_reset_command() {
+    use greencam_plugin::state::{PluginDiagnostics, PluginState};
+
+    let (mut ctrl, _tmp) = controller("tier2-banner");
+    ctrl.register_manifest(interactive_manifest("golden-aura", "Golden Aura"));
+    let _id = ctrl.instantiate_layer("golden-aura").expect("golden-aura");
+    let mut vm = (*ctrl.build_view_model(1)).clone();
+    vm.layers[0].is_trapped = true;
+    vm.layers[0].last_trap_reason = Some("fuel limit exceeded".to_owned());
+    vm.diagnostics.plugin_diagnostics.push(PluginDiagnostics {
+        plugin_id: "golden-aura".to_owned(),
+        state: PluginState::Trapped,
+        tier: PluginTier::Tier2Wasm,
+        trusted: true,
+        trapped_count: 3,
+        uniform_overrun_count: 0,
+        last_trap_reason: Some("fuel limit exceeded".to_owned()),
+    });
+
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = InspectorState::default();
+    let mut out = Vec::new();
+    let mut actions = Vec::new();
+
+    let base = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0))),
+        ..Default::default()
+    };
+    let frame = ctx.run_ui(base, |ui| {
+        super::inspector::render(ui, &vm, &strings, &ctrl, &mut state, &mut out, &mut actions);
+    });
+    let labels = accesskit_labels(&frame);
+    assert!(
+        labels
+            .iter()
+            .any(|l| l == strings.get(StrKey::PluginTrappedBannerTitle)),
+        "missing trapped banner title; saw {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "fuel limit exceeded"),
+        "missing last_trap_reason; saw {labels:?}"
+    );
+    let expected_traps = format!("{}: 3", strings.get(StrKey::PluginDiagTraps));
+    assert!(
+        labels.iter().any(|l| l == &expected_traps),
+        "missing trap count {expected_traps:?}; saw {labels:?}"
+    );
+
+    let reset_a11y = format!(
+        "{} Golden Aura",
+        strings.get(StrKey::PluginResetAndReenable)
+    );
+    let btn_center = node_center(&frame, |n| n.label() == Some(reset_a11y.as_str()));
+    let _ = ctx.run_ui(click_pos(btn_center, true, 320.0), |ui| {
+        super::inspector::render(ui, &vm, &strings, &ctrl, &mut state, &mut out, &mut actions);
+    });
+    let _ = ctx.run_ui(click_pos(btn_center, false, 320.0), |ui| {
+        super::inspector::render(ui, &vm, &strings, &ctrl, &mut state, &mut out, &mut actions);
+    });
+    assert!(
+        out.iter()
+            .any(|cmd| matches!(cmd, UiCommand::ResetTrappedPlugin(id) if id == "golden-aura")),
+        "clicking Inspector Reset & Re-enable must emit ResetTrappedPlugin; got {out:?}"
+    );
+}
+
+#[test]
+fn diagnostics_plugins_tab_renders_tier2_and_emits_reset_command() {
+    use greencam_plugin::state::{PluginDiagnostics, PluginState};
+
+    let (mut ctrl, _tmp) = controller("tier2-diag");
+    ctrl.register_manifest(interactive_manifest("golden-aura", "Golden Aura"));
+    ctrl.register_manifest(interactive_manifest("soap-bubble-play", "Soap Bubble Play"));
+    let _aura = ctrl.instantiate_layer("golden-aura").expect("golden-aura");
+    let _bubbles = ctrl
+        .instantiate_layer("soap-bubble-play")
+        .expect("soap-bubble-play");
+    let mut prefs = ctrl.prefs().clone();
+    prefs.diagnostics_open = true;
+    ctrl.apply_device_prefs(prefs).expect("persist prefs");
+
+    let mut vm = (*ctrl.build_view_model(1)).clone();
+    if let Some(row) = vm
+        .layers
+        .iter_mut()
+        .find(|r| r.plugin_id == "soap-bubble-play")
+    {
+        row.is_idle_zero_gpu = true;
+    }
+    vm.diagnostics.plugin_diagnostics = vec![
+        PluginDiagnostics {
+            plugin_id: "golden-aura".to_owned(),
+            state: PluginState::Trapped,
+            tier: PluginTier::Tier2Wasm,
+            trusted: true,
+            trapped_count: 2,
+            uniform_overrun_count: 1,
+            last_trap_reason: Some("uniform_len exceeds 65,536 B".to_owned()),
+        },
+        PluginDiagnostics {
+            plugin_id: "soap-bubble-play".to_owned(),
+            state: PluginState::Enabled,
+            tier: PluginTier::Tier2Wasm,
+            trusted: true,
+            trapped_count: 0,
+            uniform_overrun_count: 0,
+            last_trap_reason: None,
+        },
+    ];
+
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let folded = folded(5_000_000, &[]);
+    let data = DiagnosticsBarData::default();
+    let mut state = DiagnosticsPanelState {
+        tab: DiagTab::Plugins,
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let mut actions = Vec::new();
+
+    let base = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0))),
+        ..Default::default()
+    };
+    let frame = ctx.run_ui(base, |ui| {
+        super::diagnostics::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &[],
+            &folded,
+            &data,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    let labels = accesskit_labels(&frame);
+    assert!(
+        labels
+            .iter()
+            .any(|l| l == strings.get(StrKey::PluginTier2Wasm)),
+        "missing Tier 2 Wasm label; saw {labels:?}"
+    );
+    assert!(
+        labels
+            .iter()
+            .any(|l| l == strings.get(StrKey::Tier2IdleZeroGpu)),
+        "missing Idle (0 ms GPU) status; saw {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == "uniform_len exceeds 65,536 B"),
+        "missing last_trap_reason; saw {labels:?}"
+    );
+    let expected_counters = format!(
+        "{}: 2 · {}: 1",
+        strings.get(StrKey::PluginDiagTraps),
+        strings.get(StrKey::PluginDiagOverruns)
+    );
+    assert!(
+        labels.iter().any(|l| l == &expected_counters),
+        "missing counters {expected_counters:?}; saw {labels:?}"
+    );
+
+    let reset_a11y = format!(
+        "{} Golden Aura",
+        strings.get(StrKey::PluginResetAndReenable)
+    );
+    let btn_center = node_center(&frame, |n| n.label() == Some(reset_a11y.as_str()));
+    let _ = ctx.run_ui(click_pos(btn_center, true, 1280.0), |ui| {
+        super::diagnostics::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &[],
+            &folded,
+            &data,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    let _ = ctx.run_ui(click_pos(btn_center, false, 1280.0), |ui| {
+        super::diagnostics::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &[],
+            &folded,
+            &data,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    assert!(
+        out.iter()
+            .any(|cmd| matches!(cmd, UiCommand::ResetTrappedPlugin(id) if id == "golden-aura")),
+        "clicking Diagnostics Reset & Re-enable must emit ResetTrappedPlugin; got {out:?}"
+    );
+}

@@ -17,6 +17,7 @@ use greencam_core::{CaptureReq, PipelineConfig};
 use greencam_gpu::compositor::PreviewSlot;
 use greencam_io::RawCaptureFormat;
 use greencam_plugin::manifest::PluginManifest;
+use greencam_plugin::state::PluginDiagnostics;
 use wgpu::{Device, Queue, TextureView};
 
 use crate::app::controller::AppController;
@@ -136,6 +137,18 @@ impl<P: PipelinePort> PipelinePort for PortHandle<P> {
 
     fn manifests(&self) -> Vec<PluginManifest> {
         self.with(|p| p.manifests())
+    }
+
+    fn reset_trapped_plugin(&mut self, plugin_id: &str) {
+        self.with(|p| p.reset_trapped_plugin(plugin_id));
+    }
+
+    fn poll_plugin_diagnostics(&self) -> Vec<PluginDiagnostics> {
+        self.with(|p| p.poll_plugin_diagnostics())
+    }
+
+    fn poll_control_timing_ns(&self) -> u32 {
+        self.with(|p| p.poll_control_timing_ns())
     }
 }
 
@@ -384,6 +397,9 @@ impl<P: PipelinePort> AppRuntime<P> {
             match effect {
                 AppEffect::UnquarantineShader(plugin_id) => {
                     self.port.unquarantine_shader(&plugin_id);
+                }
+                AppEffect::ResetTrappedPlugin(plugin_id) => {
+                    self.port.reset_trapped_plugin(&plugin_id);
                 }
                 AppEffect::ReconfigureCapture(req) => self.port.reconfigure_capture(req),
                 AppEffect::SendOutputCmd(cmd) => self.port.send_output_cmd(cmd),
@@ -1177,5 +1193,41 @@ mod tests {
         let drained = fx.runtime.take_shell_effects();
         assert_eq!(drained.len(), 1);
         assert!(fx.runtime.take_shell_effects().is_empty());
+    }
+
+    #[test]
+    fn port_handle_and_runtime_forward_tier2_methods() {
+        let diag = PluginDiagnostics {
+            plugin_id: "golden-aura".to_owned(),
+            state: greencam_plugin::state::PluginState::Trapped,
+            tier: greencam_plugin::state::PluginTier::Tier2Wasm,
+            trusted: false,
+            trapped_count: 2,
+            uniform_overrun_count: 1,
+            last_trap_reason: Some("fuel limit exceeded".to_owned()),
+        };
+        let port = PortHandle::new(MockPipeline {
+            plugin_diagnostics: vec![diag.clone()],
+            control_timing_ns: 85_000,
+            ..MockPipeline::default()
+        });
+        assert_eq!(PipelinePort::poll_plugin_diagnostics(&port), vec![diag]);
+        assert_eq!(PipelinePort::poll_control_timing_ns(&port), 85_000);
+
+        let mut fx = fixtures(
+            port.clone(),
+            None,
+            Vec::new(),
+            SurfaceFrameOutcome::Presented,
+            Recorder::default(),
+        );
+        fx.runtime
+            .dispatch_effects(vec![AppEffect::ResetTrappedPlugin(
+                "golden-aura".to_owned(),
+            )]);
+        assert_eq!(
+            fx.port.with(|m| m.reset_trapped_calls.clone()),
+            vec!["golden-aura".to_owned()]
+        );
     }
 }

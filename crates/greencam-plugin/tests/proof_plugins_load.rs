@@ -31,10 +31,9 @@ const PROOF_PLUGINS: [&str; 4] = [
 fn both_proof_plugins_discover_enabled_and_untrusted() {
     let registry = PluginRegistry::discover_from_dirs(&[Path::new(PLUGINS_DIR)]);
 
-    assert_eq!(
-        registry.plugins().len(),
-        PROOF_PLUGINS.len(),
-        "exactly the four bundled plugins should be discovered, got {:?}",
+    assert!(
+        registry.plugins().len() >= PROOF_PLUGINS.len(),
+        "expected at least the four Tier-1 proof plugins, got {:?}",
         registry
             .plugins()
             .iter()

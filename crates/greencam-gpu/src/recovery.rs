@@ -66,8 +66,8 @@ use crate::ai_input::ModelInputPipeline;
 use crate::cache::PipelineCacheStats;
 use crate::compositor::{
     background_blur_radius, CompositorError, CompositorFrame, FilterPluginShaderDesc,
-    FrameGpuTimings, LayerCompositor, LayerFrameInput, PluginShaderDesc, PluginShaderKind,
-    PreviewSlot, TimingSource,
+    FrameGpuTimings, InteractivePluginShaderDesc, LayerCompositor, LayerFrameInput,
+    PluginShaderDesc, PluginShaderKind, PreviewSlot, TimingSource,
 };
 use crate::ingest::{CaptureIngestWriter, GpuContext, IngestError, IngestPipeline};
 use crate::limits::{RenderCounters, ShaderHealth};
@@ -113,6 +113,10 @@ struct PluginState {
     fragment_entry: String,
     kind: PluginShaderKind,
     has_asset_binding: bool,
+    blend: BlendMode,
+    /// `true` for Tier-2 interactive shaders registered via
+    /// [`RenderEngine::register_interactive_plugin_shader`].
+    interactive_tier2: bool,
     health: ShaderHealth,
 }
 
@@ -627,8 +631,37 @@ impl RenderEngine {
             fragment_entry: desc.fragment_entry.to_owned(),
             kind: PluginShaderKind::Interactive,
             has_asset_binding: false,
+            blend: BlendMode::Replace,
+            interactive_tier2: false,
             health: ShaderHealth::Active,
         });
+        Ok(())
+    }
+
+    /// Registers one Tier-2 interactive plugin shader (M7 spec §6.4) and marks
+    /// it [`ShaderHealth::Active`]. Sets `need_sync = true` so `sync_pipelines`
+    /// builds its per-plugin bind group(s) before the first rendered frame.
+    pub fn register_interactive_plugin_shader(
+        &mut self,
+        desc: InteractivePluginShaderDesc<'_>,
+    ) -> Result<(), CompositorError> {
+        let compositor = self
+            .compositor
+            .as_mut()
+            .ok_or(CompositorError::DeviceLost)?;
+        compositor.register_interactive_plugin_shader(desc)?;
+        self.plugins.push(PluginState {
+            plugin_id: desc.plugin_id.to_owned(),
+            wgsl: desc.wgsl.to_owned(),
+            vertex_entry: desc.vertex_entry.to_owned(),
+            fragment_entry: desc.fragment_entry.to_owned(),
+            kind: PluginShaderKind::Interactive,
+            has_asset_binding: false,
+            blend: desc.blend,
+            interactive_tier2: true,
+            health: ShaderHealth::Active,
+        });
+        self.need_sync = true;
         Ok(())
     }
 
@@ -653,6 +686,8 @@ impl RenderEngine {
             fragment_entry: desc.fragment_entry.to_owned(),
             kind: PluginShaderKind::Filter,
             has_asset_binding: desc.has_asset_binding,
+            blend: BlendMode::Replace,
+            interactive_tier2: false,
             health: ShaderHealth::Active,
         });
         self.need_sync = true;
@@ -694,6 +729,15 @@ impl RenderEngine {
             .as_mut()
             .ok_or(CompositorError::DeviceLost)?;
         match kind {
+            PluginShaderKind::Interactive if plugin.interactive_tier2 => {
+                compositor.register_interactive_plugin_shader(InteractivePluginShaderDesc {
+                    plugin_id: &plugin.plugin_id,
+                    wgsl: &plugin.wgsl,
+                    vertex_entry: &plugin.vertex_entry,
+                    fragment_entry: &plugin.fragment_entry,
+                    blend: plugin.blend,
+                })?;
+            }
             PluginShaderKind::Interactive => {
                 compositor.register_plugin_shader(PluginShaderDesc {
                     plugin_id: &plugin.plugin_id,
@@ -713,9 +757,12 @@ impl RenderEngine {
             }
         }
         plugin.health = ShaderHealth::Active;
-        if kind == PluginShaderKind::Filter {
-            // The re-registered filter pipeline still needs its bind-group pair
-            // from the next `sync_pipelines`.
+        if matches!(
+            kind,
+            PluginShaderKind::Filter | PluginShaderKind::Interactive
+        ) {
+            // Re-registered filter and Tier-2 interactive pipelines need their
+            // bind group(s) rebuilt from the next `sync_pipelines`.
             self.need_sync = true;
         }
         Ok(())
@@ -1144,6 +1191,17 @@ impl RenderEngine {
                     continue;
                 }
                 match plugin.kind {
+                    PluginShaderKind::Interactive if plugin.interactive_tier2 => {
+                        let _ = compositor.register_interactive_plugin_shader(
+                            InteractivePluginShaderDesc {
+                                plugin_id: &plugin.plugin_id,
+                                wgsl: &plugin.wgsl,
+                                vertex_entry: &plugin.vertex_entry,
+                                fragment_entry: &plugin.fragment_entry,
+                                blend: plugin.blend,
+                            },
+                        );
+                    }
                     PluginShaderKind::Interactive => {
                         let _ = compositor.register_plugin_shader(PluginShaderDesc {
                             plugin_id: &plugin.plugin_id,

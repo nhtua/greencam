@@ -61,11 +61,14 @@ use greencam_ai::channel::{ai_channel_bus, capability_bit, AiChannelBus};
 use greencam_ai::engine::{InferenceEngine, ModelReloadKey};
 use greencam_ai::manager::{DownloadEvent, ModelManager};
 use greencam_core::{
-    triple_mailbox_with, CapabilityId, Capture, CaptureReq, FrameContext, FrameLayout, HostError,
-    LayerKind, ModelInputFrame, ModelInputPreset, ParamValue, PermissionState, PipelineConfig,
-    PipelineError, SinkKind, SinkState, StageHistogram, YuvColorSpace,
+    triple_mailbox_with, BlendMode, CapabilityId, Capture, CaptureReq, FrameContext, FrameLayout,
+    HostError, LayerKind, ModelInputFrame, ModelInputPreset, ParamValue, PermissionState,
+    PipelineConfig, PipelineError, SilhouetteFrame, SinkKind, SinkState, StageHistogram,
+    YuvColorSpace,
 };
-use greencam_gpu::compositor::{CompositorError, LayerFrameInput, OverlayInstanceInput};
+use greencam_gpu::compositor::{
+    CompositorError, InteractivePluginShaderDesc, LayerFrameInput, OverlayInstanceInput,
+};
 use greencam_gpu::limits::GpuLimits;
 use greencam_gpu::output::{OutputReadbackReader, RingConfig};
 use greencam_gpu::recovery::RenderEngine;
@@ -87,7 +90,7 @@ use greencam_plugin::catalog::{
 use greencam_plugin::host::{PluginHost, PluginRegistry, PreparedLayer};
 use greencam_plugin::manager::{PluginManager, PluginManagerEvent};
 use greencam_plugin::manifest::PluginManifest;
-use greencam_plugin::state::PluginTier;
+use greencam_plugin::state::PluginDiagnostics;
 use greencam_plugin::uniform::{eval_overlay_layer, OverlayAssetRef, OverlayEval};
 
 use crate::app::port::{
@@ -473,6 +476,12 @@ pub struct PipelineSession {
         greencam_core::TripleConsumer<greencam_core::FaceChannelFrame>,
         greencam_core::TripleConsumer<greencam_core::PoseChannelFrame>,
     ),
+    /// Lock-free silhouette field consumer from M6 matting output (M7 spec §6.6).
+    ai_silhouette_rx: greencam_core::TripleConsumer<SilhouetteFrame>,
+    /// Cached latest silhouette updated lock-free at `tick_render` start (0 alloc).
+    latest_silhouette: SilhouetteFrame,
+    /// Most recent frame's Tier-2 control-plane duration in nanoseconds (`0` when idle).
+    last_control_ns: u32,
     /// Negotiated capture dimensions — `CompositorFrame` carries no size, so the
     /// outcome's `width`/`height` come from here (TDR rebuild preserves them).
     capture_dims: (u32, u32),
@@ -694,7 +703,7 @@ impl PipelineSession {
                 // register — not an error (finding 2 covers filter shaders).
                 continue;
             }
-            register_filter_shader(&mut engine, &registry, &diag.plugin_id)?;
+            register_plugin_shader(&mut engine, &registry, &diag.plugin_id)?;
         }
         let host = PluginHost::new(limits.max_layers);
         let capture_dims = (layout.width, layout.height);
@@ -801,6 +810,9 @@ impl PipelineSession {
             ai_engine: Some(ai_engine),
             ai_ui: std::sync::Mutex::new(ai_ui),
             _ai_extra_channels: (ai_bus.hands, ai_bus.face, ai_bus.pose),
+            ai_silhouette_rx: ai_bus.silhouette,
+            latest_silhouette: SilhouetteFrame::default(),
+            last_control_ns: 0,
             capture_dims,
             negotiated_layout: layout,
             negotiated_wire_format: opened.wire_format,
@@ -1094,6 +1106,7 @@ fn sink_kind_of(sink_id: &str) -> SinkKind {
 impl PipelinePort for PipelineSession {
     fn publish_config(&mut self, cfg: Arc<PipelineConfig>) {
         self.config = Arc::clone(&cfg);
+        self.host.sync_tier2_instances(&mut self.registry, &cfg);
         // M6: push demand-driven capability mask & input preset to AI plane.
         // 0 enabled AI subscribers parks the Inference Thread at 0.0 ms.
         let mut active_mask = 0u32;
@@ -1504,8 +1517,10 @@ impl PipelinePort for PipelineSession {
                         let id = record.id;
                         let is_upgrade = self.registry.get(&id).is_some();
                         if is_upgrade {
-                            // Drop old GPU shader and cached overlay/filter handles FIRST so
-                            // upgraded WGSL shaders and uniform layouts take effect cleanly.
+                            // Drop live Tier-2 Wasm stores, old GPU shader, and cached
+                            // overlay/filter handles FIRST so upgraded modules, WGSL
+                            // shaders, and uniform layouts take effect cleanly.
+                            self.host.drop_plugin_instances(&id);
                             self.engine.unregister_plugin_shader(&id);
                             self.evict_plugin_assets(&id);
                         }
@@ -1515,12 +1530,14 @@ impl PipelinePort for PipelineSession {
                                 let shader_res = if has_shaders {
                                     // Call free helper directly so duplicate-id errors on upgrade
                                     // are never silently swallowed.
-                                    register_filter_shader(&mut self.engine, &self.registry, &id)
+                                    register_plugin_shader(&mut self.engine, &self.registry, &id)
                                 } else {
                                     Ok(())
                                 };
                                 match shader_res {
                                     Ok(()) => {
+                                        self.host
+                                            .sync_tier2_instances(&mut self.registry, &self.config);
                                         self.pending_batch_installed.push(
                                             InstalledPluginSummaryView {
                                                 listing,
@@ -1687,6 +1704,22 @@ impl PipelinePort for PipelineSession {
         self.manifests()
     }
 
+    fn reset_trapped_plugin(&mut self, plugin_id: &str) {
+        if self.registry.reset_trapped(plugin_id) {
+            self.host.drop_plugin_instances(plugin_id);
+            self.host
+                .sync_tier2_instances(&mut self.registry, &self.config);
+        }
+    }
+
+    fn poll_plugin_diagnostics(&self) -> Vec<PluginDiagnostics> {
+        self.registry.plugins().to_vec()
+    }
+
+    fn poll_control_timing_ns(&self) -> u32 {
+        self.last_control_ns
+    }
+
     fn tick_render(&mut self) -> Result<RenderTickOutcome, RenderError> {
         // 1 — apply Output Thread attach/detach requests at the tick boundary
         // (the engine is UI-thread owned; single GPU submitter, AM-29).
@@ -1774,15 +1807,29 @@ impl PipelinePort for PipelineSession {
         // 2 — promote decoded assets into the cache (off the steady-state path).
         self.refresh_assets();
 
-        // 3 — prepare the layer stack into STACK-LOCAL arrays (spec §6.5:
-        // never struct fields, zero heap on the frame loop).
+        // 3 — refresh latest silhouette lock-free and prepare the layer stack
+        // into STACK-LOCAL arrays (spec §6.5, M7 spec §6.6: zero heap on loop).
+        self.ai_silhouette_rx.try_read_with(|frame| {
+            self.latest_silhouette = *frame;
+        });
+        let silhouette_opt =
+            (self.latest_silhouette.summary.valid != 0).then_some(&self.latest_silhouette);
+        let ctx = self.frame_context();
         let mut prepared = [PreparedLayer::default(); MAX_LAYERS];
-        let written = self.host.prepare_frame(
+        let control_start = (self.host.wasm_instance_count() > 0).then(Instant::now);
+        let written = self.host.prepare_frame_with_ai(
             &self.registry,
-            &self.frame_context(),
+            &ctx,
             &self.config,
+            silhouette_opt,
+            None,
             &mut prepared,
         );
+        self.last_control_ns = control_start
+            .map(|start| u32::try_from(start.elapsed().as_nanos()).unwrap_or(u32::MAX))
+            .unwrap_or(0);
+        self.host
+            .apply_traps_to_registry(&mut self.registry, &self.config);
         debug_assert!(written <= MAX_LAYERS);
 
         let mut inputs = empty_inputs();
@@ -2004,7 +2051,7 @@ impl PipelineSession {
     /// plugin automatically (finding 2), so an explicit re-register of an
     /// already-present plugin is a no-op, not an error.
     pub fn register_filter_shader(&mut self, plugin_id: &str) -> Result<(), SessionError> {
-        match register_filter_shader(&mut self.engine, &self.registry, plugin_id) {
+        match register_plugin_shader(&mut self.engine, &self.registry, plugin_id) {
             Err(SessionError::Compositor(CompositorError::ShaderRejected(msg)))
                 if msg == "duplicate plugin_id" =>
             {
@@ -2049,6 +2096,7 @@ impl PipelineSession {
                 continue;
             }
             let id = self.pending_uninstalls[i].plugin_id.clone();
+            self.host.drop_plugin_instances(&id);
             self.engine.unregister_plugin_shader(&id);
             self.evict_plugin_assets(&id);
             self.registry.remove(&id);
@@ -2453,11 +2501,12 @@ impl Drop for PipelineSession {
     }
 }
 
-/// Registers one loaded plugin's first lint-passed WGSL as a Tier-1 filter
-/// shader on the engine (spec §5.6B). Shared by construction-time bulk
-/// registration (finding 2) and the explicit [`PipelineSession::register_filter_shader`]
-/// re-register seam.
-fn register_filter_shader(
+/// Registers one loaded plugin's first lint-passed WGSL on the engine,
+/// dispatching by `plugin.kind` (`Interactive` → zero-swap/replace interactive
+/// pipeline, `Filter` → 5-binding Tier-1 filter pipeline). Shared by
+/// construction-time bulk registration (finding 2), M5b hot-install /
+/// hot-upgrade, and [`PipelineSession::register_filter_shader`].
+fn register_plugin_shader(
     engine: &mut RenderEngine,
     registry: &PluginRegistry,
     plugin_id: &str,
@@ -2474,15 +2523,27 @@ fn register_filter_shader(
         .shaders
         .first()
         .ok_or_else(|| SessionError::Plugin(format!("{plugin_id} has no lint-passed WGSL")))?;
-    engine
-        .register_filter_plugin_shader(FilterPluginShaderDesc {
-            plugin_id: &plugin.manifest.id,
-            wgsl: source.source(),
-            vertex_entry: &entry.vertex_entry,
-            fragment_entry: &entry.entry,
-            has_asset_binding: !plugin.manifest.assets.is_empty(),
-        })
-        .map_err(SessionError::Compositor)
+    match plugin.kind {
+        LayerKind::Interactive => engine
+            .register_interactive_plugin_shader(InteractivePluginShaderDesc {
+                plugin_id: &plugin.manifest.id,
+                wgsl: source.source(),
+                vertex_entry: &entry.vertex_entry,
+                fragment_entry: &entry.entry,
+                blend: entry.blend.unwrap_or(BlendMode::SrcOver),
+            })
+            .map_err(SessionError::Compositor),
+        LayerKind::Filter => engine
+            .register_filter_plugin_shader(FilterPluginShaderDesc {
+                plugin_id: &plugin.manifest.id,
+                wgsl: source.source(),
+                vertex_entry: &entry.vertex_entry,
+                fragment_entry: &entry.entry,
+                has_asset_binding: !plugin.manifest.assets.is_empty(),
+            })
+            .map_err(SessionError::Compositor),
+        LayerKind::Background | LayerKind::Overlay | LayerKind::PersonCutout => Ok(()),
+    }
 }
 
 fn instance_hint(instance_id: u64) -> u32 {
@@ -2604,7 +2665,7 @@ fn build_installed_listings(
             homepage_url: manifest.homepage.clone().or(default_homepage),
             source,
             requires: manifest.requires.clone(),
-            tier: PluginTier::Tier1Declarative,
+            tier: diag.tier,
             verification,
             sha256_prefix,
         });
@@ -3983,5 +4044,341 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         let _ = std::fs::remove_dir_all(&user_dir);
+    }
+
+    fn push_uleb128(out: &mut Vec<u8>, mut val: u32) {
+        loop {
+            let mut byte = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_sleb128(out: &mut Vec<u8>, mut val: i32) {
+        loop {
+            let mut byte = (val & 0x7f) as u8;
+            val >>= 7;
+            let done = (val == 0 && (byte & 0x40) == 0) || (val == -1 && (byte & 0x40) != 0);
+            if !done {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if done {
+                break;
+            }
+        }
+    }
+
+    fn push_wasm_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+        out.push(id);
+        push_uleb128(out, payload.len() as u32);
+        out.extend_from_slice(payload);
+    }
+
+    fn push_wasm_name(out: &mut Vec<u8>, name: &str) {
+        push_uleb128(out, name.len() as u32);
+        out.extend_from_slice(name.as_bytes());
+    }
+
+    fn tier2_const_wasm(red: f32) -> Vec<u8> {
+        let mut wasm = Vec::from(*b"\0asm\x01\0\0\0");
+
+        // Type section (id 1):
+        //   0: () -> i32
+        //   1: (i32) -> i32
+        let mut types = Vec::new();
+        push_uleb128(&mut types, 2);
+        types.extend_from_slice(&[0x60, 0x00, 0x01, 0x7f]);
+        types.extend_from_slice(&[0x60, 0x01, 0x7f, 0x01, 0x7f]);
+        push_wasm_section(&mut wasm, 1, &types);
+
+        // Function section (id 3): 6 functions.
+        //   0: gc_input_ptr  (type 0)
+        //   1: gc_input_cap  (type 0)
+        //   2: gc_output_ptr (type 0)
+        //   3: gc_output_cap (type 0)
+        //   4: gc_init       (type 0)
+        //   5: gc_update     (type 1)
+        let mut funcs = Vec::new();
+        push_uleb128(&mut funcs, 6);
+        funcs.extend_from_slice(&[0, 0, 0, 0, 0, 1]);
+        push_wasm_section(&mut wasm, 3, &funcs);
+
+        // Memory section (id 5): 1 memory (min=1, max=4 pages).
+        let mut mem = Vec::new();
+        push_uleb128(&mut mem, 1);
+        mem.push(0x01); // has_max
+        push_uleb128(&mut mem, 1);
+        push_uleb128(&mut mem, 4);
+        push_wasm_section(&mut wasm, 5, &mem);
+
+        // Export section (id 7): memory + 6 ABI functions.
+        let mut exports = Vec::new();
+        push_uleb128(&mut exports, 7);
+        push_wasm_name(&mut exports, "memory");
+        exports.extend_from_slice(&[0x02, 0x00]);
+        for (idx, name) in [
+            "gc_input_ptr",
+            "gc_input_cap",
+            "gc_output_ptr",
+            "gc_output_cap",
+            "gc_init",
+            "gc_update",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            push_wasm_name(&mut exports, name);
+            exports.push(0x00);
+            push_uleb128(&mut exports, idx as u32);
+        }
+        push_wasm_section(&mut wasm, 7, &exports);
+
+        // Code section (id 10): constant return bodies.
+        let mut code = Vec::new();
+        push_uleb128(&mut code, 6);
+        for ret_val in [0i32, 4096, 4096, 1024, 0, 0] {
+            let mut body = vec![0x00, 0x41]; // 0 locals, i32.const
+            push_sleb128(&mut body, ret_val);
+            body.push(0x0b); // end
+            push_uleb128(&mut code, body.len() as u32);
+            code.extend_from_slice(&body);
+        }
+        push_wasm_section(&mut wasm, 10, &code);
+
+        // Data section (id 11): initialize UpdateResult + 16 B uniform at offset 4096.
+        let mut payload = Vec::with_capacity(32);
+        payload.extend_from_slice(&greencam_core::UPDATE_RESULT_MAGIC.to_le_bytes());
+        payload.extend_from_slice(&greencam_core::HOST_API_VERSION.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes()); // active = 1
+        payload.extend_from_slice(&16u32.to_le_bytes()); // uniform_len = 16
+        payload.extend_from_slice(&0u32.to_le_bytes()); // header pad
+        payload.extend_from_slice(&red.to_le_bytes());
+        payload.extend_from_slice(&0.5f32.to_le_bytes());
+        payload.extend_from_slice(&0.2f32.to_le_bytes());
+        payload.extend_from_slice(&1.0f32.to_le_bytes());
+
+        let mut data = Vec::new();
+        push_uleb128(&mut data, 1); // 1 segment
+        data.push(0x00); // active segment, memory 0
+        data.push(0x41); // i32.const 4096
+        push_sleb128(&mut data, 4096);
+        data.push(0x0b); // end expr
+        push_uleb128(&mut data, payload.len() as u32);
+        data.extend_from_slice(&payload);
+        push_wasm_section(&mut wasm, 11, &data);
+
+        wasm
+    }
+
+    fn tier2_interactive_files(id: &str, version: &str, red: f32) -> (String, String, Vec<u8>) {
+        let manifest = format!(
+            "id = \"{id}\"\n\
+             api_version = 1\n\
+             name = \"Tier2 Demo\"\n\
+             version = \"{version}\"\n\
+             publisher = \"Test\"\n\
+             description = \"Tier-2 hot-load test\"\n\
+             kind = \"interactive\"\n\
+             wasm = \"plugin.wasm\"\n\
+             requires = []\n\
+             [[shaders]]\n\
+             name = \"glow\"\n\
+             path = \"shaders/glow.wgsl\"\n\
+             entry = \"fs_main\"\n\
+             vertex_entry = \"vs_main\"\n\
+             scale = 1.0\n\
+             scope = \"All\"\n\
+             blend = \"Additive\"\n\
+             [[params]]\n\
+             name = \"intensity\"\n\
+             kind = \"slider\"\n\
+             index = 0\n\
+             default = 1.0\n\
+             min = 0.0\n\
+             max = 1.0\n"
+        );
+        let wgsl = "\
+struct GlowUniforms {
+    color: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> uniforms: GlowUniforms;
+@group(0) @binding(2) var mask_tex: texture_2d<f32>;
+@group(0) @binding(3) var linear_sampler: sampler;
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}
+const TRI: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
+    vec2<f32>(0.0, 0.0), vec2<f32>(2.0, 0.0), vec2<f32>(0.0, 2.0));
+@vertex fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOut {
+    let xy = TRI[idx];
+    var out: VertexOut;
+    out.position = vec4<f32>(xy * 2.0 - 1.0, 0.0, 1.0);
+    out.uv = xy;
+    return out;
+}
+@fragment fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    let uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
+    let _m = textureSample(mask_tex, linear_sampler, uv).r;
+    return vec4<f32>(uniforms.color.rgb * 0.1, 0.0);
+}
+"
+        .to_owned();
+        let wasm = tier2_const_wasm(red);
+        (manifest, wgsl, wasm)
+    }
+
+    #[test]
+    fn tier2_interactive_startup_timing_hot_upgrade_and_uninstall() {
+        use greencam_plugin::state::PluginTier;
+
+        let base_dir =
+            std::env::temp_dir().join(format!("greencam-pipeline-m7-tier2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        let bundled_dir = base_dir.join("bundled");
+        let startup_pkg_dir = bundled_dir.join("startup-tier2.gcplug");
+        let user_dir = base_dir.join("user");
+        std::fs::create_dir_all(startup_pkg_dir.join("shaders")).expect("startup shaders dir");
+        std::fs::create_dir_all(&user_dir).expect("user plugins dir");
+
+        let (startup_manifest, startup_wgsl, startup_wasm) =
+            tier2_interactive_files("startup-tier2", "1.0.0", 0.3);
+        std::fs::write(startup_pkg_dir.join("manifest.toml"), startup_manifest)
+            .expect("write startup manifest");
+        std::fs::write(startup_pkg_dir.join("shaders/glow.wgsl"), startup_wgsl)
+            .expect("write startup wgsl");
+        std::fs::write(startup_pkg_dir.join("plugin.wasm"), startup_wasm)
+            .expect("write startup wasm");
+
+        let (v1_manifest, v1_wgsl, v1_wasm) =
+            tier2_interactive_files("acme-tier2-glow", "1.0.0", 0.25);
+        let (v2_manifest, v2_wgsl, v2_wasm) =
+            tier2_interactive_files("acme-tier2-glow", "2.0.0", 0.85);
+        let archive = Arc::new(std::sync::Mutex::new(build_stored_zip(&[
+            ("tier2-main/manifest.toml", v1_manifest.as_bytes()),
+            ("tier2-main/shaders/glow.wgsl", v1_wgsl.as_bytes()),
+            ("tier2-main/plugin.wasm", &v1_wasm),
+        ])));
+        let (base_url, stop) = spawn_zip_server(Arc::clone(&archive));
+
+        let mut session = PipelineSession::new_headless_mock_with_user_plugins(
+            &[bundled_dir.as_path()],
+            mock_req(160, 120, 60),
+            user_dir.clone(),
+            Some(base_url),
+        )
+        .expect("headless session with startup tier-2 plugin");
+
+        // 1. Startup discovery registered Tier-2 shader and propagates PluginTier::Tier2Wasm.
+        let view = session.poll_plugin_manager_view();
+        let diags = session.poll_plugin_diagnostics();
+        let startup_listing = view
+            .installed_listings
+            .iter()
+            .find(|l| l.id == "startup-tier2")
+            .unwrap_or_else(|| panic!("startup tier-2 listing missing; diags={diags:?}"));
+        assert_eq!(startup_listing.tier, PluginTier::Tier2Wasm);
+        assert!(diags
+            .iter()
+            .any(|d| d.plugin_id == "startup-tier2" && d.tier == PluginTier::Tier2Wasm));
+        assert_eq!(session.host.wasm_instance_count(), 0);
+
+        // Enable startup Tier-2 layer -> instantiates store and records control timing.
+        let mut startup_layer = session
+            .registry
+            .instantiate_layer("startup-tier2", 10)
+            .expect("instantiate startup-tier2");
+        startup_layer.enabled = true;
+        session.publish_config(Arc::new(PipelineConfig {
+            layers: vec![startup_layer],
+            ..PipelineConfig::default()
+        }));
+        assert_eq!(session.host.wasm_instance_count(), 1);
+        let outcome = session.tick_render().expect("tick startup tier-2");
+        assert_eq!(outcome.ping_pong_swaps, 0);
+        assert!(session.poll_control_timing_ns() > 0);
+
+        // Disable -> drops store and resets control timing to 0.
+        session.publish_config(Arc::new(PipelineConfig::default()));
+        assert_eq!(session.host.wasm_instance_count(), 0);
+        session.tick_render().expect("tick idle");
+        assert_eq!(session.poll_control_timing_ns(), 0);
+
+        // 2. Hot-install v1.0.0 Tier-2 plugin and activate layer.
+        session.plugin_manager_action(PluginManagerAction::StartInstall {
+            url: "https://github.com/acme/tier2".to_owned(),
+            target_subpath: None,
+        });
+        let view_v1 = wait_installed_version(&mut session, "1.0.0");
+        let hot_listing = view_v1
+            .installed_listings
+            .iter()
+            .find(|l| l.id == "acme-tier2-glow")
+            .expect("hot-installed tier-2 listing");
+        assert_eq!(hot_listing.tier, PluginTier::Tier2Wasm);
+
+        let mut hot_layer = session
+            .registry
+            .instantiate_layer("acme-tier2-glow", 20)
+            .expect("instantiate hot tier-2");
+        hot_layer.enabled = true;
+        session.publish_config(Arc::new(PipelineConfig {
+            layers: vec![hot_layer],
+            ..PipelineConfig::default()
+        }));
+        assert_eq!(session.host.wasm_instance_count(), 1);
+        tick_n(&mut session, 2);
+
+        // 3. Hot-upgrade to v2.0.0 -> drops old store, reloads module, re-syncs fresh store.
+        *archive.lock().expect("archive lock") = build_stored_zip(&[
+            ("tier2-main/manifest.toml", v2_manifest.as_bytes()),
+            ("tier2-main/shaders/glow.wgsl", v2_wgsl.as_bytes()),
+            ("tier2-main/plugin.wasm", &v2_wasm),
+        ]);
+        session.plugin_manager_action(PluginManagerAction::StartInstall {
+            url: "https://github.com/acme/tier2".to_owned(),
+            target_subpath: None,
+        });
+        let _view_v2 = wait_installed_version(&mut session, "2.0.0");
+        assert_eq!(
+            session
+                .registry
+                .get("acme-tier2-glow")
+                .unwrap()
+                .manifest
+                .version,
+            "2.0.0"
+        );
+        assert_eq!(session.host.wasm_instance_count(), 1);
+        tick_n(&mut session, 2);
+        assert!(session.poll_control_timing_ns() > 0);
+
+        // 4. Guarded 1-frame-drain hot-uninstall drops store and removes directory.
+        let pkg_dir = user_dir.join("acme-tier2-glow.gcplug");
+        assert!(pkg_dir.is_dir());
+        session.plugin_manager_action(PluginManagerAction::Uninstall {
+            plugin_id: "acme-tier2-glow".to_owned(),
+        });
+        session.tick_render().expect("tick while still active");
+        assert!(pkg_dir.is_dir());
+        assert_eq!(session.host.wasm_instance_count(), 1);
+
+        session.publish_config(Arc::new(PipelineConfig::default()));
+        session.tick_render().expect("drain tick 1");
+        assert!(pkg_dir.is_dir(), "must wait 1 full frame boundary");
+        session.tick_render().expect("drain tick 2");
+        assert!(!pkg_dir.exists(), "must delete after drain");
+        assert_eq!(session.host.wasm_instance_count(), 0);
+        assert!(session.registry.get("acme-tier2-glow").is_none());
+
+        stop.store(true, Ordering::Release);
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

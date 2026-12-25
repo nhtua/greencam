@@ -12,6 +12,7 @@ use greencam_core::{CaptureReq, EpName, FrameLayout, PipelineConfig, SinkKind, S
 use greencam_io::RawCaptureFormat;
 use greencam_plugin::catalog::PluginListing;
 use greencam_plugin::manifest::PluginManifest;
+use greencam_plugin::state::PluginDiagnostics;
 
 /// Output-sink commands handled by the Output Thread off the UI thread
 /// (spec §6.5).
@@ -319,6 +320,16 @@ pub trait PipelinePort {
     fn manifests(&self) -> Vec<PluginManifest> {
         Vec::new()
     }
+    /// Discard a trapped Tier-2 plugin's `wasmi::Store` and re-enable it.
+    fn reset_trapped_plugin(&mut self, _plugin_id: &str) {}
+    /// Poll per-plugin lifecycle and trap diagnostics.
+    fn poll_plugin_diagnostics(&self) -> Vec<PluginDiagnostics> {
+        Vec::new()
+    }
+    /// Poll the most recent frame's Tier-2 control-plane duration in ns.
+    fn poll_control_timing_ns(&self) -> u32 {
+        0
+    }
 }
 
 /// Deterministic headless [`PipelinePort`] (spec §6.3): records every call
@@ -358,6 +369,12 @@ pub struct MockPipeline {
     pub plugin_manager_actions: Vec<PluginManagerAction>,
     /// Canned manifests returned by [`PipelinePort::manifests`].
     pub manifests: Vec<PluginManifest>,
+    /// Recorded [`PipelinePort::reset_trapped_plugin`] plugin ids.
+    pub reset_trapped_calls: Vec<String>,
+    /// Canned diagnostics returned by [`PipelinePort::poll_plugin_diagnostics`].
+    pub plugin_diagnostics: Vec<PluginDiagnostics>,
+    /// Canned control timing (ns) returned by [`PipelinePort::poll_control_timing_ns`].
+    pub control_timing_ns: u32,
 }
 
 impl Default for MockPipeline {
@@ -386,6 +403,9 @@ impl Default for MockPipeline {
             plugin_manager_view: PluginManagerView::default(),
             plugin_manager_actions: Vec::new(),
             manifests: Vec::new(),
+            reset_trapped_calls: Vec::new(),
+            plugin_diagnostics: Vec::new(),
+            control_timing_ns: 0,
         }
     }
 }
@@ -442,5 +462,17 @@ impl PipelinePort for MockPipeline {
 
     fn manifests(&self) -> Vec<PluginManifest> {
         self.manifests.clone()
+    }
+
+    fn reset_trapped_plugin(&mut self, plugin_id: &str) {
+        self.reset_trapped_calls.push(plugin_id.to_owned());
+    }
+
+    fn poll_plugin_diagnostics(&self) -> Vec<PluginDiagnostics> {
+        self.plugin_diagnostics.clone()
+    }
+
+    fn poll_control_timing_ns(&self) -> u32 {
+        self.control_timing_ns
     }
 }

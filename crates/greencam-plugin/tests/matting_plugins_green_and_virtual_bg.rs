@@ -300,7 +300,7 @@ fn matting_plugins_discover_with_matting_requirement_and_zero_wasm() {
     let reg = registry();
     let host = PluginHost::new(8);
 
-    assert_eq!(reg.plugins().len(), 4);
+    assert!(reg.plugins().len() >= 4);
     for id in [GREEN_ID, VBG_ID] {
         let diag = reg
             .plugins()

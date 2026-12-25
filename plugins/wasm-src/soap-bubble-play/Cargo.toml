@@ -1,0 +1,13 @@
+[package]
+name = "soap-bubble-play"
+description = "GreenCam Tier-2 interactive proof plugin: soap bubble play (stub)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+greencam-wasm-abi = { path = "../greencam-wasm-abi" }

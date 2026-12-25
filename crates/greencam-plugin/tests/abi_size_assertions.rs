@@ -13,8 +13,9 @@ use std::mem::{align_of, size_of};
 
 use greencam_core::{
     BlendMode, FrameContext, GestureFlags, HandLandmarks, Landmark3D, LayerInstance, LayerKind,
-    LayerScope, MatteEdge, ParamValue, PassScale, PipelineError, UpdateResult, HOST_API_VERSION,
-    MAX_UNIFORM_BYTES, UPDATE_RESULT_MAGIC,
+    LayerScope, MatteEdge, ParamValue, PassScale, PipelineError, SilhouetteFrame,
+    SilhouetteSummary, UpdateResult, WasmTrackingInput, WasmUpdateInputHeader, HOST_API_VERSION,
+    MAX_UNIFORM_BYTES, UPDATE_RESULT_MAGIC, WASM_INPUT_HEADER_BYTES,
 };
 use greencam_plugin::manifest::{
     AssetEntry, AssetKind, ParamDescriptor, PluginLimits, PluginManifest,
@@ -184,6 +185,15 @@ fn abi_struct_sizes_and_alignments() {
     assert_eq!(align_of::<HandLandmarks>(), 4);
     assert_eq!(size_of::<GestureFlags>(), 4);
     assert_eq!(align_of::<GestureFlags>(), 4);
+    assert_eq!(size_of::<SilhouetteSummary>(), 56);
+    assert_eq!(align_of::<SilhouetteSummary>(), 8);
+    assert_eq!(size_of::<SilhouetteFrame>(), 2_360);
+    assert_eq!(align_of::<SilhouetteFrame>(), 8);
+    assert_eq!(size_of::<WasmTrackingInput>(), 536);
+    assert_eq!(align_of::<WasmTrackingInput>(), 8);
+    assert_eq!(size_of::<WasmUpdateInputHeader>(), WASM_INPUT_HEADER_BYTES);
+    assert_eq!(size_of::<WasmUpdateInputHeader>(), 2_928);
+    assert_eq!(align_of::<WasmUpdateInputHeader>(), 8);
 }
 
 // ---------------------------------------------------------------------------

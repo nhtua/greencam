@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use greencam_core::{
     triple_mailbox, triple_mailbox_with, CapabilityId, EpName, FaceChannelFrame, GestureFlags,
-    MatteChannelFrame, PoseChannelFrame, StageTimingRing, TrackingFrame, TripleConsumer,
-    TripleProducer,
+    MatteChannelFrame, PoseChannelFrame, SilhouetteFrame, StageTimingRing, TrackingFrame,
+    TripleConsumer, TripleProducer,
 };
 
 /// Returns the single-bit mask corresponding to `cap`.
@@ -77,6 +77,7 @@ impl Default for AiTelemetrySnapshot {
 /// Producer-side endpoints owned by the dedicated `InferenceEngine` worker thread.
 pub struct AiChannelProducers {
     pub matting: TripleProducer<MatteChannelFrame>,
+    pub silhouette: TripleProducer<SilhouetteFrame>,
     pub hands: TripleProducer<TrackingFrame>,
     pub face: TripleProducer<FaceChannelFrame>,
     pub pose: TripleProducer<PoseChannelFrame>,
@@ -87,6 +88,7 @@ pub struct AiChannelProducers {
 /// Consumer-side endpoints read lock-free by the Render Thread and Control Thread / `PluginHost`.
 pub struct AiChannelBus {
     pub matting: TripleConsumer<MatteChannelFrame>,
+    pub silhouette: TripleConsumer<SilhouetteFrame>,
     pub hands: TripleConsumer<TrackingFrame>,
     pub face: TripleConsumer<FaceChannelFrame>,
     pub pose: TripleConsumer<PoseChannelFrame>,
@@ -101,6 +103,7 @@ pub fn ai_channel_bus(max_mask_bytes: usize) -> (AiChannelProducers, AiChannelBu
         data: Vec::with_capacity(max_mask_bytes),
         ..MatteChannelFrame::default()
     });
+    let (silhouette_tx, silhouette_rx) = triple_mailbox::<SilhouetteFrame>();
     let (hands_tx, hands_rx) = triple_mailbox_with(|_| TrackingFrame {
         hands: [None, None],
         gestures: GestureFlags::NONE,
@@ -115,6 +118,7 @@ pub fn ai_channel_bus(max_mask_bytes: usize) -> (AiChannelProducers, AiChannelBu
     (
         AiChannelProducers {
             matting: matting_tx,
+            silhouette: silhouette_tx,
             hands: hands_tx,
             face: face_tx,
             pose: pose_tx,
@@ -123,6 +127,7 @@ pub fn ai_channel_bus(max_mask_bytes: usize) -> (AiChannelProducers, AiChannelBu
         },
         AiChannelBus {
             matting: matting_rx,
+            silhouette: silhouette_rx,
             hands: hands_rx,
             face: face_rx,
             pose: pose_rx,

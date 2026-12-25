@@ -23,6 +23,8 @@ sha2 = "0.10"
 directories = "6"
 serde_json = "1"
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"] }
+# M7 Tier-2 sandboxed Wasm runtime (MIT OR Apache-2.0, MSRV 1.86 <= 1.92, pure Rust).
+wasmi = { version = "1.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 greencam-gpu = { path = "../greencam-gpu" }
@@ -34,3 +36,11 @@ wgpu = "31"
 # generated in-test — no binary blob in git). Same version/features subset as
 # greencam-gpu's runtime dep: zero new transitive crates, license MIT OR Apache-2.0.
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Test-only WAT compiler for inline Wasm fixtures (Apache-2.0 WITH LLVM-exception OR MIT).
+wat = { version = "1.264", default-features = false }
+criterion = "0.7"
+
+[[bench]]
+name = "plugin_update_8_wasmi"
+path = "benches/plugin_update_8_wasmi.rs"
+harness = false

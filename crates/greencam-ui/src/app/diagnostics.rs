@@ -611,6 +611,12 @@ impl DiagnosticsAggregator {
         self.ai_cpu_ep_fallback = sample.cpu_ep_fallback;
     }
 
+    /// Records one Tier-2 `Control` (`wasmi`) stage duration (ns) into the
+    /// 300-frame rolling window. Zero allocation.
+    pub fn record_control_stage(&mut self, control_ns: u32) {
+        self.stages[StageId::Control.index()].push(control_ns);
+    }
+
     /// Records one frame (zero allocation: fixed rings + linear slot scan).
     ///
     /// Clean-overflow policy (matches `greencam_core::StageTimingRing`): when
@@ -1079,5 +1085,18 @@ mod tests {
         let folded = agg.fold(t0 + FOLD_INTERVAL, CaptureClass::RawYuv);
         assert!(folded.ai_cpu_ep_fallback());
         assert!(!folded.gpu_gate_applicable());
+    }
+
+    #[test]
+    fn control_stage_records_and_folds_median_and_p95() {
+        let mut agg = DiagnosticsAggregator::new();
+        for i in 1u32..=20 {
+            agg.record_control_stage(i * 10_000);
+        }
+        let folded = agg.fold(Instant::now(), CaptureClass::RawYuv);
+        let control = folded.stage(StageId::Control).expect("control stage");
+        assert_eq!(control.count, 20);
+        assert_eq!(control.median_ns, 100_000);
+        assert_eq!(control.p95_ns, 190_000);
     }
 }
