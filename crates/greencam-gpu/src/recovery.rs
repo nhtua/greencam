@@ -753,19 +753,21 @@ impl RenderEngine {
     /// tombstone slot without shifting surviving slots, and evicts its texture
     /// from [`TextureManager`]. Returns `true` if a matching overlay existed.
     pub fn evict_overlay_asset(&mut self, handle: &TextureHandle) -> bool {
-        let Some(slot) = self
+        // Always evict from TextureManager first so pending/unregistered decodes
+        // also release their slot and drop stale worker reports.
+        let mut evicted = self.textures.evict(handle);
+        if let Some(slot) = self
             .overlays
             .iter()
             .position(|entry| entry.as_ref().is_some_and(|reg| reg.handle == *handle))
-        else {
-            return false;
-        };
-        self.overlays[slot] = None;
-        if let Some(compositor) = self.compositor.as_mut() {
-            compositor.evict_overlay_asset_slot(slot as u32);
+        {
+            self.overlays[slot] = None;
+            if let Some(compositor) = self.compositor.as_mut() {
+                compositor.evict_overlay_asset_slot(slot as u32);
+            }
+            evicted = true;
         }
-        self.textures.evict(handle);
-        true
+        evicted
     }
 
     /// Uploads the `256x256 R8Unorm` matte mask via `Queue::write_texture`

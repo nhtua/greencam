@@ -1667,6 +1667,7 @@ dependencies = [
  "greencam-gpu",
  "greencam-io",
  "greencam-plugin",
+ "image",
  "rfd",
  "serde",
  "toml",

@@ -69,7 +69,9 @@ use greencam_gpu::compositor::{CompositorError, LayerFrameInput, OverlayInstance
 use greencam_gpu::limits::GpuLimits;
 use greencam_gpu::output::{OutputReadbackReader, RingConfig};
 use greencam_gpu::recovery::RenderEngine;
-use greencam_gpu::texture::{select_gif_slice, AssetSource, TextureHandle, TextureManager};
+use greencam_gpu::texture::{
+    select_gif_slice, AssetResizePolicy, AssetSource, TextureHandle, TextureManager,
+};
 use greencam_gpu::{
     CaptureIngestWriter, FilterPluginShaderDesc, GpuContext, GpuInitError, IngestError,
     IngestPipeline,
@@ -549,7 +551,7 @@ pub struct PipelineSession {
     /// every publish; `resolve_overlay` validates the cache against it.
     custom_selection: BTreeMap<u64, PathBuf>,
     /// Requested assets awaiting async decode (texture slot index + kind).
-    pending_assets: Vec<(u32, PendingKind)>,
+    pending_assets: Vec<(TextureHandle, PendingKind)>,
     /// Finding F14: latched once an asset decode exceeds a VRAM budget
     /// (`PipelineError::AssetBudgetExceeded`) — the diagnostics strip's
     /// budget-exceeded cell. Latched per session (a budget overrun is a
@@ -1147,11 +1149,14 @@ impl PipelinePort for PipelineSession {
             self.warned.clear();
             self.warnings_revision = self.warnings_revision.wrapping_add(1);
         }
-        // Off-hot-path asset requests (spec §6.5, M6 spec §6.6): bundled +
-        // custom files for both `Overlay` and asset-backed `Filter` layers are
-        // requested here; async decode + registration happens in `refresh_assets`.
+        // Off-hot-path asset requests (spec §6.5, M6 spec §6.6): compute the
+        // new selection first, evict stale textures/slots to reclaim VRAM BEFORE
+        // requesting replacements (preventing A+B from double-counting against the
+        // 32 MiB per-plugin budget), then enqueue any newly needed decodes.
         self.custom_selection.clear();
         let mut wanted_bundled: BTreeSet<(u64, usize)> = BTreeSet::new();
+        let mut pending_bundled_reqs: Vec<(u64, usize, Option<PathBuf>)> = Vec::new();
+        let mut pending_custom_reqs: Vec<(u64, PathBuf)> = Vec::new();
         for layer in &cfg.layers {
             self.instance_plugin
                 .insert(layer.instance_id, layer.plugin_id.clone());
@@ -1184,7 +1189,7 @@ impl PipelinePort for PipelineSession {
                 continue;
             }
             wanted_bundled.insert((layer.instance_id, asset_index));
-            self.request_bundled(layer.instance_id, asset_index, bundled_path.as_deref());
+            pending_bundled_reqs.push((layer.instance_id, asset_index, bundled_path));
             for (_, value) in &layer.params {
                 if let ParamValue::File(Some(path)) = value {
                     // First file param wins (mirrors the evaluator's resolution
@@ -1192,32 +1197,58 @@ impl PipelinePort for PipelineSession {
                     self.custom_selection
                         .entry(layer.instance_id)
                         .or_insert_with(|| path.clone());
-                    self.request_custom(layer.instance_id, path);
+                    pending_custom_reqs.push((layer.instance_id, path.clone()));
                 }
             }
         }
-        // Invalidate stale entries (finding 20): drop cached assets and
-        // in-flight decodes that no longer match the current selection
-        // (A→B switch, removed layer, cleared file param).
+        // Invalidate and evict stale entries (finding 20): drop cached assets,
+        // compositor bind groups, recovery refs, and in-flight decodes that no
+        // longer match the current selection (A→B switch, removed layer, cleared
+        // file param) so TextureManager frees VRAM immediately.
+        let mut stale_handles: Vec<TextureHandle> = Vec::new();
         for (instance_id, inner) in self.custom_slot.iter_mut() {
-            match self.custom_selection.get(instance_id) {
-                Some(path) => inner.retain(|cached_path, _| cached_path == path),
-                None => inner.clear(),
-            }
+            let selected = self.custom_selection.get(instance_id);
+            inner.retain(|cached_path, asset| {
+                let keep = selected.is_some_and(|path| cached_path == path);
+                if !keep {
+                    stale_handles.push(asset.handle);
+                }
+                keep
+            });
         }
         self.custom_slot.retain(|_, inner| !inner.is_empty());
-        self.bundled_slot
-            .retain(|key, _| wanted_bundled.contains(key));
-        self.pending_assets.retain(|(_, kind)| match kind {
-            PendingKind::Bundled {
-                instance_id,
-                asset_index,
-            } => wanted_bundled.contains(&(*instance_id, *asset_index)),
-            PendingKind::Custom { instance_id, path } => self
-                .custom_selection
-                .get(instance_id)
-                .is_some_and(|selected| selected == path),
+        self.bundled_slot.retain(|key, asset| {
+            let keep = wanted_bundled.contains(key);
+            if !keep {
+                stale_handles.push(asset.handle);
+            }
+            keep
         });
+        self.pending_assets.retain(|(handle, kind)| {
+            let keep = match kind {
+                PendingKind::Bundled {
+                    instance_id,
+                    asset_index,
+                } => wanted_bundled.contains(&(*instance_id, *asset_index)),
+                PendingKind::Custom { instance_id, path } => self
+                    .custom_selection
+                    .get(instance_id)
+                    .is_some_and(|selected| selected == path),
+            };
+            if !keep {
+                stale_handles.push(*handle);
+            }
+            keep
+        });
+        for handle in stale_handles {
+            self.evict_asset_handle(handle);
+        }
+        for (instance_id, asset_index, bundled_path) in pending_bundled_reqs {
+            self.request_bundled(instance_id, asset_index, bundled_path.as_deref());
+        }
+        for (instance_id, path) in pending_custom_reqs {
+            self.request_custom(instance_id, &path);
+        }
     }
 
     fn reconfigure_capture(&mut self, req: CaptureReq) {
@@ -1787,7 +1818,16 @@ impl PipelinePort for PipelineSession {
                 };
                 filter_assets[index] = self
                     .resolve_overlay(layer.instance_id, synth_eval, elapsed_ms)
-                    .map(|(slot, _)| slot);
+                    .map(|(slot, array_slice)| {
+                        if let Some(uniform_slot) = layer.uniform_slot {
+                            self.host.set_filter_asset_slice(
+                                uniform_slot,
+                                layer.uniform_len,
+                                array_slice,
+                            );
+                        }
+                        slot
+                    });
             }
         }
 
@@ -2051,6 +2091,15 @@ impl PipelineSession {
         }
     }
 
+    fn evict_asset_handle(&mut self, handle: TextureHandle) {
+        self.engine.evict_overlay_asset(&handle);
+        for handles in self.plugin_asset_handles.values_mut() {
+            handles.retain(|h| *h != handle);
+        }
+        self.plugin_asset_handles
+            .retain(|_, handles| !handles.is_empty());
+    }
+
     fn evict_plugin_assets(&mut self, plugin_id: &str) {
         let mut handles = self
             .plugin_asset_handles
@@ -2085,9 +2134,13 @@ impl PipelineSession {
         });
         self.custom_selection
             .retain(|inst, _| !instance_ids.contains(inst));
-        self.pending_assets.retain(|(_, kind)| match kind {
+        self.pending_assets.retain(|(handle, kind)| match kind {
             PendingKind::Bundled { instance_id, .. } | PendingKind::Custom { instance_id, .. } => {
-                !instance_ids.contains(instance_id)
+                let keep = !instance_ids.contains(instance_id);
+                if !keep && !handles.contains(handle) {
+                    handles.push(*handle);
+                }
+                keep
             }
         });
         for inst in &instance_ids {
@@ -2133,7 +2186,7 @@ impl PipelineSession {
             .textures_mut()
             .request_asset(instance_hint(instance_id), source);
         self.pending_assets.push((
-            handle.index,
+            handle,
             PendingKind::Bundled {
                 instance_id,
                 asset_index,
@@ -2158,25 +2211,21 @@ impl PipelineSession {
         if cached || pending {
             return;
         }
-        let invalid = if !path.is_file() {
-            Some("file not found")
-        } else {
-            match asset_source_for(path) {
-                Some(_) => None,
-                None => Some("unsupported extension"),
-            }
-        };
-        if let Some(reason) = invalid {
-            self.warn_asset(instance_id, path, reason);
+        if !path.is_file() {
+            self.warn_asset(instance_id, path, "file not found");
             return;
         }
-        let source = asset_source_for(path).expect("validated above");
-        let handle = self
-            .engine
-            .textures_mut()
-            .request_asset(instance_hint(instance_id), source);
+        let Some(source) = asset_source_for(path) else {
+            self.warn_asset(instance_id, path, "unsupported extension");
+            return;
+        };
+        let handle = self.engine.textures_mut().request_asset_with_policy(
+            instance_hint(instance_id),
+            source,
+            AssetResizePolicy::Fit1080p,
+        );
         self.pending_assets.push((
-            handle.index,
+            handle,
             PendingKind::Custom {
                 instance_id,
                 path: path.to_path_buf(),
@@ -2251,19 +2300,22 @@ impl PipelineSession {
                 .retain(|(_, kind)| matches!(kind, PendingKind::Bundled { .. }));
             return;
         }
-        let mut ready: Vec<(u32, PendingKind)> = Vec::new();
+        let mut ready: Vec<(TextureHandle, PendingKind)> = Vec::new();
         self.pending_assets.retain(|entry| {
-            if self.engine.textures().current_handle(entry.0).is_some() {
+            if self.engine.textures().current_handle(entry.0.index) == Some(entry.0) {
                 ready.push((entry.0, entry.1.clone()));
                 false
             } else {
                 true
             }
         });
-        for (index, kind) in ready {
-            let Some(handle) = self.engine.textures().current_handle(index) else {
+        for (pending_handle, kind) in ready {
+            let Some(handle) = self.engine.textures().current_handle(pending_handle.index) else {
                 continue;
             };
+            if handle != pending_handle {
+                continue;
+            }
             let Some(slot) = self.engine.register_overlay_asset(&handle) else {
                 continue;
             };
@@ -2438,12 +2490,15 @@ fn instance_hint(instance_id: u64) -> u32 {
 }
 
 fn asset_source_for(path: &Path) -> Option<AssetSource> {
-    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-    match extension.as_str() {
-        "png" => Some(AssetSource::PngFile(path.to_path_buf())),
-        "jpg" | "jpeg" => Some(AssetSource::JpegFile(path.to_path_buf())),
-        "gif" => Some(AssetSource::GifFile(path.to_path_buf())),
-        _ => None,
+    let extension = path.extension()?.to_str()?;
+    if extension.eq_ignore_ascii_case("png") {
+        Some(AssetSource::PngFile(path.to_path_buf()))
+    } else if extension.eq_ignore_ascii_case("jpg") || extension.eq_ignore_ascii_case("jpeg") {
+        Some(AssetSource::JpegFile(path.to_path_buf()))
+    } else if extension.eq_ignore_ascii_case("gif") {
+        Some(AssetSource::GifFile(path.to_path_buf()))
+    } else {
+        None
     }
 }
 
@@ -3164,8 +3219,17 @@ mod tests {
             .expect("custom A cached")
             .handle;
 
-        // Switch to B: the stale A entry is invalidated at publish.
+        // Switch to B: the stale A entry is invalidated and evicted from GPU/VRAM at publish.
+        let vram_with_a = session.engine.textures().total_vram_bytes();
         session.publish_config(layered_config(Some(asset_b.clone())));
+        assert!(
+            session.engine.textures().resolve(&handle_a).is_none(),
+            "stale A texture must be evicted from TextureManager on publish"
+        );
+        assert!(
+            session.engine.textures().total_vram_bytes() < vram_with_a,
+            "VRAM accounting must drop immediately when A is replaced by B"
+        );
         assert!(
             !session
                 .custom_slot

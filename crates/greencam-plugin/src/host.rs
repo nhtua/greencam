@@ -680,6 +680,20 @@ impl PluginHost {
         let start = slot * MAX_UNIFORM_BYTES;
         &self.uniform_pool[start..start + len]
     }
+
+    /// Updates `Tier1UniformHeader::asset_slice` (offset `28..32`) for an
+    /// already-packed asset-backed filter uniform slot (zero-alloc).
+    pub fn set_filter_asset_slice(&mut self, slot: usize, len: usize, asset_slice: u32) {
+        if len < 32 {
+            return;
+        }
+        debug_assert!(
+            len <= MAX_UNIFORM_BYTES && (slot + 1) * MAX_UNIFORM_BYTES <= self.uniform_pool.len(),
+            "set_filter_asset_slice(slot, len) exceeds the pre-sized uniform pool"
+        );
+        let start = slot * MAX_UNIFORM_BYTES;
+        self.uniform_pool[start + 28..start + 32].copy_from_slice(&asset_slice.to_le_bytes());
+    }
 }
 
 #[cfg(test)]
@@ -1576,5 +1590,18 @@ fn fs_main() -> @location(0) vec4f {
         ));
         assert_eq!(registry.plugins()[1].state, PluginState::Enabled);
         assert_eq!(registry.get("fx").unwrap().manifest.version, "2.0.0");
+    }
+
+    #[test]
+    fn set_filter_asset_slice_writes_offset_28_little_endian() {
+        let mut host = PluginHost::new(2);
+        host.set_filter_asset_slice(0, 48, 7);
+        assert_eq!(
+            u32::from_le_bytes(host.uniform_slice(0, 48)[28..32].try_into().unwrap()),
+            7
+        );
+        // Short buffer (< 32 B) is ignored without panicking.
+        host.set_filter_asset_slice(1, 16, 3);
+        assert_eq!(host.uniform_slice(1, 16), &[0u8; 16]);
     }
 }
