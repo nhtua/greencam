@@ -1714,7 +1714,11 @@ fn paint_plugin_icon_or_monogram(
     }
 }
 
-fn monogram_for_name(name: &str) -> Option<String> {
+/// Initials for a plugin without an icon: the first character of the first
+/// two words, uppercased ("Virtual Background" → "VB", "Super Rentina
+/// Virtual Pet Friend" → "SR"). `None` when the name has no leading
+/// ASCII-alphanumeric character.
+pub(crate) fn monogram_for_name(name: &str) -> Option<String> {
     let mut words = name
         .split(|c: char| c.is_whitespace() || c == '-' || c == '_' || c == '.')
         .filter(|w| !w.is_empty());

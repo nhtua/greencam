@@ -890,15 +890,42 @@ fn layer_row(
                 }
 
                 // Icon column: square, two text lines tall, spanning both
-                // rows (blank when the plugin ships no icon, so rows stay
-                // aligned). Decode + cache shared with the Plugin Manager
-                // modal.
+                // rows. Decode + cache shared with the Plugin Manager modal;
+                // plugins without an icon fall back to a grey monogram on the
+                // icon surface (same as the modal's list rows).
                 let (icon_rect, _) = ui.allocate_exact_size(vec2(rows_h, rows_h), Sense::hover());
+                let painter = ui.painter_at(icon_rect);
+                let mut icon_drawn = false;
                 if let Some(listing) = rail_listing(vm, &row.plugin_id) {
                     if let Some(tex) =
                         super::modals::resolve_plugin_icon(&mut state.icon_cache, ui.ctx(), listing)
                     {
-                        paint_rail_icon(&ui.painter_at(icon_rect), icon_rect, &tex);
+                        paint_rail_icon(&painter, icon_rect, &tex);
+                        icon_drawn = true;
+                    }
+                }
+                if !icon_drawn {
+                    painter.rect_filled(icon_rect, 0.0, theme::BG_SURFACE_ACTIVE);
+                    painter.rect_stroke(
+                        icon_rect,
+                        4.0,
+                        egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+                        egui::StrokeKind::Inside,
+                    );
+                    if let Some(monogram) = super::modals::monogram_for_name(
+                        ctrl.plugin_display_name(&row.plugin_id).as_str(),
+                    ) {
+                        let font = egui::FontId::new(
+                            (rows_h * 0.36).clamp(11.0, 15.0),
+                            egui::FontFamily::Proportional,
+                        );
+                        painter.text(
+                            icon_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            monogram,
+                            font,
+                            theme::TEXT_MUTED,
+                        );
                     }
                 }
 

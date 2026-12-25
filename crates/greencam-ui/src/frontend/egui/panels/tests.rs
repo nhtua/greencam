@@ -254,6 +254,28 @@ fn accesskit_labels(output: &egui::FullOutput) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Every piece of text the frame actually paints (monograms and other
+/// painted glyphs never reach AccessKit — inspect the clipped shapes).
+fn painted_text(output: &egui::FullOutput) -> Vec<String> {
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        collect_painted(&clipped.shape, &mut texts);
+    }
+    texts
+}
+
+fn collect_painted(shape: &egui::epaint::Shape, texts: &mut Vec<String>) {
+    match shape {
+        egui::epaint::Shape::Text(text) => texts.push(text.galley.text().to_owned()),
+        egui::epaint::Shape::Vec(children) => {
+            for child in children {
+                collect_painted(child, texts);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[test]
 fn layer_stack_empty_state_renders_caption_and_add_button() {
     let (mut ctrl, _tmp) = controller("empty");
@@ -1845,5 +1867,111 @@ fn rail_icon_resolves_listing_icon_and_caches_texture() {
     assert!(
         super::modals::resolve_plugin_icon(&mut cache, &ctx, &no_icon).is_none(),
         "plugins without an icon resolve to no texture"
+    );
+}
+
+#[test]
+fn monogram_takes_first_chars_of_first_two_words() {
+    assert_eq!(
+        super::modals::monogram_for_name("Virtual Background").as_deref(),
+        Some("VB")
+    );
+    assert_eq!(
+        super::modals::monogram_for_name("Super Rentina Virtual Pet Friend").as_deref(),
+        Some("SR")
+    );
+    assert_eq!(
+        super::modals::monogram_for_name("Snowy").as_deref(),
+        Some("S")
+    );
+    assert_eq!(
+        super::modals::monogram_for_name("  spaced out   ").as_deref(),
+        Some("SO")
+    );
+    assert!(super::modals::monogram_for_name("").is_none());
+}
+
+/// Rail row for a plugin with no icon paints a grey monogram of the plugin's
+/// display name (`plugin_display_name`: manifest name, humanized id last),
+/// matching the Plugin Manager's list fallback. The row label keeps the full
+/// display name.
+#[test]
+fn layer_row_no_icon_falls_back_to_monogram() {
+    let (mut ctrl, _tmp) = controller("monogram");
+    let instance = ctrl.instantiate_layer("tint-color").expect("tint layer");
+    let vm = ctrl.build_view_model(0);
+
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let frame = render_rail_frame(
+        &ctx,
+        &vm,
+        &strings,
+        &ctrl,
+        &folded(0, &[]),
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+
+    let labels = accesskit_labels(&frame);
+    assert!(
+        labels
+            .iter()
+            .any(|l| l == &format!("#{instance} Tint Color")),
+        "row label must keep the full display name; saw {labels:?}"
+    );
+    assert!(
+        painted_text(&frame).iter().any(|t| t == "TC"),
+        "icon-less plugin must fall back to a monogram of the display name \
+         (\"Tint Color\" → TC); painted {:#?}",
+        painted_text(&frame)
+    );
+}
+
+/// The user's rename wins over the manifest name for the monogram (same
+/// The monogram follows the plugin's display name (`plugin_display_name`:
+/// manifest name, humanized id last) — not the per-row rename label —
+/// matching the Plugin Manager list fallback.
+#[test]
+fn layer_row_monogram_follows_plugin_display_name() {
+    let (mut ctrl, _tmp) = controller("monogram-rename");
+    ctrl.register_manifest(named_manifest("acme-repo-snowy", "Snowy"));
+    let instance = ctrl.instantiate_layer("acme-repo-snowy").expect("snowy");
+    assert!(ctrl.rename_layer(instance, "Blue Frost"));
+    let vm = ctrl.build_view_model(0);
+
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+    let frame = render_rail_frame(
+        &ctx,
+        &vm,
+        &strings,
+        &ctrl,
+        &folded(0, &[]),
+        &mut state,
+        &mut out,
+        &mut actions,
+    );
+
+    let painted = painted_text(&frame);
+    assert!(
+        painted.iter().any(|t| t == "S"),
+        "monogram must come from the manifest display name (\"Snowy\" → S); \
+         saw {painted:?}"
+    );
+    assert!(
+        !painted.iter().any(|t| t == "BF"),
+        "the row rename label must not drive the monogram; saw {painted:?}"
     );
 }
