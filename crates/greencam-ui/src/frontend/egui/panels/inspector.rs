@@ -1313,7 +1313,12 @@ fn ai_models_tab(
             );
         }
         let lower = err.to_ascii_lowercase();
-        if (lower.contains("onnx runtime") || lower.contains("onnxruntime"))
+        if (lower.contains("onnx runtime")
+            || lower.contains("onnxruntime")
+            || lower.contains("python")
+            || lower.contains("venv")
+            || lower.contains("ensurepip")
+            || lower.contains("onnxsim"))
             && ui
                 .small_button(strings.get(StrKey::ActionInstallSystemDeps))
                 .clicked()

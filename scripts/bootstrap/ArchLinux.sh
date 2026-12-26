@@ -8,6 +8,7 @@
 #   dkms + headers  v4l2loopback-dkms builds against the running kernel
 #   base-devel      general build chain
 #   v4l-utils       v4l2-ctl verification
+#   python          python3 + stdlib venv/ensurepip (Model Manager ONNX scripts)
 #
 # The distro matrix and the VERIFIED recipe come from the decision record:
 #   docs/decisions/2026-12-18-virtual-camera-setup-helper.md  (Arch/Manjaro section)
@@ -50,7 +51,7 @@ if [[ -z "$headers" ]]; then
 fi
 
 # --- Install ------------------------------------------------------------------
-packages=(nasm base-devel dkms v4l-utils v4l2loopback-dkms)
+packages=(nasm base-devel dkms v4l-utils v4l2loopback-dkms python)
 [[ -n "$headers" ]] && packages+=("$headers")
 if [[ "$with_pipewire" -eq 1 ]]; then
   # Arch build-time names (decision record, Consequences): libpipewire + clang.
@@ -77,6 +78,7 @@ fi
 # --- Verify -------------------------------------------------------------------
 fail=0
 nasm --version >/dev/null 2>&1 || { echo "MISSING: nasm"; fail=1; }
+python3 -c "import venv, ensurepip" >/dev/null 2>&1 || { echo "MISSING: python3 (venv/ensurepip)"; fail=1; }
 [[ -e /dev/video10 ]] || { echo "MISSING: /dev/video10 (module not loaded)"; fail=1; }
 command -v v4l2-ctl >/dev/null 2>&1 && v4l2-ctl --list-devices || true
 

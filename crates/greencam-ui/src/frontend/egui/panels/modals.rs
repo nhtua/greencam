@@ -429,15 +429,18 @@ pub fn system_setup_modal(
             ui.add_space(theme::spacing::SM);
 
             let mut all_ready = false;
+            let mut needs_elevation = false;
             let mut unsupported = false;
             if let Some(report) = &state.report {
                 all_ready = report.all_ready();
-                unsupported = matches!(
-                    report.distro,
-                    greencam_io::DistroFamily::DebianUbuntu
-                        | greencam_io::DistroFamily::FedoraRhel
-                        | greencam_io::DistroFamily::Unknown
-                );
+                needs_elevation = report.needs_elevation();
+                unsupported = needs_elevation
+                    && matches!(
+                        report.distro,
+                        greencam_io::DistroFamily::DebianUbuntu
+                            | greencam_io::DistroFamily::FedoraRhel
+                            | greencam_io::DistroFamily::Unknown
+                    );
                 egui::Grid::new("greencam.setup_diag_grid")
                     .num_columns(2)
                     .spacing([theme::spacing::LG, theme::spacing::XS])
@@ -466,6 +469,14 @@ pub fn system_setup_modal(
                         ui.weak(strings.get(StrKey::SetupModalOrtLabel));
                         status_badge(ui, strings, report.onnxruntime_ready);
                         ui.end_row();
+
+                        ui.weak(strings.get(StrKey::SetupModalPythonLabel));
+                        status_badge(ui, strings, report.python_ready);
+                        ui.end_row();
+
+                        ui.weak(strings.get(StrKey::SetupModalPythonToolsLabel));
+                        status_badge(ui, strings, report.python_tools_ready);
+                        ui.end_row();
                     });
             }
 
@@ -491,15 +502,19 @@ pub fn system_setup_modal(
                 ui.add_space(theme::spacing::SM);
                 ui.separator();
                 ui.add_space(theme::spacing::XS);
-                ui.strong(strings.get(StrKey::SetupModalPasswordLabel));
-                let pw_resp = ui.add(
-                    egui::TextEdit::singleline(&mut state.password)
-                        .password(true)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(strings.get(StrKey::SetupModalPasswordHint)),
-                );
-                if pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    submit_install = true;
+                if needs_elevation {
+                    ui.strong(strings.get(StrKey::SetupModalPasswordLabel));
+                    let pw_resp = ui.add(
+                        egui::TextEdit::singleline(&mut state.password)
+                            .password(true)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(strings.get(StrKey::SetupModalPasswordHint)),
+                    );
+                    if pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_install = true;
+                    }
+                } else {
+                    ui.weak(strings.get(StrKey::SetupModalNoPasswordNote));
                 }
             }
 

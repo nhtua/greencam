@@ -396,6 +396,11 @@ impl StringTable {
             StrKey::SetupModalGpuLabel => "GPU",
             StrKey::SetupModalVcamLabel => "Virtual Camera (v4l2loopback)",
             StrKey::SetupModalOrtLabel => "AI Runtime (libonnxruntime.so)",
+            StrKey::SetupModalPythonLabel => "Python 3 (venv)",
+            StrKey::SetupModalPythonToolsLabel => "ONNX tools (onnx / onnxsim)",
+            StrKey::SetupModalNoPasswordNote => {
+                "Only user-space Python tools are missing — no administrator password is required."
+            }
             StrKey::SetupModalReady => "Ready",
             StrKey::SetupModalMissing => "Missing",
             StrKey::SetupModalPasswordLabel => "Admin password",
@@ -1210,6 +1215,9 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         SetupModalGpuLabel,
         SetupModalVcamLabel,
         SetupModalOrtLabel,
+        SetupModalPythonLabel,
+        SetupModalPythonToolsLabel,
+        SetupModalNoPasswordNote,
         SetupModalReady,
         SetupModalMissing,
         SetupModalPasswordLabel,

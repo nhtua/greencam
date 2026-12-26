@@ -454,6 +454,8 @@ pub fn diagnose_system_deps() -> crate::setup_helper::SystemDepsReport {
             gpu_vendor: crate::setup_helper::GpuVendor::Unknown,
             v4l2loopback_ready: false,
             onnxruntime_ready: false,
+            python_ready: false,
+            python_tools_ready: false,
             pkexec_available: false,
             sudo_available: false,
         }

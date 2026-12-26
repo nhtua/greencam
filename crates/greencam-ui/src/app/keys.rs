@@ -652,6 +652,12 @@ pub enum StrKey {
     SetupModalVcamLabel,
     /// Setup modal row: `"AI Runtime (libonnxruntime.so)"`.
     SetupModalOrtLabel,
+    /// Setup modal row: `"Python 3 (venv)"`.
+    SetupModalPythonLabel,
+    /// Setup modal row: `"ONNX tools (onnx / onnxsim)"`.
+    SetupModalPythonToolsLabel,
+    /// Setup modal note when only user-space Python tools are missing.
+    SetupModalNoPasswordNote,
     /// Setup modal status badge: `"Ready"`.
     SetupModalReady,
     /// Setup modal status badge: `"Missing"`.
