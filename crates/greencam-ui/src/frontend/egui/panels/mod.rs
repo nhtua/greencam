@@ -857,7 +857,7 @@ impl StudioShell {
             ShellLayout::Narrow => NARROW_GUTTER_WIDTH,
         };
         let diag_h = if prefs.diagnostics_open {
-            diagnostics::DRAWER_HEIGHT
+            diagnostics::drawer_height(self.diagnostics.log_view_open)
         } else {
             diagnostics::BAR_HEIGHT
         };
@@ -1140,11 +1140,14 @@ impl StudioShell {
 
         // --- [5] Diagnostics bar / drawer (full width, bottom) ---
         let diag_open = ctrl.prefs().diagnostics_open;
-        let diag_height = if diag_open {
-            diagnostics::DRAWER_HEIGHT
+        let requested_diag_height = if diag_open {
+            diagnostics::drawer_height(diagnostics.log_view_open)
         } else {
             diagnostics::BAR_HEIGHT
         };
+        let max_diag_height =
+            (screen.height() - IO_BAR_HEIGHT - banner_height - 120.0).max(diagnostics::BAR_HEIGHT);
+        let diag_height = requested_diag_height.min(max_diag_height);
         let diag_rect = Rect::from_min_size(
             egui::pos2(screen.min.x, screen.max.y - diag_height),
             Vec2::new(screen.width(), diag_height),
@@ -2369,6 +2372,25 @@ impl StudioShell {
             diagnostics::DiagnosticsAction::OpenPluginManager => {
                 self.plugin_manager_modal
                     .open_on(Some(PluginManagerTab::Installed));
+            }
+            diagnostics::DiagnosticsAction::SetLogEnabled { enabled } => {
+                self.diagnostics.log_view_open = enabled;
+                greencam_core::logging::set_enabled(enabled);
+                greencam_ai::ep::sync_ort_log_level();
+                self.pending_window_lock = self.current_window_fit(ctrl);
+            }
+            diagnostics::DiagnosticsAction::SetLogLevel { level, enabled } => {
+                greencam_core::logging::set_level_enabled(level, enabled);
+                greencam_ai::ep::sync_ort_log_level();
+            }
+            diagnostics::DiagnosticsAction::SetLogChannel { channel, enabled } => {
+                greencam_core::logging::set_channel_enabled(channel, enabled);
+                if channel == greencam_core::LogChannel::Ort {
+                    greencam_ai::ep::sync_ort_log_level();
+                }
+            }
+            diagnostics::DiagnosticsAction::ClearLogs => {
+                greencam_core::logging::clear();
             }
         }
     }

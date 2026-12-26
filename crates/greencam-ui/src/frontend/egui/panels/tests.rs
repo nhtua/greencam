@@ -2443,3 +2443,273 @@ fn diagnostics_plugins_tab_renders_tier2_and_emits_reset_command() {
         "clicking Diagnostics Reset & Re-enable must emit ResetTrappedPlugin; got {out:?}"
     );
 }
+
+#[test]
+fn diagnostics_plugins_tab_install_deps_button_emits_launch_system_setup() {
+    let (mut ctrl, _tmp) = controller("diag-install-deps");
+    let mut prefs = ctrl.prefs().clone();
+    prefs.diagnostics_open = true;
+    ctrl.apply_device_prefs(prefs).expect("persist prefs");
+
+    let vm = ctrl.build_view_model(1);
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let folded = folded(5_000_000, &[]);
+    let data = DiagnosticsBarData::default();
+    let mut state = DiagnosticsPanelState {
+        tab: DiagTab::Plugins,
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let mut actions = Vec::new();
+
+    let base = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0))),
+        ..Default::default()
+    };
+    let frame = ctx.run_ui(base, |ui| {
+        super::diagnostics::render(
+            ui,
+            &vm,
+            &strings,
+            &ctrl,
+            &[],
+            &folded,
+            &data,
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    });
+    let labels = accesskit_labels(&frame);
+    let deps_label = strings.get(StrKey::ActionInstallSystemDeps);
+    assert!(
+        labels
+            .iter()
+            .any(|l| l == strings.get(StrKey::PluginActionManage)),
+        "missing Manage Plugins button; saw {labels:?}"
+    );
+    assert!(
+        labels.iter().any(|l| l == deps_label),
+        "missing Install System Dependencies button; saw {labels:?}"
+    );
+
+    let btn_center = node_center(&frame, |n| n.label() == Some(deps_label));
+    for pressed in [true, false] {
+        let _ = ctx.run_ui(click_pos(btn_center, pressed, 1280.0), |ui| {
+            super::diagnostics::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &[],
+                &folded,
+                &data,
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        });
+    }
+    assert!(
+        out.iter()
+            .any(|cmd| matches!(cmd, UiCommand::LaunchSystemSetup)),
+        "clicking Install System Dependencies next to Manage Plugins must emit LaunchSystemSetup; got {out:?}"
+    );
+    let effects = ctrl.apply(UiCommand::LaunchSystemSetup);
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, crate::app::AppEffect::LaunchVcamSetupHelper)),
+        "LaunchSystemSetup must emit LaunchVcamSetupHelper; got {effects:?}"
+    );
+}
+
+#[test]
+fn diagnostics_log_view_enable_filter_collect_clear_and_disable() {
+    use greencam_core::{LogChannel, LogLevel};
+
+    static LOG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    greencam_core::logging::set_enabled(false);
+    greencam_core::logging::set_level_enabled(LogLevel::Error, true);
+    greencam_core::logging::set_level_enabled(LogLevel::Info, true);
+    greencam_core::logging::set_level_enabled(LogLevel::Debug, false);
+    for ch in [
+        LogChannel::Ai,
+        LogChannel::Gpu,
+        LogChannel::Io,
+        LogChannel::Plugin,
+        LogChannel::Ui,
+    ] {
+        greencam_core::logging::set_channel_enabled(ch, true);
+    }
+    greencam_core::logging::set_channel_enabled(LogChannel::Ort, false);
+
+    let (mut ctrl, _tmp) = controller("diag-log-view");
+    let mut prefs = ctrl.prefs().clone();
+    prefs.diagnostics_open = true;
+    ctrl.apply_device_prefs(prefs).expect("persist prefs");
+    let vm = ctrl.build_view_model(1);
+
+    let ctx = Context::default();
+    crate::frontend::egui::theme::apply(&ctx);
+    ctx.enable_accesskit();
+    let strings = StringTable::new();
+    let folded = folded(5_000_000, &[]);
+    let data = DiagnosticsBarData::default();
+    let mut state = DiagnosticsPanelState::default();
+    let mut out = Vec::new();
+    let mut actions = Vec::new();
+
+    // Disabled by default: emits zero collected entries and shows disabled hint.
+    greencam_core::gc_error!(LogChannel::Ai, "ignored-while-disabled");
+    assert!(greencam_core::logging::snapshot_entries().1.is_empty());
+
+    let render_once = |input: RawInput,
+                       state: &mut DiagnosticsPanelState,
+                       out: &mut Vec<UiCommand>,
+                       actions: &mut Vec<DiagnosticsAction>| {
+        ctx.run_ui(input, |ui| {
+            super::diagnostics::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &[],
+                &folded,
+                &data,
+                state,
+                out,
+                actions,
+            );
+        })
+    };
+
+    let base = RawInput {
+        screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1600.0, 900.0))),
+        ..Default::default()
+    };
+    let frame = render_once(base.clone(), &mut state, &mut out, &mut actions);
+    let labels = accesskit_labels(&frame);
+    assert!(
+        labels
+            .iter()
+            .any(|l| l == strings.get(StrKey::DiagLogsDisabledHint)),
+        "expected disabled hint when logging is off; saw {labels:?}"
+    );
+    assert_eq!(super::diagnostics::drawer_height(false), DRAWER_HEIGHT);
+    assert!(super::diagnostics::drawer_height(true) > DRAWER_HEIGHT);
+
+    // Click Enable -> emits SetLogEnabled { enabled: true }.
+    let enable_pos = node_center(&frame, |n| {
+        n.label() == Some(strings.get(StrKey::DiagLogsEnable))
+    });
+    for pressed in [true, false] {
+        let _ = render_once(
+            click_pos(enable_pos, pressed, 1600.0),
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    }
+    assert!(
+        actions.contains(&DiagnosticsAction::SetLogEnabled { enabled: true }),
+        "expected SetLogEnabled(true); got {actions:?}"
+    );
+    greencam_core::logging::set_enabled(true);
+    actions.clear();
+
+    // Emit across levels and channels: only enabled (Info/Error, non-ORT) are collected.
+    greencam_core::gc_info!(LogChannel::Ai, "ai-info-visible");
+    greencam_core::gc_debug!(LogChannel::Ai, "ai-debug-filtered");
+    greencam_core::gc_error!(LogChannel::Ort, "ort-error-filtered");
+
+    let frame = render_once(base.clone(), &mut state, &mut out, &mut actions);
+    assert!(state.cached_log_text.contains("ai-info-visible"));
+    assert!(!state.cached_log_text.contains("ai-debug-filtered"));
+    assert!(!state.cached_log_text.contains("ort-error-filtered"));
+
+    // Toggle Debug and ORT on via UI clicks.
+    let debug_pos = node_center(&frame, |n| {
+        n.label() == Some(strings.get(StrKey::DiagLogsLevelDebug))
+    });
+    for pressed in [true, false] {
+        let _ = render_once(
+            click_pos(debug_pos, pressed, 1600.0),
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    }
+    assert!(actions.contains(&DiagnosticsAction::SetLogLevel {
+        level: LogLevel::Debug,
+        enabled: true
+    }));
+    greencam_core::logging::set_level_enabled(LogLevel::Debug, true);
+    actions.clear();
+
+    let ort_pos = node_center(&frame, |n| {
+        n.label() == Some(strings.get(StrKey::DiagLogsChannelOrt))
+    });
+    for pressed in [true, false] {
+        let _ = render_once(
+            click_pos(ort_pos, pressed, 1600.0),
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    }
+    assert!(actions.contains(&DiagnosticsAction::SetLogChannel {
+        channel: LogChannel::Ort,
+        enabled: true
+    }));
+    greencam_core::logging::set_channel_enabled(LogChannel::Ort, true);
+    actions.clear();
+
+    greencam_core::gc_debug!(LogChannel::Ort, "ort-debug-visible");
+    let frame = render_once(base.clone(), &mut state, &mut out, &mut actions);
+    assert!(state.cached_log_text.contains("ort-debug-visible"));
+
+    // Click Clear -> emits ClearLogs and empties cached text.
+    let clear_pos = node_center(&frame, |n| {
+        n.label() == Some(strings.get(StrKey::DiagLogsClear))
+    });
+    for pressed in [true, false] {
+        let _ = render_once(
+            click_pos(clear_pos, pressed, 1600.0),
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    }
+    assert!(actions.contains(&DiagnosticsAction::ClearLogs));
+    greencam_core::logging::clear();
+    actions.clear();
+    let frame = render_once(base.clone(), &mut state, &mut out, &mut actions);
+    assert!(state.cached_log_text.is_empty());
+
+    // Click Disable -> emits SetLogEnabled(false), clears buffer, stops collecting.
+    let disable_pos = node_center(&frame, |n| {
+        n.label() == Some(strings.get(StrKey::DiagLogsDisable))
+    });
+    for pressed in [true, false] {
+        let _ = render_once(
+            click_pos(disable_pos, pressed, 1600.0),
+            &mut state,
+            &mut out,
+            &mut actions,
+        );
+    }
+    assert!(actions.contains(&DiagnosticsAction::SetLogEnabled { enabled: false }));
+    greencam_core::logging::set_enabled(false);
+    greencam_core::logging::set_level_enabled(LogLevel::Debug, false);
+    greencam_core::logging::set_channel_enabled(LogChannel::Ort, false);
+
+    greencam_core::gc_error!(LogChannel::Ui, "ignored-after-disable");
+    let _ = render_once(base, &mut state, &mut out, &mut actions);
+    assert!(state.cached_log_text.is_empty());
+    assert!(greencam_core::logging::snapshot_entries().1.is_empty());
+}
