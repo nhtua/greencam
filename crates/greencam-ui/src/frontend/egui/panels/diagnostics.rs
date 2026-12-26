@@ -426,6 +426,7 @@ fn log_channel_key(channel: LogChannel) -> StrKey {
         LogChannel::Plugin => StrKey::DiagLogsChannelPlugin,
         LogChannel::Ui => StrKey::DiagLogsChannelUi,
         LogChannel::Ort => StrKey::DiagLogsChannelOrt,
+        LogChannel::PluginGuest => StrKey::DiagLogsChannelPluginGuest,
     }
 }
 

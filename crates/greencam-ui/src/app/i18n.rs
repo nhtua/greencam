@@ -557,6 +557,7 @@ impl StringTable {
             StrKey::DiagLogsChannelPlugin => "Plugins",
             StrKey::DiagLogsChannelUi => "UI",
             StrKey::DiagLogsChannelOrt => "ORT",
+            StrKey::DiagLogsChannelPluginGuest => "Plugin Guest",
             StrKey::DiagLogsDisabledHint => "Logging disabled (no logs collected).",
             StrKey::DiagLogsEmptyHint => "No logs collected yet.",
         }
@@ -1352,6 +1353,7 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         DiagLogsChannelPlugin,
         DiagLogsChannelUi,
         DiagLogsChannelOrt,
+        DiagLogsChannelPluginGuest,
         DiagLogsDisabledHint,
         DiagLogsEmptyHint,
     ]

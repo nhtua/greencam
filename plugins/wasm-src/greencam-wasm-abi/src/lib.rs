@@ -29,6 +29,39 @@ pub const TIER1_HEADER_OFFSET: usize = WASM_INPUT_HEADER_BYTES;
 /// Byte offset of manifest params inside the guest input buffer.
 pub const PARAMS_OFFSET: usize = WASM_INPUT_HEADER_BYTES + TIER1_UNIFORM_HEADER_BYTES;
 
+/// Guest log severity levels accepted by the optional host import `env::gc_log`.
+pub const LOG_LEVEL_ERROR: i32 = 0;
+pub const LOG_LEVEL_INFO: i32 = 1;
+pub const LOG_LEVEL_DEBUG: i32 = 2;
+
+#[cfg(target_arch = "wasm32")]
+extern "C" {
+    fn gc_log(level: i32, ptr: i32, len: i32);
+}
+
+/// Emits a developer diagnostic message to GreenCam's opt-in `Plugin Guest` log channel.
+///
+/// No-op when `Plugin Guest` logging is disabled in GreenCam (default) or during native
+/// `cargo test` runs. Messages longer than 256 bytes are truncated by the host, control
+/// characters are sanitized, and at most 4 logs per `gc_init` / `gc_update` call are kept.
+#[inline]
+pub fn log_str(level: i32, msg: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if !msg.is_empty() {
+            // SAFETY: `msg.as_ptr()` and `msg.len()` describe a valid slice in guest linear memory
+            // for the duration of the synchronous host call; the host validates bounds before reading.
+            unsafe {
+                gc_log(level, msg.as_ptr() as i32, msg.len() as i32);
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (level, msg);
+    }
+}
+
 /// Per-frame timing and surface dimensions passed into Tier-2 plugin `update()`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]

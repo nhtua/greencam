@@ -922,6 +922,8 @@ pub enum StrKey {
     DiagLogsChannelUi,
     /// Diagnostics log channel chip: `"ORT"`.
     DiagLogsChannelOrt,
+    /// Diagnostics log channel chip: `"Plugin Guest"`.
+    DiagLogsChannelPluginGuest,
     /// Diagnostics log view hint when disabled.
     DiagLogsDisabledHint,
     /// Diagnostics log view placeholder when enabled with zero collected lines.

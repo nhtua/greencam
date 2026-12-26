@@ -386,6 +386,10 @@ impl PluginRegistry {
             }
             _ => tier,
         };
+        greencam_core::gc_error!(
+            greencam_core::LogChannel::Plugin,
+            "plugin '{plugin_id}' ({tier:?}) rejected: {reason}"
+        );
         let state = PluginState::Rejected(reason);
         self.entries.push(RegistryEntry {
             plugin_id: plugin_id.clone(),
@@ -846,7 +850,7 @@ impl PluginHost {
             let Some((plugin_id, compiled, min_input_bytes)) = init_spec else {
                 continue;
             };
-            match WasmPluginInstance::instantiate(&compiled, min_input_bytes) {
+            match WasmPluginInstance::instantiate_named(&compiled, min_input_bytes, &plugin_id) {
                 Ok(instance) => {
                     self.wasm_instances.push(WasmInstanceSlot {
                         instance_id: layer.instance_id,

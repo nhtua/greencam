@@ -2558,7 +2558,7 @@ fn register_plugin_shader(
         .shaders
         .first()
         .ok_or_else(|| SessionError::Plugin(format!("{plugin_id} has no lint-passed WGSL")))?;
-    match plugin.kind {
+    let res = match plugin.kind {
         LayerKind::Interactive => engine
             .register_interactive_plugin_shader(InteractivePluginShaderDesc {
                 plugin_id: &plugin.manifest.id,
@@ -2578,7 +2578,15 @@ fn register_plugin_shader(
             })
             .map_err(SessionError::Compositor),
         LayerKind::Background | LayerKind::Overlay | LayerKind::PersonCutout => Ok(()),
+    };
+    if let Err(ref err) = res {
+        greencam_core::gc_error!(
+            greencam_core::LogChannel::Gpu,
+            "plugin shader '{}' registration failed: {err}",
+            plugin.manifest.id
+        );
     }
+    res
 }
 
 fn instance_hint(instance_id: u64) -> u32 {

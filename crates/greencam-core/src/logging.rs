@@ -89,27 +89,30 @@ pub enum LogChannel {
     Plugin = 3,
     Ui = 4,
     Ort = 5,
+    PluginGuest = 6,
 }
 
 impl LogChannel {
     /// All channels in UI display order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Ai,
         Self::Gpu,
         Self::Io,
         Self::Plugin,
         Self::Ui,
         Self::Ort,
+        Self::PluginGuest,
     ];
 
-    /// Default channel mask when UI logging is enabled: all app channels ON, `Ort` OFF.
+    /// Default channel mask when UI logging is enabled: all app channels ON,
+    /// while noisy/developer-only channels (`Ort`, `PluginGuest`) stay OFF.
     pub const DEFAULT_MASK: u32 =
         Self::Ai.bit() | Self::Gpu.bit() | Self::Io.bit() | Self::Plugin.bit() | Self::Ui.bit();
 
     /// All channels enabled mask.
-    pub const ALL_MASK: u32 = Self::DEFAULT_MASK | Self::Ort.bit();
+    pub const ALL_MASK: u32 = Self::DEFAULT_MASK | Self::Ort.bit() | Self::PluginGuest.bit();
 
-    /// Bit position inside the packed state word (bits 8..=13).
+    /// Bit position inside the packed state word (bits 8..=14).
     #[must_use]
     pub const fn bit(self) -> u32 {
         1u32 << (8 + self as u32)
@@ -125,6 +128,7 @@ impl LogChannel {
             Self::Plugin => "plugin",
             Self::Ui => "ui",
             Self::Ort => "ort",
+            Self::PluginGuest => "plugin-guest",
         }
     }
 
@@ -136,6 +140,7 @@ impl LogChannel {
             "plugin" | "plugins" | "greencam-plugin" => Some(Self::Plugin),
             "ui" | "greencam-ui" => Some(Self::Ui),
             "ort" | "onnxruntime" => Some(Self::Ort),
+            "plugin-guest" | "plugin_guest" | "guest" => Some(Self::PluginGuest),
             _ => None,
         }
     }
@@ -290,7 +295,7 @@ pub fn parse_env_filter(spec: &str) -> u32 {
             }
         } else if let Some(level) = LogLevel::parse_token(token) {
             for ch in LogChannel::ALL {
-                if ch != LogChannel::Ort {
+                if !matches!(ch, LogChannel::Ort | LogChannel::PluginGuest) {
                     mask |= stderr_channel_threshold_bits(ch, level);
                 }
             }
@@ -608,6 +613,7 @@ mod tests {
             assert!(cfg.channel_enabled(ch));
         }
         assert!(!cfg.channel_enabled(LogChannel::Ort));
+        assert!(!cfg.channel_enabled(LogChannel::PluginGuest));
 
         crate::gc_error!(LogChannel::Ai, "err-ai");
         crate::gc_info!(LogChannel::Gpu, "info-gpu");
@@ -671,13 +677,21 @@ mod tests {
         assert_ne!(info_mask & stderr_bit(LogChannel::Ai, LogLevel::Info), 0);
         assert_eq!(info_mask & stderr_bit(LogChannel::Ai, LogLevel::Debug), 0);
         assert_eq!(info_mask & stderr_bit(LogChannel::Ort, LogLevel::Error), 0);
+        assert_eq!(
+            info_mask & stderr_bit(LogChannel::PluginGuest, LogLevel::Error),
+            0
+        );
 
-        let scoped = parse_env_filter("ai=debug,gpu=error,ort=info");
+        let scoped = parse_env_filter("ai=debug,gpu=error,ort=info,plugin-guest=debug");
         assert_ne!(scoped & stderr_bit(LogChannel::Ai, LogLevel::Debug), 0);
         assert_ne!(scoped & stderr_bit(LogChannel::Gpu, LogLevel::Error), 0);
         assert_eq!(scoped & stderr_bit(LogChannel::Gpu, LogLevel::Info), 0);
         assert_ne!(scoped & stderr_bit(LogChannel::Ort, LogLevel::Info), 0);
         assert_eq!(scoped & stderr_bit(LogChannel::Ort, LogLevel::Debug), 0);
+        assert_ne!(
+            scoped & stderr_bit(LogChannel::PluginGuest, LogLevel::Debug),
+            0
+        );
         assert_eq!(scoped & stderr_bit(LogChannel::Ui, LogLevel::Error), 0);
 
         let all_debug = parse_env_filter("all=debug");

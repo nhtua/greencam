@@ -13,8 +13,8 @@ use greencam_core::{
 };
 use sha2::{Digest, Sha256};
 use wasmi::{
-    Config, Engine, Error, ExternType, FuncType, Linker, Memory, Module, Store, StoreLimits,
-    StoreLimitsBuilder, TrapCode, TypedFunc, ValType,
+    Caller, Config, Engine, Error, Extern, ExternType, FuncType, Linker, Memory, Module, Store,
+    StoreLimits, StoreLimitsBuilder, TrapCode, TypedFunc, ValType,
 };
 
 use crate::state::RejectionReason;
@@ -23,6 +23,14 @@ use crate::state::RejectionReason;
 pub const MAX_WASM_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum cached compiled modules in [`WasmModuleCache`] (LRU-64).
 pub const MAX_WASM_CACHE_ENTRIES: usize = 64;
+/// Allowlisted optional host import module for developer diagnostics (`env::gc_log`).
+pub const WASM_LOG_IMPORT_MODULE: &str = "env";
+/// Allowlisted optional host import function name (`(level: i32, ptr: i32, len: i32) -> ()`).
+pub const WASM_LOG_IMPORT_NAME: &str = "gc_log";
+/// Maximum byte length accepted per guest log call (longer messages are truncated).
+pub const MAX_WASM_LOG_BYTES: usize = 256;
+/// Maximum number of guest log messages recorded per `gc_init` / `gc_update` call.
+pub const MAX_WASM_LOGS_PER_CALL: u32 = 4;
 
 const WASM_HEADER_BYTES: usize = 8;
 const WASM_MAGIC: [u8; 4] = *b"\0asm";
@@ -224,10 +232,26 @@ fn compile_and_validate_module(
         RejectionReason::WasmInvalid(format!("wasm parse/validate failed: {err}"))
     })?;
 
-    if module.imports().next().is_some() {
-        return Err(RejectionReason::WasmInvalid(
-            "wasm host imports are forbidden".into(),
-        ));
+    for import in module.imports() {
+        let is_log_import =
+            import.module() == WASM_LOG_IMPORT_MODULE && import.name() == WASM_LOG_IMPORT_NAME;
+        if !is_log_import {
+            return Err(RejectionReason::WasmInvalid(
+                "wasm host imports are forbidden".into(),
+            ));
+        }
+        let ExternType::Func(func_ty) = import.ty() else {
+            return Err(RejectionReason::WasmInvalid(
+                "import env::gc_log must be a function (i32, i32, i32) -> ()".into(),
+            ));
+        };
+        if func_ty.params() != [ValType::I32, ValType::I32, ValType::I32]
+            || !func_ty.results().is_empty()
+        {
+            return Err(RejectionReason::WasmInvalid(
+                "import env::gc_log must have signature (i32, i32, i32) -> ()".into(),
+            ));
+        }
     }
 
     validate_module_limits(&module, linear_memory_bytes)?;
@@ -346,17 +370,39 @@ pub enum WasmUpdateOutput {
 
 struct WasmStoreLimits {
     limits: StoreLimits,
+    plugin_id: String,
+    logs_this_call: u32,
 }
 
 impl WasmStoreLimits {
-    fn new(linear_memory_bytes: usize) -> Self {
+    fn new(linear_memory_bytes: usize, plugin_id: String) -> Self {
         Self {
             limits: StoreLimitsBuilder::new()
                 .memory_size(linear_memory_bytes)
                 .tables(MAX_WASM_TABLES)
                 .instances(MAX_WASM_INSTANCES)
                 .build(),
+            plugin_id,
+            logs_this_call: 0,
         }
+    }
+}
+
+fn sanitize_guest_log(raw: &[u8], truncated: bool) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let mut out = String::with_capacity(text.len() + if truncated { 3 } else { 0 });
+    for ch in text.chars() {
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim();
+    if truncated {
+        format!("{trimmed}...")
+    } else {
+        trimmed.to_owned()
     }
 }
 
@@ -378,14 +424,92 @@ impl WasmPluginInstance {
         compiled: &CompiledWasmModule,
         min_input_bytes: usize,
     ) -> Result<Self, WasmTrapReason> {
+        Self::instantiate_named(compiled, min_input_bytes, "")
+    }
+
+    /// Instantiates `compiled` attributed to `plugin_id` (used to prefix optional
+    /// opt-in `env::gc_log` developer diagnostics) and runs `gc_init`.
+    pub fn instantiate_named(
+        compiled: &CompiledWasmModule,
+        min_input_bytes: usize,
+        plugin_id: &str,
+    ) -> Result<Self, WasmTrapReason> {
         let engine = compiled.module.engine();
-        let mut store = Store::new(engine, WasmStoreLimits::new(compiled.linear_memory_bytes));
+        let mut store = Store::new(
+            engine,
+            WasmStoreLimits::new(compiled.linear_memory_bytes, plugin_id.to_owned()),
+        );
         store.limiter(|state| &mut state.limits);
         store
             .set_fuel(compiled.fuel_budget)
             .map_err(|err| classify_wasmi_error(&err))?;
 
-        let linker = Linker::new(engine);
+        let mut linker = Linker::new(engine);
+        let _ = linker.func_wrap(
+            WASM_LOG_IMPORT_MODULE,
+            WASM_LOG_IMPORT_NAME,
+            |mut caller: Caller<'_, WasmStoreLimits>, level_raw: i32, ptr: i32, len: i32| {
+                let level = match level_raw {
+                    0 => greencam_core::LogLevel::Error,
+                    1 => greencam_core::LogLevel::Info,
+                    2 => greencam_core::LogLevel::Debug,
+                    _ => return,
+                };
+                // Fast path: 1 relaxed atomic check — zero guest memory reads or
+                // heap allocations when PluginGuest logging is disabled (default).
+                if !greencam_core::logging::is_enabled(
+                    greencam_core::LogChannel::PluginGuest,
+                    level,
+                ) {
+                    return;
+                }
+                {
+                    let state = caller.data_mut();
+                    if state.logs_this_call >= MAX_WASM_LOGS_PER_CALL {
+                        return;
+                    }
+                    state.logs_this_call += 1;
+                }
+                let Ok(start) = usize::try_from(ptr) else {
+                    return;
+                };
+                let Ok(raw_len) = usize::try_from(len) else {
+                    return;
+                };
+                if raw_len == 0 {
+                    return;
+                }
+                let truncated = raw_len > MAX_WASM_LOG_BYTES;
+                let clamped_len = raw_len.min(MAX_WASM_LOG_BYTES);
+                let Some(memory) = caller.get_export("memory").and_then(Extern::into_memory) else {
+                    return;
+                };
+                let Some(end) = start.checked_add(clamped_len) else {
+                    return;
+                };
+                let Some(slice) = memory.data(&caller).get(start..end) else {
+                    return;
+                };
+                let sanitized = sanitize_guest_log(slice, truncated);
+                if sanitized.is_empty() {
+                    return;
+                }
+                let id = caller.data().plugin_id.as_str();
+                if id.is_empty() {
+                    greencam_core::gc_log!(
+                        greencam_core::LogChannel::PluginGuest,
+                        level,
+                        "{sanitized}"
+                    );
+                } else {
+                    greencam_core::gc_log!(
+                        greencam_core::LogChannel::PluginGuest,
+                        level,
+                        "[{id}] {sanitized}"
+                    );
+                }
+            },
+        );
         let instance = linker
             .instantiate_and_start(&mut store, &compiled.module)
             .map_err(|err| classify_wasmi_error(&err))?;
@@ -436,6 +560,7 @@ impl WasmPluginInstance {
         check_range(input_ptr, input_cap, mem_size)?;
         check_range(output_ptr, output_cap, mem_size)?;
 
+        store.data_mut().logs_this_call = 0;
         store
             .set_fuel(compiled.fuel_budget)
             .map_err(|err| classify_wasmi_error(&err))?;
@@ -475,6 +600,7 @@ impl WasmPluginInstance {
             .write(&mut self.store, self.input_ptr, input_bytes)
             .map_err(|_| WasmTrapReason::MemoryOutOfBounds)?;
 
+        self.store.data_mut().logs_this_call = 0;
         self.store
             .set_fuel(self.fuel_budget)
             .map_err(|err| classify_wasmi_error(&err))?;
@@ -1003,5 +1129,124 @@ mod tests {
         assert!(cache.contains_digest(&digests[0]));
         assert!(!cache.contains_digest(&digests[1]));
         assert!(cache.contains_digest(&digest64));
+    }
+
+    #[test]
+    fn rejects_wrong_signature_gc_log_import() {
+        let wrong_sig = r#"(module
+            (import "env" "gc_log" (func $gc_log (param i32 i32)))
+            (memory (export "memory") 1)
+            (func (export "gc_input_ptr") (result i32) (i32.const 0))
+            (func (export "gc_input_cap") (result i32) (i32.const 64))
+            (func (export "gc_output_ptr") (result i32) (i32.const 64))
+            (func (export "gc_output_cap") (result i32) (i32.const 64))
+            (func (export "gc_init") (result i32) (i32.const 0))
+            (func (export "gc_update") (param i32) (result i32) (i32.const 0))
+        )"#;
+        let err = validate_and_compile_with_shared_engine(
+            &compile_wat(wrong_sig),
+            TEST_FUEL,
+            FOUR_MIB,
+            0,
+        )
+        .expect_err("wrong gc_log signature rejected");
+        assert!(matches!(err, RejectionReason::WasmInvalid(msg) if msg.contains("env::gc_log")));
+    }
+
+    #[test]
+    fn allows_optional_gc_log_import_with_gating_sanitization_and_rate_limit() {
+        use greencam_core::{LogChannel, LogLevel};
+
+        static LOG_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = LOG_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        greencam_core::logging::set_enabled(false);
+        greencam_core::logging::set_channel_enabled(LogChannel::PluginGuest, false);
+
+        // Guest data at offset 256: "hi\nfake\x1b[31m" (12 bytes)
+        let wat = r#"(module
+            (import "env" "gc_log" (func $gc_log (param i32 i32 i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 256) "hi\0afake\1b[31m")
+            (func (export "gc_input_ptr") (result i32) (i32.const 0))
+            (func (export "gc_input_cap") (result i32) (i32.const 64))
+            (func (export "gc_output_ptr") (result i32) (i32.const 64))
+            (func (export "gc_output_cap") (result i32) (i32.const 64))
+            (func (export "gc_init") (result i32)
+                ;; Emit once during init
+                (call $gc_log (i32.const 1) (i32.const 256) (i32.const 12))
+                (i32.const 0)
+            )
+            (func (export "gc_update") (param i32) (result i32)
+                ;; Out-of-bounds pointer must be ignored safely without trapping
+                (call $gc_log (i32.const 0) (i32.const 999999) (i32.const 10))
+                ;; Emit 5 valid logs -> capped at MAX_WASM_LOGS_PER_CALL (4)
+                (call $gc_log (i32.const 1) (i32.const 256) (i32.const 12))
+                (call $gc_log (i32.const 1) (i32.const 256) (i32.const 12))
+                (call $gc_log (i32.const 1) (i32.const 256) (i32.const 12))
+                (call $gc_log (i32.const 1) (i32.const 256) (i32.const 12))
+                (call $gc_log (i32.const 1) (i32.const 256) (i32.const 12))
+                ;; Write inactive UpdateResult header at offset 64
+                (i32.store (i32.const 64) (i32.const 0x52554347))
+                (i32.store16 (i32.const 68) (i32.const 1))
+                (i32.store16 (i32.const 70) (i32.const 0))
+                (i32.store (i32.const 72) (i32.const 0))
+                (i32.const 0)
+            )
+        )"#;
+        let compiled =
+            validate_and_compile_with_shared_engine(&compile_wat(wat), TEST_FUEL, FOUR_MIB, 0)
+                .expect("optional env::gc_log compiles");
+
+        // Disabled by default -> zero logs collected.
+        let mut inst =
+            WasmPluginInstance::instantiate_named(&compiled, 64, "demo-plug").expect("instantiate");
+        let mut dst = [0u8; 64];
+        assert_eq!(
+            inst.update(&[0u8; 16], 0, 64, &mut dst),
+            Ok(WasmUpdateOutput::Inactive)
+        );
+        assert!(greencam_core::logging::snapshot_entries().1.is_empty());
+
+        // Enable UI logging without PluginGuest -> still zero guest logs.
+        greencam_core::logging::set_enabled(true);
+        assert_eq!(
+            inst.update(&[0u8; 16], 0, 64, &mut dst),
+            Ok(WasmUpdateOutput::Inactive)
+        );
+        assert!(greencam_core::logging::snapshot_entries().1.is_empty());
+
+        // Enable PluginGuest -> collects up to MAX_WASM_LOGS_PER_CALL (OOB counts as an
+        // attempt and is ignored, leaving 3 valid sanitized messages in this frame).
+        greencam_core::logging::set_channel_enabled(LogChannel::PluginGuest, true);
+        greencam_core::logging::set_level_enabled(LogLevel::Info, true);
+        greencam_core::logging::set_level_enabled(LogLevel::Error, true);
+        assert_eq!(
+            inst.update(&[0u8; 16], 0, 64, &mut dst),
+            Ok(WasmUpdateOutput::Inactive)
+        );
+        let (_, entries) = greencam_core::logging::snapshot_entries();
+        assert_eq!(entries.len(), (MAX_WASM_LOGS_PER_CALL - 1) as usize);
+        for entry in &entries {
+            assert_eq!(entry.channel, LogChannel::PluginGuest);
+            assert_eq!(entry.level, LogLevel::Info);
+            assert_eq!(entry.message, "[demo-plug] hi fake [31m");
+            assert!(!entry.message.contains('\n'));
+            assert!(!entry.message.contains('\x1b'));
+        }
+
+        // Next frame resets per-call cap.
+        greencam_core::logging::clear();
+        assert_eq!(
+            inst.update(&[0u8; 16], 0, 64, &mut dst),
+            Ok(WasmUpdateOutput::Inactive)
+        );
+        assert_eq!(
+            greencam_core::logging::snapshot_entries().1.len(),
+            (MAX_WASM_LOGS_PER_CALL - 1) as usize
+        );
+
+        // Clean up global logging state.
+        greencam_core::logging::set_channel_enabled(LogChannel::PluginGuest, false);
+        greencam_core::logging::set_enabled(false);
     }
 }
