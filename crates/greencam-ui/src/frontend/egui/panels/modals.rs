@@ -429,15 +429,18 @@ pub fn system_setup_modal(
             ui.add_space(theme::spacing::SM);
 
             let mut all_ready = false;
+            let mut needs_elevation = false;
             let mut unsupported = false;
             if let Some(report) = &state.report {
                 all_ready = report.all_ready();
-                unsupported = matches!(
-                    report.distro,
-                    greencam_io::DistroFamily::DebianUbuntu
-                        | greencam_io::DistroFamily::FedoraRhel
-                        | greencam_io::DistroFamily::Unknown
-                );
+                needs_elevation = report.needs_elevation();
+                unsupported = needs_elevation
+                    && matches!(
+                        report.distro,
+                        greencam_io::DistroFamily::DebianUbuntu
+                            | greencam_io::DistroFamily::FedoraRhel
+                            | greencam_io::DistroFamily::Unknown
+                    );
                 egui::Grid::new("greencam.setup_diag_grid")
                     .num_columns(2)
                     .spacing([theme::spacing::LG, theme::spacing::XS])
@@ -466,6 +469,14 @@ pub fn system_setup_modal(
                         ui.weak(strings.get(StrKey::SetupModalOrtLabel));
                         status_badge(ui, strings, report.onnxruntime_ready);
                         ui.end_row();
+
+                        ui.weak(strings.get(StrKey::SetupModalPythonLabel));
+                        status_badge(ui, strings, report.python_ready);
+                        ui.end_row();
+
+                        ui.weak(strings.get(StrKey::SetupModalPythonToolsLabel));
+                        status_badge(ui, strings, report.python_tools_ready);
+                        ui.end_row();
                     });
             }
 
@@ -491,15 +502,19 @@ pub fn system_setup_modal(
                 ui.add_space(theme::spacing::SM);
                 ui.separator();
                 ui.add_space(theme::spacing::XS);
-                ui.strong(strings.get(StrKey::SetupModalPasswordLabel));
-                let pw_resp = ui.add(
-                    egui::TextEdit::singleline(&mut state.password)
-                        .password(true)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(strings.get(StrKey::SetupModalPasswordHint)),
-                );
-                if pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    submit_install = true;
+                if needs_elevation {
+                    ui.strong(strings.get(StrKey::SetupModalPasswordLabel));
+                    let pw_resp = ui.add(
+                        egui::TextEdit::singleline(&mut state.password)
+                            .password(true)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(strings.get(StrKey::SetupModalPasswordHint)),
+                    );
+                    if pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_install = true;
+                    }
+                } else {
+                    ui.weak(strings.get(StrKey::SetupModalNoPasswordNote));
                 }
             }
 
@@ -632,11 +647,27 @@ fn is_known_modal_model(id: &str) -> bool {
 }
 
 /// UI state for the guided `AI Model Manager` modal.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ModelManagerModalState {
     pub open: bool,
     pub selected_model_id: String,
     pub pending_delete: bool,
+    pub logs_copied_at: Option<f64>,
+    pub export_side: u32,
+    pub export_fp16: bool,
+}
+
+impl Default for ModelManagerModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            selected_model_id: String::new(),
+            pending_delete: false,
+            logs_copied_at: None,
+            export_side: 512,
+            export_fp16: true,
+        }
+    }
 }
 
 impl ModelManagerModalState {
@@ -645,6 +676,7 @@ impl ModelManagerModalState {
         if let Some(id) = model_id {
             self.selected_model_id = id;
             self.pending_delete = false;
+            self.logs_copied_at = None;
         } else if self.selected_model_id.is_empty() {
             if let Some(first) = DOWNLOADABLE_CATALOG.iter().find(|e| e.visible_in_ui) {
                 self.selected_model_id = first.id.to_owned();
@@ -657,6 +689,7 @@ impl ModelManagerModalState {
     pub fn close(&mut self) {
         self.open = false;
         self.pending_delete = false;
+        self.logs_copied_at = None;
     }
 }
 
@@ -688,6 +721,7 @@ pub fn model_manager_modal(
     if !is_known_modal_model(&state.selected_model_id) {
         state.selected_model_id = default_id.to_owned();
         state.pending_delete = false;
+        state.logs_copied_at = None;
     }
     let selected_id = state.selected_model_id.clone();
     let catalog_entry = lookup_downloadable(&selected_id).filter(|e| e.visible_in_ui);
@@ -754,31 +788,49 @@ pub fn model_manager_modal(
             );
             ui.add_space(theme::spacing::SM);
 
+            let tier_str_key = |tier: ModelTier| match tier {
+                ModelTier::Quality => StrKey::ModelTierBestQuality,
+                ModelTier::Balanced => StrKey::ModelTierBalanced,
+                ModelTier::BalancedFast => StrKey::ModelTierFast,
+                ModelTier::LowTierCpu => StrKey::ModelTierLowTier,
+            };
+            let tier_rank = |tier: ModelTier| match tier {
+                ModelTier::Quality => 0u8,
+                ModelTier::Balanced => 1,
+                ModelTier::BalancedFast => 2,
+                ModelTier::LowTierCpu => 3,
+            };
+            let mut ordered_tabs: Vec<(u8, String, &str)> = DOWNLOADABLE_CATALOG
+                .iter()
+                .filter(|e| e.visible_in_ui)
+                .map(|item| {
+                    (
+                        tier_rank(item.tier),
+                        item.id.to_owned(),
+                        strings.get(tier_str_key(item.tier)),
+                    )
+                })
+                .collect();
+            ordered_tabs.push((
+                tier_rank(RVM_GUIDED_DESCRIPTOR.tier),
+                RVM_GUIDED_DESCRIPTOR.id.to_owned(),
+                strings.get(tier_str_key(RVM_GUIDED_DESCRIPTOR.tier)),
+            ));
+            ordered_tabs.push((
+                4,
+                CUSTOM_MODEL_ID.to_owned(),
+                strings.get(StrKey::ModelModalCustomTitle),
+            ));
+            ordered_tabs.sort_by_key(|(rank, _, _)| *rank);
+
             ui.horizontal_wrapped(|ui| {
-                for item in DOWNLOADABLE_CATALOG.iter().filter(|e| e.visible_in_ui) {
-                    let selected = item.id == selected_id;
-                    if ui.selectable_label(selected, item.display_name).clicked() && !selected {
-                        state.selected_model_id = item.id.to_owned();
+                for (_, tab_id, tab_label) in &ordered_tabs {
+                    let selected = *tab_id == selected_id;
+                    if ui.selectable_label(selected, *tab_label).clicked() && !selected {
+                        state.selected_model_id.clone_from(tab_id);
                         state.pending_delete = false;
+                        state.logs_copied_at = None;
                     }
-                }
-                let rvm_selected = selected_id == RVM_GUIDED_DESCRIPTOR.id;
-                if ui
-                    .selectable_label(rvm_selected, strings.get(StrKey::RvmCardTitle))
-                    .clicked()
-                    && !rvm_selected
-                {
-                    state.selected_model_id = RVM_GUIDED_DESCRIPTOR.id.to_owned();
-                    state.pending_delete = false;
-                }
-                let custom_selected = selected_id == CUSTOM_MODEL_ID;
-                if ui
-                    .selectable_label(custom_selected, strings.get(StrKey::ModelModalCustomTitle))
-                    .clicked()
-                    && !custom_selected
-                {
-                    state.selected_model_id = CUSTOM_MODEL_ID.to_owned();
-                    state.pending_delete = false;
                 }
             });
             ui.separator();
@@ -787,22 +839,18 @@ pub fn model_manager_modal(
                 catalog_entry.is_some_and(|e| e.requires_onnxsim) || is_rvm || is_custom;
 
             if let Some(entry) = catalog_entry {
-                let tier_key = match entry.tier {
-                    ModelTier::Quality => StrKey::ModelTierBestQuality,
-                    ModelTier::BalancedFast => StrKey::ModelTierFast,
-                    ModelTier::Balanced => StrKey::ModelTierBalanced,
-                    ModelTier::LowTierCpu => StrKey::ModelTierLowTier,
-                };
                 let mb = entry.expected_size_bytes / 1_000_000;
+
+                ui.add(
+                    egui::Label::new(egui::RichText::new(entry.display_name).strong().size(15.0))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+                ui.add_space(theme::spacing::XS);
 
                 egui::Grid::new("greencam.model_manager_grid")
                     .num_columns(2)
                     .spacing([theme::spacing::LG, theme::spacing::XS])
                     .show(ui, |ui| {
-                        ui.weak(strings.get(StrKey::ModelModalTierLabel));
-                        ui.label(strings.get(tier_key));
-                        ui.end_row();
-
                         ui.weak(strings.get(StrKey::ModelModalLicenseLabel));
                         ui.label(entry.license);
                         ui.end_row();
@@ -832,6 +880,17 @@ pub fn model_manager_modal(
                         ui.end_row();
                     });
 
+                if let Some(license_notice) = entry.license_notice {
+                    ui.add_space(theme::spacing::XS);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(license_notice).weak())
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                }
+                if let Some(license_url) = entry.license_url {
+                    ui.hyperlink_to("View DINOv3 License (LICENSE.md)", license_url);
+                }
+
                 if entry.requires_dgpu
                     && (vm.cpu_ep_clamped || !vm.ai_telemetry.gpu_provider_available)
                 {
@@ -858,20 +917,20 @@ pub fn model_manager_modal(
                     );
                 }
             } else if is_rvm {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(strings.get(StrKey::RvmCardTitle))
+                            .strong()
+                            .size(15.0),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+                ui.add_space(theme::spacing::XS);
+
                 egui::Grid::new("greencam.model_manager_grid")
                     .num_columns(2)
                     .spacing([theme::spacing::LG, theme::spacing::XS])
                     .show(ui, |ui| {
-                        ui.weak(strings.get(StrKey::ModelModalTierLabel));
-                        let rvm_tier_key = match RVM_GUIDED_DESCRIPTOR.tier {
-                            ModelTier::Quality => StrKey::ModelTierBestQuality,
-                            ModelTier::Balanced => StrKey::ModelTierBalanced,
-                            ModelTier::BalancedFast => StrKey::ModelTierFast,
-                            ModelTier::LowTierCpu => StrKey::ModelTierLowTier,
-                        };
-                        ui.label(strings.get(rvm_tier_key));
-                        ui.end_row();
-
                         ui.weak(strings.get(StrKey::ModelModalLicenseLabel));
                         ui.label(RVM_GUIDED_DESCRIPTOR.license);
                         ui.end_row();
@@ -940,6 +999,54 @@ pub fn model_manager_modal(
                         .file_name()
                         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
                     ui.monospace(fname);
+                    let is_ckpt = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        e.eq_ignore_ascii_case("pth") || e.eq_ignore_ascii_case("safetensors")
+                    });
+                    let is_ben3_onnx = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("onnx"))
+                        && path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|s| s.to_ascii_lowercase().contains("ben3"));
+                    if is_ckpt || is_ben3_onnx {
+                        ui.add_space(theme::spacing::XS);
+                        egui::Grid::new("greencam.model_manager_export_opts")
+                            .num_columns(2)
+                            .spacing([theme::spacing::LG, theme::spacing::XS])
+                            .show(ui, |ui| {
+                                ui.weak("Export resolution");
+                                ui.horizontal(|ui| {
+                                    for side_opt in [384u32, 512, 1024] {
+                                        let label = format!("{side_opt}×{side_opt}");
+                                        ui.selectable_value(
+                                            &mut state.export_side,
+                                            side_opt,
+                                            label,
+                                        );
+                                    }
+                                });
+                                ui.end_row();
+
+                                if is_ckpt {
+                                    ui.weak("Export precision");
+                                    ui.horizontal(|ui| {
+                                        ui.selectable_value(
+                                            &mut state.export_fp16,
+                                            true,
+                                            "FP16 (mixed, fast)",
+                                        );
+                                        ui.selectable_value(
+                                            &mut state.export_fp16,
+                                            false,
+                                            "FP32 (full precision)",
+                                        );
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                    }
                 } else {
                     ui.weak(strings.get(StrKey::CustomOnnxNone));
                 }
@@ -950,6 +1057,17 @@ pub fn model_manager_modal(
                 ui.add(
                     egui::Label::new(egui::RichText::new(err).color(theme::STATE_ERROR_TEXT))
                         .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            }
+
+            if requires_onnxsim {
+                ui.add_space(theme::spacing::XS);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(strings.get(StrKey::ModelModalHeavyConvertWarning))
+                            .color(theme::STATE_WARN_TEXT),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
                 );
             }
 
@@ -1012,8 +1130,41 @@ pub fn model_manager_modal(
             }
 
             if !logs.is_empty() {
+                let log_text = logs.join("\n");
+                let now = ui.ctx().input(|i| i.time);
+                let copied_feedback = if let Some(at) = state.logs_copied_at {
+                    let remaining = 2.0 - (now - at);
+                    if remaining > 0.0 {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+                        true
+                    } else {
+                        state.logs_copied_at = None;
+                        false
+                    }
+                } else {
+                    false
+                };
+
                 ui.add_space(theme::spacing::XS);
-                ui.weak(strings.get(StrKey::ModelModalLogsLabel));
+                ui.horizontal(|ui| {
+                    ui.weak(strings.get(StrKey::ModelModalLogsLabel));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let copy_label = strings.get(if copied_feedback {
+                            StrKey::FeedbackCopied
+                        } else {
+                            StrKey::ActionCopy
+                        });
+                        if ui
+                            .small_button(copy_label)
+                            .on_hover_text(strings.get(StrKey::ActionCopy))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(log_text.clone());
+                            state.logs_copied_at = Some(now);
+                        }
+                    });
+                });
                 egui::Frame::default()
                     .fill(theme::BG_CHROME)
                     .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
@@ -1024,17 +1175,20 @@ pub fn model_manager_modal(
                             .max_height(180.0)
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                for line in logs {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(line)
-                                                .font(theme::mono_font())
-                                                .color(theme::TEXT_SECONDARY),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Wrap),
-                                    );
-                                }
+                                // Single read-only multiline TextEdit enables cross-line drag
+                                // selection, Ctrl+A / Ctrl+C, and ScrollArea auto-scrolling.
+                                let mut view_text = log_text.as_str();
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut view_text)
+                                        .id_salt("greencam.model_manager_logs_text")
+                                        .font(theme::mono_font())
+                                        .text_color(theme::TEXT_SECONDARY)
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(1)
+                                        .frame(egui::Frame::NONE)
+                                        .margin(egui::Margin::ZERO)
+                                        .interactive(true),
+                                );
                             });
                     });
             }
@@ -1118,7 +1272,22 @@ pub fn model_manager_modal(
                     if local_path.is_some()
                         && ui.button(strings.get(StrKey::ModelActionConvert)).clicked()
                     {
-                        out.command(UiCommand::ConvertModel(selected_id.clone()));
+                        let is_custom_ckpt = is_custom
+                            && local_path
+                                .and_then(|p| p.extension())
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| {
+                                    e.eq_ignore_ascii_case("pth")
+                                        || e.eq_ignore_ascii_case("safetensors")
+                                });
+                        if is_custom_ckpt {
+                            out.command(UiCommand::ConvertCustom {
+                                input_side: state.export_side,
+                                export_fp16: state.export_fp16,
+                            });
+                        } else {
+                            out.command(UiCommand::ConvertModel(selected_id.clone()));
+                        }
                     }
                     if installed {
                         if active {
@@ -4258,7 +4427,19 @@ mod tests {
         });
         let nodes = accesskit_nodes(&f1);
         assert_eq!(state.selected_model_id, model_id);
-        assert!(nodes.iter().any(|(t, _)| t == "BiRefNet-lite"));
+        assert!(nodes
+            .iter()
+            .any(|(t, _)| t == strings.get(StrKey::ModelTierBestQuality)));
+        assert!(nodes
+            .iter()
+            .any(|(t, _)| t == strings.get(StrKey::ModelTierBalanced)));
+        assert!(nodes
+            .iter()
+            .any(|(t, _)| t == strings.get(StrKey::ModelTierFast)));
+        assert!(nodes
+            .iter()
+            .any(|(t, _)| t == strings.get(StrKey::ModelTierLowTier)));
+        assert!(nodes.iter().any(|(t, _)| t == "PP-MattingV2-STDC1"));
         assert!(nodes
             .iter()
             .any(|(t, _)| t == strings.get(StrKey::ModelModalTitle)));
@@ -4413,6 +4594,89 @@ mod tests {
             "expected CancelModelDownload, got {:?}",
             out_conv.commands
         );
+    }
+
+    #[test]
+    fn model_manager_modal_logs_copy_button_copies_all_lines() {
+        let model_id = "matting.pp_mattingv2.v1";
+        let strings = StringTable::new();
+        let (_dir, mut ctrl, _shared) = testutil::controller(greencam_core::SinkState::Ready);
+        let ctx = modal_ctx();
+        ctx.enable_accesskit();
+
+        let mut state = ModelManagerModalState::default();
+        state.open_for(Some(model_id.to_owned()));
+        let mut vm = (*ctrl.build_view_model(0)).clone();
+        vm.ai_telemetry.download_logs.insert(
+            model_id.to_owned(),
+            vec!["line one".to_owned(), "line two".to_owned()],
+        );
+
+        let mut out = PanelOut::default();
+        let _ = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            model_manager_modal(ui, &vm, &strings, &ctrl, &mut state, &mut out);
+        });
+        let frame = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            model_manager_modal(ui, &vm, &strings, &ctrl, &mut state, &mut out);
+        });
+        let nodes = accesskit_nodes(&frame);
+        assert!(nodes.iter().any(|(t, _)| t == "line one\nline two"));
+        let copy_center = nodes
+            .iter()
+            .find(|(t, _)| t == strings.get(StrKey::ActionCopy))
+            .expect("Copy button")
+            .1
+            .center();
+
+        let _ = testutil::headless_in(
+            &ctx,
+            1024.0,
+            768.0,
+            1.0,
+            vec![
+                egui::Event::PointerMoved(copy_center),
+                egui::Event::PointerButton {
+                    pos: copy_center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            |ui| {
+                model_manager_modal(ui, &vm, &strings, &ctrl, &mut state, &mut out);
+            },
+        );
+        let released = testutil::headless_in(
+            &ctx,
+            1024.0,
+            768.0,
+            1.0,
+            vec![egui::Event::PointerButton {
+                pos: copy_center,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            |ui| {
+                model_manager_modal(ui, &vm, &strings, &ctrl, &mut state, &mut out);
+            },
+        );
+        let copied = released.platform_output.commands.iter().any(
+            |cmd| matches!(cmd, egui::OutputCommand::CopyText(s) if s == "line one\nline two"),
+        );
+        assert!(
+            copied,
+            "expected CopyText command, got {:?}",
+            released.platform_output.commands
+        );
+        assert!(state.logs_copied_at.is_some());
+
+        let after = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            model_manager_modal(ui, &vm, &strings, &ctrl, &mut state, &mut out);
+        });
+        assert!(accesskit_nodes(&after)
+            .iter()
+            .any(|(t, _)| t == strings.get(StrKey::FeedbackCopied)));
     }
 
     #[test]

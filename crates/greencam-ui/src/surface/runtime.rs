@@ -115,6 +115,10 @@ impl<P: PipelinePort> PipelinePort for PortHandle<P> {
         self.with(|p| p.negotiated_wire_format())
     }
 
+    fn set_matte_smooth(&mut self, smooth: f32) {
+        self.with(|p| p.set_matte_smooth(smooth));
+    }
+
     fn poll_ai_telemetry(&self) -> AiTelemetryView {
         self.with(|p| p.poll_ai_telemetry())
     }

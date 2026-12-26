@@ -1,12 +1,14 @@
 //! OS-blind system dependencies diagnosis and setup-helper contracts.
 //!
-//! Covers the two system prerequisites GreenCam cannot embed in its own process:
+//! Covers the system prerequisites GreenCam cannot embed in its own process:
 //! 1. The Linux `v4l2loopback` virtual-camera kernel module + persistent config.
 //! 2. The runtime `libonnxruntime.so` shared library loaded by `greencam-ai`.
+//! 3. Python 3 with stdlib `venv`/`ensurepip` (for Model Manager ONNX scripts).
+//! 4. User-space `onnx` and `onnxsim` packages in `~/.cache/greencam/onnxsim-venv`.
 //!
-//! All privileged actions run strictly inside a user-initiated `pkexec` call
-//! (native polkit password dialog) — the GreenCam binary itself never runs as
-//! root and never loads kernel modules automatically.
+//! Privileged OS package installs run strictly inside a user-initiated `pkexec`
+//! or `sudo` call; user-space Python venv creation always runs unprivileged as
+//! the current user.
 
 use std::fmt;
 
@@ -61,6 +63,8 @@ pub struct SystemDepsReport {
     pub gpu_vendor: GpuVendor,
     pub v4l2loopback_ready: bool,
     pub onnxruntime_ready: bool,
+    pub python_ready: bool,
+    pub python_tools_ready: bool,
     pub pkexec_available: bool,
     pub sudo_available: bool,
 }
@@ -69,7 +73,16 @@ impl SystemDepsReport {
     /// `true` when every diagnosed dependency is already present.
     #[must_use]
     pub const fn all_ready(&self) -> bool {
-        self.v4l2loopback_ready && self.onnxruntime_ready
+        self.v4l2loopback_ready
+            && self.onnxruntime_ready
+            && self.python_ready
+            && self.python_tools_ready
+    }
+
+    /// `true` when at least one privileged OS package or kernel-module step is needed.
+    #[must_use]
+    pub const fn needs_elevation(&self) -> bool {
+        !self.v4l2loopback_ready || !self.onnxruntime_ready || !self.python_ready
     }
 }
 
@@ -135,10 +148,22 @@ pub fn parse_pacman_progress(line: &str) -> Option<(f32, &'static str)> {
     }
 }
 
+const USER_VENV_PREVIEW: &str = "\
+# User-space ONNX tools (runs without sudo)\n\
+python3 -m venv \"${XDG_CACHE_HOME:-$HOME/.cache}/greencam/onnxsim-venv\"\n\
+\"${XDG_CACHE_HOME:-$HOME/.cache}/greencam/onnxsim-venv/bin/pip\" install --upgrade pip onnx onnxsim\n";
+
 /// Returns the human-readable shell script preview if an automated recipe applies.
 #[must_use]
 pub fn preview_install_command(report: &SystemDepsReport) -> Option<String> {
-    build_install_script(report).ok()
+    let mut preview = build_install_script(report).ok()?;
+    if !report.python_tools_ready {
+        if !preview.is_empty() && !preview.ends_with('\n') {
+            preview.push('\n');
+        }
+        preview.push_str(USER_VENV_PREVIEW);
+    }
+    (!preview.is_empty()).then_some(preview)
 }
 
 impl SetupResult {
@@ -257,14 +282,18 @@ pub const fn arch_onnxruntime_pkg(gpu_vendor: GpuVendor) -> &'static str {
     }
 }
 
-/// Builds a strict, non-interactive shell script for the detected distro.
+/// Builds a strict, non-interactive **privileged** shell script for the detected distro.
 ///
-/// Only the verified **Arch / Manjaro** recipe executes privileged commands.
-/// Unverified distros return `Err(SetupResult::Unsupported { .. })` with exact
-/// manual guidance rather than guessing unverified root commands.
+/// Returns `Ok("")` when only user-space Python tools (`onnx`/`onnxsim` venv) are
+/// missing, so callers skip `sudo`/`pkexec` completely. Only the verified
+/// **Arch / Manjaro** recipe executes privileged commands; unverified distros
+/// return `Err(SetupResult::Unsupported { .. })` with exact manual guidance.
 pub fn build_install_script(report: &SystemDepsReport) -> Result<String, SetupResult> {
     if report.all_ready() {
         return Err(SetupResult::AlreadyReady);
+    }
+    if !report.needs_elevation() {
+        return Ok(String::new());
     }
 
     match report.distro {
@@ -282,6 +311,9 @@ pub fn build_install_script(report: &SystemDepsReport) -> Result<String, SetupRe
             }
             if !report.onnxruntime_ready {
                 pkgs.push(arch_onnxruntime_pkg(report.gpu_vendor).to_owned());
+            }
+            if !report.python_ready {
+                pkgs.push("python".to_owned());
             }
 
             let mut script = String::new();
@@ -303,19 +335,19 @@ pub fn build_install_script(report: &SystemDepsReport) -> Result<String, SetupRe
         }
         DistroFamily::DebianUbuntu => Err(SetupResult::Unsupported {
             message: format!(
-                "Detected {} (kernel {}): automated setup is verified on Arch/Manjaro only. Install v4l2loopback-dkms and a libonnxruntime.so (>= 1.29) build manually, or set ORT_DYLIB_PATH.",
+                "Detected {} (kernel {}): automated OS setup is verified on Arch/Manjaro only. Install v4l2loopback-dkms, libonnxruntime.so (>= 1.29, or set ORT_DYLIB_PATH), and python3 python3-venv manually.",
                 report.distro, report.kernel_release
             ),
         }),
         DistroFamily::FedoraRhel => Err(SetupResult::Unsupported {
             message: format!(
-                "Detected {} (kernel {}): automated setup is verified on Arch/Manjaro only. Enable RPM Fusion free for v4l2loopback (with Secure Boot MOK signing if enabled) and provide libonnxruntime.so (>= 1.29) via ORT_DYLIB_PATH.",
+                "Detected {} (kernel {}): automated OS setup is verified on Arch/Manjaro only. Enable RPM Fusion free for v4l2loopback (with Secure Boot MOK signing if enabled), provide libonnxruntime.so (>= 1.29) via ORT_DYLIB_PATH, and install python3 manually.",
                 report.distro, report.kernel_release
             ),
         }),
         DistroFamily::Unknown => Err(SetupResult::Unsupported {
             message: format!(
-                "Unsupported OS/distribution ('{}', kernel {}): install v4l2loopback and libonnxruntime.so (>= 1.29) manually, or set ORT_DYLIB_PATH.",
+                "Unsupported OS/distribution ('{}', kernel {}): install v4l2loopback, libonnxruntime.so (>= 1.29, or set ORT_DYLIB_PATH), and python3 (with venv/ensurepip) manually.",
                 report.distro_id, report.kernel_release
             ),
         }),
@@ -385,24 +417,28 @@ mod tests {
 
     #[test]
     fn builds_minimal_arch_script_and_rejects_unverified_distros() {
-        let both_missing = SystemDepsReport {
+        let all_missing = SystemDepsReport {
             distro: DistroFamily::ArchManjaro,
             distro_id: "manjaro".to_owned(),
             kernel_release: "7.3.9-1-MANJARO".to_owned(),
             gpu_vendor: GpuVendor::Amd,
             v4l2loopback_ready: false,
             onnxruntime_ready: false,
+            python_ready: false,
+            python_tools_ready: false,
             pkexec_available: true,
             sudo_available: true,
         };
-        let script = build_install_script(&both_missing).expect("arch script");
-        assert!(script.contains("pacman -S --needed --noconfirm linux73-headers v4l2loopback-dkms dkms base-devel onnxruntime-opt-rocm"));
+        let script = build_install_script(&all_missing).expect("arch script");
+        assert!(script.contains("pacman -S --needed --noconfirm linux73-headers v4l2loopback-dkms dkms base-devel onnxruntime-opt-rocm python"));
         assert!(script.contains("/etc/modules-load.d/v4l2loopback.conf"));
         assert!(script.contains("modprobe v4l2loopback video_nr=10 exclusive_caps=1"));
 
         let ort_only = SystemDepsReport {
             v4l2loopback_ready: true,
-            ..both_missing.clone()
+            python_ready: true,
+            python_tools_ready: true,
+            ..all_missing.clone()
         };
         let script = build_install_script(&ort_only).expect("ort-only script");
         assert_eq!(
@@ -411,22 +447,46 @@ mod tests {
         );
         assert!(!script.contains("modprobe"));
 
+        let python_tools_only = SystemDepsReport {
+            v4l2loopback_ready: true,
+            onnxruntime_ready: true,
+            python_ready: true,
+            python_tools_ready: false,
+            ..all_missing.clone()
+        };
+        assert!(!python_tools_only.needs_elevation());
+        assert_eq!(build_install_script(&python_tools_only), Ok(String::new()));
+        let preview = preview_install_command(&python_tools_only).expect("venv preview");
+        assert!(preview.contains("onnxsim-venv"));
+        assert!(!preview.contains("pacman"));
+
         let ready = SystemDepsReport {
             v4l2loopback_ready: true,
             onnxruntime_ready: true,
-            ..both_missing.clone()
+            python_ready: true,
+            python_tools_ready: true,
+            ..all_missing.clone()
         };
         assert_eq!(build_install_script(&ready), Err(SetupResult::AlreadyReady));
+        assert_eq!(preview_install_command(&ready), None);
 
         let fedora = SystemDepsReport {
             distro: DistroFamily::FedoraRhel,
             distro_id: "fedora".to_owned(),
-            ..both_missing
+            ..all_missing
         };
         assert!(matches!(
             build_install_script(&fedora),
             Err(SetupResult::Unsupported { .. })
         ));
+        let fedora_tools_only = SystemDepsReport {
+            v4l2loopback_ready: true,
+            onnxruntime_ready: true,
+            python_ready: true,
+            python_tools_ready: false,
+            ..fedora
+        };
+        assert_eq!(build_install_script(&fedora_tools_only), Ok(String::new()));
     }
 
     #[test]

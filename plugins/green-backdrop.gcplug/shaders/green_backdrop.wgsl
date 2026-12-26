@@ -104,6 +104,18 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
     return out;
 }
 
+// Smoothstep edge gate over [threshold, 1.0] matching `person_cutout.wgsl`:
+// suppresses low-alpha bleed while preserving solid cores and soft hair edges.
+fn matte_gate(m: f32, threshold: f32) -> f32 {
+    if (threshold <= 0.0) {
+        return clamp(m, 0.0, 1.0);
+    }
+    if (threshold >= 1.0) {
+        return 0.0;
+    }
+    return smoothstep(clamp(threshold, 0.0, 1.0 - 1e-3), 1.0, m);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Same `1.0 - uv.y` v-flip convention as every built-in pass.
@@ -111,10 +123,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let src = textureSample(src_tex, linear_sampler, uv);
     let src_lin = srgb_to_linear(src.rgb);
 
-    // Output-aligned matting silhouette with threshold remap and optional invert.
+    // Output-aligned matting silhouette with smoothstep threshold gate and optional invert.
     let m = textureSample(mask_tex, linear_sampler, uv).r;
-    let denom = max(1.0 - uniforms.matte_threshold, 1e-3);
-    let raw_person = clamp((m - uniforms.matte_threshold) / denom, 0.0, 1.0);
+    let raw_person = matte_gate(m, uniforms.matte_threshold);
     let person = select(raw_person, 1.0 - raw_person, uniforms.invert != 0u);
 
     // Resolve preset or custom backdrop color and decode to linear space.

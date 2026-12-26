@@ -97,6 +97,8 @@ fn make_entry(
         layout: TensorLayout::Nchw,
         norm: ModelNormSpec::MinusOneToOne,
         provenance_note: "mock test server fixture",
+        license_notice: None,
+        license_url: None,
     }
 }
 

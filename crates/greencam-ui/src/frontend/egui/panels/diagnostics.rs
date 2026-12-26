@@ -515,10 +515,16 @@ fn engine_tab(
         .as_deref()
         .unwrap_or(prefs.model_id.as_str());
     engine_row(ui, strings.get(StrKey::DiagActiveModel), active_model);
+    let model_input_label = match vm.ai_telemetry.active_model_input_size {
+        Some((w, h)) if (w, h) != (prefs.model_input, prefs.model_input) => {
+            format!("{} (model {w}×{h})", prefs.model_input)
+        }
+        _ => prefs.model_input.to_string(),
+    };
     engine_row(
         ui,
         strings.get(StrKey::EngineModelInput),
-        &prefs.model_input.to_string(),
+        &model_input_label,
     );
     if let Some(prefix) = &vm.ai_telemetry.active_model_sha256_prefix {
         engine_row(

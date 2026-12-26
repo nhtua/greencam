@@ -2140,10 +2140,15 @@ impl Studio {
     fn spawn_model_file_picker(&self, target: ModelPickerTarget) {
         let proxy = self.proxy.clone();
         thread::spawn(move || {
-            let path = rfd::FileDialog::new()
-                .set_title("Select ONNX model file")
-                .add_filter("ONNX model", &["onnx"])
-                .pick_file();
+            let dialog = match target {
+                ModelPickerTarget::Rvm => rfd::FileDialog::new()
+                    .set_title("Select RVM ONNX model file")
+                    .add_filter("ONNX model", &["onnx"]),
+                ModelPickerTarget::CustomOnnx => rfd::FileDialog::new()
+                    .set_title("Select ONNX or BEN3 checkpoint file")
+                    .add_filter("ONNX or BEN3 model", &["onnx", "pth", "safetensors"]),
+            };
+            let path = dialog.pick_file();
             let _ = proxy.send_event(AppEvent::ModelFilePicked { target, path });
         });
     }

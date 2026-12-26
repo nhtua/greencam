@@ -100,7 +100,7 @@ fn maybe_run_precompile_cli(args: &[String]) -> Option<ExitCode> {
     }
     let path = model_path?;
     let id = model_id.unwrap_or_default();
-    let cfg = greencam_ai::ep::EpChainConfig::for_model_id(&id);
+    let cfg = greencam_ai::ep::EpChainConfig::for_model_path(&id, &path);
     match greencam_ai::ep::precompile_model(&path, &cfg) {
         Ok(_) => Some(ExitCode::SUCCESS),
         Err(err) => {

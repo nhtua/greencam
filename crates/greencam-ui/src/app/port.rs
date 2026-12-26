@@ -143,6 +143,7 @@ pub struct AiTelemetryView {
     pub cpu_ep_clamped: bool,
     pub active_capabilities: u32,
     pub active_model_id: Option<String>,
+    pub active_model_input_size: Option<(u32, u32)>,
     pub active_model_sha256_prefix: Option<String>,
     pub model_loading: bool,
     pub warmup_ms: Option<f32>,
@@ -167,6 +168,7 @@ pub enum ModelManagerAction {
         model_id: String,
         source_path: PathBuf,
         input_side: u32,
+        export_fp16: bool,
     },
     Select {
         model_id: String,
@@ -330,6 +332,8 @@ pub trait PipelinePort {
     fn poll_control_timing_ns(&self) -> u32 {
         0
     }
+    /// Set shared matte contour smoothing / anti-aliasing strength (`0.0..=1.0`).
+    fn set_matte_smooth(&mut self, _smooth: f32) {}
 }
 
 /// Deterministic headless [`PipelinePort`] (spec §6.3): records every call

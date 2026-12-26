@@ -52,8 +52,11 @@
 //!   `Apache-2.0 OR GPL-2.0-only`).
 
 use std::borrow::Cow;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use greencam_core::{EpName, PipelineError};
@@ -114,6 +117,454 @@ impl Default for EpChainConfig {
     }
 }
 
+/// Detected weight/graph precision of an ONNX model file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum OnnxPrecision {
+    Fp32,
+    Fp16,
+    Bf16,
+    Int8,
+    Fp8,
+    Int4,
+}
+
+impl OnnxPrecision {
+    /// Human-readable precision label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fp32 => "fp32",
+            Self::Fp16 => "fp16",
+            Self::Bf16 => "bf16",
+            Self::Int8 => "int8",
+            Self::Fp8 => "fp8",
+            Self::Int4 => "int4",
+        }
+    }
+}
+
+/// Summary of an ONNX file's header metadata inspected without loading weight payloads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OnnxHeaderInfo {
+    pub precision: OnnxPrecision,
+    pub primary_input_elem_type: Option<u64>,
+    pub primary_output_elem_type: Option<u64>,
+    pub is_rvm_graph: bool,
+    pub is_ben3_graph: bool,
+}
+
+/// Human-readable label for an ONNX `TensorProto.DataType` enum value.
+pub const fn onnx_elem_type_label(elem_type: u64) -> &'static str {
+    match elem_type {
+        1 => "FP32",
+        2 => "UINT8",
+        3 => "INT8",
+        4 => "UINT16",
+        5 => "INT16",
+        6 => "INT32",
+        7 => "INT64",
+        9 => "BOOL",
+        10 => "FP16",
+        11 => "FP64",
+        16 => "BF16",
+        17..=20 => "FP8",
+        21..=22 => "INT4",
+        23 => "FP4",
+        _ => "unsupported",
+    }
+}
+
+#[derive(Default)]
+struct OnnxPrecisionCounts {
+    has_int8_quant_ops: bool,
+    has_int4_quant_ops: bool,
+    fp32_elems: u64,
+    fp16_elems: u64,
+    bf16_elems: u64,
+    int8_elems: u64,
+    fp8_elems: u64,
+    int4_elems: u64,
+    io_fp32: u64,
+    io_fp16: u64,
+    io_bf16: u64,
+    io_int8: u64,
+    io_fp8: u64,
+    io_int4: u64,
+    input_count: usize,
+    has_r1i_input: bool,
+    has_ben3_rope: bool,
+    has_ben3_mask_heads: bool,
+    primary_input_elem_type: Option<u64>,
+    primary_output_elem_type: Option<u64>,
+}
+
+impl OnnxPrecisionCounts {
+    fn resolve(&self) -> Option<OnnxPrecision> {
+        let float_total = self
+            .fp32_elems
+            .saturating_add(self.fp16_elems)
+            .saturating_add(self.bf16_elems);
+        if self.has_int4_quant_ops || (self.int4_elems > 0 && self.int4_elems >= float_total) {
+            return Some(OnnxPrecision::Int4);
+        }
+        if self.fp8_elems > 0 && self.fp8_elems >= float_total {
+            return Some(OnnxPrecision::Fp8);
+        }
+        if self.has_int8_quant_ops || (self.int8_elems > 0 && self.int8_elems > float_total) {
+            return Some(OnnxPrecision::Int8);
+        }
+        if self.fp16_elems > 0
+            && self.fp16_elems >= self.fp32_elems
+            && self.fp16_elems >= self.bf16_elems
+        {
+            return Some(OnnxPrecision::Fp16);
+        }
+        if self.bf16_elems > 0 && self.bf16_elems >= self.fp32_elems {
+            return Some(OnnxPrecision::Bf16);
+        }
+        if self.fp32_elems > 0 {
+            return Some(OnnxPrecision::Fp32);
+        }
+        if self.io_int4 > 0 {
+            return Some(OnnxPrecision::Int4);
+        }
+        if self.io_fp8 > 0 {
+            return Some(OnnxPrecision::Fp8);
+        }
+        if self.io_int8 > 0 && self.io_int8 >= self.io_fp32 && self.io_int8 >= self.io_fp16 {
+            return Some(OnnxPrecision::Int8);
+        }
+        if self.io_fp16 > 0 && self.io_fp16 >= self.io_fp32 && self.io_fp16 >= self.io_bf16 {
+            return Some(OnnxPrecision::Fp16);
+        }
+        if self.io_bf16 > 0 && self.io_bf16 >= self.io_fp32 {
+            return Some(OnnxPrecision::Bf16);
+        }
+        if self.io_fp32 > 0 {
+            return Some(OnnxPrecision::Fp32);
+        }
+        None
+    }
+}
+
+fn read_pb_varint(file: &mut File, pos: &mut u64, end: u64) -> Option<u64> {
+    let mut result = 0u64;
+    let mut shift = 0u32;
+    let mut byte = [0u8; 1];
+    while *pos < end && shift < 70 {
+        file.read_exact(&mut byte).ok()?;
+        *pos += 1;
+        let b = byte[0];
+        if shift == 63 && b > 1 {
+            return None;
+        }
+        result |= u64::from(b & 0x7f) << shift;
+        if b & 0x80 == 0 {
+            return Some(result);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn skip_pb_field(file: &mut File, wire: u64, pos: &mut u64, end: u64) -> Option<()> {
+    let skip_len = match wire {
+        0 => {
+            read_pb_varint(file, pos, end)?;
+            return Some(());
+        }
+        1 => 8u64,
+        2 => read_pb_varint(file, pos, end)?,
+        5 => 4u64,
+        _ => return None,
+    };
+    if skip_len > end.saturating_sub(*pos) {
+        return None;
+    }
+    *pos += skip_len;
+    file.seek(SeekFrom::Start(*pos)).ok()?;
+    Some(())
+}
+
+fn read_pb_len_end(file: &mut File, pos: &mut u64, end: u64) -> Option<u64> {
+    let len = read_pb_varint(file, pos, end)?;
+    if len > end.saturating_sub(*pos) {
+        return None;
+    }
+    Some(*pos + len)
+}
+
+fn is_int8_quant_op_type(op_type: &str) -> bool {
+    op_type.starts_with("QLinear")
+        || matches!(
+            op_type,
+            "QuantizeLinear"
+                | "DequantizeLinear"
+                | "DynamicQuantizeLinear"
+                | "ConvInteger"
+                | "MatMulInteger"
+        )
+}
+
+fn is_int4_quant_op_type(op_type: &str) -> bool {
+    matches!(op_type, "MatMulNBits" | "MatMul4Bits")
+}
+
+fn mark_ben3_marker(name: &str, counts: &mut OnnxPrecisionCounts) {
+    if name.contains("rope_embeddings") {
+        counts.has_ben3_rope = true;
+    }
+    if name.contains("mask_heads") {
+        counts.has_ben3_mask_heads = true;
+    }
+}
+
+fn scan_node_proto(
+    file: &mut File,
+    pos: &mut u64,
+    end: u64,
+    counts: &mut OnnxPrecisionCounts,
+) -> Option<()> {
+    while *pos < end {
+        let tag = read_pb_varint(file, pos, end)?;
+        let field = tag >> 3;
+        let wire = tag & 0x7;
+        if (field == 3 || field == 4) && wire == 2 {
+            let len = read_pb_varint(file, pos, end)?;
+            if len > end.saturating_sub(*pos) {
+                return None;
+            }
+            if len <= 128 {
+                let mut buf = [0u8; 128];
+                let n = len as usize;
+                file.read_exact(&mut buf[..n]).ok()?;
+                *pos += len;
+                if let Ok(text) = std::str::from_utf8(&buf[..n]) {
+                    if field == 3 {
+                        mark_ben3_marker(text, counts);
+                    } else if is_int4_quant_op_type(text) {
+                        counts.has_int4_quant_ops = true;
+                    } else if is_int8_quant_op_type(text) {
+                        counts.has_int8_quant_ops = true;
+                    }
+                }
+            } else {
+                *pos += len;
+                file.seek(SeekFrom::Start(*pos)).ok()?;
+            }
+        } else {
+            skip_pb_field(file, wire, pos, end)?;
+        }
+    }
+    Some(())
+}
+
+fn scan_tensor_proto(
+    file: &mut File,
+    pos: &mut u64,
+    end: u64,
+    counts: &mut OnnxPrecisionCounts,
+) -> Option<()> {
+    let mut data_type = 0u64;
+    let mut elems = 1u64;
+    while *pos < end {
+        let tag = read_pb_varint(file, pos, end)?;
+        let field = tag >> 3;
+        let wire = tag & 0x7;
+        match (field, wire) {
+            (1, 0) => {
+                let dim = read_pb_varint(file, pos, end)?;
+                elems = elems.saturating_mul(dim);
+            }
+            (1, 2) => {
+                let sub_end = read_pb_len_end(file, pos, end)?;
+                while *pos < sub_end {
+                    let dim = read_pb_varint(file, pos, sub_end)?;
+                    elems = elems.saturating_mul(dim);
+                }
+            }
+            (2, 0) => {
+                data_type = read_pb_varint(file, pos, end)?;
+            }
+            (8, 2) => {
+                let len = read_pb_varint(file, pos, end)?;
+                if len > end.saturating_sub(*pos) {
+                    return None;
+                }
+                if len <= 128 {
+                    let mut buf = [0u8; 128];
+                    let n = len as usize;
+                    file.read_exact(&mut buf[..n]).ok()?;
+                    *pos += len;
+                    if let Ok(name) = std::str::from_utf8(&buf[..n]) {
+                        mark_ben3_marker(name, counts);
+                    }
+                } else {
+                    *pos += len;
+                    file.seek(SeekFrom::Start(*pos)).ok()?;
+                }
+            }
+            _ => skip_pb_field(file, wire, pos, end)?,
+        }
+    }
+    match data_type {
+        1 => counts.fp32_elems = counts.fp32_elems.saturating_add(elems),
+        2 | 3 => counts.int8_elems = counts.int8_elems.saturating_add(elems),
+        10 => counts.fp16_elems = counts.fp16_elems.saturating_add(elems),
+        16 => counts.bf16_elems = counts.bf16_elems.saturating_add(elems),
+        17..=20 => counts.fp8_elems = counts.fp8_elems.saturating_add(elems),
+        21..=28 => counts.int4_elems = counts.int4_elems.saturating_add(elems),
+        _ => {}
+    }
+    Some(())
+}
+
+fn scan_value_info_proto(
+    file: &mut File,
+    pos: &mut u64,
+    end: u64,
+    is_input: bool,
+    counts: &mut OnnxPrecisionCounts,
+) -> Option<()> {
+    if is_input {
+        counts.input_count = counts.input_count.saturating_add(1);
+    }
+    while *pos < end {
+        let tag = read_pb_varint(file, pos, end)?;
+        let field = tag >> 3;
+        let wire = tag & 0x7;
+        if field == 1 && wire == 2 && is_input {
+            let len = read_pb_varint(file, pos, end)?;
+            if len > end.saturating_sub(*pos) {
+                return None;
+            }
+            if len <= 64 {
+                let mut buf = [0u8; 64];
+                let n = len as usize;
+                file.read_exact(&mut buf[..n]).ok()?;
+                *pos += len;
+                if &buf[..n] == b"r1i" {
+                    counts.has_r1i_input = true;
+                }
+            } else {
+                *pos += len;
+                file.seek(SeekFrom::Start(*pos)).ok()?;
+            }
+        } else if field == 2 && wire == 2 {
+            let type_end = read_pb_len_end(file, pos, end)?;
+            while *pos < type_end {
+                let t_tag = read_pb_varint(file, pos, type_end)?;
+                let t_field = t_tag >> 3;
+                let t_wire = t_tag & 0x7;
+                if t_field == 1 && t_wire == 2 {
+                    let tensor_end = read_pb_len_end(file, pos, type_end)?;
+                    while *pos < tensor_end {
+                        let tt_tag = read_pb_varint(file, pos, tensor_end)?;
+                        let tt_field = tt_tag >> 3;
+                        let tt_wire = tt_tag & 0x7;
+                        if tt_field == 1 && tt_wire == 0 {
+                            let elem_type = read_pb_varint(file, pos, tensor_end)?;
+                            if elem_type != 0 {
+                                if is_input && counts.primary_input_elem_type.is_none() {
+                                    counts.primary_input_elem_type = Some(elem_type);
+                                } else if !is_input && counts.primary_output_elem_type.is_none() {
+                                    counts.primary_output_elem_type = Some(elem_type);
+                                }
+                            }
+                            match elem_type {
+                                1 => counts.io_fp32 += 1,
+                                2 | 3 => counts.io_int8 += 1,
+                                10 => counts.io_fp16 += 1,
+                                16 => counts.io_bf16 += 1,
+                                17..=20 => counts.io_fp8 += 1,
+                                21..=28 => counts.io_int4 += 1,
+                                _ => {}
+                            }
+                        } else {
+                            skip_pb_field(file, tt_wire, pos, tensor_end)?;
+                        }
+                    }
+                } else {
+                    skip_pb_field(file, t_wire, pos, type_end)?;
+                }
+            }
+        } else {
+            skip_pb_field(file, wire, pos, end)?;
+        }
+    }
+    Some(())
+}
+
+/// Inspects an ONNX file's protobuf headers without loading weight payloads to detect its
+/// effective precision and primary I/O tensor dtypes. Returns `None` if unreadable or not
+/// a valid ONNX protobuf.
+pub fn inspect_onnx_header(model_path: &Path) -> Option<OnnxHeaderInfo> {
+    let mut file = File::open(model_path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len == 0 {
+        return None;
+    }
+    let mut pos = 0u64;
+    let mut counts = OnnxPrecisionCounts::default();
+    let mut saw_graph = false;
+
+    while pos < file_len {
+        let tag = read_pb_varint(&mut file, &mut pos, file_len)?;
+        let field = tag >> 3;
+        let wire = tag & 0x7;
+        if field == 7 && wire == 2 {
+            saw_graph = true;
+            let graph_end = read_pb_len_end(&mut file, &mut pos, file_len)?;
+            while pos < graph_end {
+                let g_tag = read_pb_varint(&mut file, &mut pos, graph_end)?;
+                let g_field = g_tag >> 3;
+                let g_wire = g_tag & 0x7;
+                match (g_field, g_wire) {
+                    (1, 2) => {
+                        let sub_end = read_pb_len_end(&mut file, &mut pos, graph_end)?;
+                        scan_node_proto(&mut file, &mut pos, sub_end, &mut counts)?;
+                    }
+                    (5, 2) => {
+                        let sub_end = read_pb_len_end(&mut file, &mut pos, graph_end)?;
+                        scan_tensor_proto(&mut file, &mut pos, sub_end, &mut counts)?;
+                    }
+                    (11, 2) => {
+                        let sub_end = read_pb_len_end(&mut file, &mut pos, graph_end)?;
+                        scan_value_info_proto(&mut file, &mut pos, sub_end, true, &mut counts)?;
+                    }
+                    (12, 2) => {
+                        let sub_end = read_pb_len_end(&mut file, &mut pos, graph_end)?;
+                        scan_value_info_proto(&mut file, &mut pos, sub_end, false, &mut counts)?;
+                    }
+                    _ => skip_pb_field(&mut file, g_wire, &mut pos, graph_end)?,
+                }
+            }
+        } else {
+            skip_pb_field(&mut file, wire, &mut pos, file_len)?;
+        }
+    }
+
+    let precision = saw_graph.then(|| counts.resolve()).flatten()?;
+    Some(OnnxHeaderInfo {
+        precision,
+        primary_input_elem_type: counts.primary_input_elem_type,
+        primary_output_elem_type: counts.primary_output_elem_type,
+        is_rvm_graph: counts.has_r1i_input || counts.input_count == 6,
+        is_ben3_graph: counts.has_ben3_rope && counts.has_ben3_mask_heads,
+    })
+}
+
+/// Returns `true` when ONNX Runtime initializes and reports `MIGraphX` EP available.
+pub fn migraphx_ep_available() -> bool {
+    init_environment().is_ok() && ep_is_available(EpName::MiGraphX).unwrap_or(false)
+}
+
+/// Inspects an ONNX file's protobuf headers without loading weight payloads to detect its
+/// effective precision (`fp32`, `fp16`, `bf16`, `int8`, `fp8`, or `int4`). Returns `None`
+/// if unreadable or not a valid ONNX protobuf.
+pub fn detect_onnx_precision(model_path: &Path) -> Option<OnnxPrecision> {
+    inspect_onnx_header(model_path).map(|info| info.precision)
+}
+
 impl EpChainConfig {
     /// Returns the default EP chain configured for `model_id` (disables MIGraphX FP16
     /// re-quantization on catalog entries already stored in FP16 to avoid double-quantization).
@@ -121,6 +572,22 @@ impl EpChainConfig {
         let is_fp16 = crate::catalog::lookup_downloadable(model_id).is_some_and(|e| e.is_fp16);
         Self {
             migraphx_fp16: !is_fp16,
+            ..Self::default()
+        }
+    }
+
+    /// Returns the default EP chain configured for `model_id` and its on-disk `model_path`.
+    ///
+    /// Inspects the ONNX graph's actual weight/op precision so imported FP16, BF16, and INT8
+    /// models are not double-quantized by MIGraphX FP16 mode. Falls back to
+    /// [`Self::for_model_id`] when the file cannot be inspected.
+    pub fn for_model_path(model_id: &str, model_path: &Path) -> Self {
+        let migraphx_fp16 = match inspect_onnx_header(model_path) {
+            Some(info) => info.precision == OnnxPrecision::Fp32,
+            None => !crate::catalog::lookup_downloadable(model_id).is_some_and(|e| e.is_fp16),
+        };
+        Self {
+            migraphx_fp16,
             ..Self::default()
         }
     }
@@ -504,15 +971,130 @@ fn build_session_once(
     Ok((session, selected_ep))
 }
 
+fn next_migraphx_disable_passes(current: Option<&str>, stderr: &str) -> Option<String> {
+    if !stderr.contains("simplify_algebra") {
+        return None;
+    }
+    let existing = current.unwrap_or("").trim();
+    if existing.split(',').any(|p| p.trim() == "simplify_algebra") {
+        return None;
+    }
+    if existing.is_empty() {
+        Some("simplify_algebra".to_owned())
+    } else {
+        Some(format!("{existing},simplify_algebra"))
+    }
+}
+
+fn precompile_exe_path() -> Option<PathBuf> {
+    std::env::current_exe().ok().filter(|p| {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s == "greencam")
+    })
+}
+
+fn emit_stderr_tail(stderr: &str, on_log: &mut dyn FnMut(&str)) {
+    for line in stderr
+        .lines()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        if !line.trim().is_empty() {
+            on_log(line);
+        }
+    }
+}
+
+/// Runs `exe --precompile-model <model_path> --model-id <model_id>` in an isolated subprocess so
+/// native C++ `SIGABRT`s inside MIGraphX never terminate the studio UI process.
+///
+/// If MIGraphX aborts in its `simplify_algebra` pass, retries once with
+/// `MIGRAPHX_DISABLE_PASSES=simplify_algebra` (preserving any existing passes).
+pub fn run_precompile_subprocess(
+    exe: &Path,
+    model_path: &Path,
+    model_id: &str,
+    on_log: &mut dyn FnMut(&str),
+) -> Result<(), PipelineError> {
+    let existing_disable = std::env::var("MIGRAPHX_DISABLE_PASSES").ok();
+    let mut disable_override: Option<String> = None;
+
+    for attempt in 0..2 {
+        let mut cmd = Command::new(exe);
+        cmd.arg("--precompile-model")
+            .arg(model_path)
+            .arg("--model-id")
+            .arg(model_id)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(passes) = &disable_override {
+            cmd.env("MIGRAPHX_DISABLE_PASSES", passes);
+        }
+        let output = cmd.output().map_err(|err| {
+            PipelineError::ModelLoadFailed(Cow::Owned(format!(
+                "failed to spawn precompile subprocess: {err}"
+            )))
+        })?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if attempt == 0 {
+            if let Some(next_passes) =
+                next_migraphx_disable_passes(existing_disable.as_deref(), &stderr)
+            {
+                on_log(&format!(
+                    "[greencam-ai] MIGraphX hit simplify_algebra bug; retrying with MIGRAPHX_DISABLE_PASSES={next_passes}"
+                ));
+                disable_override = Some(next_passes);
+                continue;
+            }
+        }
+        emit_stderr_tail(&stderr, on_log);
+        let detail = stderr
+            .lines()
+            .rev()
+            .find(|l| l.contains("[ERROR]") || l.contains("Assertion") || l.contains("failed"))
+            .map(str::trim)
+            .unwrap_or("");
+        return Err(PipelineError::ModelLoadFailed(Cow::Owned(
+            if detail.is_empty() {
+                format!("precompile subprocess exited with status {}", output.status)
+            } else {
+                format!(
+                    "precompile subprocess exited with status {}: {detail}",
+                    output.status
+                )
+            },
+        )));
+    }
+
+    unreachable!("loop returns on attempt 1")
+}
+
 /// Builds an `ort::session::Session` registering execution providers in exact `AM-28` order.
 ///
 /// When MIGraphX is active and `cfg.migraphx_cache_dir` is set, loads a fresh compiled `.mxr`
-/// binary if present (retrying with a fresh compile if loading fails), otherwise compiles and
-/// atomically saves one for subsequent fast startups.
+/// binary if present (retrying with a fresh compile if loading fails). Uncached MIGraphX
+/// compilation runs in an isolated `greencam --precompile-model` subprocess when available so a
+/// native MIGraphX `SIGABRT` cannot crash the studio UI process.
 pub fn build_session(
     env: &Environment,
     model_path: &Path,
     cfg: &EpChainConfig,
+) -> Result<(Session, EpName), PipelineError> {
+    build_session_inner(env, model_path, cfg, true)
+}
+
+fn build_session_inner(
+    env: &Environment,
+    model_path: &Path,
+    cfg: &EpChainConfig,
+    isolate_migraphx_compile: bool,
 ) -> Result<(Session, EpName), PipelineError> {
     let thread_cfg = SessionThreadConfig::from_chain_config(cfg);
     let xnnpack_available = ep_is_available(EpName::Xnnpack).unwrap_or(false);
@@ -554,6 +1136,31 @@ pub fn build_session(
                 }
             }
         }
+        if isolate_migraphx_compile {
+            if let Some(exe) = precompile_exe_path() {
+                let model_id = model_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                let mut log_line = |line: &str| eprintln!("{line}");
+                if let Err(err) =
+                    run_precompile_subprocess(&exe, model_path, model_id, &mut log_line)
+                {
+                    let _ = std::fs::remove_file(&tmp_mxr);
+                    return Err(err);
+                }
+                if is_fresh_cache_file(&final_mxr, model_path) {
+                    return build_session_once(
+                        env,
+                        model_path,
+                        cfg,
+                        xnnpack_available,
+                        &thread_cfg,
+                        Some(MiGraphXCacheMode::Load(&final_mxr)),
+                    );
+                }
+            }
+        }
         let _ = std::fs::remove_file(&tmp_mxr);
         let res = build_session_once(
             env,
@@ -591,7 +1198,7 @@ pub fn precompile_model(model_path: &Path, cfg: &EpChainConfig) -> Result<bool, 
     if !ep_is_available(EpName::MiGraphX).unwrap_or(false) {
         return Ok(false);
     }
-    let (session, _ep) = build_session(&env, model_path, cfg)?;
+    let (session, _ep) = build_session_inner(&env, model_path, cfg, false)?;
     drop(session);
     Ok(true)
 }
@@ -690,6 +1297,151 @@ mod tests {
         }
     }
 
+    fn pb_varint(out: &mut Vec<u8>, mut val: u64) {
+        loop {
+            let mut byte = (val & 0x7f) as u8;
+            val >>= 7;
+            if val != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if val == 0 {
+                break;
+            }
+        }
+    }
+
+    fn pb_len(out: &mut Vec<u8>, field: u64, payload: &[u8]) {
+        pb_varint(out, (field << 3) | 2);
+        pb_varint(out, payload.len() as u64);
+        out.extend_from_slice(payload);
+    }
+
+    fn pb_tensor(dims: &[u64], data_type: u64, raw_len: usize) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut packed = Vec::new();
+        for &d in dims {
+            pb_varint(&mut packed, d);
+        }
+        pb_len(&mut buf, 1, &packed);
+        pb_varint(&mut buf, 2 << 3);
+        pb_varint(&mut buf, data_type);
+        pb_len(&mut buf, 9, &vec![0u8; raw_len]);
+        buf
+    }
+
+    fn pb_value_info(elem_type: u64) -> Vec<u8> {
+        let mut tensor_type = Vec::new();
+        pb_varint(&mut tensor_type, 1 << 3);
+        pb_varint(&mut tensor_type, elem_type);
+        let mut type_proto = Vec::new();
+        pb_len(&mut type_proto, 1, &tensor_type);
+        let mut vi = Vec::new();
+        pb_len(&mut vi, 2, &type_proto);
+        vi
+    }
+
+    fn pb_node(op_type: &str) -> Vec<u8> {
+        let mut node = Vec::new();
+        pb_len(&mut node, 4, op_type.as_bytes());
+        node
+    }
+
+    fn pb_model(nodes: &[&str], initializers: &[Vec<u8>], io_types: &[u64]) -> Vec<u8> {
+        let mut graph = Vec::new();
+        for op in nodes {
+            pb_len(&mut graph, 1, &pb_node(op));
+        }
+        for init in initializers {
+            pb_len(&mut graph, 5, init);
+        }
+        for &dt in io_types {
+            pb_len(&mut graph, 11, &pb_value_info(dt));
+        }
+        let mut model = Vec::new();
+        pb_len(&mut model, 7, &graph);
+        model
+    }
+
+    #[test]
+    fn detect_onnx_precision_and_for_model_path_handle_all_precisions() {
+        let dir = std::env::temp_dir().join(format!("greencam_ep_prec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write = |name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+
+        // FP16 model with keep_io_types=True (FP32 graph input + dominant FP16 weights).
+        let mixed_fp16 = write(
+            "model.fp16.onnx",
+            &pb_model(
+                &["Cast", "Conv"],
+                &[pb_tensor(&[16, 16], 10, 512), pb_tensor(&[4], 1, 16)],
+                &[1],
+            ),
+        );
+        assert_eq!(
+            detect_onnx_precision(&mixed_fp16),
+            Some(OnnxPrecision::Fp16)
+        );
+        assert!(!EpChainConfig::for_model_path("custom", &mixed_fp16).migraphx_fp16);
+
+        // Pure FP32 model.
+        let fp32 = write(
+            "custom.fp32.onnx",
+            &pb_model(&["Conv"], &[pb_tensor(&[8, 8], 1, 256)], &[1]),
+        );
+        assert_eq!(detect_onnx_precision(&fp32), Some(OnnxPrecision::Fp32));
+        assert!(EpChainConfig::for_model_path("custom", &fp32).migraphx_fp16);
+
+        // BF16 model.
+        let bf16 = write(
+            "custom.bf16.onnx",
+            &pb_model(&["Conv"], &[pb_tensor(&[8, 8], 16, 128)], &[16]),
+        );
+        assert_eq!(detect_onnx_precision(&bf16), Some(OnnxPrecision::Bf16));
+        assert!(!EpChainConfig::for_model_path("custom", &bf16).migraphx_fp16);
+
+        // INT8 QDQ model (has QuantizeLinear/DequantizeLinear despite FP32 scales).
+        let int8 = write(
+            "custom.int8.onnx",
+            &pb_model(
+                &["QuantizeLinear", "DequantizeLinear", "Conv"],
+                &[pb_tensor(&[4], 1, 16), pb_tensor(&[2, 2], 3, 4)],
+                &[1],
+            ),
+        );
+        assert_eq!(detect_onnx_precision(&int8), Some(OnnxPrecision::Int8));
+        assert!(!EpChainConfig::for_model_path("custom", &int8).migraphx_fp16);
+
+        // FP8 and INT4 models.
+        let fp8 = write(
+            "custom.fp8.onnx",
+            &pb_model(&["Conv"], &[pb_tensor(&[8, 8], 17, 64)], &[1]),
+        );
+        assert_eq!(detect_onnx_precision(&fp8), Some(OnnxPrecision::Fp8));
+        assert!(!EpChainConfig::for_model_path("custom", &fp8).migraphx_fp16);
+
+        let int4 = write(
+            "custom.int4.onnx",
+            &pb_model(&["MatMulNBits"], &[pb_tensor(&[8, 8], 1, 64)], &[1]),
+        );
+        assert_eq!(detect_onnx_precision(&int4), Some(OnnxPrecision::Int4));
+        assert!(!EpChainConfig::for_model_path("custom", &int4).migraphx_fp16);
+
+        // Unparseable bytes fall back cleanly to catalog metadata.
+        let bad = write("fake.onnx", b"fake-onnx-payload");
+        assert_eq!(detect_onnx_precision(&bad), None);
+        assert!(EpChainConfig::for_model_path("matting.ben3.v1", &bad).migraphx_fp16);
+        assert!(EpChainConfig::for_model_path("custom", &bad).migraphx_fp16);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn migraphx_compile_threads_is_at_least_half_available_cpus() {
         let cpus = std::thread::available_parallelism()
@@ -730,6 +1482,28 @@ mod tests {
         );
         assert_eq!(cfg.effective_allow_spinning_for(true), "0");
         assert_eq!(cfg.effective_allow_spinning_for(false), "1");
+    }
+
+    #[test]
+    fn next_migraphx_disable_passes_handles_simplify_algebra_once() {
+        let err = "validate_pass: simplify_algebra pass produces invalid program";
+        assert_eq!(
+            next_migraphx_disable_passes(None, err),
+            Some("simplify_algebra".to_owned())
+        );
+        assert_eq!(
+            next_migraphx_disable_passes(Some("eliminate_common_subexpression"), err),
+            Some("eliminate_common_subexpression,simplify_algebra".to_owned())
+        );
+        assert_eq!(
+            next_migraphx_disable_passes(Some("simplify_algebra"), err),
+            None
+        );
+        assert_eq!(
+            next_migraphx_disable_passes(Some("foo, simplify_algebra, bar"), err),
+            None
+        );
+        assert_eq!(next_migraphx_disable_passes(None, "unrelated error"), None);
     }
 
     #[allow(dead_code)]

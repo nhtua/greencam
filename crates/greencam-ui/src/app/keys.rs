@@ -270,6 +270,8 @@ pub enum StrKey {
     MatteFeatherRadius,
     /// MatteEdge control: `"Threshold"`.
     MatteThreshold,
+    /// MatteEdge control: `"Smooth"`.
+    MatteSmooth,
     /// MatteEdge caption: `"Adjusts cutout edge softness in real time."`.
     MatteEdgeCaption,
 
@@ -650,6 +652,12 @@ pub enum StrKey {
     SetupModalVcamLabel,
     /// Setup modal row: `"AI Runtime (libonnxruntime.so)"`.
     SetupModalOrtLabel,
+    /// Setup modal row: `"Python 3 (venv)"`.
+    SetupModalPythonLabel,
+    /// Setup modal row: `"ONNX tools (onnx / onnxsim)"`.
+    SetupModalPythonToolsLabel,
+    /// Setup modal note when only user-space Python tools are missing.
+    SetupModalNoPasswordNote,
     /// Setup modal status badge: `"Ready"`.
     SetupModalReady,
     /// Setup modal status badge: `"Missing"`.
@@ -880,4 +888,6 @@ pub enum StrKey {
     PluginDiagOverruns,
     /// Read-only blend mode suffix for interactive shaders: `"fixed by shader"`.
     BlendFixedByShader,
+    /// Model Manager warning shown before/during heavy local ONNX conversion and GPU compilation.
+    ModelModalHeavyConvertWarning,
 }

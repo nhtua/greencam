@@ -1755,3 +1755,62 @@ fn o_register_interactive_plugin_sets_need_sync_without_config_mutation() {
         assert_eq!(frame.ping_pong_swaps, 0);
     }
 }
+
+#[test]
+fn p_person_cutout_smoothstep_gate_suppresses_low_bleed_and_preserves_passthrough() {
+    let ctx = headless();
+    let matte = MattePipeline::new(ctx.device(), ctx.queue());
+    let mut comp = compositor(&ctx, &matte);
+
+    // Camera: white (linear 1.0). Background: solid black via opaque overlay below cutout.
+    let cam = create_camera_base_texture(ctx.device(), W, H);
+    fill_texture(ctx.device(), ctx.queue(), &cam, |_, _| [255, 255, 255, 255]);
+    let (_bg_tex, bg_view) = solid_asset(ctx.device(), ctx.queue(), [0, 0, 0, 255], 1);
+    let slot = comp.register_overlay_asset(&bg_view);
+    let input = overlay_input(slot);
+
+    let cases = [
+        // (mask_u8, threshold, expected_linear_alpha)
+        // m=153/255=0.60, threshold=0.5 -> u=0.20 -> smoothstep=0.104 (linear would be 0.200)
+        (153u8, 0.5f32, 0.104f32),
+        // m=230/255≈0.902, threshold=0.5 -> u=0.804 -> smoothstep≈0.900 (linear would be 0.804)
+        (230u8, 0.5f32, 0.900f32),
+        // threshold=0.0 passes raw alpha through linearly: 128/255≈0.502
+        (128u8, 0.0f32, 128.0 / 255.0),
+    ];
+
+    for (mask_val, threshold, expected_lin) in cases {
+        matte.upload_mask_r8(
+            ctx.queue(),
+            &vec![mask_val; (MASK_SIZE * MASK_SIZE) as usize],
+        );
+        let mut cfg = config(vec![
+            layer(1, LayerKind::Overlay),
+            layer(2, LayerKind::PersonCutout),
+        ]);
+        cfg.matte_edge = MatteEdge {
+            feather_px: 0,
+            threshold,
+        };
+        comp.sync_pipelines(&cam, &cfg);
+        let mut enc = encoder(ctx.device(), "test-smoothstep-gate");
+        let frame = comp.encode_frame(&mut enc, &cam, &cfg, &[rt_overlay(1, input), rt(2)]);
+        ctx.queue().submit([enc.finish()]);
+        let px = pixel(ctx.device(), ctx.queue(), frame.texture, W / 2, H / 2);
+        let expected_srgb = (linear_to_srgb_channel(expected_lin) * 255.0).round() as i32;
+        let diff = (px[0] as i32 - expected_srgb).abs();
+        assert!(
+            diff <= 3,
+            "mask={mask_val} threshold={threshold}: got srgb {} expected ~{expected_srgb} (lin {expected_lin:.3})",
+            px[0]
+        );
+    }
+}
+
+fn linear_to_srgb_channel(c: f32) -> f32 {
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        c.max(0.0).powf(1.0 / 2.4) * 1.055 - 0.055
+    }
+}

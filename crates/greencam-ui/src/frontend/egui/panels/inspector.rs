@@ -54,6 +54,8 @@ pub enum InspectorAction {
     SetBlendMode { instance_id: u64, blend: BlendMode },
     /// Set the shared cutout edge (controller `set_matte_edge`).
     SetMatteEdge { feather_px: u32, threshold: f32 },
+    /// Set the shared matte contour smoothing strength (controller `set_matte_smooth`).
+    SetMatteSmooth(f32),
     /// Persist changed device prefs (controller `apply_device_prefs`).
     ApplyDevicePrefs(DeviceViewPrefs),
     /// Open the native RVM weights folder picker (shell `rfd` handler for
@@ -437,6 +439,17 @@ fn layer_section(
                 feather_px: edge.feather_px,
                 threshold,
             });
+        }
+
+        let mut smooth = ctrl.matte_smooth();
+        let smooth_resp =
+            ui.add(Slider::new(&mut smooth, 0.0..=1.0).text(strings.get(StrKey::MatteSmooth)));
+        if emits_at_boundary(
+            smooth_resp.drag_stopped(),
+            smooth_resp.changed(),
+            smooth_resp.dragged(),
+        ) {
+            actions.push(InspectorAction::SetMatteSmooth(smooth));
         }
         ui.add(
             egui::Label::new(
@@ -1091,6 +1104,18 @@ fn ai_models_tab(
         if vm.cpu_ep_clamped {
             ui.colored_label(theme::STATE_INFO_TEXT, strings.get(StrKey::M256ClampBadge));
         }
+        if let Some((w, h)) = vm.ai_telemetry.active_model_input_size {
+            let is_custom = vm.ai_telemetry.active_model_id.as_deref() == Some("custom")
+                || ctrl.prefs().model_id == "custom";
+            if w != input || h != input {
+                ui.colored_label(
+                    theme::STATE_INFO_TEXT,
+                    format!("Model native: {w}×{h} (overrides {input})"),
+                );
+            } else if is_custom {
+                ui.weak(format!("Model native: {w}×{h}"));
+            }
+        }
     });
 
     ui.separator();
@@ -1140,8 +1165,7 @@ fn ai_models_tab(
                     ModelTier::LowTierCpu => StrKey::ModelTierLowTier,
                 };
                 let subtitle = format!("{} - {}", entry.display_name, entry.license);
-                let notice = (entry.id == "matting.birefnet_lite.v1")
-                    .then(|| strings.get(StrKey::BiRefNetAmdWarning));
+                let notice = None;
                 let dl_state = vm.ai_telemetry.download_states.get(entry.id);
                 let ready = installed
                     && !matches!(
@@ -1244,7 +1268,7 @@ fn ai_models_tab(
                                 | ModelDownloadState::Failed(_)
                         )
                     );
-                let subtitle = ctrl
+                let base_subtitle = ctrl
                     .prefs()
                     .custom_onnx_path
                     .as_ref()
@@ -1253,6 +1277,10 @@ fn ai_models_tab(
                         || strings.get(StrKey::CustomOnnxNone).to_owned(),
                         |n| n.to_string_lossy().into_owned(),
                     );
+                let subtitle = match (active && ready, vm.ai_telemetry.active_model_input_size) {
+                    (true, Some((w, h))) => format!("{base_subtitle} · {w}×{h}"),
+                    _ => base_subtitle,
+                };
                 compact_model_row(
                     ui,
                     custom_id,
@@ -1285,7 +1313,12 @@ fn ai_models_tab(
             );
         }
         let lower = err.to_ascii_lowercase();
-        if (lower.contains("onnx runtime") || lower.contains("onnxruntime"))
+        if (lower.contains("onnx runtime")
+            || lower.contains("onnxruntime")
+            || lower.contains("python")
+            || lower.contains("venv")
+            || lower.contains("ensurepip")
+            || lower.contains("onnxsim"))
             && ui
                 .small_button(strings.get(StrKey::ActionInstallSystemDeps))
                 .clicked()

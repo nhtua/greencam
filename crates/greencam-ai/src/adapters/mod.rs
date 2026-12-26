@@ -17,10 +17,11 @@ use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::TensorRef;
 
-use crate::ema::TemporalMaskEma;
+use crate::ema::{LargestComponentFilter, TemporalMaskEma};
 use crate::ep::{build_session, EpChainConfig};
 use crate::preprocess::{normalize_rgb8_resized_into, NormSpec, TensorLayout};
 
+pub use crate::catalog::BEN3_MODEL_ID;
 pub use birefnet::{BiRefNetAdapter, BIREFNET_MODEL_ID};
 pub use pp_humansegv2::{PpHumanSegV2Adapter, PP_HUMANSEGV2_MODEL_ID};
 pub use pp_mattingv2::{PpMattingV2Adapter, PP_MATTINGV2_MODEL_ID};
@@ -168,8 +169,10 @@ pub struct StatelessMattingAdapter {
     norm: NormSpec,
     apply_sigmoid: bool,
     input_buf: Vec<f32>,
+    component_filter: LargestComponentFilter,
     ema: TemporalMaskEma,
     logged_run_error: bool,
+    logged_first_output_stats: bool,
 }
 
 impl StatelessMattingAdapter {
@@ -237,8 +240,10 @@ impl StatelessMattingAdapter {
             norm,
             apply_sigmoid,
             input_buf: vec![0.0f32; pixels * 3],
+            component_filter: LargestComponentFilter::new(pixels),
             ema: TemporalMaskEma::new(pixels),
             logged_run_error: false,
+            logged_first_output_stats: false,
         })
     }
 
@@ -372,6 +377,41 @@ impl StatelessMattingAdapter {
                         ));
                     }
 
+                    let id = &self.id;
+                    let logged_stats = &mut self.logged_first_output_stats;
+                    if !*logged_stats && !raw_data.is_empty() {
+                        *logged_stats = true;
+                        let mut nan_count = 0usize;
+                        let mut min_v = f32::INFINITY;
+                        let mut max_v = f32::NEG_INFINITY;
+                        for &v in raw_data.iter().take(pixels) {
+                            if v.is_nan() {
+                                nan_count += 1;
+                            } else {
+                                if v < min_v {
+                                    min_v = v;
+                                }
+                                if v > max_v {
+                                    max_v = v;
+                                }
+                            }
+                        }
+                        if nan_count > 0 || (min_v == max_v) {
+                            eprintln!(
+                                "[greencam-ai] model '{id}' WARNING degenerate first output (shape={shape:?}, min={min_v:.4}, max={max_v:.4}, nan={nan_count}/{pixels})"
+                            );
+                        } else {
+                            eprintln!(
+                                "[greencam-ai] model '{id}' first output range=[{min_v:.4}, {max_v:.4}] (shape={shape:?}, nan=0)"
+                            );
+                        }
+                    }
+
+                    self.component_filter.apply_in_place(
+                        &mut mask_bytes[..pixels],
+                        width as usize,
+                        height as usize,
+                    );
                     self.ema.apply_in_place(mask_bytes);
                     Ok(())
                 })();
@@ -462,6 +502,14 @@ pub fn create_matting_adapter(
 ) -> Result<Box<dyn ModelAdapter>, PipelineError> {
     validate_model_path(cfg)?;
     match cfg.model_id.as_str() {
+        BEN3_MODEL_ID => Ok(Box::new(StatelessMattingAdapter::load_with_spec(
+            env,
+            cfg,
+            512,
+            true,
+            NormSpec::ZeroToOne,
+            false,
+        )?)),
         BIREFNET_MODEL_ID => Ok(Box::new(BiRefNetAdapter::load(env, cfg)?)),
         RVM_MODEL_ID => Ok(Box::new(RvmAdapter::load(env, cfg)?)),
         PP_MATTINGV2_MODEL_ID => Ok(Box::new(PpMattingV2Adapter::load(env, cfg)?)),

@@ -274,6 +274,8 @@ pub struct AppController {
     /// retained (never dropped) so the shell can surface the one-time notice.
     /// `None` on a clean or absent settings file.
     settings_issue: Option<LoadIssue>,
+    /// Shared matte contour smoothing / anti-aliasing (`0.0..=1.0`).
+    matte_smooth: f32,
     // ---- M6 Model Manager & Right Rail state (Device/View scope — never dirty) ----
     right_rail_tab: RightRailTab,
     ai_telemetry: AiTelemetryView,
@@ -306,6 +308,7 @@ impl AppController {
             selected: None,
             mirror_output: true,
             matte_edge: MatteEdge::default(),
+            matte_smooth: 0.0,
             look_name: crate::app::persistence::DEFAULT_LOOK.to_owned(),
             next_instance_id: 1,
             aspect_locks: HashMap::new(),
@@ -529,6 +532,28 @@ impl AppController {
     #[must_use]
     pub fn matte_edge(&self) -> MatteEdge {
         self.matte_edge
+    }
+
+    /// Sets shared matte contour smoothing / anti-aliasing strength (`0.0..=1.0`).
+    /// Uniform write only — never reloads the ONNX model.
+    pub fn set_matte_smooth(&mut self, smooth: f32) {
+        let clamped = if smooth.is_nan() {
+            0.0
+        } else {
+            smooth.clamp(0.0, 1.0)
+        };
+        if clamped.to_bits() == self.matte_smooth.to_bits() {
+            return;
+        }
+        self.matte_smooth = clamped;
+        self.pipeline.set_matte_smooth(clamped);
+        self.bump_revision();
+    }
+
+    /// Returns the current shared matte contour smoothing strength (`0.0..=1.0`).
+    #[must_use]
+    pub fn matte_smooth(&self) -> f32 {
+        self.matte_smooth
     }
 
     // ------------------------------------------------------------------
@@ -878,7 +903,7 @@ impl AppController {
                     | greencam_core::EpName::Rocm
             )
         ) {
-            Some("matting.birefnet_lite.v1")
+            Some("matting.ben3.v1")
         } else {
             Some("matting.pp_mattingv2.v1")
         }
@@ -1051,6 +1076,24 @@ impl AppController {
                             model_id,
                             source_path,
                             input_side: self.prefs.model_input,
+                            export_fp16: true,
+                        });
+                    self.bump_revision();
+                }
+                Vec::new()
+            }
+            UiCommand::ConvertCustom {
+                input_side,
+                export_fp16,
+            } => {
+                if let Some(source_path) = self.prefs.custom_onnx_path.clone() {
+                    self.model_error = None;
+                    self.pipeline
+                        .model_manager_action(ModelManagerAction::ImportAndConvert {
+                            model_id: "custom".to_owned(),
+                            source_path,
+                            input_side,
+                            export_fp16,
                         });
                     self.bump_revision();
                 }
@@ -1187,6 +1230,7 @@ impl AppController {
                     model_id: target_model_id.to_owned(),
                     source_path: canonical.clone(),
                     input_side: self.prefs.model_input,
+                    export_fp16: true,
                 });
         }
 

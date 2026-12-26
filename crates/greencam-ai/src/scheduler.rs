@@ -34,6 +34,10 @@ pub struct InferenceSample {
 pub trait CapabilityRunner: Send {
     fn capability(&self) -> CapabilityId;
     fn active_ep(&self) -> EpName;
+    /// Returns the model's native `(width, height)` input resolution when known.
+    fn input_size(&self) -> Option<(u32, u32)> {
+        None
+    }
     fn run_frame(
         &mut self,
         frame: &ModelInputFrame,
@@ -89,6 +93,11 @@ impl CapabilityRunner for MattingRunner {
 
     fn active_ep(&self) -> EpName {
         self.active_ep
+    }
+
+    fn input_size(&self) -> Option<(u32, u32)> {
+        let spec = self.model.input_spec();
+        (spec.width > 0 && spec.height > 0).then_some((spec.width, spec.height))
     }
 
     fn run_frame(

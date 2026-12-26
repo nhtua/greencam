@@ -306,6 +306,7 @@ impl AiUiState {
             } else {
                 Some(snap.active_model_id.clone())
             };
+            self.view.active_model_input_size = snap.active_model_input_size;
             self.view.model_loading = snap.model_loading;
             self.view.warmup_ms = snap.warmup_ms;
             self.view.mask_seq_lag = snap.mask_seq_lag;
@@ -1320,6 +1321,10 @@ impl PipelinePort for PipelineSession {
         self.negotiated_wire_format
     }
 
+    fn set_matte_smooth(&mut self, smooth: f32) {
+        self.engine.set_matte_smooth(smooth);
+    }
+
     fn poll_ai_telemetry(&self) -> AiTelemetryView {
         self.ai_ui
             .lock()
@@ -1379,13 +1384,16 @@ impl PipelinePort for PipelineSession {
                 model_id,
                 source_path,
                 input_side,
+                export_fp16,
             } => {
                 state.view.download_logs.remove(&model_id);
                 state.last_input_preset = self.config.model_input;
-                match state
-                    .manager
-                    .start_import_and_convert(&model_id, source_path, input_side)
-                {
+                match state.manager.start_import_and_convert(
+                    &model_id,
+                    source_path,
+                    input_side,
+                    export_fp16,
+                ) {
                     Ok(_) => {
                         state.view.download_states.insert(
                             model_id,
@@ -1413,6 +1421,7 @@ impl PipelinePort for PipelineSession {
                     state.selected_user_path = None;
                     state.pending_activate = None;
                     state.view.active_model_id = None;
+                    state.view.active_model_input_size = None;
                     state.view.active_model_sha256_prefix = None;
                     state.view.last_error = None;
                     let cpu_only = state.view.cpu_ep_clamped;

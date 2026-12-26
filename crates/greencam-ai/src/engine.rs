@@ -207,6 +207,7 @@ struct WorkerTelemetry {
     cpu_ep_clamped: bool,
     active_capabilities: u32,
     active_model_id: String,
+    active_model_input_size: Option<(u32, u32)>,
     model_loading: bool,
     warmup_ms: Option<f32>,
     mask_seq_lag: u64,
@@ -224,6 +225,7 @@ impl Default for WorkerTelemetry {
             cpu_ep_clamped: false,
             active_capabilities: 0,
             active_model_id: String::new(),
+            active_model_input_size: None,
             model_loading: false,
             warmup_ms: None,
             mask_seq_lag: 0,
@@ -243,6 +245,7 @@ impl WorkerTelemetry {
             snap.cpu_ep_clamped = self.cpu_ep_clamped;
             snap.active_capabilities = self.active_capabilities;
             snap.active_model_id.clone_from(&self.active_model_id);
+            snap.active_model_input_size = self.active_model_input_size;
             snap.model_loading = self.model_loading;
             snap.warmup_ms = self.warmup_ms;
             snap.mask_seq_lag = self.mask_seq_lag;
@@ -280,7 +283,7 @@ fn try_load_matting(
     let ep_config = if key.cpu_only {
         EpChainConfig::cpu_fallback()
     } else {
-        EpChainConfig::for_model_id(&key.model_id)
+        EpChainConfig::for_model_path(&key.model_id, &model_path)
     };
     let model_cfg = ModelConfig {
         model_id: key.model_id.clone(),
@@ -348,6 +351,7 @@ fn worker_loop(
                         let _ = scheduler.remove_runner(CapabilityId::Matting);
                         current_key = None;
                         telemetry.active_model_id.clear();
+                        telemetry.active_model_input_size = None;
                         telemetry.model_loading = false;
                         telemetry.last_error = None;
                         telemetry.publish(&mut producers);
@@ -358,6 +362,7 @@ fn worker_loop(
                     }
                     reload_count.fetch_add(1, Ordering::AcqRel);
                     telemetry.active_model_id.clone_from(&key.model_id);
+                    telemetry.active_model_input_size = None;
                     telemetry.model_loading = true;
                     telemetry.last_error = None;
                     telemetry.publish(&mut producers);
@@ -372,12 +377,21 @@ fn worker_loop(
                     telemetry.model_loading = false;
                     match load_res {
                         Ok((runner, ep)) => {
-                            eprintln!(
-                                "[greencam-ai] loaded model '{}' ({:?}) on {}",
-                                key.model_id, key.input_preset, ep
-                            );
+                            let native = runner.input_size();
+                            if let Some((w, h)) = native {
+                                eprintln!(
+                                    "[greencam-ai] loaded model '{}' ({:?}, native {w}x{h}) on {ep}",
+                                    key.model_id, key.input_preset
+                                );
+                            } else {
+                                eprintln!(
+                                    "[greencam-ai] loaded model '{}' ({:?}) on {ep}",
+                                    key.model_id, key.input_preset
+                                );
+                            }
                             scheduler.install_runner(runner);
                             telemetry.active_ep = ep;
+                            telemetry.active_model_input_size = native;
                             telemetry.gpu_provider_available = !is_cpu_ep(ep);
                             telemetry.cpu_ep_clamped = is_cpu_ep(ep);
                             telemetry.last_error = None;
@@ -418,6 +432,7 @@ fn worker_loop(
                         telemetry.model_loading = false;
                         match load_res {
                             Ok((runner, ep)) => {
+                                telemetry.active_model_input_size = runner.input_size();
                                 scheduler.install_runner(runner);
                                 telemetry.active_ep = ep;
                                 telemetry.gpu_provider_available = !is_cpu_ep(ep);
@@ -425,6 +440,7 @@ fn worker_loop(
                                 telemetry.last_error = None;
                             }
                             Err(err) => {
+                                telemetry.active_model_input_size = None;
                                 telemetry.last_error = Some(err.to_string());
                             }
                         }
@@ -444,6 +460,7 @@ fn worker_loop(
                         let _ = scheduler.remove_runner(CapabilityId::Matting);
                         current_key = None;
                         telemetry.active_model_id.clear();
+                        telemetry.active_model_input_size = None;
                         telemetry.model_loading = false;
                         telemetry.publish(&mut producers);
                     }
@@ -452,9 +469,11 @@ fn worker_loop(
                 EngineCmd::InstallRunner(runner) => {
                     let ep = runner.active_ep();
                     let cap = runner.capability();
+                    let native = runner.input_size();
                     scheduler.install_runner(runner);
                     if cap == CapabilityId::Matting {
                         telemetry.active_ep = ep;
+                        telemetry.active_model_input_size = native;
                         telemetry.gpu_provider_available = !is_cpu_ep(ep);
                         telemetry.cpu_ep_clamped = is_cpu_ep(ep);
                         telemetry.last_error = None;
@@ -558,6 +577,7 @@ fn worker_loop(
                             key.cpu_only = true;
                             reload_count.fetch_add(1, Ordering::AcqRel);
                             if let Ok((runner, fallback_ep)) = try_load_matting(&models_dir, key) {
+                                telemetry.active_model_input_size = runner.input_size();
                                 scheduler.install_runner(runner);
                                 telemetry.active_ep = fallback_ep;
                                 telemetry.gpu_provider_available = !is_cpu_ep(fallback_ep);

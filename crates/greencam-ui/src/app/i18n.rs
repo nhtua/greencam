@@ -189,6 +189,7 @@ impl StringTable {
             StrKey::MatteEdgeSharedCaption => "Shared cutout edge across all layers",
             StrKey::MatteFeatherRadius => "Feather radius",
             StrKey::MatteThreshold => "Threshold",
+            StrKey::MatteSmooth => "Smooth",
             StrKey::MatteEdgeCaption => "Adjusts cutout edge softness in real time.",
             StrKey::StageCapture => "Capture",
             StrKey::StageUnpack => "Unpack",
@@ -395,6 +396,11 @@ impl StringTable {
             StrKey::SetupModalGpuLabel => "GPU",
             StrKey::SetupModalVcamLabel => "Virtual Camera (v4l2loopback)",
             StrKey::SetupModalOrtLabel => "AI Runtime (libonnxruntime.so)",
+            StrKey::SetupModalPythonLabel => "Python 3 (venv)",
+            StrKey::SetupModalPythonToolsLabel => "ONNX tools (onnx / onnxsim)",
+            StrKey::SetupModalNoPasswordNote => {
+                "Only user-space Python tools are missing — no administrator password is required."
+            }
             StrKey::SetupModalReady => "Ready",
             StrKey::SetupModalMissing => "Missing",
             StrKey::SetupModalPasswordLabel => "Admin password",
@@ -534,6 +540,7 @@ impl StringTable {
             StrKey::PluginDiagTraps => "Traps",
             StrKey::PluginDiagOverruns => "Overruns",
             StrKey::BlendFixedByShader => "fixed by shader",
+            StrKey::ModelModalHeavyConvertWarning => "First-time setup runs heavy local conversion and GPU compilation (it can take several minutes). Your computer may feel slow or briefly unresponsive — keep this window open until it finishes.",
         }
     }
 
@@ -1046,6 +1053,7 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         MatteEdgeSharedCaption,
         MatteFeatherRadius,
         MatteThreshold,
+        MatteSmooth,
         MatteEdgeCaption,
         StageCapture,
         StageUnpack,
@@ -1207,6 +1215,9 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         SetupModalGpuLabel,
         SetupModalVcamLabel,
         SetupModalOrtLabel,
+        SetupModalPythonLabel,
+        SetupModalPythonToolsLabel,
+        SetupModalNoPasswordNote,
         SetupModalReady,
         SetupModalMissing,
         SetupModalPasswordLabel,
@@ -1307,6 +1318,7 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         PluginActionConfirmUninstall,
         PluginErrorTitle,
         PluginErrorBundledCollision,
+        ModelModalHeavyConvertWarning,
     ]
 }
 
