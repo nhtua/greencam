@@ -18,7 +18,7 @@ use egui::{
 };
 
 use greencam_core::budget::SYSTEM_GATE_RAW_YUV_P95_NS;
-use greencam_core::{StageId, StageSummary};
+use greencam_core::{LogChannel, LogLevel, StageId, StageSummary};
 use greencam_plugin::manifest::PluginManifest;
 use greencam_plugin::state::{PluginState, PluginTier};
 
@@ -34,8 +34,22 @@ use crate::frontend::egui::theme;
 pub const BAR_HEIGHT: f32 = 28.0;
 /// Expanded drawer height (`ui-ux` §4.6 + 3 extra rows of text).
 pub const DRAWER_HEIGHT: f32 = 248.0;
+/// Scrollable monospace log area max height inside the expanded drawer when logs are enabled.
+pub const LOG_VIEW_HEIGHT: f32 = 160.0;
+/// Extra vertical space allocated to the drawer when the Log View is enabled.
+pub const LOG_VIEW_EXTRA_HEIGHT: f32 = 216.0;
 /// Responsive breakpoint: tabbed drawer below, 3 columns at/above.
 pub const WIDE_BREAKPOINT: f32 = 1440.0;
+
+/// Total expanded diagnostics height for the given log-view enabled state.
+#[must_use]
+pub const fn drawer_height(log_enabled: bool) -> f32 {
+    if log_enabled {
+        DRAWER_HEIGHT + LOG_VIEW_EXTRA_HEIGHT
+    } else {
+        DRAWER_HEIGHT
+    }
+}
 
 /// Shell-supplied data for bar/drawer cells the frozen contracts don't
 /// carry (capture summary, VRAM, pipeline cache, drops, timestamp source).
@@ -84,6 +98,14 @@ pub enum DiagnosticsAction {
     SetDrawerOpen { open: bool },
     /// Open the Plugin Manager modal on the `Installed` tab.
     OpenPluginManager,
+    /// Enable or disable live in-app log collection (default: disabled).
+    SetLogEnabled { enabled: bool },
+    /// Toggle a log severity level filter.
+    SetLogLevel { level: LogLevel, enabled: bool },
+    /// Toggle a log source channel filter.
+    SetLogChannel { channel: LogChannel, enabled: bool },
+    /// Clear currently buffered in-app logs.
+    ClearLogs,
 }
 
 /// Persistent UI state for the Diagnostics panel (owned by the Task 11
@@ -94,6 +116,16 @@ pub struct DiagnosticsPanelState {
     pub tab: DiagTab,
     /// `Over` gate pill expanded (heaviest-layer detail visible).
     pub gate_pill_expanded: bool,
+    /// Shell-mirrored Log View enabled state (default: `false`), kept in sync
+    /// with `greencam_core::logging::set_enabled` so layout/window-lock math
+    /// stays per-shell and race-free across parallel headless tests.
+    pub log_view_open: bool,
+    /// Timestamp (egui input time) when the user clicked Copy in the log view (2 s feedback).
+    pub logs_copied_at: Option<f64>,
+    /// Last `greencam_core::logging::generation()` folded into `cached_log_text`.
+    pub cached_log_gen: u64,
+    /// Cached formatted log output so quiet frames do zero string allocations.
+    pub cached_log_text: String,
 }
 
 /// Render the diagnostics bar (and the drawer below it when open) into
@@ -325,12 +357,14 @@ fn render_drawer(
     actions: &mut Vec<DiagnosticsAction>,
 ) {
     let wide = ui.available_width() >= WIDE_BREAKPOINT;
-    ScrollArea::vertical()
-        .max_height(DRAWER_HEIGHT)
+    let stats_max_h = (DRAWER_HEIGHT - BAR_HEIGHT - 48.0).max(120.0);
+    Frame::new()
+        .fill(theme::BG_CHROME)
+        .inner_margin(Margin::same(theme::spacing::SM as i8))
         .show(ui, |ui| {
-            Frame::new()
-                .fill(theme::BG_CHROME)
-                .inner_margin(Margin::same(theme::spacing::SM as i8))
+            ScrollArea::vertical()
+                .id_salt("greencam.diagnostics_drawer")
+                .max_height(stats_max_h)
                 .show(ui, |ui| {
                     if wide {
                         ui.columns(3, |columns| {
@@ -370,6 +404,183 @@ fn render_drawer(
                             }
                         }
                     }
+                });
+
+            render_log_view(ui, strings, state, actions);
+        });
+}
+
+fn log_level_key(level: LogLevel) -> StrKey {
+    match level {
+        LogLevel::Error => StrKey::DiagLogsLevelError,
+        LogLevel::Info => StrKey::DiagLogsLevelInfo,
+        LogLevel::Debug => StrKey::DiagLogsLevelDebug,
+    }
+}
+
+fn log_channel_key(channel: LogChannel) -> StrKey {
+    match channel {
+        LogChannel::Ai => StrKey::DiagLogsChannelAi,
+        LogChannel::Gpu => StrKey::DiagLogsChannelGpu,
+        LogChannel::Io => StrKey::DiagLogsChannelIo,
+        LogChannel::Plugin => StrKey::DiagLogsChannelPlugin,
+        LogChannel::Ui => StrKey::DiagLogsChannelUi,
+        LogChannel::Ort => StrKey::DiagLogsChannelOrt,
+        LogChannel::PluginGuest => StrKey::DiagLogsChannelPluginGuest,
+    }
+}
+
+/// Log View pinned at the very bottom of the expanded diagnostics drawer.
+/// Modeled on the Model Manager activity log (`modals.rs`), with an explicit
+/// Enable/Disable switch (default Disabled = zero collection), level filters
+/// (Error/Info/Debug), and channel filters (AI/GPU/I/O/Plugins/UI/ORT).
+fn render_log_view(
+    ui: &mut Ui,
+    strings: &StringTable,
+    state: &mut DiagnosticsPanelState,
+    actions: &mut Vec<DiagnosticsAction>,
+) {
+    let cfg = greencam_core::logging::config_snapshot();
+    ui.separator();
+
+    if !cfg.enabled {
+        if !state.cached_log_text.is_empty() {
+            state.cached_log_text.clear();
+            state.cached_log_text.shrink_to_fit();
+            state.cached_log_gen = 0;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(strings.get(StrKey::DiagLogsHeading));
+            let _ = ui.selectable_label(true, strings.get(StrKey::DiagLogsDisable));
+            if ui
+                .selectable_label(false, strings.get(StrKey::DiagLogsEnable))
+                .clicked()
+            {
+                actions.push(DiagnosticsAction::SetLogEnabled { enabled: true });
+            }
+            ui.weak(strings.get(StrKey::DiagLogsDisabledHint));
+        });
+        return;
+    }
+
+    let current_gen = greencam_core::logging::generation();
+    if current_gen != state.cached_log_gen {
+        let (gen, text) = greencam_core::logging::snapshot_text();
+        state.cached_log_gen = gen;
+        state.cached_log_text = text;
+    }
+
+    let now = ui.ctx().input(|i| i.time);
+    let copied_feedback = if let Some(at) = state.logs_copied_at {
+        let remaining = 2.0 - (now - at);
+        if remaining > 0.0 {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            true
+        } else {
+            state.logs_copied_at = None;
+            false
+        }
+    } else {
+        false
+    };
+
+    ui.horizontal(|ui| {
+        ui.strong(strings.get(StrKey::DiagLogsHeading));
+        if ui
+            .selectable_label(false, strings.get(StrKey::DiagLogsDisable))
+            .clicked()
+        {
+            actions.push(DiagnosticsAction::SetLogEnabled { enabled: false });
+        }
+        let _ = ui.selectable_label(true, strings.get(StrKey::DiagLogsEnable));
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .add_enabled(
+                    !state.cached_log_text.is_empty(),
+                    Button::new(strings.get(StrKey::DiagLogsClear)).small(),
+                )
+                .clicked()
+            {
+                actions.push(DiagnosticsAction::ClearLogs);
+            }
+            let copy_label = strings.get(if copied_feedback {
+                StrKey::FeedbackCopied
+            } else {
+                StrKey::ActionCopy
+            });
+            if ui
+                .add_enabled(
+                    !state.cached_log_text.is_empty(),
+                    Button::new(copy_label).small(),
+                )
+                .on_hover_text(strings.get(StrKey::ActionCopy))
+                .clicked()
+            {
+                ui.ctx().copy_text(state.cached_log_text.clone());
+                state.logs_copied_at = Some(now);
+            }
+        });
+    });
+
+    ui.horizontal_wrapped(|ui| {
+        ui.weak(strings.get(StrKey::DiagLogsLevelsLabel));
+        for level in LogLevel::ALL {
+            let active = cfg.level_enabled(level);
+            if ui
+                .selectable_label(active, strings.get(log_level_key(level)))
+                .clicked()
+            {
+                actions.push(DiagnosticsAction::SetLogLevel {
+                    level,
+                    enabled: !active,
+                });
+            }
+        }
+        ui.separator();
+        ui.weak(strings.get(StrKey::DiagLogsChannelsLabel));
+        for channel in LogChannel::ALL {
+            let active = cfg.channel_enabled(channel);
+            if ui
+                .selectable_label(active, strings.get(log_channel_key(channel)))
+                .clicked()
+            {
+                actions.push(DiagnosticsAction::SetLogChannel {
+                    channel,
+                    enabled: !active,
+                });
+            }
+        }
+    });
+
+    ui.add_space(theme::spacing::XS);
+    Frame::default()
+        .fill(theme::BG_CHROME)
+        .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+        .inner_margin(theme::spacing::SM)
+        .show(ui, |ui| {
+            ScrollArea::vertical()
+                .id_salt("greencam.diagnostics_logs")
+                .max_height(LOG_VIEW_HEIGHT)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    let mut view_text = if state.cached_log_text.is_empty() {
+                        strings.get(StrKey::DiagLogsEmptyHint)
+                    } else {
+                        state.cached_log_text.as_str()
+                    };
+                    ui.add(
+                        egui::TextEdit::multiline(&mut view_text)
+                            .id_salt("greencam.diagnostics_logs_text")
+                            .font(theme::mono_font())
+                            .text_color(theme::TEXT_SECONDARY)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(1)
+                            .frame(Frame::NONE)
+                            .margin(Margin::ZERO)
+                            .interactive(true),
+                    );
                 });
         });
 }
@@ -646,6 +857,12 @@ fn plugins_tab(
             .clicked()
         {
             actions.push(DiagnosticsAction::OpenPluginManager);
+        }
+        if ui
+            .small_button(strings.get(StrKey::ActionInstallSystemDeps))
+            .clicked()
+        {
+            out.push(UiCommand::LaunchSystemSetup);
         }
     });
     for diag in &vm.diagnostics.plugin_diagnostics {

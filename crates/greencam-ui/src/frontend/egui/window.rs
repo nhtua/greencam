@@ -241,7 +241,10 @@ impl EguiBackend {
     ) {
         if result.is_err() && !self.error_logged {
             self.error_logged = true;
-            eprintln!("greencam: egui backend encode error (UI may be stale)");
+            greencam_core::gc_error!(
+                greencam_core::LogChannel::Ui,
+                "egui backend encode error (UI may be stale)"
+            );
         }
     }
 }
@@ -1085,8 +1088,9 @@ impl Studio {
         // instantiate it (`instantiate_layer` requires prior registration).
         let manifests = port.with(|p| p.manifests());
         if manifests.is_empty() {
-            eprintln!(
-                "greencam: no plugins discovered in {:?} (pass --plugins-dir <DIR>)",
+            greencam_core::gc_info!(
+                greencam_core::LogChannel::Plugin,
+                "no plugins discovered in {:?} (pass --plugins-dir <DIR>)",
                 opts.plugins_dirs
             );
         }
@@ -1450,7 +1454,10 @@ impl Studio {
                     ctrl.apply_device_prefs(prefs)
                 });
                 if let Err(err) = result {
-                    eprintln!("greencam: failed to persist RVM weights dir: {err}");
+                    greencam_core::gc_error!(
+                        greencam_core::LogChannel::Ui,
+                        "failed to persist RVM weights dir: {err}"
+                    );
                 }
                 // F39: the picked directory changed device prefs — schedule
                 // the pass that shows the new state.
@@ -1479,7 +1486,7 @@ impl Studio {
                         result,
                         SetupResult::Failed { .. } | SetupResult::Unsupported { .. }
                     ) {
-                        eprintln!("greencam: {summary}");
+                        greencam_core::gc_error!(greencam_core::LogChannel::Io, "{summary}");
                     }
                     self.frontend
                         .update_system_setup_report(diagnose_system_deps());
@@ -1892,7 +1899,10 @@ impl Studio {
             || event_loop.exit(),
         );
         if let Err(err) = result {
-            eprintln!("greencam: failed to remember window size: {err}");
+            greencam_core::gc_error!(
+                greencam_core::LogChannel::Ui,
+                "failed to remember window size: {err}"
+            );
         }
     }
 
@@ -2109,7 +2119,10 @@ impl Studio {
     fn report_device_lost(&mut self, msg: &str) {
         if !self.tdr_reported {
             self.tdr_reported = true;
-            eprintln!("greencam: GPU device lost ({msg}); recovering — preview paused until recovery completes");
+            greencam_core::gc_error!(
+                greencam_core::LogChannel::Gpu,
+                "GPU device lost ({msg}); recovering — preview paused until recovery completes"
+            );
         }
     }
 

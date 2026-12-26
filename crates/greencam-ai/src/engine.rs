@@ -322,14 +322,20 @@ fn worker_loop(
         Ok(_) => {
             let report = crate::ep::EpAvailabilityReport::probe();
             let best = report.first_available(false);
-            eprintln!("[greencam-ai] worker started, best EP: {best}");
+            greencam_core::gc_info!(
+                greencam_core::LogChannel::Ai,
+                "worker started, best EP: {best}"
+            );
             telemetry.active_ep = best;
             telemetry.gpu_provider_available = !is_cpu_ep(best);
             telemetry.cpu_ep_clamped = is_cpu_ep(best);
             telemetry.last_error = None;
         }
         Err(err) => {
-            eprintln!("[greencam-ai] worker started, ORT init failed: {err}");
+            greencam_core::gc_error!(
+                greencam_core::LogChannel::Ai,
+                "worker started, ORT init failed: {err}"
+            );
             telemetry.last_error = Some(err.to_string());
         }
     }
@@ -341,7 +347,10 @@ fn worker_loop(
             match cmd {
                 EngineCmd::UpdateActiveCapabilities(mask) => {
                     if telemetry.active_capabilities != mask {
-                        eprintln!("[greencam-ai] active_capabilities=0x{mask:x}");
+                        greencam_core::gc_debug!(
+                            greencam_core::LogChannel::Ai,
+                            "active_capabilities=0x{mask:x}"
+                        );
                     }
                     telemetry.active_capabilities = mask;
                     telemetry.publish(&mut producers);
@@ -366,8 +375,9 @@ fn worker_loop(
                     telemetry.model_loading = true;
                     telemetry.last_error = None;
                     telemetry.publish(&mut producers);
-                    eprintln!(
-                        "[greencam-ai] loading model '{}' ({:?}, cpu_only={}) from {:?}",
+                    greencam_core::gc_info!(
+                        greencam_core::LogChannel::Ai,
+                        "loading model '{}' ({:?}, cpu_only={}) from {:?}",
                         key.model_id,
                         key.input_preset,
                         key.cpu_only,
@@ -379,14 +389,18 @@ fn worker_loop(
                         Ok((runner, ep)) => {
                             let native = runner.input_size();
                             if let Some((w, h)) = native {
-                                eprintln!(
-                                    "[greencam-ai] loaded model '{}' ({:?}, native {w}x{h}) on {ep}",
-                                    key.model_id, key.input_preset
+                                greencam_core::gc_info!(
+                                    greencam_core::LogChannel::Ai,
+                                    "loaded model '{}' ({:?}, native {w}x{h}) on {ep}",
+                                    key.model_id,
+                                    key.input_preset
                                 );
                             } else {
-                                eprintln!(
-                                    "[greencam-ai] loaded model '{}' ({:?}) on {ep}",
-                                    key.model_id, key.input_preset
+                                greencam_core::gc_info!(
+                                    greencam_core::LogChannel::Ai,
+                                    "loaded model '{}' ({:?}) on {ep}",
+                                    key.model_id,
+                                    key.input_preset
                                 );
                             }
                             scheduler.install_runner(runner);
@@ -400,9 +414,11 @@ fn worker_loop(
                             logged_first_ok = false;
                         }
                         Err(err) => {
-                            eprintln!(
-                                "[greencam-ai] failed to load model '{}' ({:?}): {err}",
-                                key.model_id, key.input_preset
+                            greencam_core::gc_error!(
+                                greencam_core::LogChannel::Ai,
+                                "failed to load model '{}' ({:?}): {err}",
+                                key.model_id,
+                                key.input_preset
                             );
                             telemetry.last_error = Some(err.to_string());
                             current_key = Some(key);
@@ -499,8 +515,9 @@ fn worker_loop(
             let processed = input_rx.try_read_with(|frame| {
                 if !logged_first_frame {
                     logged_first_frame = true;
-                    eprintln!(
-                        "[greencam-ai] first input frame received: {}x{} seq={} ({} bytes)",
+                    greencam_core::gc_debug!(
+                        greencam_core::LogChannel::Ai,
+                        "first input frame received: {}x{} seq={} ({} bytes)",
                         frame.width,
                         frame.height,
                         frame.seq.raw(),
@@ -512,8 +529,9 @@ fn worker_loop(
                     && !logged_missing_runner
                 {
                     logged_missing_runner = true;
-                    eprintln!(
-                        "[greencam-ai] matting active (0x{mask:x}) and frame arrived, but no matting runner is installed (model='{}')",
+                    greencam_core::gc_info!(
+                        greencam_core::LogChannel::Ai,
+                        "matting active (0x{mask:x}) and frame arrived, but no matting runner is installed (model='{}')",
                         telemetry.active_model_id
                     );
                 }
@@ -524,8 +542,9 @@ fn worker_loop(
                         }
                         if !logged_first_ok {
                             logged_first_ok = true;
-                            eprintln!(
-                                "[greencam-ai] first inference ok ({cap:?}) on {}: {:.1} ms (warmup={})",
+                            greencam_core::gc_debug!(
+                                greencam_core::LogChannel::Ai,
+                                "first inference ok ({cap:?}) on {}: {:.1} ms (warmup={})",
                                 sample.ep,
                                 sample.inference_ns as f64 / 1_000_000.0,
                                 sample.is_warmup
@@ -552,11 +571,17 @@ fn worker_loop(
                         last_ok_cap = Some(cap);
                     }
                     Err(PipelineError::ModelRunFailed(ep)) => {
-                        eprintln!("[greencam-ai] {cap:?} run failed on provider {ep}");
+                        greencam_core::gc_error!(
+                            greencam_core::LogChannel::Ai,
+                            "{cap:?} run failed on provider {ep}"
+                        );
                         failed_ep = Some(ep);
                     }
                     Err(err) => {
-                        eprintln!("[greencam-ai] {cap:?} error: {err}");
+                        greencam_core::gc_error!(
+                            greencam_core::LogChannel::Ai,
+                            "{cap:?} error: {err}"
+                        );
                         telemetry.last_error = Some(err.to_string());
                     }
                 });

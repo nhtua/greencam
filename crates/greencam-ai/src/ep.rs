@@ -878,19 +878,50 @@ pub fn init_environment_from(path: &Path) -> Result<Environment, PipelineError> 
             path.display()
         )))
     })?;
-    let log_level = ort_log_level_from_env();
-    if log_level.is_some() {
-        builder = builder.with_logger(std::sync::Arc::new(
-            |lvl: ort::logging::LogLevel, cat: &str, _id: &str, loc: &str, msg: &str| {
-                eprintln!("[ort:{lvl:?}:{cat}] {loc}: {msg}");
-            },
-        ));
-    }
+    builder = builder.with_logger(std::sync::Arc::new(
+        |lvl: ort::logging::LogLevel, cat: &str, _id: &str, loc: &str, msg: &str| {
+            let gc_lvl = match lvl {
+                ort::logging::LogLevel::Verbose => greencam_core::LogLevel::Debug,
+                ort::logging::LogLevel::Info | ort::logging::LogLevel::Warning => {
+                    greencam_core::LogLevel::Info
+                }
+                ort::logging::LogLevel::Error | ort::logging::LogLevel::Fatal => {
+                    greencam_core::LogLevel::Error
+                }
+            };
+            greencam_core::gc_log!(
+                greencam_core::LogChannel::Ort,
+                gc_lvl,
+                "[{lvl:?}:{cat}] {loc}: {msg}"
+            );
+        },
+    ));
     let env = builder.build().map_err(map_load_err)?;
-    if let Some(level) = log_level {
-        env.set_log_level(level);
-    }
+    env.set_log_level(desired_ort_log_level());
     Ok(ORT_ENV.get_or_init(|| env).clone())
+}
+
+/// Maps `greencam_core::logging` state (plus legacy `GREENCAM_ORT_LOG`) to the ORT C++ log floor.
+#[must_use]
+pub fn desired_ort_log_level() -> ort::logging::LogLevel {
+    if let Some(level) =
+        greencam_core::logging::max_active_level_for(greencam_core::LogChannel::Ort)
+    {
+        return match level {
+            greencam_core::LogLevel::Debug => ort::logging::LogLevel::Verbose,
+            greencam_core::LogLevel::Info => ort::logging::LogLevel::Info,
+            greencam_core::LogLevel::Error => ort::logging::LogLevel::Error,
+        };
+    }
+    ort_log_level_from_env().unwrap_or(ort::logging::LogLevel::Fatal)
+}
+
+/// Synchronizes the live ONNX Runtime environment's log level with `greencam_core::logging`.
+/// Safe to call before ORT is initialized (becomes a no-op until init).
+pub fn sync_ort_log_level() {
+    if let Some(env) = ORT_ENV.get() {
+        env.set_log_level(desired_ort_log_level());
+    }
 }
 
 fn ort_log_level_from_env() -> Option<ort::logging::LogLevel> {
@@ -935,8 +966,9 @@ fn build_session_once(
     let compile_threads =
         std::env::var("MIGRAPHX_GPU_COMPILE_PARALLEL").unwrap_or_else(|_| "unset".to_owned());
     let t0 = std::time::Instant::now();
-    eprintln!(
-        "[greencam-ai] build_session: committing {} (cpu_only={}, migraphx_fp16={}, compile_threads={compile_threads}, {mode_label})",
+    greencam_core::gc_debug!(
+        greencam_core::LogChannel::Ai,
+        "build_session: committing {} (cpu_only={}, migraphx_fp16={}, compile_threads={compile_threads}, {mode_label})",
         model_path.display(),
         cfg.cpu_only,
         cfg.migraphx_fp16
@@ -963,8 +995,9 @@ fn build_session_once(
         .copied()
         .find(|&ep| ep_is_available(ep).unwrap_or(false))
         .unwrap_or(EpName::Cpu);
-    eprintln!(
-        "[greencam-ai] build_session: committed in {:.1} ms on {selected_ep} ({mode_label})",
+    greencam_core::gc_info!(
+        greencam_core::LogChannel::Ai,
+        "build_session: committed in {:.1} ms on {selected_ep} ({mode_label})",
         t0.elapsed().as_secs_f64() * 1000.0
     );
 
@@ -1128,8 +1161,9 @@ fn build_session_inner(
             ) {
                 Ok(ok) => return Ok(ok),
                 Err(err) => {
-                    eprintln!(
-                        "[greencam-ai] MIGraphX cache {} failed to load ({err}); recompiling",
+                    greencam_core::gc_info!(
+                        greencam_core::LogChannel::Ai,
+                        "MIGraphX cache {} failed to load ({err}); recompiling",
                         final_mxr.display()
                     );
                     let _ = std::fs::remove_file(&final_mxr);
@@ -1142,7 +1176,9 @@ fn build_session_inner(
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or_default();
-                let mut log_line = |line: &str| eprintln!("{line}");
+                let mut log_line = |line: &str| {
+                    greencam_core::gc_debug!(greencam_core::LogChannel::Ai, "{line}");
+                };
                 if let Err(err) =
                     run_precompile_subprocess(&exe, model_path, model_id, &mut log_line)
                 {
@@ -1504,6 +1540,35 @@ mod tests {
             None
         );
         assert_eq!(next_migraphx_disable_passes(None, "unrelated error"), None);
+    }
+
+    #[test]
+    fn desired_ort_log_level_follows_logging_channel_and_levels() {
+        greencam_core::logging::set_enabled(false);
+        greencam_core::logging::set_channel_enabled(greencam_core::LogChannel::Ort, false);
+        assert_eq!(desired_ort_log_level(), ort::logging::LogLevel::Fatal);
+
+        greencam_core::logging::set_enabled(true);
+        // Ort is off by default when UI logging enables.
+        assert_eq!(desired_ort_log_level(), ort::logging::LogLevel::Fatal);
+
+        greencam_core::logging::set_channel_enabled(greencam_core::LogChannel::Ort, true);
+        greencam_core::logging::set_level_enabled(greencam_core::LogLevel::Error, true);
+        greencam_core::logging::set_level_enabled(greencam_core::LogLevel::Info, false);
+        greencam_core::logging::set_level_enabled(greencam_core::LogLevel::Debug, false);
+        assert_eq!(desired_ort_log_level(), ort::logging::LogLevel::Error);
+
+        greencam_core::logging::set_level_enabled(greencam_core::LogLevel::Info, true);
+        assert_eq!(desired_ort_log_level(), ort::logging::LogLevel::Info);
+
+        greencam_core::logging::set_level_enabled(greencam_core::LogLevel::Debug, true);
+        assert_eq!(desired_ort_log_level(), ort::logging::LogLevel::Verbose);
+
+        // Restore defaults so other tests see clean state.
+        greencam_core::logging::set_level_enabled(greencam_core::LogLevel::Debug, false);
+        greencam_core::logging::set_channel_enabled(greencam_core::LogChannel::Ort, false);
+        greencam_core::logging::set_enabled(false);
+        assert_eq!(desired_ort_log_level(), ort::logging::LogLevel::Fatal);
     }
 
     #[allow(dead_code)]

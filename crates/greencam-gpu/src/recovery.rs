@@ -757,6 +757,11 @@ impl RenderEngine {
             }
         }
         plugin.health = ShaderHealth::Active;
+        greencam_core::gc_info!(
+            greencam_core::LogChannel::Gpu,
+            "unquarantined plugin shader '{}'",
+            plugin.plugin_id
+        );
         if matches!(
             kind,
             PluginShaderKind::Filter | PluginShaderKind::Interactive
@@ -1101,6 +1106,11 @@ impl RenderEngine {
             };
             if plugin.health == ShaderHealth::Active && referenced {
                 plugin.health = ShaderHealth::Quarantined;
+                greencam_core::gc_error!(
+                    greencam_core::LogChannel::Gpu,
+                    "quarantined plugin shader '{}' after GPU device loss",
+                    plugin.plugin_id
+                );
                 quarantined += 1;
             }
         }

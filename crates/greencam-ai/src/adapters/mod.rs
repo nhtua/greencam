@@ -271,9 +271,11 @@ impl StatelessMattingAdapter {
     fn fail_run(&mut self, context: &str, detail: impl std::fmt::Display) -> PipelineError {
         if !self.logged_run_error {
             self.logged_run_error = true;
-            eprintln!(
-                "[greencam-ai] model '{}' {context} failed on provider {}: {detail}",
-                self.id, self.active_ep
+            greencam_core::gc_error!(
+                greencam_core::LogChannel::Ai,
+                "model '{}' {context} failed on provider {}: {detail}",
+                self.id,
+                self.active_ep
             );
         }
         PipelineError::ModelRunFailed(self.active_ep)
@@ -397,12 +399,14 @@ impl StatelessMattingAdapter {
                             }
                         }
                         if nan_count > 0 || (min_v == max_v) {
-                            eprintln!(
-                                "[greencam-ai] model '{id}' WARNING degenerate first output (shape={shape:?}, min={min_v:.4}, max={max_v:.4}, nan={nan_count}/{pixels})"
+                            greencam_core::gc_error!(
+                                greencam_core::LogChannel::Ai,
+                                "model '{id}' degenerate first output (shape={shape:?}, min={min_v:.4}, max={max_v:.4}, nan={nan_count}/{pixels})"
                             );
                         } else {
-                            eprintln!(
-                                "[greencam-ai] model '{id}' first output range=[{min_v:.4}, {max_v:.4}] (shape={shape:?}, nan=0)"
+                            greencam_core::gc_debug!(
+                                greencam_core::LogChannel::Ai,
+                                "model '{id}' first output range=[{min_v:.4}, {max_v:.4}] (shape={shape:?}, nan=0)"
                             );
                         }
                     }

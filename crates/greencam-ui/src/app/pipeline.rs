@@ -996,6 +996,13 @@ fn spawn_output(
                                 last_start = Some((sink_id.clone(), layout));
                                 reader = None;
                                 if primary_ready {
+                                    greencam_core::gc_info!(
+                                        greencam_core::LogChannel::Io,
+                                        "output started on '{sink_id}' ({}x{} {:?})",
+                                        layout.width,
+                                        layout.height,
+                                        layout.format
+                                    );
                                     let _ = ctl_tx.send(OutputCtl::Attach(RingConfig::new(
                                         layout,
                                         YuvColorSpace::for_raw_yuv(layout.height),
@@ -1004,6 +1011,10 @@ fn spawn_output(
                                 }
                             }
                             Err(err) => {
+                                greencam_core::gc_error!(
+                                    greencam_core::LogChannel::Io,
+                                    "output start failed on '{sink_id}': {err}"
+                                );
                                 let state = SinkState::from(err);
                                 publish_status(&status_tx, state.clone());
                                 last_published = Some(state);
@@ -1011,6 +1022,7 @@ fn spawn_output(
                         }
                     }
                     Ok(OutputThreadCmd::Cmd(OutputCmd::Stop)) => {
+                        greencam_core::gc_info!(greencam_core::LogChannel::Io, "output stopped");
                         // Preview-only teardown: drop the sink/router and
                         // request the engine detach at the next tick boundary
                         // (spec §6.5 literal readback skip).
@@ -1743,7 +1755,10 @@ impl PipelinePort for PipelineSession {
                     // the backoff-retrying named `DeviceLost` state + a
                     // one-shot log (the retry ladder re-Starts the sink).
                     Err(err) => {
-                        eprintln!("greencam: readback ring attach failed ({err}); output detached");
+                        greencam_core::gc_error!(
+                            greencam_core::LogChannel::Gpu,
+                            "readback ring attach failed ({err}); output detached"
+                        );
                         self.sink_state = SinkState::DeviceLost;
                     }
                 },
@@ -1769,6 +1784,13 @@ impl PipelinePort for PipelineSession {
                     // fresh codec, not the requested one.
                     self.negotiated_wire_format = wire_format;
                     self.capture_dims = (layout.width, layout.height);
+                    greencam_core::gc_info!(
+                        greencam_core::LogChannel::Io,
+                        "capture reopened: {}x{} {:?} (wire={wire_format:?})",
+                        layout.width,
+                        layout.height,
+                        layout.format
+                    );
                     // RGBA worst case (4 B/px) bounds any YUYV/NV12 frame at the
                     // negotiated geometry.
                     let max_frame_bytes = usize::try_from(layout.width)
@@ -1798,7 +1820,10 @@ impl PipelinePort for PipelineSession {
                     // The frozen StatusSnapshot carries no capture-side state,
                     // so the named failure rides the sink state (backoff-ladder
                     // input); the old device keeps running meanwhile.
-                    eprintln!("greencam: capture reopen failed ({err}); keeping previous device");
+                    greencam_core::gc_error!(
+                        greencam_core::LogChannel::Io,
+                        "capture reopen failed ({err}); keeping previous device"
+                    );
                     self.sink_state = SinkState::from(err);
                 }
                 CaptureStatus::DeviceDisconnected { err } => {
@@ -1806,8 +1831,9 @@ impl PipelinePort for PipelineSession {
                     // state for the backoff ladder. The Capture Thread stopped
                     // polling (a dead device would error forever) and stays
                     // alive; a later reopen resumes it.
-                    eprintln!(
-                        "greencam: capture device disconnected ({err}); frames paused until reopen"
+                    greencam_core::gc_error!(
+                        greencam_core::LogChannel::Io,
+                        "capture device disconnected ({err}); frames paused until reopen"
                     );
                     self.sink_state = SinkState::from(err);
                 }
@@ -2532,7 +2558,7 @@ fn register_plugin_shader(
         .shaders
         .first()
         .ok_or_else(|| SessionError::Plugin(format!("{plugin_id} has no lint-passed WGSL")))?;
-    match plugin.kind {
+    let res = match plugin.kind {
         LayerKind::Interactive => engine
             .register_interactive_plugin_shader(InteractivePluginShaderDesc {
                 plugin_id: &plugin.manifest.id,
@@ -2552,7 +2578,15 @@ fn register_plugin_shader(
             })
             .map_err(SessionError::Compositor),
         LayerKind::Background | LayerKind::Overlay | LayerKind::PersonCutout => Ok(()),
+    };
+    if let Err(ref err) = res {
+        greencam_core::gc_error!(
+            greencam_core::LogChannel::Gpu,
+            "plugin shader '{}' registration failed: {err}",
+            plugin.manifest.id
+        );
     }
+    res
 }
 
 fn instance_hint(instance_id: u64) -> u32 {

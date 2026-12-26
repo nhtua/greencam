@@ -890,4 +890,42 @@ pub enum StrKey {
     BlendFixedByShader,
     /// Model Manager warning shown before/during heavy local ONNX conversion and GPU compilation.
     ModelModalHeavyConvertWarning,
+
+    // ---- Diagnostics Log View (additive; never reorder existing variants) ----
+    /// Diagnostics log view heading: `"Logs"`.
+    DiagLogsHeading,
+    /// Diagnostics log view switch: `"Enable"`.
+    DiagLogsEnable,
+    /// Diagnostics log view switch: `"Disable"`.
+    DiagLogsDisable,
+    /// Diagnostics log view clear button: `"Clear"`.
+    DiagLogsClear,
+    /// Diagnostics log view levels filter label: `"Levels:"`.
+    DiagLogsLevelsLabel,
+    /// Diagnostics log view channels filter label: `"Channels:"`.
+    DiagLogsChannelsLabel,
+    /// Diagnostics log level chip: `"Error"`.
+    DiagLogsLevelError,
+    /// Diagnostics log level chip: `"Info"`.
+    DiagLogsLevelInfo,
+    /// Diagnostics log level chip: `"Debug"`.
+    DiagLogsLevelDebug,
+    /// Diagnostics log channel chip: `"AI"`.
+    DiagLogsChannelAi,
+    /// Diagnostics log channel chip: `"GPU"`.
+    DiagLogsChannelGpu,
+    /// Diagnostics log channel chip: `"I/O"`.
+    DiagLogsChannelIo,
+    /// Diagnostics log channel chip: `"Plugins"`.
+    DiagLogsChannelPlugin,
+    /// Diagnostics log channel chip: `"UI"`.
+    DiagLogsChannelUi,
+    /// Diagnostics log channel chip: `"ORT"`.
+    DiagLogsChannelOrt,
+    /// Diagnostics log channel chip: `"Plugin Guest"`.
+    DiagLogsChannelPluginGuest,
+    /// Diagnostics log view hint when disabled.
+    DiagLogsDisabledHint,
+    /// Diagnostics log view placeholder when enabled with zero collected lines.
+    DiagLogsEmptyHint,
 }

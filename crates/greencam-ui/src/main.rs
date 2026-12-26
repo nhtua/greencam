@@ -47,6 +47,7 @@ fn ensure_migraphx_cache_env() {
 }
 
 fn main() -> ExitCode {
+    greencam_core::logging::init_from_env();
     ensure_migraphx_cache_env();
     let raw_args: Vec<String> = env::args().skip(1).collect();
     if let Some(exit) = maybe_run_precompile_cli(&raw_args) {

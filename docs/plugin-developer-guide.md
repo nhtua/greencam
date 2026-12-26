@@ -2,7 +2,7 @@
 type: spec
 summary: Developer guide for creating GreenCam .gcplug plugins — standalone and multi-plugin GitHub repository layouts, manifest.toml reference, Tier-1 WGSL shader & asset contracts, Tier-2 interactive wasmi plugins, local testing, and publishing checklist
 status: approved
-date: 2026-12-25
+date: 2026-12-26
 ---
 
 # GreenCam Plugin Developer Guide & Repository Specification
@@ -463,6 +463,34 @@ cargo run -p greencam-ui --bin greencam -- --mock --plugins-dir /path/to/my-gree
 
 Open the **Diagnostics** drawer → **`Plugins`** tab to confirm your plugin shows **`Enabled`** (zero `Rejected` reasons) and check its per-layer GPU pass time (ms) against GreenCam's `1.5–2.5 ms` composite budget.
 
+### 6.1.1 Debugging Locally with GreenCam Logs
+
+GreenCam ships with a zero-overhead in-app **Logs** view at the very bottom of the expanded **Diagnostics** drawer (click the bottom-right chevron or press `Ctrl/Cmd+5`). Logging is **Disabled by default** so steady-state frames do zero log formatting or collection.
+
+**In-App Log View (UI):**
+1. Expand the bottom **Diagnostics** drawer (`Ctrl/Cmd+5`) and switch **Logs** from **`Disable`** to **`Enable`**.
+2. Select severity levels (**`Error`**, **`Info`**, **`Debug`**) and source channels:
+   * **`Plugins`**: host-side plugin discovery (`Debug`), manifest/WGSL-lint/Wasm load rejections (`Error`), Wasm traps (`Error`), and `[Reset & Re-enable]` events (`Info`).
+   * **`GPU`**: WGSL shader registration errors and GPU device-loss TDR quarantine / unquarantine events.
+   * **`Plugin Guest`** *(off by default)*: opt-in logs emitted from inside Tier-2 Wasm plugins via `env::gc_log` (prefixed with `[<plugin_id>]`).
+3. Use **`Copy`** to copy logs for issue reports and **`Clear`** to reset the buffer. Switching back to **`Disable`** immediately stops collection and clears buffered lines.
+
+**Terminal / Headless Debugging (`GREENCAM_LOG`):**
+To mirror logs to `stderr` from startup (useful for inspecting load-time manifest, WGSL lint, or `gc_init` errors before opening the drawer), set `GREENCAM_LOG`:
+
+```sh
+# Show host plugin + GPU diagnostics and Tier-2 Wasm guest logs on stderr
+GREENCAM_LOG=plugin=debug,gpu=info,plugin-guest=debug \
+  cargo run -p greencam-ui --bin greencam -- --mock --plugins-dir /path/to/my-greencam-pack/plugins
+
+# Show all app channels at Info level (excludes ORT and Plugin Guest unless named explicitly)
+GREENCAM_LOG=info greencam --mock --plugins-dir ./plugins
+```
+
+**Debugging Tier-1 WGSL vs Tier-2 Wasm Plugins:**
+* **WGSL shaders** execute on the GPU and cannot emit print strings from shader code. Debug them using **`Plugins`** + **`GPU`** channels (which report exact `naga` lint IDs such as `WHILE_NOT_ALLOWED`, `LOOP_UNBOUNDED`, `BINDING_OUTSIDE_GROUP_0`, shader registration errors, and TDR quarantines) plus the `--mock` camera preview.
+* **Tier-2 Wasm plugins** can call the optional sandboxed `greencam_wasm_abi::log_str` helper (or import `env::gc_log` directly; see §7.2) and view output in **`Plugin Guest`** or `GREENCAM_LOG=plugin-guest=debug`.
+
 ### 6.2 Pre-Publish Checklist (GitHub)
 
 * [ ] Repository is **public** on `github.com`, pushes to **`main`** or **`master`**, and sets the GitHub repository topic **`greencam-plugin`** so users can discover it easily on GitHub.
@@ -501,8 +529,19 @@ Set `kind = "interactive"` (also inferred when `wasm` is set and `kind` is omitt
 
 ### 7.2 Frozen Wasm Guest ABI & Sandbox Guarantees
 
-* **Zero-import sandbox:** Any module declaring `>= 1` host import is rejected at load time (`RejectionReason::WasmInvalid`). Guest code has no filesystem, network, clock, thread, or WASI access.
+* **Restricted-import sandbox:** Guest code has no filesystem, network, clock, thread, or WASI access. All host imports are rejected at load time (`RejectionReason::WasmInvalid`) **except** one optional developer-logging import: `env::gc_log(level: i32, ptr: i32, len: i32) -> ()` (level `0` = Error, `1` = Info, `2` = Debug). Existing zero-import modules remain valid; calling `env::gc_log` is a zero-allocation no-op unless the user explicitly enables the **`Plugin Guest`** channel (or `GREENCAM_LOG=plugin-guest=...`). When enabled, messages are bounds-checked, truncated to `256 B`, control-character sanitized, host-prefixed with `[<plugin_id>]`, and capped at `4` logs per `gc_init` / `gc_update` call.
 * **Isolation & recovery:** Each enabled `LayerInstance` owns an isolated `wasmi::Store` backed by a shared 64-entry LRU compiled-module cache. Fuel exhaustion, traps, non-zero return codes, invalid `UpdateResult` headers, or uniform overruns transition the plugin to `PluginState::Trapped` without affecting sibling layers; users recover via **`[Reset & Re-enable]`**.
+
+Optional host import (only needed if your Wasm plugin emits developer logs):
+
+```rust
+use greencam_wasm_abi::{log_str, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR, LOG_LEVEL_INFO};
+
+// Inside gc_init or gc_update (no-op on native `cargo test` and when Plugin Guest logs are off):
+log_str(LOG_LEVEL_INFO, "bubble simulation initialized");
+log_str(LOG_LEVEL_DEBUG, "spawned bubble");
+log_str(LOG_LEVEL_ERROR, "unexpected param state");
+```
 
 Required guest exports validated once at load time:
 
@@ -553,8 +592,8 @@ let uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
 * [ ] Keep guest crates inside the standalone [`plugins/wasm-src/`](../plugins/wasm-src/) workspace (excluded from root `Cargo.toml`, `no_std`, zero external deps, sharing `greencam-wasm-abi` and `Cargo.lock`).
 * [ ] Run native guest unit tests (no `wasm32` target needed): `cargo test --manifest-path plugins/wasm-src/Cargo.toml`.
 * [ ] Build reproducibly with [`scripts/build-wasm-plugins.sh`](../scripts/build-wasm-plugins.sh) (`--locked --target wasm32-unknown-unknown --release`, `opt-level = "s"`, `lto = true`, `panic = "abort"`) and copy each `.wasm` to `plugins/<id>.gcplug/plugin.wasm` (`<= 64 KiB` recommended; host ceiling `4 MiB` untrusted).
-* [ ] Confirm zero host imports, sufficient `gc_input_cap` / `gc_output_cap`, and `Control (Wasm)` timing well within budget (benchmark gate: `median <= 0.5 ms` and `p95 <= 0.5 ms` across 8 active plugins).
-* [ ] Launch with `--mock --plugins-dir ...` and verify **Diagnostics → `Plugins`** shows `Tier 2 Wasm` enabled with zero traps (`Idle (0 ms GPU)` when inactive).
+* [ ] Confirm only zero imports (or optional `env::gc_log`), sufficient `gc_input_cap` / `gc_output_cap`, and `Control (Wasm)` timing well within budget (benchmark gate: `median <= 0.5 ms` and `p95 <= 0.5 ms` across 8 active plugins).
+* [ ] Launch with `GREENCAM_LOG=plugin=debug,plugin-guest=debug` or enable **Diagnostics → Logs** (`Plugins` / `Plugin Guest`) with `--mock --plugins-dir ...` and verify **Diagnostics → `Plugins`** shows `Tier 2 Wasm` enabled with zero traps (`Idle (0 ms GPU)` when inactive).
 
 ### 7.5 Tier-2 Reference Plugins
 
