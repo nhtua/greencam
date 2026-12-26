@@ -2,7 +2,7 @@
 type: spec
 summary: Technical reference for the GreenCam Plugin Framework SDK — pipeline architecture, data channels, Tier-1 declarative and Tier-2 interactive wasmi capabilities, ABI memory layouts, host limits, and fault lifecycle
 status: approved
-date: 2026-12-25
+date: 2026-12-26
 ---
 
 # GreenCam Plugin Framework SDK Reference
@@ -225,7 +225,7 @@ let uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
 
 The `wasmi` runtime (`crates/greencam-plugin/src/wasm_runtime.rs`) compiles each `.wasm` binary once into a process-wide LRU-64 cache keyed by SHA-256 and instantiates an isolated `Store` per enabled `LayerInstance`.
 
-* **Zero host imports:** Any module declaring `>= 1` import is rejected at load time (`RejectionReason::WasmInvalid`).
+* **Restricted host imports:** Any module declaring a host import other than the optional allowlisted `env::gc_log(level: i32, ptr: i32, len: i32) -> ()` is rejected at load time (`RejectionReason::WasmInvalid`). `env::gc_log` routes bounded (`<= 256 B`), control-character-sanitized, host-prefixed (`[<plugin_id>]`) messages to the opt-in `LogChannel::PluginGuest` channel (off by default, zero allocation when disabled, capped at `4` messages per `gc_init`/`gc_update` call).
 * **Envelope checks:** Binary length `8 B..=4 MiB`, valid `\0asm` magic and version `1`, no `memory64`, initial memory pages `× 65,536 <= linear_memory_bytes`, `max_tables = 4`, `max_instances = 1`.
 * **Fuel metering:** Reset before module start/export queries, before `gc_init`, and before every `gc_update`.
 
