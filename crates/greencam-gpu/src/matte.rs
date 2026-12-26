@@ -57,7 +57,7 @@ fn mask_blur_radius_for_size(feather_px: u32, output_height: u32, mask_size: u32
     scaled.round().max(1.0).min(MAX_TAPS_PER_SIDE as f32) as u32
 }
 
-/// GPU mirror of `matte_edge.wgsl`'s `MatteEdgeUniforms` (32 bytes, spec §6.3).
+/// GPU mirror of `matte_edge.wgsl`'s `MatteEdgeUniforms` (48 bytes).
 #[repr(C)]
 struct MatteEdgeUniforms {
     radius: u32,
@@ -65,14 +65,18 @@ struct MatteEdgeUniforms {
     dir_y: f32,
     texel_step: f32,
     uv_rect: [f32; 4],
+    smooth_amt: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 }
 
-const _: () = assert!(std::mem::size_of::<MatteEdgeUniforms>() == 32);
+const _: () = assert!(std::mem::size_of::<MatteEdgeUniforms>() == 48);
 
 /// Serializes [`MatteEdgeUniforms`] as little-endian bytes for
 /// `Queue::write_buffer` (no `bytemuck` dependency in this crate).
-fn uniform_bytes(u: &MatteEdgeUniforms) -> [u8; 32] {
-    let mut bytes = [0u8; 32];
+fn uniform_bytes(u: &MatteEdgeUniforms) -> [u8; 48] {
+    let mut bytes = [0u8; 48];
     bytes[0..4].copy_from_slice(&u.radius.to_le_bytes());
     bytes[4..8].copy_from_slice(&u.dir_x.to_le_bytes());
     bytes[8..12].copy_from_slice(&u.dir_y.to_le_bytes());
@@ -80,6 +84,7 @@ fn uniform_bytes(u: &MatteEdgeUniforms) -> [u8; 32] {
     for (i, v) in u.uv_rect.iter().enumerate() {
         bytes[16 + i * 4..20 + i * 4].copy_from_slice(&v.to_le_bytes());
     }
+    bytes[32..36].copy_from_slice(&u.smooth_amt.to_le_bytes());
     bytes
 }
 
@@ -122,6 +127,7 @@ pub struct MattePipeline {
     needs_unpad: AtomicBool,
     uv_bits: [AtomicU32; 4],
     last_radius: AtomicU32,
+    smooth_bits: AtomicU32,
     alpha_scratch: Vec<u8>,
     pipelines_created: u32,
 }
@@ -142,13 +148,13 @@ impl MattePipeline {
 
         let uniforms_h = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("greencam-matte-uniforms-h"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let uniforms_v = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("greencam-matte-uniforms-v"),
-            size: 32,
+            size: 48,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -157,8 +163,8 @@ impl MattePipeline {
             label: Some("greencam-matte-sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
 
@@ -173,7 +179,7 @@ impl MattePipeline {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(32),
+                        min_binding_size: std::num::NonZeroU64::new(48),
                     },
                     count: None,
                 },
@@ -275,6 +281,7 @@ impl MattePipeline {
                 AtomicU32::new(id.dv.to_bits()),
             ],
             last_radius: AtomicU32::new(default_radius),
+            smooth_bits: AtomicU32::new(0.0_f32.to_bits()),
             alpha_scratch: vec![0u8; MASK_BYTES],
             pipelines_created: 1,
         };
@@ -459,17 +466,54 @@ impl MattePipeline {
         self.write_uniforms(queue, radius);
     }
 
-    fn write_uniforms(&self, queue: &wgpu::Queue, radius: u32) {
+    /// Updates contour anti-aliasing / smoothing strength (`0.0..=1.0`, `NaN` -> `0.0`).
+    /// Uniform write only — zero pipeline creation and zero ONNX reload.
+    pub fn set_matte_smooth(&self, queue: &wgpu::Queue, smooth: f32) {
+        let clamped = if smooth.is_nan() {
+            0.0
+        } else {
+            smooth.clamp(0.0, 1.0)
+        };
+        if clamped.to_bits() == self.smooth_bits.load(Ordering::Acquire) {
+            return;
+        }
+        self.smooth_bits.store(clamped.to_bits(), Ordering::Release);
+        let radius = self.last_radius.load(Ordering::Acquire);
+        self.write_uniforms(queue, radius);
+    }
+
+    /// Returns the current contour smoothing strength in `0.0..=1.0`.
+    #[must_use]
+    pub fn matte_smooth(&self) -> f32 {
+        f32::from_bits(self.smooth_bits.load(Ordering::Acquire))
+    }
+
+    fn write_uniforms(&self, queue: &wgpu::Queue, feather_radius: u32) {
         let uv = self.uv_rect();
         let texel_step = 1.0 / self.channel_size as f32;
-        let single_unpad = self.band.load(Ordering::Acquire) == band_to_u8(MatteEdgeBand::None)
-            && self.needs_unpad.load(Ordering::Acquire);
+        let smooth = self.matte_smooth();
+        let smooth_radius = if smooth > 0.0 {
+            (smooth * 6.0).ceil().clamp(1.0, MAX_TAPS_PER_SIDE as f32) as u32
+        } else {
+            0
+        };
+        let none_band = self.band.load(Ordering::Acquire) == band_to_u8(MatteEdgeBand::None);
+        let radius = if none_band {
+            smooth_radius
+        } else {
+            feather_radius.max(smooth_radius)
+        };
+        let single_unpad = radius == 0 && self.needs_unpad.load(Ordering::Acquire);
         let h = MatteEdgeUniforms {
             radius: if single_unpad { 0 } else { radius },
             dir_x: if single_unpad { 0.0 } else { 1.0 },
             dir_y: 0.0,
             texel_step,
             uv_rect: [uv.u0, uv.v0, uv.du, uv.dv],
+            smooth_amt: smooth,
+            _pad0: 0.0,
+            _pad1: 0.0,
+            _pad2: 0.0,
         };
         let v = MatteEdgeUniforms {
             radius,
@@ -477,6 +521,10 @@ impl MattePipeline {
             dir_y: 1.0,
             texel_step,
             uv_rect: [0.0, 0.0, 1.0, 1.0],
+            smooth_amt: smooth,
+            _pad0: 0.0,
+            _pad1: 0.0,
+            _pad2: 0.0,
         };
         queue.write_buffer(&self.uniforms_h, 0, &uniform_bytes(&h));
         queue.write_buffer(&self.uniforms_v, 0, &uniform_bytes(&v));
@@ -485,14 +533,16 @@ impl MattePipeline {
     /// Encodes this frame's matte edge and un-pad processing into `encoder` and
     /// returns the view downstream compositing should sample:
     ///
-    /// * `feather_px == 0 && uv_rect == IDENTITY`: skips both passes (0 GPU
+    /// * `feather_px == 0 && smooth == 0 && uv_rect == IDENTITY`: skips both passes (0 GPU
     ///   cost), returns `raw_mask_view`.
-    /// * `feather_px == 0 && uv_rect != IDENTITY`: encodes one single un-pad
+    /// * `feather_px == 0 && smooth == 0 && uv_rect != IDENTITY`: encodes one single un-pad
     ///   pass (`raw_mask -> feathered_mask`), returns `feathered_mask_view`.
-    /// * `feather_px > 0`: encodes H-blur (+ un-pad) `raw_mask -> blur_tmp`,
-    ///   then V-blur `blur_tmp -> feathered_mask`, returns `feathered_mask_view`.
+    /// * `feather_px > 0 || smooth > 0`: encodes H-blur (+ un-pad) `raw_mask -> blur_tmp`,
+    ///   then V-blur (+ contour AA when `smooth > 0`) `blur_tmp -> feathered_mask`, returns
+    ///   `feathered_mask_view`.
     pub fn apply(&self, encoder: &mut wgpu::CommandEncoder) -> &wgpu::TextureView {
-        let none_band = self.band.load(Ordering::Acquire) == band_to_u8(MatteEdgeBand::None);
+        let none_band = self.band.load(Ordering::Acquire) == band_to_u8(MatteEdgeBand::None)
+            && self.matte_smooth() <= 0.0;
         let unpad = self.needs_unpad.load(Ordering::Acquire);
 
         if none_band && !unpad {
@@ -572,6 +622,7 @@ impl MattePipeline {
     #[must_use]
     pub fn output_mask_view(&self) -> &wgpu::TextureView {
         if self.band.load(Ordering::Acquire) == band_to_u8(MatteEdgeBand::None)
+            && self.matte_smooth() <= 0.0
             && !self.needs_unpad.load(Ordering::Acquire)
         {
             &self.raw_mask_view
@@ -705,17 +756,22 @@ mod tests {
     }
 
     fn cpu_blur_h(src: &[u8], radius: u32) -> Vec<u8> {
-        let n = (2 * radius + 1) as f32;
+        let sigma = (radius as f32 * 0.5).max(0.5);
+        let inv_two_sigma2 = 0.5 / (sigma * sigma);
         let mut out = vec![0u8; src.len()];
         for (y, row) in out.chunks_mut(MASK_SIZE as usize).enumerate() {
             let src_row = &src[y * MASK_SIZE as usize..(y + 1) * MASK_SIZE as usize];
             for (x, slot) in row.iter_mut().enumerate() {
                 let mut sum = 0.0f32;
+                let mut wsum = 0.0f32;
                 for o in -(radius as i32)..=(radius as i32) {
+                    let fo = o as f32;
+                    let w = (-(fo * fo) * inv_two_sigma2).exp();
                     let xx = (x as i32 + o).clamp(0, MASK_SIZE as i32 - 1) as usize;
-                    sum += src_row[xx] as f32;
+                    sum += src_row[xx] as f32 * w;
+                    wsum += w;
                 }
-                *slot = (sum / n).round() as u8;
+                *slot = (sum / wsum).round() as u8;
             }
         }
         out
@@ -743,14 +799,18 @@ mod tests {
     }
 
     #[test]
-    fn matte_edge_uniforms_layout_is_32_bytes_little_endian() {
-        assert_eq!(std::mem::size_of::<MatteEdgeUniforms>(), 32);
+    fn matte_edge_uniforms_layout_is_48_bytes_little_endian() {
+        assert_eq!(std::mem::size_of::<MatteEdgeUniforms>(), 48);
         let bytes = uniform_bytes(&MatteEdgeUniforms {
             radius: 0x0102_0304,
             dir_x: 1.0,
             dir_y: 0.0,
             texel_step: 0.25,
             uv_rect: [0.0, 0.25, 1.0, 0.5],
+            smooth_amt: 0.75,
+            _pad0: 0.0,
+            _pad1: 0.0,
+            _pad2: 0.0,
         });
         assert_eq!(&bytes[0..4], &0x0102_0304u32.to_le_bytes());
         assert_eq!(&bytes[4..8], &1.0f32.to_le_bytes());
@@ -760,6 +820,7 @@ mod tests {
         assert_eq!(&bytes[20..24], &0.25f32.to_le_bytes());
         assert_eq!(&bytes[24..28], &1.0f32.to_le_bytes());
         assert_eq!(&bytes[28..32], &0.5f32.to_le_bytes());
+        assert_eq!(&bytes[32..36], &0.75f32.to_le_bytes());
     }
 
     struct ProbeRig {
@@ -1077,7 +1138,12 @@ mod tests {
 
             let first = row.iter().position(|&v| (8..247).contains(&v)).unwrap();
             let last = row.iter().rposition(|&v| (8..247).contains(&v)).unwrap();
-            assert_eq!(last - first + 1, 2 * radius as usize);
+            assert!(
+                last - first < 2 * radius as usize,
+                "{band:?}: Gaussian tail ({}) exceeded 2*radius ({})",
+                last - first + 1,
+                2 * radius
+            );
             assert_eq!(first + last, 255);
             for k in 1..=radius as usize {
                 let lo = u16::from(row[128 - k]);
@@ -1126,6 +1192,52 @@ mod tests {
             }
         }
 
+        assert_eq!(pipeline.pipelines_created(), before);
+    }
+
+    #[test]
+    fn smooth_rounds_jagged_bump_and_creates_zero_pipelines() {
+        let rig = probe_rig();
+        let device = rig.ctx.device();
+        let queue = rig.ctx.queue();
+        let pipeline = MattePipeline::new(device, queue);
+        let mut mask = step_edge_mask();
+        // Add a small 2x2 bump protruding into the background along the vertical edge.
+        for y in 127..129 {
+            for x in 128..130 {
+                mask[y * MASK_SIZE as usize + x] = 255;
+            }
+        }
+        pipeline.upload_mask_r8(queue, &mask);
+
+        // feather=0, smooth=0 skips both passes.
+        let before = pipeline.pipelines_created();
+        pipeline.set_matte_edge(queue, MatteEdge::clamped(0, 0.5), 1080);
+        pipeline.set_matte_smooth(queue, 0.0);
+        let mut enc0 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-smooth-off"),
+        });
+        let out0 = pipeline.apply(&mut enc0);
+        assert!(std::ptr::eq(out0, pipeline.raw_mask_view()));
+        queue.submit([enc0.finish()]);
+
+        // feather=0, smooth=0.75 activates Gaussian + centered smoothstep AA.
+        pipeline.set_matte_smooth(queue, 0.75);
+        let mut enc1 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-smooth-on"),
+        });
+        let out1 = pipeline.apply(&mut enc1);
+        assert!(std::ptr::eq(out1, pipeline.feathered_mask_view()));
+        queue.submit([enc1.finish()]);
+
+        let img = probe_readback(&rig, out1);
+        let bump_tip = img[127 * MASK_SIZE as usize + 129];
+        assert!(
+            bump_tip < 180,
+            "expected bump tip rounded down, got {bump_tip}"
+        );
+        assert_eq!(img[127 * MASK_SIZE as usize + 10], 255);
+        assert_eq!(img[127 * MASK_SIZE as usize + 240], 0);
         assert_eq!(pipeline.pipelines_created(), before);
     }
 

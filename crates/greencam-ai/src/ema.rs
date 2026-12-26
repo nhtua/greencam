@@ -103,6 +103,176 @@ impl TemporalMaskEma {
     }
 }
 
+/// Default foreground alpha threshold (`~0.125`) used by [`LargestComponentFilter`].
+/// Splits faint haze bridges (e.g. semi-transparent chair bleed) while keeping soft hair strands.
+pub const COMPONENT_FG_THRESHOLD: u8 = 32;
+
+/// Zero-allocation two-pass 4-connected largest-component filter for `u8` alpha masks.
+///
+/// Removes disconnected foreground islands (e.g. office chair headrests or floating blobs) while
+/// preserving the single largest connected foreground component plus 1 px of adjacent sub-threshold
+/// halo pixels (`1..fg_threshold`) so soft anti-aliased hair edges are not clipped.
+#[derive(Clone, Debug)]
+pub struct LargestComponentFilter {
+    fg_threshold: u8,
+    labels: Vec<u32>,
+    parent: Vec<u32>,
+    area: Vec<u32>,
+}
+
+impl Default for LargestComponentFilter {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl LargestComponentFilter {
+    /// Creates a filter pre-sized for `len` mask pixels using [`COMPONENT_FG_THRESHOLD`].
+    pub fn new(len: usize) -> Self {
+        Self::with_threshold(len, COMPONENT_FG_THRESHOLD)
+    }
+
+    /// Creates a filter pre-sized for `len` mask pixels with an explicit foreground threshold.
+    pub fn with_threshold(len: usize, fg_threshold: u8) -> Self {
+        let max_labels = (len / 2).saturating_add(2);
+        Self {
+            fg_threshold: fg_threshold.max(1),
+            labels: vec![0u32; len],
+            parent: Vec::with_capacity(max_labels),
+            area: Vec::with_capacity(max_labels),
+        }
+    }
+
+    #[inline]
+    fn find_root(parent: &mut [u32], mut x: u32) -> u32 {
+        while parent[x as usize] != x {
+            let grand = parent[parent[x as usize] as usize];
+            parent[x as usize] = grand;
+            x = grand;
+        }
+        x
+    }
+
+    #[inline]
+    fn union_roots(parent: &mut [u32], a: u32, b: u32) -> u32 {
+        let ra = Self::find_root(parent, a);
+        let rb = Self::find_root(parent, b);
+        if ra == rb {
+            return ra;
+        }
+        if ra < rb {
+            parent[rb as usize] = ra;
+            ra
+        } else {
+            parent[ra as usize] = rb;
+            rb
+        }
+    }
+
+    /// Keeps only the largest 4-connected foreground component (and its 1 px soft halo) in place.
+    /// Performs zero heap allocations once internal scratch buffers have been sized for `mask`.
+    pub fn apply_in_place(&mut self, mask: &mut [u8], width: usize, height: usize) {
+        let pixels = width.saturating_mul(height);
+        if width == 0 || height == 0 || pixels != mask.len() {
+            return;
+        }
+        if self.labels.len() != pixels {
+            self.labels.resize(pixels, 0);
+        }
+        self.parent.clear();
+        self.parent.push(0); // sentinel label 0 = background
+
+        let thresh = self.fg_threshold;
+        for y in 0..height {
+            let row = y * width;
+            for x in 0..width {
+                let idx = row + x;
+                if mask[idx] < thresh {
+                    self.labels[idx] = 0;
+                    continue;
+                }
+                let north = if y > 0 { self.labels[idx - width] } else { 0 };
+                let west = if x > 0 { self.labels[idx - 1] } else { 0 };
+                let label = match (north != 0, west != 0) {
+                    (false, false) => {
+                        let next = self.parent.len() as u32;
+                        self.parent.push(next);
+                        next
+                    }
+                    (true, false) => north,
+                    (false, true) => west,
+                    (true, true) if north == west => north,
+                    (true, true) => Self::union_roots(&mut self.parent, north, west),
+                };
+                self.labels[idx] = label;
+            }
+        }
+
+        let num_labels = self.parent.len();
+        if num_labels <= 2 {
+            // 0 foreground pixels (len == 1) or at most 1 provisional label (len == 2).
+            return;
+        }
+
+        // Flatten parent pointers so every label maps directly to its canonical root.
+        for l in 1..num_labels {
+            let p = self.parent[l] as usize;
+            self.parent[l] = self.parent[p];
+        }
+
+        self.area.clear();
+        self.area.resize(num_labels, 0);
+        let mut total_fg = 0u32;
+        for label in &mut self.labels {
+            if *label != 0 {
+                let root = self.parent[*label as usize];
+                *label = root;
+                self.area[root as usize] += 1;
+                total_fg += 1;
+            }
+        }
+
+        let mut best_root = 0u32;
+        let mut best_area = 0u32;
+        for (l, &a) in self.area.iter().enumerate().skip(1) {
+            if a > best_area {
+                best_area = a;
+                best_root = l as u32;
+            }
+        }
+        if best_root == 0 || best_area == total_fg {
+            return;
+        }
+
+        // Clear non-winning foreground components and isolated sub-threshold haze dust while
+        // keeping sub-threshold halo pixels directly touching the winning component.
+        for y in 0..height {
+            let row = y * width;
+            for x in 0..width {
+                let idx = row + x;
+                let lbl = self.labels[idx];
+                if lbl == best_root {
+                    continue;
+                }
+                if lbl != 0 {
+                    mask[idx] = 0;
+                    continue;
+                }
+                if mask[idx] == 0 {
+                    continue;
+                }
+                let touches_best = (y > 0 && self.labels[idx - width] == best_root)
+                    || (y + 1 < height && self.labels[idx + width] == best_root)
+                    || (x > 0 && self.labels[idx - 1] == best_root)
+                    || (x + 1 < width && self.labels[idx + 1] == best_root);
+                if !touches_best {
+                    mask[idx] = 0;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,5 +348,75 @@ mod tests {
 
         let low = TemporalMaskEma::with_base_beta(2, -1.0);
         assert_eq!(low.base_beta, 0.0);
+    }
+
+    #[test]
+    fn largest_component_removes_disconnected_island_and_keeps_adjacent_halo() {
+        let w = 8;
+        let h = 6;
+        let mut mask = vec![0u8; w * h];
+        // Main U-shaped component (tests union-find merging two provisional labels).
+        for (x, y) in [(1, 1), (1, 2), (1, 3), (2, 3), (3, 3), (3, 2), (3, 1)] {
+            mask[y * w + x] = 200;
+        }
+        // Adjacent soft halo pixel touching the main component (must stay).
+        mask[1] = 16;
+        // Detached chair island (must be cleared).
+        mask[w + 6] = 180;
+        mask[2 * w + 6] = 180;
+        // Detached sub-threshold haze dust (must be cleared).
+        mask[4 * w + 6] = 16;
+
+        let mut filter = LargestComponentFilter::new(w * h);
+        filter.apply_in_place(&mut mask, w, h);
+
+        assert_eq!(mask[w + 1], 200);
+        assert_eq!(mask[w + 3], 200);
+        assert_eq!(mask[1], 16, "1 px soft halo adjacent to main stays");
+        assert_eq!(mask[w + 6], 0, "disconnected island removed");
+        assert_eq!(mask[2 * w + 6], 0, "disconnected island removed");
+        assert_eq!(mask[4 * w + 6], 0, "isolated haze dust removed");
+    }
+
+    #[test]
+    fn largest_component_handles_single_empty_and_zero_steady_state_alloc() {
+        let w = 8;
+        let h = 8;
+        let mut filter = LargestComponentFilter::new(w * h);
+        let caps = (
+            filter.labels.capacity(),
+            filter.parent.capacity(),
+            filter.area.capacity(),
+        );
+
+        let mut empty = vec![0u8; w * h];
+        filter.apply_in_place(&mut empty, w, h);
+        assert!(empty.iter().all(|&v| v == 0));
+
+        let mut single = vec![0u8; w * h];
+        single[2 * w + 2] = 255;
+        single[2 * w + 3] = 255;
+        single[3 * w + 2] = 20;
+        filter.apply_in_place(&mut single, w, h);
+        assert_eq!(single[2 * w + 2], 255);
+        assert_eq!(single[2 * w + 3], 255);
+        assert_eq!(single[3 * w + 2], 20);
+
+        let mut frame = vec![0u8; w * h];
+        for i in 0..300u32 {
+            frame.fill(0);
+            frame[w + 1] = 255;
+            frame[w + 2] = 255;
+            frame[5 * w + 5] = if i % 2 == 0 { 180 } else { 0 };
+            filter.apply_in_place(&mut frame, w, h);
+        }
+        assert_eq!(
+            (
+                filter.labels.capacity(),
+                filter.parent.capacity(),
+                filter.area.capacity()
+            ),
+            caps
+        );
     }
 }

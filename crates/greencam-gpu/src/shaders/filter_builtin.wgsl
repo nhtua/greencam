@@ -9,7 +9,7 @@
 //       weight(All)            = 1
 //       weight(BackgroundOnly) = 1 - person
 //       weight(ForegroundOnly) = person
-//       person = saturate((m - threshold) / max(1.0 - threshold, 1e-3))
+//       person = smoothstep(threshold, 1.0, m)  (pass-through when threshold <= 0)
 //
 //   with `m` the bilinear 256² mask fetch (feathered or raw, same convention
 //   as `person_cutout.wgsl`). When the matte never ran the mask is all-zero:
@@ -113,6 +113,17 @@ const MAX_TAPS_PER_SIDE: u32 = 16u;
 // Rec.709 luma weights for the saturation op.
 const LUMA_709: vec3<f32> = vec3<f32>(0.2126, 0.7152, 0.0722);
 
+// Smoothstep edge gate matching `person_cutout.wgsl`.
+fn matte_gate(m: f32, threshold: f32) -> f32 {
+    if (threshold <= 0.0) {
+        return clamp(m, 0.0, 1.0);
+    }
+    if (threshold >= 1.0) {
+        return 0.0;
+    }
+    return smoothstep(clamp(threshold, 0.0, 1.0 - 1e-3), 1.0, m);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Same v-flip convention as `blit_aspect.wgsl` / `person_cutout.wgsl`.
@@ -124,8 +135,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var weight = 1.0;
     if (uniforms.scope != 0u) {
         let m = textureSample(mask_tex, linear_sampler, uv).r;
-        let denom = max(1.0 - uniforms.threshold, 1e-3);
-        let person = clamp((m - uniforms.threshold) / denom, 0.0, 1.0);
+        let person = matte_gate(m, uniforms.threshold);
         // select(false_val, true_val, cond): scope 2 -> person, else 1 - person.
         weight = select(1.0 - person, person, uniforms.scope == 2u);
     }

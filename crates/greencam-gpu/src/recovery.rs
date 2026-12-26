@@ -829,6 +829,16 @@ impl RenderEngine {
         }
     }
 
+    /// Sets contour smoothing / anti-aliasing strength (`0.0..=1.0`) on the
+    /// shared matte pipeline. Uniform write only — zero pipeline rebuilds.
+    pub fn set_matte_smooth(&mut self, smooth: f32) {
+        if let Some(compositor) = self.compositor.as_ref() {
+            compositor
+                .matte()
+                .set_matte_smooth(self.ctx.queue(), smooth);
+        }
+    }
+
     /// Renders one frame in a single `CommandEncoder` / `Queue::submit` /
     /// `device.poll(PollType::Poll)` (AM-29). If the device is lost, runs the
     /// seven-step recovery and returns [`RenderError::DeviceLost`] without

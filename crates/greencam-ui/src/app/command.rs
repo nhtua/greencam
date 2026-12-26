@@ -89,6 +89,8 @@ pub enum UiCommand {
     DeleteModel(String),
     /// Re-run local `onnxsim` conversion on an already-imported `.onnx` model.
     ConvertModel(String),
+    /// Re-export and convert the imported custom BEN3 checkpoint with explicit size and precision.
+    ConvertCustom { input_side: u32, export_fp16: bool },
     /// Open the native `.onnx` file picker for RVM or custom models.
     RequestModelFilePick(ModelPickerTarget),
     /// Store or clear a validated RVM or custom `.onnx` path (never dirty).

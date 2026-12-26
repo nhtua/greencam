@@ -391,16 +391,17 @@ impl ModelManager {
         id: &str,
         source_path: PathBuf,
         input_side: u32,
+        export_fp16: bool,
     ) -> Result<Arc<AtomicBool>, PipelineError> {
         validate_model_id(id)?;
         ensure_safe_dir(&self.models_dir)?;
 
-        let label = if id == crate::catalog::RVM_GUIDED_DESCRIPTOR.id {
-            "RVM"
+        let is_rvm = id == crate::catalog::RVM_GUIDED_DESCRIPTOR.id;
+        let validated = if is_rvm {
+            validate_and_hash_onnx_import(&source_path, "RVM", false)?
         } else {
-            "custom model"
+            validate_and_hash_onnx_import(&source_path, "custom model", true)?
         };
-        let validated = validate_and_hash_onnx_import(&source_path, label)?;
 
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
@@ -408,9 +409,16 @@ impl ModelManager {
         let run_onnxsim = self.run_onnxsim;
         let tx = self.event_tx.clone();
         let id_str = id.to_owned();
-        let is_rvm = id == crate::catalog::RVM_GUIDED_DESCRIPTOR.id;
         let license = if is_rvm { "GPL-3.0" } else { "Custom" };
-        let side = if input_side >= 512 { 512 } else { 256 };
+        let side = if is_rvm {
+            if input_side >= 512 {
+                512
+            } else {
+                256
+            }
+        } else {
+            input_side
+        };
 
         self.active_cancels
             .insert(id_str.clone(), Arc::clone(&cancel));
@@ -434,6 +442,7 @@ impl ModelManager {
                     license,
                     is_rvm,
                     side,
+                    export_fp16,
                     &validated,
                     &cancel_worker,
                     run_onnxsim,
@@ -590,31 +599,122 @@ pub fn rvm_preset_model_path(models_dir: &Path, model_id: &str, side_px: u32) ->
 ///
 /// Rejects `.pth`, `.pt`, `.ckpt`, and any non-`.onnx` extension with a user-facing message.
 pub fn import_rvm_onnx(path: &Path) -> Result<ImportedModel, PipelineError> {
-    validate_and_hash_onnx_import(path, "RVM")
+    validate_and_hash_onnx_import(path, "RVM", false)
 }
 
-/// Validates and hashes a manually imported custom `.onnx` file.
+/// Validates and hashes a manually imported custom model (`.onnx`, or a verified BEN3
+/// `.pth`/`.safetensors` checkpoint for automatic ONNX export).
 ///
-/// Rejects `.pth`, `.pt`, `.ckpt`, and any non-`.onnx` extension with a user-facing message.
+/// Rejects incompatible ONNX quantizations/I/O types and non-BEN3 PyTorch checkpoints before
+/// any venv download or conversion begins.
 pub fn import_custom_onnx(path: &Path) -> Result<ImportedModel, PipelineError> {
-    validate_and_hash_onnx_import(path, "custom model")
+    validate_and_hash_onnx_import(path, "custom model", true)
 }
 
-fn validate_and_hash_onnx_import(path: &Path, label: &str) -> Result<ImportedModel, PipelineError> {
-    let ext = path
-        .extension()
+fn path_ext_lower(path: &Path) -> Option<String> {
+    path.extension()
         .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
+        .map(str::to_ascii_lowercase)
+}
+
+fn is_checkpoint_ext(ext: Option<&str>) -> bool {
+    matches!(ext, Some("pth" | "safetensors"))
+}
+
+fn slice_contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Fast header-only check (< 1 ms) verifying a `.pth` or `.safetensors` file contains
+/// `PramaLLC/BEN3` (`DINOv3` + multi-mask DPT head) tensor keys before creating any export venv.
+pub fn is_ben3_checkpoint(path: &Path) -> bool {
+    checkpoint_has_markers(
+        path,
+        &[b"seg_head.mask_head.mask_heads", b"register_tokens"],
+    )
+}
+
+fn checkpoint_has_markers(path: &Path, markers: &[&[u8]]) -> bool {
+    let ext = path_ext_lower(path);
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let len = meta.len();
+    if len == 0 {
+        return false;
+    }
+
+    match ext.as_deref() {
+        Some("safetensors") => {
+            if len < 8 {
+                return false;
+            }
+            let mut hdr_len_bytes = [0u8; 8];
+            if file.read_exact(&mut hdr_len_bytes).is_err() {
+                return false;
+            }
+            let hdr_len = u64::from_le_bytes(hdr_len_bytes);
+            if hdr_len == 0 || hdr_len > 4 * 1024 * 1024 || hdr_len > len - 8 {
+                return false;
+            }
+            let mut hdr = vec![0u8; hdr_len as usize];
+            if file.read_exact(&mut hdr).is_err() {
+                return false;
+            }
+            markers.iter().all(|m| slice_contains_bytes(&hdr, m))
+        }
+        Some("pth") => {
+            use std::io::{Seek, SeekFrom};
+            const SCAN_WINDOW: usize = 1024 * 1024;
+            let head_len = (len as usize).min(SCAN_WINDOW);
+            let mut buf = vec![0u8; head_len];
+            if file.read_exact(&mut buf).is_err() {
+                return false;
+            }
+            let mut found: Vec<bool> = markers
+                .iter()
+                .map(|m| slice_contains_bytes(&buf, m))
+                .collect();
+            if found.iter().all(|&v| v) {
+                return true;
+            }
+            if len > SCAN_WINDOW as u64 {
+                let tail_start = len - SCAN_WINDOW as u64;
+                if file.seek(SeekFrom::Start(tail_start)).is_ok() {
+                    buf.resize(SCAN_WINDOW, 0);
+                    if file.read_exact(&mut buf).is_ok() {
+                        for (slot, m) in found.iter_mut().zip(markers.iter()) {
+                            *slot |= slice_contains_bytes(&buf, m);
+                        }
+                    }
+                }
+            }
+            found.iter().all(|&v| v)
+        }
+        _ => false,
+    }
+}
+
+fn validate_and_hash_onnx_import(
+    path: &Path,
+    label: &str,
+    allow_ben3_checkpoint: bool,
+) -> Result<ImportedModel, PipelineError> {
+    let ext = path_ext_lower(path);
     match ext.as_deref() {
         Some("onnx") => {}
+        Some("pth" | "safetensors") if allow_ben3_checkpoint => {}
         Some("pth") => {
             return Err(PipelineError::ModelLoadFailed(Cow::Borrowed(
                 "PyTorch .pth checkpoints are not supported — import an .onnx export instead.",
             )));
         }
-        Some(other @ ("pt" | "ckpt")) => {
+        Some(other @ ("pt" | "ckpt" | "safetensors")) => {
             return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
-                "PyTorch .{other} checkpoints are not supported — import an .onnx export instead."
+                "Model checkpoint '.{other}' is not supported — download and import a compatible FP32 or FP16 .onnx file instead."
             ))));
         }
         Some(other) => {
@@ -682,6 +782,17 @@ fn validate_and_hash_onnx_import(path: &Path, label: &str) -> Result<ImportedMod
         ))));
     }
 
+    if is_checkpoint_ext(ext.as_deref()) {
+        if !is_ben3_checkpoint(&canonical_path) {
+            let ext_str = ext.as_deref().unwrap_or("checkpoint");
+            return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
+                "Unsupported .{ext_str} checkpoint — only BEN3 checkpoints (.pth or .safetensors) can be auto-converted. Download and import a compatible FP32 or FP16 .onnx file instead."
+            ))));
+        }
+    } else {
+        validate_onnx_header_compat(&canonical_path, label)?;
+    }
+
     let (sha256, size_bytes) = hash_regular_file(&canonical_path, label)?;
 
     Ok(ImportedModel {
@@ -689,6 +800,54 @@ fn validate_and_hash_onnx_import(path: &Path, label: &str) -> Result<ImportedMod
         sha256,
         size_bytes,
     })
+}
+
+fn validate_onnx_header_compat(path: &Path, label: &str) -> Result<(), PipelineError> {
+    let Some(info) = crate::ep::inspect_onnx_header(path) else {
+        return Ok(());
+    };
+    match info.precision {
+        crate::ep::OnnxPrecision::Fp32 | crate::ep::OnnxPrecision::Fp16 => {}
+        other => {
+            return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
+                "Unsupported {label} quantization ({}) — download and import an FP32 or FP16 .onnx file instead.",
+                other.as_str().to_uppercase()
+            ))));
+        }
+    }
+
+    let is_rvm = label == "RVM" || info.is_rvm_graph;
+    if is_rvm {
+        for (dir, elem_type) in [
+            ("input", info.primary_input_elem_type),
+            ("output", info.primary_output_elem_type),
+        ] {
+            if let Some(dt) = elem_type {
+                if dt != 1 && dt != 10 {
+                    return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
+                        "Unsupported RVM {dir} tensor type ({}) — download and import an FP32 or FP16 .onnx file instead.",
+                        crate::ep::onnx_elem_type_label(dt)
+                    ))));
+                }
+            }
+        }
+    } else {
+        for (dir, elem_type) in [
+            ("input", info.primary_input_elem_type),
+            ("output", info.primary_output_elem_type),
+        ] {
+            if let Some(dt) = elem_type {
+                if dt != 1 {
+                    return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
+                        "Unsupported {label} {dir} tensor type ({}) — GreenCam requires FP32 input/output tensors. Download and import an FP32 or FP16-weights (FP32 I/O) .onnx file instead.",
+                        crate::ep::onnx_elem_type_label(dt)
+                    ))));
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn hash_regular_file(path: &Path, label: &str) -> Result<(String, u64), PipelineError> {
@@ -788,41 +947,10 @@ fn precompile_model_cache_step(
             .is_some_and(|s| s == "greencam")
     });
     let outcome: Result<bool, PipelineError> = if let Some(exe) = exe_opt {
-        let output = Command::new(exe)
-            .arg("--precompile-model")
-            .arg(model_path)
-            .arg("--model-id")
-            .arg(id)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output();
-        match output {
-            Ok(out) if out.status.success() => Ok(true),
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                for line in stderr
-                    .lines()
-                    .rev()
-                    .take(8)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                {
-                    if !line.trim().is_empty() {
-                        emit_log(tx, id, format!("{prefix}{line}"));
-                    }
-                }
-                Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
-                    "precompile subprocess exited with status {}",
-                    out.status
-                ))))
-            }
-            Err(err) => Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
-                "failed to spawn precompile subprocess: {err}"
-            )))),
-        }
+        let mut log_line = |line: &str| emit_log(tx, id, format!("{prefix}{line}"));
+        crate::ep::run_precompile_subprocess(&exe, model_path, id, &mut log_line).map(|()| true)
     } else {
-        let cfg = crate::ep::EpChainConfig::for_model_id(id);
+        let cfg = crate::ep::EpChainConfig::for_model_path(id, model_path);
         crate::ep::precompile_model(model_path, &cfg)
     };
     match outcome {
@@ -847,7 +975,7 @@ fn precompile_model_cache_step(
             emit_log(
                 tx,
                 id,
-                format!("{prefix}Warning: GPU cache compile failed ({err}); model will compile on activation."),
+                format!("{prefix}Warning: GPU cache compile failed ({err})."),
             );
         }
     }
@@ -1176,15 +1304,15 @@ fn finalize_install(
     })
 }
 
-fn locate_simplify_script() -> Result<PathBuf, PipelineError> {
+fn locate_script(env_var: &str, rel_path: &str) -> Result<PathBuf, PipelineError> {
     let mut candidates = Vec::with_capacity(3);
-    if let Some(env_path) = std::env::var_os("GREENCAM_SIMPLIFY_SCRIPT").filter(|v| !v.is_empty()) {
+    if let Some(env_path) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
         candidates.push(PathBuf::from(env_path));
     }
-    candidates.push(PathBuf::from("scripts/simplify-onnx-model.py"));
+    candidates.push(PathBuf::from(rel_path));
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
-            candidates.push(exe_dir.join("../../scripts/simplify-onnx-model.py"));
+            candidates.push(exe_dir.join("../..").join(rel_path));
         }
     }
 
@@ -1196,9 +1324,39 @@ fn locate_simplify_script() -> Result<PathBuf, PipelineError> {
 
     let checked: Vec<String> = candidates.iter().map(|p| p.display().to_string()).collect();
     Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
-        "could not locate scripts/simplify-onnx-model.py (checked: {})",
+        "could not locate {rel_path} (checked: {})",
         checked.join(", ")
     ))))
+}
+
+fn locate_simplify_script() -> Result<PathBuf, PipelineError> {
+    locate_script("GREENCAM_SIMPLIFY_SCRIPT", "scripts/simplify-onnx-model.py")
+}
+
+fn locate_export_script() -> Result<PathBuf, PipelineError> {
+    locate_script("GREENCAM_EXPORT_SCRIPT", "scripts/export-paddle-onnx.py")
+}
+
+/// Maps requested input side to the matching `export-paddle-onnx.py` BEN3 target (`384`, `512`, `1024`).
+pub const fn ben3_export_model_name(input_side: u32) -> &'static str {
+    if input_side >= 1024 {
+        "ben3_1024"
+    } else if input_side >= 512 {
+        "ben3_512"
+    } else {
+        "ben3_384"
+    }
+}
+
+/// Maps requested input side to the nearest supported static BEN3 square resolution.
+pub const fn ben3_target_side(input_side: u32) -> u32 {
+    if input_side >= 1024 {
+        1024
+    } else if input_side >= 512 {
+        512
+    } else {
+        384
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1208,6 +1366,7 @@ fn import_and_convert_worker(
     license: &str,
     is_rvm: bool,
     side: u32,
+    export_fp16: bool,
     imported: &ImportedModel,
     cancel: &AtomicBool,
     run_onnxsim: bool,
@@ -1348,30 +1507,85 @@ fn import_and_convert_worker(
     }
 
     let sim_path = staging_dir.join(format!("{id}.sim.onnx"));
+    let exported_path = staging_dir.join(format!("{id}.ckpt.exported.onnx"));
     let final_path = models_dir.join(format!("{id}.onnx"));
     reject_if_symlink(&sim_path)?;
+    reject_if_symlink(&exported_path)?;
     reject_if_symlink(&final_path)?;
 
+    let is_ckpt = is_checkpoint_ext(path_ext_lower(&imported.canonical_path).as_deref());
+    let is_ben3_onnx = !is_ckpt
+        && (crate::ep::inspect_onnx_header(&imported.canonical_path)
+            .is_some_and(|info| info.is_ben3_graph)
+            || imported
+                .canonical_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("ben3")));
     let (install_src, install_sha256, install_size) = if run_onnxsim {
+        let (onnx_source, sim_range) = if is_ckpt {
+            let export_script = locate_export_script()?;
+            let export_model = ben3_export_model_name(side);
+            let label = "BEN3 export";
+            let precision = if export_fp16 { "fp16" } else { "fp32" };
+            let _ = tx.send(DownloadEvent::Converting {
+                id: id.to_owned(),
+                fraction: 0.05,
+                stage: format!("Exporting {export_model} ({precision}) checkpoint to ONNX…"),
+            });
+            let outcome = run_checkpoint_export_script(
+                &export_script,
+                export_model,
+                label,
+                precision,
+                &imported.canonical_path,
+                &exported_path,
+                id,
+                (0.05, 0.45),
+                cancel,
+                tx,
+            );
+            match outcome {
+                Ok(true) => (exported_path.clone(), (0.45, 0.75)),
+                Ok(false) => {
+                    let _ = fs::remove_file(&exported_path);
+                    return Ok(DownloadOutcome::Cancelled);
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(&exported_path);
+                    return Err(err);
+                }
+            }
+        } else {
+            (imported.canonical_path.clone(), (0.05, 0.75))
+        };
+
         let script_path = locate_simplify_script()?;
         let _ = tx.send(DownloadEvent::Converting {
             id: id.to_owned(),
-            fraction: 0.05,
+            fraction: sim_range.0,
             stage: "Starting onnxsim optimization…".to_owned(),
         });
 
-        let extra_args: Vec<String> = Vec::new();
+        let extra_args: Vec<String> = if is_ben3_onnx {
+            vec!["--ben3-side".to_owned(), ben3_target_side(side).to_string()]
+        } else {
+            Vec::new()
+        };
         let outcome = run_onnxsim_script(
             &script_path,
-            &imported.canonical_path,
+            &onnx_source,
             &sim_path,
             id,
             &extra_args,
-            (0.05, 0.75),
+            sim_range,
             None,
             cancel,
             tx,
         );
+        if is_ckpt {
+            let _ = fs::remove_file(&exported_path);
+        }
         match outcome {
             Ok(true) => {}
             Ok(false) => {
@@ -1444,10 +1658,14 @@ fn run_onnxsim_process(
     cancel: &AtomicBool,
     tx: &mpsc::Sender<DownloadEvent>,
 ) -> Result<bool, PipelineError> {
-    let extra_args = vec![
-        "--shape".to_owned(),
-        format!("1,3,{},{}", entry.input_height, entry.input_width),
-    ];
+    let extra_args = if entry.id == crate::catalog::BEN3_MODEL_ID {
+        vec!["--ben3-side".to_owned(), entry.input_width.to_string()]
+    } else {
+        vec![
+            "--shape".to_owned(),
+            format!("1,3,{},{}", entry.input_height, entry.input_width),
+        ]
+    };
     run_onnxsim_script(
         script_path,
         input_path,
@@ -1456,6 +1674,43 @@ fn run_onnxsim_process(
         &extra_args,
         progress_range,
         None,
+        cancel,
+        tx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_checkpoint_export_script(
+    script_path: &Path,
+    model_name: &str,
+    label: &str,
+    precision: &str,
+    weights_path: &Path,
+    output_path: &Path,
+    id: &str,
+    progress_range: (f32, f32),
+    cancel: &AtomicBool,
+    tx: &mpsc::Sender<DownloadEvent>,
+) -> Result<bool, PipelineError> {
+    let mut cmd = Command::new("python3");
+    cmd.arg("-u")
+        .arg(script_path)
+        .arg("--model")
+        .arg(model_name)
+        .arg("--precision")
+        .arg(precision)
+        .arg("--weights")
+        .arg(weights_path)
+        .arg("--out")
+        .arg(output_path);
+    let prefix = format!("{label}: ");
+    run_streaming_python_script(
+        cmd,
+        script_path,
+        label,
+        id,
+        progress_range,
+        Some(&prefix),
         cancel,
         tx,
     )
@@ -1482,6 +1737,29 @@ fn run_onnxsim_script(
     for arg in extra_args {
         cmd.arg(arg);
     }
+    run_streaming_python_script(
+        cmd,
+        script_path,
+        "onnxsim optimization",
+        id,
+        progress_range,
+        stage_prefix,
+        cancel,
+        tx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_streaming_python_script(
+    mut cmd: Command,
+    script_path: &Path,
+    op_label: &str,
+    id: &str,
+    progress_range: (f32, f32),
+    stage_prefix: Option<&str>,
+    cancel: &AtomicBool,
+    tx: &mpsc::Sender<DownloadEvent>,
+) -> Result<bool, PipelineError> {
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1547,7 +1825,7 @@ fn run_onnxsim_script(
             let _ = handle.join();
         }
         PipelineError::ModelLoadFailed(Cow::Owned(format!(
-            "failed waiting for onnxsim process: {err}"
+            "failed waiting for {op_label} process: {err}"
         )))
     })?;
     for handle in readers {
@@ -1574,7 +1852,7 @@ fn run_onnxsim_script(
     }
     if !status.success() {
         return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
-            "onnxsim optimization exited with status {status}"
+            "{op_label} exited with status {status}"
         ))));
     }
     Ok(true)
@@ -1808,25 +2086,25 @@ mod tests {
     #[test]
     fn download_event_log_and_converting_variants_and_manager_defaults() {
         let log_evt = DownloadEvent::Log {
-            id: "matting.birefnet_lite.v1".to_owned(),
+            id: "matting.ben3.v1".to_owned(),
             line: "Verified SHA-256".to_owned(),
         };
         let conv_evt = DownloadEvent::Converting {
-            id: "matting.birefnet_lite.v1".to_owned(),
+            id: "matting.ben3.v1".to_owned(),
             fraction: 0.65,
             stage: "Simplifying".to_owned(),
         };
         assert_eq!(
             log_evt,
             DownloadEvent::Log {
-                id: "matting.birefnet_lite.v1".to_owned(),
+                id: "matting.ben3.v1".to_owned(),
                 line: "Verified SHA-256".to_owned(),
             }
         );
         assert_eq!(
             conv_evt,
             DownloadEvent::Converting {
-                id: "matting.birefnet_lite.v1".to_owned(),
+                id: "matting.ben3.v1".to_owned(),
                 fraction: 0.65,
                 stage: "Simplifying".to_owned(),
             }
@@ -1852,7 +2130,7 @@ mod tests {
         fs::write(&src_path, b"fake-onnx-payload").unwrap();
 
         let mut mgr = ModelManager::new_for_test(models_dir.clone());
-        mgr.start_import_and_convert("matting.rvm.v1", src_path, 256)
+        mgr.start_import_and_convert("matting.rvm.v1", src_path, 256, true)
             .unwrap();
         mgr.wait_for_idle();
         let events = mgr.drain_events();
@@ -1871,6 +2149,221 @@ mod tests {
         mgr.uninstall_model("matting.rvm.v1", |_| Ok(())).unwrap();
         assert!(!p256.exists());
         assert!(!p512.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn test_pb_varint(buf: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn test_pb_len(buf: &mut Vec<u8>, field: u64, payload: &[u8]) {
+        test_pb_varint(buf, (field << 3) | 2);
+        test_pb_varint(buf, payload.len() as u64);
+        buf.extend_from_slice(payload);
+    }
+
+    fn test_pb_onnx(
+        nodes: &[&str],
+        init_dtypes: &[u64],
+        inputs: &[(&str, u64)],
+        outputs: &[(&str, u64)],
+    ) -> Vec<u8> {
+        let mut graph = Vec::new();
+        for op in nodes {
+            let mut node = Vec::new();
+            test_pb_len(&mut node, 4, op.as_bytes());
+            test_pb_len(&mut graph, 1, &node);
+        }
+        for &dt in init_dtypes {
+            let mut t = Vec::new();
+            test_pb_varint(&mut t, 1 << 3);
+            test_pb_varint(&mut t, 16);
+            test_pb_varint(&mut t, 2 << 3);
+            test_pb_varint(&mut t, dt);
+            test_pb_len(&mut graph, 5, &t);
+        }
+        for (field, list) in [(11u64, inputs), (12u64, outputs)] {
+            for &(name, dt) in list {
+                let mut tensor_type = Vec::new();
+                test_pb_varint(&mut tensor_type, 1 << 3);
+                test_pb_varint(&mut tensor_type, dt);
+                let mut type_proto = Vec::new();
+                test_pb_len(&mut type_proto, 1, &tensor_type);
+                let mut vi = Vec::new();
+                test_pb_len(&mut vi, 1, name.as_bytes());
+                test_pb_len(&mut vi, 2, &type_proto);
+                test_pb_len(&mut graph, field, &vi);
+            }
+        }
+        let mut model = Vec::new();
+        test_pb_len(&mut model, 7, &graph);
+        model
+    }
+
+    #[test]
+    fn custom_import_fails_fast_on_unsupported_quant_and_non_fp32_io() {
+        let root = std::env::temp_dir().join(format!(
+            "greencam_custom_quant_compat_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let write = |name: &str, bytes: &[u8]| {
+            let p = root.join(name);
+            fs::write(&p, bytes).unwrap();
+            p
+        };
+
+        // FP32 model -> accepted.
+        let fp32 = write(
+            "ok_fp32.onnx",
+            &test_pb_onnx(&["Conv"], &[1], &[("pixel_values", 1)], &[("alpha", 1)]),
+        );
+        assert!(import_custom_onnx(&fp32).is_ok());
+
+        // FP16 weights + FP32 I/O -> accepted.
+        let fp16_fp32_io = write(
+            "ok_fp16_weights.onnx",
+            &test_pb_onnx(
+                &["Cast", "Conv"],
+                &[10],
+                &[("pixel_values", 1)],
+                &[("alpha", 1)],
+            ),
+        );
+        assert!(import_custom_onnx(&fp16_fp32_io).is_ok());
+
+        // Pure FP16 I/O custom model -> rejected immediately.
+        let pure_fp16 = write(
+            "bad_fp16_io.onnx",
+            &test_pb_onnx(&["Conv"], &[10], &[("pixel_values", 10)], &[("alpha", 10)]),
+        );
+        let err = import_custom_onnx(&pure_fp16).unwrap_err().to_string();
+        assert!(err.contains("FP16"), "unexpected error: {err}");
+        assert!(err.contains("FP32 input/output"), "unexpected error: {err}");
+
+        // FP16 output on custom model -> rejected immediately.
+        let bad_out = write(
+            "bad_fp16_out.onnx",
+            &test_pb_onnx(&["Conv"], &[10], &[("pixel_values", 1)], &[("alpha", 10)]),
+        );
+        let err = import_custom_onnx(&bad_out).unwrap_err().to_string();
+        assert!(err.contains("output tensor type (FP16)"), "err={err}");
+
+        // RVM with FP16 I/O -> accepted by both RVM and custom import (RvmAdapter supports FP16).
+        let rvm_fp16 = write(
+            "rvm_fp16.onnx",
+            &test_pb_onnx(
+                &["Conv"],
+                &[10],
+                &[("src", 10), ("r1i", 10)],
+                &[("fgr", 10), ("pha", 10)],
+            ),
+        );
+        assert!(import_rvm_onnx(&rvm_fp16).is_ok());
+        assert!(import_custom_onnx(&rvm_fp16).is_ok());
+
+        // INT8, BF16, FP8, INT4 -> all rejected immediately.
+        for (file, nodes, dtypes, expected_tag) in [
+            (
+                "bad_int8.onnx",
+                &["QuantizeLinear", "Conv"][..],
+                &[1u64][..],
+                "INT8",
+            ),
+            ("bad_bf16.onnx", &["Conv"][..], &[16u64][..], "BF16"),
+            ("bad_fp8.onnx", &["Conv"][..], &[17u64][..], "FP8"),
+            ("bad_int4.onnx", &["MatMulNBits"][..], &[1u64][..], "INT4"),
+        ] {
+            let p = write(file, &test_pb_onnx(nodes, dtypes, &[("x", 1)], &[("y", 1)]));
+            let err = import_custom_onnx(&p).unwrap_err().to_string();
+            assert!(
+                err.contains(expected_tag) && err.contains("FP32 or FP16 .onnx"),
+                "file={file} err={err}"
+            );
+        }
+
+        // Non-BEN3 .safetensors and .pth rejected cleanly before any venv download.
+        let st = write("model.safetensors", b"not-a-ben3-safetensors");
+        let err = import_custom_onnx(&st).unwrap_err().to_string();
+        assert!(
+            err.contains(".safetensors") && err.contains("BEN3"),
+            "err={err}"
+        );
+        let non_ben3_pth = write("other.pth", b"PK\x03\x04some_other_model_weights");
+        let err = import_custom_onnx(&non_ben3_pth).unwrap_err().to_string();
+        assert!(err.contains(".pth") && err.contains("BEN3"), "err={err}");
+
+        // BEN3 checkpoints, ONNX graph detection (allowed on AMD GPU), and target sizes.
+        let ben3_hdr = br#"{"encoder.embeddings.register_tokens":{"dtype":"F32"},"seg_head.mask_head.mask_heads.0.0.weight":{"dtype":"F32"}}"#;
+        let mut ben3_st_bytes = (ben3_hdr.len() as u64).to_le_bytes().to_vec();
+        ben3_st_bytes.extend_from_slice(ben3_hdr);
+        let ben3_st = write("ben3.safetensors", &ben3_st_bytes);
+        assert!(is_ben3_checkpoint(&ben3_st));
+        assert!(import_custom_onnx(&ben3_st).is_ok());
+        assert!(import_rvm_onnx(&ben3_st).is_err());
+
+        let mut ben3_graph = Vec::new();
+        {
+            let mut node = Vec::new();
+            test_pb_len(&mut node, 3, b"/model/encoder/rope_embeddings/Cos");
+            test_pb_len(&mut node, 4, b"Cos");
+            test_pb_len(&mut ben3_graph, 1, &node);
+            let mut node2 = Vec::new();
+            test_pb_len(
+                &mut node2,
+                3,
+                b"/model/seg_head/mask_head/mask_heads.0/mask_heads.0.0/Conv",
+            );
+            test_pb_len(&mut node2, 4, b"Conv");
+            test_pb_len(&mut ben3_graph, 1, &node2);
+            let mut t = Vec::new();
+            test_pb_varint(&mut t, 1 << 3);
+            test_pb_varint(&mut t, 16);
+            test_pb_varint(&mut t, 2 << 3);
+            test_pb_varint(&mut t, 1);
+            test_pb_len(&mut t, 8, b"model.seg_head.mask_head.mask_heads.0.0.weight");
+            test_pb_len(&mut ben3_graph, 5, &t);
+            let mut tt = Vec::new();
+            test_pb_varint(&mut tt, 1 << 3);
+            test_pb_varint(&mut tt, 1);
+            let mut tp = Vec::new();
+            test_pb_len(&mut tp, 1, &tt);
+            let mut vi = Vec::new();
+            test_pb_len(&mut vi, 1, b"images");
+            test_pb_len(&mut vi, 2, &tp);
+            test_pb_len(&mut ben3_graph, 11, &vi);
+            test_pb_len(&mut ben3_graph, 12, &vi);
+        }
+        let mut ben3_onnx_bytes = Vec::new();
+        test_pb_len(&mut ben3_onnx_bytes, 7, &ben3_graph);
+        let ben3_onnx = write("ben3_PramaLLC.onnx", &ben3_onnx_bytes);
+        assert!(
+            crate::ep::inspect_onnx_header(&ben3_onnx)
+                .expect("header")
+                .is_ben3_graph
+        );
+        assert!(validate_and_hash_onnx_import(&ben3_onnx, "custom model", true).is_ok());
+
+        assert_eq!(ben3_export_model_name(256), "ben3_384");
+        assert_eq!(ben3_export_model_name(384), "ben3_384");
+        assert_eq!(ben3_export_model_name(512), "ben3_512");
+        assert_eq!(ben3_export_model_name(1024), "ben3_1024");
+        assert_eq!(ben3_target_side(256), 384);
+        assert_eq!(ben3_target_side(512), 512);
+        assert_eq!(ben3_target_side(1024), 1024);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

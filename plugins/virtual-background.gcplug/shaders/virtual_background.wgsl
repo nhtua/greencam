@@ -90,6 +90,17 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
     return out;
 }
 
+// Smoothstep edge gate over [threshold, 1.0] matching `person_cutout.wgsl`.
+fn matte_gate(m: f32, threshold: f32) -> f32 {
+    if (threshold <= 0.0) {
+        return clamp(m, 0.0, 1.0);
+    }
+    if (threshold >= 1.0) {
+        return 0.0;
+    }
+    return smoothstep(clamp(threshold, 0.0, 1.0 - 1e-3), 1.0, m);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Same `1.0 - uv.y` v-flip convention as every built-in pass; uv.y = 0.0
@@ -127,10 +138,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Dim the background in linear space: 0.0 = full brightness, 1.0 = 25% brightness.
     let bg_lin = bg_raw_lin * (1.0 - clamp(uniforms.dim, 0.0, 1.0) * 0.75);
 
-    // Output-aligned matting silhouette with threshold remap.
+    // Output-aligned matting silhouette with smoothstep threshold gate.
     let m = textureSample(mask_tex, linear_sampler, uv).r;
-    let denom = max(1.0 - uniforms.matte_threshold, 1e-3);
-    let person = clamp((m - uniforms.matte_threshold) / denom, 0.0, 1.0);
+    let person = matte_gate(m, uniforms.matte_threshold);
 
     // Composite background behind the person scaled by strength and layer opacity.
     let amount = clamp((1.0 - person) * uniforms.strength * uniforms.opacity, 0.0, 1.0);

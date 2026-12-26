@@ -3,7 +3,7 @@
 // `camera_base`, and the 256×256 `R8Unorm` mask (feathered when `MatteEdge`
 // ran, raw otherwise), and writes the opposite ping-pong target:
 //
-//     alpha = saturate((m - threshold) / max(1.0 - threshold, 1e-3))
+//     alpha = smoothstep(threshold, 1.0, m)   (pass-through when threshold <= 0)
 //     out   = mix(bg_linear, cam_linear, alpha * opacity)
 //
 // Color space (AM-33, spec §5.3): `bg_tex`/`cam_tex` hold sRGB-encoded
@@ -68,6 +68,19 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
     return out;
 }
 
+// Smoothstep edge gate over [threshold, 1.0] to suppress low-alpha bleed
+// while preserving solid foreground cores and soft hair transitions. When
+// `threshold <= 0.0`, passes the raw mask value through unmodified.
+fn matte_gate(m: f32, threshold: f32) -> f32 {
+    if (threshold <= 0.0) {
+        return clamp(m, 0.0, 1.0);
+    }
+    if (threshold >= 1.0) {
+        return 0.0;
+    }
+    return smoothstep(clamp(threshold, 0.0, 1.0 - 1e-3), 1.0, m);
+}
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Framebuffer row 0 is the top of the image while texture row 0 is sampled
@@ -79,9 +92,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let cam = textureSample(cam_tex, linear_sampler, uv);
     // Bilinear 256² mask fetch: the linear sampler interpolates the feather.
     let m = textureSample(mask_tex, linear_sampler, uv).r;
-    // spec §5.7: alpha = saturate((m - threshold) / max(1.0 - threshold, 1e-3)).
-    let denom = max(1.0 - uniforms.threshold, 1e-3);
-    let t = clamp((m - uniforms.threshold) / denom, 0.0, 1.0) * uniforms.opacity;
+    let t = matte_gate(m, uniforms.threshold) * uniforms.opacity;
     let bg_lin = vec4<f32>(srgb_to_linear(bg.rgb), bg.a);
     let cam_lin = vec4<f32>(srgb_to_linear(cam.rgb), cam.a);
     let out = mix(bg_lin, cam_lin, t);

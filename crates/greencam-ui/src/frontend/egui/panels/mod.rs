@@ -2331,6 +2331,9 @@ impl StudioShell {
             } => {
                 ctrl.set_matte_edge(MatteEdge::clamped(feather_px, threshold));
             }
+            inspector::InspectorAction::SetMatteSmooth(smooth) => {
+                ctrl.set_matte_smooth(smooth);
+            }
             inspector::InspectorAction::ApplyDevicePrefs(prefs) => {
                 let _ = ctrl.apply_device_prefs(prefs);
             }

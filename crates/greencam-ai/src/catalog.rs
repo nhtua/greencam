@@ -13,7 +13,7 @@ use greencam_core::PipelineError;
 /// Hardware tier classification for matting models.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ModelTier {
-    /// Tier 1 — highest matte quality; discrete GPU required (`BiRefNet-lite`).
+    /// Tier 1 — highest matte quality; discrete GPU required (`BEN3`).
     Quality,
     /// Tier 2 — fast permissive matting (`PP-MattingV2-STDC1`).
     BalancedFast,
@@ -81,6 +81,10 @@ pub struct CatalogModelEntry {
     pub layout: TensorLayout,
     pub norm: ModelNormSpec,
     pub provenance_note: &'static str,
+    /// Optional transparent third-party license notice displayed in Model Manager.
+    pub license_notice: Option<&'static str>,
+    /// Optional upstream license URL displayed as a hyperlink in Model Manager.
+    pub license_url: Option<&'static str>,
 }
 
 /// Descriptor for the guided manual `.onnx` import card for RVM (GPL-3.0).
@@ -119,38 +123,48 @@ pub const RVM_GUIDED_DESCRIPTOR: RvmGuidedDescriptor = RvmGuidedDescriptor {
     ],
 };
 
-/// Strictly permissive (MIT / Apache-2.0) direct-download matting model catalog.
-///
-/// Zero GPL-3.0 or RVM entries are permitted in this table.
+/// Registry identifier for the direct-download `BEN3` Stage-1 model.
+pub const BEN3_MODEL_ID: &str = "matting.ben3.v1";
+
+/// Upstream Meta DINOv3 license URL embedded in `PramaLLC/BEN3`.
+pub const BEN3_DINOV3_LICENSE_URL: &str =
+    "https://github.com/facebookresearch/dinov3/blob/main/LICENSE.md";
+
+/// Transparent licensing and provenance notice displayed on the BEN3 Model Manager card.
+pub const BEN3_LICENSE_NOTICE: &str = "BEN3 code and generator weights are released by Prama LLC under MIT, subject to third-party licensing terms: the weights embed Meta's DINOv3 ViT-B/16 encoder state (custom DINOv3 License). Commercial use is permitted, but redistribution requires DINOv3 License + LICENSE.md, reverse engineering is prohibited, and ITAR/military/nuclear/espionage/weapons/sanctioned uses are barred. Public release is Stage-1 only (Stage-2 fusion is proprietary). Downloaded directly from Hugging Face on your request; not bundled with GreenCam.";
+
+/// Direct-download matting model catalog (zero GPL-3.0 or RVM entries permitted).
 ///
 /// Provenance notes:
-/// - `matting.birefnet_lite.v1`: commit SHA, file size, and SHA-256 sourced from
-///   HuggingFace `studioludens/birefnet-lite-512` (`onnx/model_fp16.onnx`, MIT,
-///   FP16 512x512). Simplified locally via `onnxsim` on install. Not compatible with AMD GPU
-///   (MIGraphX).
+/// - `matting.ben3.v1`: commit SHA, file size, and SHA-256 sourced from HuggingFace
+///   `PramaLLC/BEN3` (`ben3.onnx`, FP32 1024x1024 multi-mask, MIT + embedded Meta DINOv3).
+///   Rewritten locally via `simplify-onnx-model.py --ben3-side 512` to static 512x512
+///   single-mask output with precomputed RoPE (~11.7 ms/frame on R9700 MIGraphX FP16).
 /// - `matting.pp_mattingv2.v1`: commit SHA, file size, and SHA-256 sourced from
 ///   HuggingFace `t04glovern/ppmattingv2-human-onnx` (Apache-2.0, 512x512).
 /// - `matting.pp_humansegv2_lite.v1`: commit SHA, file size, and SHA-256 sourced from
 ///   HuggingFace `clickup/pp-humansegv2-lite-onnx` (Apache-2.0, 192x192).
 pub const DOWNLOADABLE_CATALOG: &[CatalogModelEntry] = &[
     CatalogModelEntry {
-        id: "matting.birefnet_lite.v1",
-        display_name: "BiRefNet-lite",
+        id: BEN3_MODEL_ID,
+        display_name: "BEN3",
         tier: ModelTier::Quality,
-        license: "MIT",
-        url: "https://huggingface.co/studioludens/birefnet-lite-512/resolve/962e67969ec6acec9c19fab76acee4f5e22e990c/onnx/model_fp16.onnx",
-        pinned_rev: "962e67969ec6acec9c19fab76acee4f5e22e990c",
-        expected_sha256: "eff9216bb2f9d3f023d9c2b7196845a7485739ab1f231593633e4d2344ffc516",
-        expected_size_bytes: 98_484_532,
+        license: "MIT + DINOv3",
+        url: "https://huggingface.co/PramaLLC/BEN3/resolve/65375e59851e9ce58ca5033bfa44f4ff75aa00d5/ben3.onnx",
+        pinned_rev: "65375e59851e9ce58ca5033bfa44f4ff75aa00d5",
+        expected_sha256: "a8aee342cb7742e95cf1a3251201608e0978701c6ddc39598ca1b6fce7ccd4f3",
+        expected_size_bytes: 431_727_379,
         input_width: 512,
         input_height: 512,
         requires_dgpu: true,
         requires_onnxsim: true,
-        is_fp16: true,
+        is_fp16: false,
         visible_in_ui: true,
         layout: TensorLayout::Nchw,
-        norm: ModelNormSpec::ImageNet,
-        provenance_note: "Sourced from HuggingFace studioludens/birefnet-lite-512 (MIT, FP16 512x512) at commit 962e67969ec6acec9c19fab76acee4f5e22e990c; simplified locally via onnxsim on install. Not compatible with AMD GPU (MIGraphX).",
+        norm: ModelNormSpec::ZeroToOne,
+        provenance_note: "Sourced from HuggingFace PramaLLC/BEN3 (ben3.onnx, FP32, MIT + embedded Meta DINOv3) at commit 65375e59851e9ce58ca5033bfa44f4ff75aa00d5; converted locally via simplify-onnx-model.py --ben3-side 512 to static 512x512 single-mask output (~11.7 ms/frame on R9700 MIGraphX FP16).",
+        license_notice: Some(BEN3_LICENSE_NOTICE),
+        license_url: Some(BEN3_DINOV3_LICENSE_URL),
     },
     CatalogModelEntry {
         id: "matting.pp_mattingv2.v1",
@@ -170,6 +184,8 @@ pub const DOWNLOADABLE_CATALOG: &[CatalogModelEntry] = &[
         layout: TensorLayout::Nchw,
         norm: ModelNormSpec::MinusOneToOne,
         provenance_note: "Sourced from HuggingFace t04glovern/ppmattingv2-human-onnx (Apache-2.0, 512x512) at commit 4bf7a0e78b8bd81d1c3e6560a1471d91251374c1; verified on R9700 MIGraphX FP16 (~5.9 ms/frame).",
+        license_notice: None,
+        license_url: None,
     },
     CatalogModelEntry {
         id: "matting.pp_humansegv2_lite.v1",
@@ -189,6 +205,8 @@ pub const DOWNLOADABLE_CATALOG: &[CatalogModelEntry] = &[
         layout: TensorLayout::Nchw,
         norm: ModelNormSpec::MinusOneToOne,
         provenance_note: "Sourced from HuggingFace clickup/pp-humansegv2-lite-onnx (Apache-2.0, 192x192) at commit 038128d0f16f3fc21bd775409e817b5e90786d15; verified on R9700 MIGraphX FP16 (~2.0 ms/frame).",
+        license_notice: None,
+        license_url: None,
     },
 ];
 
@@ -432,13 +450,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_contains_strictly_three_permissive_models_and_zero_gpl_or_rvm() {
+    fn catalog_contains_three_entries_zero_gpl_and_transparent_dinov3_notice() {
         assert_eq!(DOWNLOADABLE_CATALOG.len(), 3);
         let ids: Vec<&str> = DOWNLOADABLE_CATALOG.iter().map(|e| e.id).collect();
         assert_eq!(
             ids,
             vec![
-                "matting.birefnet_lite.v1",
+                "matting.ben3.v1",
                 "matting.pp_mattingv2.v1",
                 "matting.pp_humansegv2_lite.v1",
             ]
@@ -450,7 +468,24 @@ mod tests {
                 !entry.id.to_ascii_lowercase().contains("rvm"),
                 "found RVM entry in downloadable catalog: {entry:?}"
             );
-            assert!(matches!(entry.license, "MIT" | "Apache-2.0"));
+            assert!(matches!(
+                entry.license,
+                "MIT" | "Apache-2.0" | "MIT + DINOv3"
+            ));
+            if entry.license == "MIT + DINOv3" {
+                assert!(
+                    entry.license_notice.is_some_and(|s| s.contains("DINOv3")),
+                    "missing transparent DINOv3 notice on {}",
+                    entry.id
+                );
+                assert!(
+                    entry
+                        .license_url
+                        .is_some_and(|u| validate_download_url(u, false).is_ok()),
+                    "missing or invalid license_url on {}",
+                    entry.id
+                );
+            }
             assert!(is_pinned_url(entry.url), "unpinned URL: {}", entry.url);
             assert!(
                 is_valid_sha256_hex(entry.expected_sha256),

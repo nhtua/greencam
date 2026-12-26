@@ -189,6 +189,7 @@ impl StringTable {
             StrKey::MatteEdgeSharedCaption => "Shared cutout edge across all layers",
             StrKey::MatteFeatherRadius => "Feather radius",
             StrKey::MatteThreshold => "Threshold",
+            StrKey::MatteSmooth => "Smooth",
             StrKey::MatteEdgeCaption => "Adjusts cutout edge softness in real time.",
             StrKey::StageCapture => "Capture",
             StrKey::StageUnpack => "Unpack",
@@ -534,6 +535,7 @@ impl StringTable {
             StrKey::PluginDiagTraps => "Traps",
             StrKey::PluginDiagOverruns => "Overruns",
             StrKey::BlendFixedByShader => "fixed by shader",
+            StrKey::ModelModalHeavyConvertWarning => "First-time setup runs heavy local conversion and GPU compilation (it can take several minutes). Your computer may feel slow or briefly unresponsive — keep this window open until it finishes.",
         }
     }
 
@@ -1046,6 +1048,7 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         MatteEdgeSharedCaption,
         MatteFeatherRadius,
         MatteThreshold,
+        MatteSmooth,
         MatteEdgeCaption,
         StageCapture,
         StageUnpack,
@@ -1307,6 +1310,7 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         PluginActionConfirmUninstall,
         PluginErrorTitle,
         PluginErrorBundledCollision,
+        ModelModalHeavyConvertWarning,
     ]
 }
 

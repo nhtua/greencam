@@ -270,6 +270,8 @@ pub enum StrKey {
     MatteFeatherRadius,
     /// MatteEdge control: `"Threshold"`.
     MatteThreshold,
+    /// MatteEdge control: `"Smooth"`.
+    MatteSmooth,
     /// MatteEdge caption: `"Adjusts cutout edge softness in real time."`.
     MatteEdgeCaption,
 
@@ -880,4 +882,6 @@ pub enum StrKey {
     PluginDiagOverruns,
     /// Read-only blend mode suffix for interactive shaders: `"fixed by shader"`.
     BlendFixedByShader,
+    /// Model Manager warning shown before/during heavy local ONNX conversion and GPU compilation.
+    ModelModalHeavyConvertWarning,
 }
