@@ -291,8 +291,9 @@ impl ModelInputPipeline {
                     // Failed map was never mapped: recycle cleanly (no unmap).
                     if !self.logged_map_error {
                         self.logged_map_error = true;
-                        eprintln!(
-                            "[greencam-gpu] model-input staging slot {slot} map_async failed"
+                        greencam_core::gc_error!(
+                            greencam_core::LogChannel::Gpu,
+                            "model-input staging slot {slot} map_async failed"
                         );
                     }
                     self.phases[slot] = SlotPhase::Free;
@@ -323,7 +324,10 @@ impl ModelInputPipeline {
         let Ok(view) = self.staging[slot].slice(..).get_mapped_range() else {
             if !self.logged_map_error {
                 self.logged_map_error = true;
-                eprintln!("[greencam-gpu] model-input staging slot {slot} get_mapped_range failed");
+                greencam_core::gc_error!(
+                    greencam_core::LogChannel::Gpu,
+                    "model-input staging slot {slot} get_mapped_range failed"
+                );
             }
             self.phases[slot] = SlotPhase::Free;
             return false;

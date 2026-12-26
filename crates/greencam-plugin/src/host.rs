@@ -267,6 +267,10 @@ impl PluginRegistry {
     /// `last_trap_reason`. Rejected entries keep their exact
     /// [`PluginState::Rejected`] reason forever.
     pub fn record_trap(&mut self, plugin_id: &str, reason: &str, is_uniform_overrun: bool) {
+        greencam_core::gc_error!(
+            greencam_core::LogChannel::Plugin,
+            "plugin '{plugin_id}' trapped (uniform_overrun={is_uniform_overrun}): {reason}"
+        );
         for entry in &mut self.entries {
             if entry.plugin_id == plugin_id && entry.loaded.is_some() {
                 entry.state = PluginState::Trapped;
@@ -303,6 +307,10 @@ impl PluginRegistry {
             }
         }
         if reset_any {
+            greencam_core::gc_info!(
+                greencam_core::LogChannel::Plugin,
+                "plugin '{plugin_id}' reset from Trapped to Enabled"
+            );
             for diagnostic in &mut self.diagnostics {
                 if diagnostic.plugin_id == plugin_id && diagnostic.state == PluginState::Trapped {
                     diagnostic.state = PluginState::Enabled;
@@ -337,6 +345,11 @@ impl PluginRegistry {
                     return;
                 }
                 let canonical_dir = fs::canonicalize(pkg_dir).ok();
+                greencam_core::gc_debug!(
+                    greencam_core::LogChannel::Plugin,
+                    "loaded plugin '{plugin_id}' ({tier:?}) from {}",
+                    pkg_dir.display()
+                );
                 self.entries.push(RegistryEntry {
                     plugin_id: plugin_id.clone(),
                     state: PluginState::Enabled,

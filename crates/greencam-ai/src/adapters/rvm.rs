@@ -256,8 +256,9 @@ impl RvmAdapter {
     fn fail_run(&mut self, context: &str, detail: impl std::fmt::Display) -> PipelineError {
         if !self.logged_run_error {
             self.logged_run_error = true;
-            eprintln!(
-                "[greencam-ai] RVM {context} failed on provider {}: {detail}",
+            greencam_core::gc_error!(
+                greencam_core::LogChannel::Ai,
+                "RVM {context} failed on provider {}: {detail}",
                 self.active_ep
             );
         }
@@ -514,7 +515,10 @@ impl RvmAdapter {
         if let Some(msg) = run_err {
             if !self.logged_run_error {
                 self.logged_run_error = true;
-                eprintln!("[greencam-ai] RVM {msg} on provider {active_ep}");
+                greencam_core::gc_error!(
+                    greencam_core::LogChannel::Ai,
+                    "RVM {msg} on provider {active_ep}"
+                );
             }
             return Err(PipelineError::ModelRunFailed(active_ep));
         }
