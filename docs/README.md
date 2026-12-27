@@ -2,7 +2,7 @@
 type: process
 summary: How documents live in this repo — the metadata block, the status vocabulary, the layout, and the doc gate
 status: approved
-date: 2026-12-25
+date: 2026-12-26
 ---
 
 # GreenCam docs — process
@@ -69,6 +69,7 @@ do not build label-timestamp matching for it.
 | [`modules/m6-ai-inference/README.md`](modules/m6-ai-inference/README.md) | `process` / `ui-ux` / `spec` / `plan` — M6 + M-C1 (General multi-capability AI Inference Plane `greencam-ai`, typed pipeline channels, 4-tier matting Model Manager, CPU-EP fallback, `green-backdrop` & `virtual-background` matting plugins, and UI integration) UI/UX design, module specification, and parallel implementation plan |
 | [`modules/m5b-plugin-manager/README.md`](modules/m5b-plugin-manager/README.md) | `process` / `ui-ux` / `spec` / `plan` — M5b (Plugin Manager popup modal with Marketplace / GitHub / Installed tabs, standalone & multi-plugin GitHub repo installer with checkbox selection, pre-download risk warning & `.staging/` validation, `[Check Updates]`, safe hot-uninstall, and extensible `PluginCatalogProvider` architecture) |
 | [`modules/m7-tier2-interactive/README.md`](modules/m7-tier2-interactive/README.md) | `process` / `ui-ux` / `spec` / `plan` — M7 (Tier-2 interactive `.gcplug` `wasmi` runtime, zero-alloc `64×36` matting `SilhouetteFrame` channel, zero-swap `Additive`/`SrcOver` interactive GPU passes, `golden-aura` & `soap-bubble-play` proof plugins, and Studio Diagnostics/recovery UX) |
+| [`modules/m8-for-macos/README.md`](modules/m8-for-macos/README.md) | `process` / `spec` / `plan` — M8 on macOS (macOS preview & seam honesty: AVFoundation capture in `greencam-io`, OS-blind `preview_demo_*` and system-gate tests, `cfg_scan_only_greencam_io`, macOS part of spike 9.7-4, `scripts/bootstrap/MacOS.sh`, macOS Dependencies Installer path, macOS adapters for `greencam-ai`/Model Manager and `greencam-plugin`/Plugin Manager, macOS runtime fixes in `greencam-ui`, `greencam-io` desktop-shell facade; Windows reviewed separately) module specification and implementation plan |
 | [`plugin-developer-guide.md`](plugin-developer-guide.md) | `spec` — first GreenCam plugin developer guide & repository specification: standalone and multi-plugin GitHub repo layouts, `manifest.toml` reference, Tier-1 WGSL shader & asset contracts, copy-paste templates, local testing, and publishing checklist |
 | [`plugin-framework-sdk.md`](plugin-framework-sdk.md) | `spec` — technical reference for the GreenCam Plugin Framework SDK: pipeline architecture, data channels, Tier-1 & Tier-2 capabilities, ABI memory layouts, host limits, and fault lifecycle |
 | `research/`, `decisions/` | reserved for `type: research` notes and `type: process` decision records when they land; same block, same gate |
