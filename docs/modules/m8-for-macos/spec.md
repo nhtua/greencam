@@ -227,10 +227,13 @@ Candidates: Homebrew `onnxruntime` (1.32.0 on 2026-12-26), or Microsoft's
 
 | Item | Result |
 | :--- | :--- |
-| Chosen source and version | *(Task 4)* |
-| Loads with `ort 2.0.0-rc.15` | *(Task 4)* |
-| EPs reported available (CoreML, XNNPACK, CPU) | *(Task 4)* |
-| Per catalog model: download / simplify / export works on macOS arm64 | *(Task 4)* |
+| Chosen source and version | Microsoft `onnxruntime-osx-arm64-1.32.0.tgz` (GitHub release `v1.32.0`, SHA-256 `8ddca23f…c043`), `lib/libonnxruntime.dylib`: links only system frameworks, ad-hoc signed. Homebrew `onnxruntime` 1.32.0 is the fallback: it links Homebrew `abseil`, `protobuf`, `re2`, `onnx`, and failed `dlopen` until `brew upgrade re2` (the install left `re2` 20240702 linked to a removed `abseil` 2407) |
+| Loads with `ort 2.0.0-rc.15` | Both load (`init_environment` OK; API 29 needs ORT 1.29 or later). Without `ORT_DYLIB_PATH` the bare name `libonnxruntime.dylib` does not resolve: the path must be set |
+| EPs reported available (CoreML, XNNPACK, CPU) | Microsoft: CoreML, WebGPU, CPU. Homebrew: CoreML, CPU. XNNPACK in neither |
+| Per catalog model: download / simplify / export works on macOS arm64 | `matting.pp_humansegv2_lite.v1`: download OK; CoreML MLProgram session fails (`Unable to parse ML Program: in operation AveragePool.1: Required param 'pad' is missing`); `cpu_only` loads, 6.4 ms median, 9.6 ms p95 (n=30). `matting.pp_mattingv2.v1`: download OK; CoreML fails (`p2o.AveragePool.22: Required param 'pad' is missing`); `cpu_only` also fails (`Espresso exception: "Invalid argument": generic_pool_kernel: Zero dimension in output shape (1, 1, 256, 0, 0)`). `matting.ben3.v1`: download and `simplify-onnx-model.py --ben3-side 512` OK (11 s, venv on Homebrew Python 3.15, `onnx` 1.24.0, `onnxsim` 0.9.0 wheels); CoreML loads in 62 s, 392 ms median, 670 ms p95. `export-paddle-onnx.py` is not on the catalog path; `paddlepaddle` has no Python 3.15 wheel (3.3.1 resolves on 3.13) |
+
+`ort` rc.15 sets ORT's `MaxEfficiency` auto-device policy on every session; on macOS it adds the
+CoreML EP whenever no other EP registers, so `cpu_only` runs CoreML (NeuralNetwork format), not CPU.
 
 The bootstrap script (§7.2), the installer recipe (§7.3), and the CoreML cache (§8.3) use this
 record.
