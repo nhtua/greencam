@@ -6,7 +6,7 @@
 #   greencam                           stripped release binary (statically linked turbojpeg)
 #   plugins/*.gcplug                   bundled first-party plugins (excludes wasm-src/)
 #   scripts/*.py                       Model Manager helper scripts
-#   io.greencam.GreenCam.desktop       desktop entry
+#   com.greencam.GreenCam.desktop      desktop entry
 #   greencam.png                       512x512 app icon
 #   LICENSE                            Apache-2.0 license
 #
@@ -120,7 +120,7 @@ for plug in plugins/*.gcplug; do
   cp -R "$plug" "$bundle_dir/plugins/"
 done
 cp scripts/simplify-onnx-model.py scripts/export-paddle-onnx.py "$bundle_dir/scripts/"
-cp packaging/linux/io.greencam.GreenCam.desktop "$bundle_dir/io.greencam.GreenCam.desktop"
+cp packaging/linux/com.greencam.GreenCam.desktop "$bundle_dir/com.greencam.GreenCam.desktop"
 cp crates/greencam-ui/assets/icon-512x512.png "$bundle_dir/greencam.png"
 cp LICENSE "$bundle_dir/LICENSE"
 

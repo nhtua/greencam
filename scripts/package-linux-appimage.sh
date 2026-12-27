@@ -4,7 +4,7 @@
 #
 # Layout inside AppDir:
 #   AppRun                                    execs usr/bin/greencam "$@"
-#   io.greencam.GreenCam.desktop              desktop entry (root + usr/share/applications)
+#   com.greencam.GreenCam.desktop             desktop entry (root + usr/share/applications)
 #   greencam.png / .DirIcon                   512x512 app icon (root + hicolor theme)
 #   usr/bin/greencam                          stripped release binary (statically linked turbojpeg)
 #   usr/share/greencam/plugins/*.gcplug       bundled first-party plugins (excludes wasm-src/)
@@ -139,9 +139,9 @@ done
 cp scripts/simplify-onnx-model.py scripts/export-paddle-onnx.py "$appdir/usr/share/greencam/scripts/"
 cp LICENSE "$appdir/usr/share/licenses/greencam/LICENSE"
 
-desktop_src="packaging/linux/io.greencam.GreenCam.desktop"
-cp "$desktop_src" "$appdir/usr/share/applications/io.greencam.GreenCam.desktop"
-cp "$desktop_src" "$appdir/io.greencam.GreenCam.desktop"
+desktop_src="packaging/linux/com.greencam.GreenCam.desktop"
+cp "$desktop_src" "$appdir/usr/share/applications/com.greencam.GreenCam.desktop"
+cp "$desktop_src" "$appdir/com.greencam.GreenCam.desktop"
 
 cp crates/greencam-ui/assets/icon-512x512.png "$appdir/usr/share/icons/hicolor/512x512/apps/greencam.png"
 cp crates/greencam-ui/assets/icon-128x128.png "$appdir/usr/share/icons/hicolor/128x128/apps/greencam.png"
@@ -157,7 +157,7 @@ EOF
 chmod 0755 "$appdir/AppRun"
 
 if command -v desktop-file-validate >/dev/null 2>&1; then
-  desktop-file-validate "$appdir/io.greencam.GreenCam.desktop"
+  desktop-file-validate "$appdir/com.greencam.GreenCam.desktop"
 fi
 "$appdir/AppRun" --help >/dev/null
 
