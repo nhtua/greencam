@@ -1627,15 +1627,25 @@ mod tests {
     //      fresh staging buffer on EVERY call.
     // ------------------------------------------------------------------
 
-    /// One frame through the renderer: encode → submit → poll. The poll is
-    /// what fires the ring's re-map callbacks, exactly like
+    /// One frame through the renderer: encode → submit → pace → poll. The
+    /// poll is what fires the ring's re-map callbacks, exactly like
     /// `PreviewPresenter::present_payload` does in production.
+    ///
+    /// Pacing: production never runs more than one frame ahead of the GPU —
+    /// the surface is configured with `desired_maximum_frame_latency: 1`, so
+    /// `get_current_texture` blocks on the previous frame. A headless target
+    /// has no such throttle: without it, a GPU slowed by other processes
+    /// (e.g. the rest of `cargo test --workspace`) leaves every frame in
+    /// flight, each one legitimately takes fresh slots, and the ring grows
+    /// with GPU contention instead of with the code under test. Waiting on
+    /// the previous submission (`in_flight`) restores the production bound.
     fn present_frame(
         renderer: &mut EguiWgpu31Renderer,
         ctx: &GpuContext,
         target: &wgpu::Texture,
         jobs: &[ClippedPrimitive],
         screen: &ScreenDescriptor,
+        in_flight: &mut Option<wgpu::SubmissionIndex>,
     ) {
         let mut encoder = ctx
             .device()
@@ -1651,7 +1661,15 @@ mod tests {
                 wgpu::Color::BLACK,
             )
             .expect("encode");
-        ctx.queue().submit([encoder.finish()]);
+        let submitted = ctx.queue().submit([encoder.finish()]);
+        if let Some(previous) = std::mem::replace(in_flight, submitted) {
+            ctx.device()
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(previous),
+                    timeout: None,
+                })
+                .expect("previous frame completes");
+        }
         let _ = ctx.device().poll(wgpu::PollType::Poll);
     }
 
@@ -1723,10 +1741,11 @@ mod tests {
         };
         let jobs = preview_quad_jobs(preview_texture_id(PreviewSlot::CameraBase), [4, 4]);
 
+        let mut in_flight = None;
         // Warm-up: the first frame allocates one slot per ring (vertex +
         // index); a few frames let both rings reach steady state.
         for _ in 0..8 {
-            present_frame(&mut renderer, &ctx, &target, &jobs, &screen);
+            present_frame(&mut renderer, &ctx, &target, &jobs, &screen, &mut in_flight);
         }
         // Drain: block until every in-flight copy finished, so every slot is
         // back in the free pool before the steady-state measurement.
@@ -1742,7 +1761,7 @@ mod tests {
         // finished by the next frame's poll; the F13 defect grew the counter
         // by 2 PER FRAME (+60 here), so the bound still catches it.
         for _ in 0..30 {
-            present_frame(&mut renderer, &ctx, &target, &jobs, &screen);
+            present_frame(&mut renderer, &ctx, &target, &jobs, &screen, &mut in_flight);
         }
         assert!(
             renderer.staging_allocations() <= settled + 4,
@@ -1780,9 +1799,10 @@ mod tests {
         // allocate new slots while growing.
         let mut quads = 1;
         let mut jobs = Vec::new();
+        let mut in_flight = None;
         for _ in 0..8 {
             jobs = repeated_quad_jobs(preview_texture_id(PreviewSlot::CameraBase), quads, [4, 4]);
-            present_frame(&mut renderer, &ctx, &target, &jobs, &screen);
+            present_frame(&mut renderer, &ctx, &target, &jobs, &screen, &mut in_flight);
             quads *= 2;
         }
         let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
@@ -1794,7 +1814,7 @@ mod tests {
 
         // Steady state at the largest payload: reuse, no per-frame growth.
         for _ in 0..30 {
-            present_frame(&mut renderer, &ctx, &target, &jobs, &screen);
+            present_frame(&mut renderer, &ctx, &target, &jobs, &screen, &mut in_flight);
         }
         assert!(
             renderer.staging_allocations() <= grown + 4,
@@ -1834,7 +1854,7 @@ mod tests {
         // Frame 1: 8 quads — both slots are created at THIS size. Drain so
         // the re-map callbacks fire and the slots return to the free pool.
         let big = repeated_quad_jobs(preview_texture_id(PreviewSlot::CameraBase), 8, [4, 4]);
-        present_frame(&mut renderer, &ctx, &target, &big, &screen);
+        present_frame(&mut renderer, &ctx, &target, &big, &screen, &mut None);
         let _ = ctx.device().poll(wgpu::PollType::wait_indefinitely());
 
         // Frame 2: 1 quad — SMALLER geometry. The ring must reuse the larger
@@ -1842,7 +1862,7 @@ mod tests {
         // must still land bit-exact.
         let before = renderer.staging_allocations();
         let small = repeated_quad_jobs(preview_texture_id(PreviewSlot::CameraBase), 1, [4, 4]);
-        present_frame(&mut renderer, &ctx, &target, &small, &screen);
+        present_frame(&mut renderer, &ctx, &target, &small, &screen, &mut None);
         assert_eq!(
             renderer.staging_allocations(),
             before,
