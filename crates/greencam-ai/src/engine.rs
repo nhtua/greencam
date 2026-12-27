@@ -272,6 +272,11 @@ fn try_load_matting(
 ) -> Result<(Box<dyn CapabilityRunner>, EpName), PipelineError> {
     let model_path = resolve_model_path(models_dir, key);
     if !model_path.exists() {
+        if key.user_path.is_none() {
+            return Err(PipelineError::ModelLoadFailed(std::borrow::Cow::Borrowed(
+                greencam_core::NO_MODEL_INSTALLED,
+            )));
+        }
         return Err(PipelineError::ModelLoadFailed(std::borrow::Cow::Owned(
             format!(
                 "model file not found: {} — download or import it in AI Models",

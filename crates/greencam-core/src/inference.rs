@@ -66,6 +66,11 @@ impl fmt::Display for EpName {
     }
 }
 
+/// `ModelLoadFailed` text when no model file exists at the default path:
+/// shown alone, without the "model load failed" prefix.
+pub const NO_MODEL_INSTALLED: &str =
+    "No AI models available. Use the Model Manager to install one.";
+
 /// Exact six pipeline-side errors (FROZEN, AM-3, AM-6, AM-18). Never a `SinkState`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PipelineError {
@@ -80,6 +85,7 @@ pub enum PipelineError {
 impl fmt::Display for PipelineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ModelLoadFailed(msg) if msg == NO_MODEL_INSTALLED => f.write_str(msg),
             Self::ModelLoadFailed(msg) => write!(f, "model load failed: {msg}"),
             Self::ModelRunFailed(ep) => write!(f, "model run failed on provider {ep}"),
             Self::ShaderRejected(msg) => write!(f, "shader rejected: {msg}"),
@@ -329,6 +335,12 @@ const _: () = assert!(core::mem::size_of::<GestureFlags>() == 4);
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_model_installed_shows_without_the_load_failed_prefix() {
+        let err = super::PipelineError::ModelLoadFailed(super::NO_MODEL_INSTALLED.into());
+        assert_eq!(err.to_string(), super::NO_MODEL_INSTALLED);
+    }
+
     use super::*;
     use crate::frame::FrameFormat;
 

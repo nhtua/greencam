@@ -36,7 +36,7 @@ pub use frame::{
 pub use inference::{
     CapabilityId, DType, EpName, FaceChannelFrame, GestureFlags, HandLandmarks, Handedness,
     Landmark3D, MaskFormat, MatteChannelFrame, ModelInputFrame, ModelOutput, PipelineError,
-    PoseChannelFrame, TensorSpec, TrackingFrame, VisionModel,
+    PoseChannelFrame, TensorSpec, TrackingFrame, VisionModel, NO_MODEL_INSTALLED,
 };
 pub use layer::{
     AspectMode, BlendMode, LayerInstance, LayerKind, LayerScope, MatteEdge, MatteEdgeBand,

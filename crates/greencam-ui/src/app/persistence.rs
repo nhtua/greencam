@@ -130,7 +130,7 @@ pub struct DeviceViewPrefs {
     pub mirror_preview: bool,
     /// Selected output sink id (always `"preview"`-capable).
     pub sink_id: Option<String>,
-    /// `"modnet"` (default) or `"rvm"` (user-loaded GPL-3.0 weights, `05` §3).
+    /// Selected model id; [`DEFAULT_MODEL_ID`] by default. Empty disables AI.
     pub model_id: String,
     /// Mask-quality input: 256 (Fast) or 512 (Detailed).
     pub model_input: u32,
@@ -161,6 +161,10 @@ pub struct DeviceViewPrefs {
     pub window_size: Option<[u32; 2]>,
 }
 
+/// Default model: the small catalog model. Until it is installed, loading
+/// it reports `greencam_core::NO_MODEL_INSTALLED`.
+pub const DEFAULT_MODEL_ID: &str = "matting.pp_humansegv2_lite.v1";
+
 impl Default for DeviceViewPrefs {
     fn default() -> Self {
         Self {
@@ -171,7 +175,7 @@ impl Default for DeviceViewPrefs {
             aspect_fill: false,
             mirror_preview: true,
             sink_id: None,
-            model_id: "modnet".to_owned(),
+            model_id: DEFAULT_MODEL_ID.to_owned(),
             model_input: 256,
             rvm_weights_dir: None,
             rvm_onnx_path: None,
@@ -260,7 +264,7 @@ fn d_output_resolution() -> u32 {
     1080
 }
 fn d_model_id() -> String {
-    "modnet".to_owned()
+    DEFAULT_MODEL_ID.to_owned()
 }
 fn d_model_input() -> u32 {
     256
