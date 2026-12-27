@@ -72,7 +72,7 @@ IDs are by area. "Was" maps earlier draft IDs.
 | AI-5 | C6 | Medium | ai | Model conversion tooling (`export-paddle-onnx.py` Paddle stack, `simplify-onnx-model.py` `onnxsim` wheels) unverified on macOS arm64 | `scripts/export-paddle-onnx.py`, `scripts/simplify-onnx-model.py` | §7.1 | 4 |
 | AI-6 | — | High | ai | `cpu_only` is not CPU on macOS: `ort` rc.15 sets the `MaxEfficiency` auto-device policy, so ORT inserts CoreML when no other EP registers; the reported EP is wrong | `crates/greencam-ai/src/ep.rs:942` | §7.1 | 12 |
 | AI-7 | — | High | ai | A CoreML session-create failure ends the model load; both Paddle catalog models fail the CoreML MLProgram parse (`AveragePool` `pad`) and never reach CPU | `crates/greencam-ai/src/ep.rs:942` | §7.1 | 12 |
-| AI-8 | — | Low | ai | No macOS ONNX Runtime build has XNNPACK; CPU sessions get the XNNPACK-oriented intra-op thread count | `crates/greencam-ai/src/ep.rs:614` | §7.1 | 12 |
+| AI-8 | — | Low | ai | No macOS ONNX Runtime build has XNNPACK. Checked in Task 12: without XNNPACK, CPU sessions already use `available_parallelism` threads; no change. Measured humanseg CPU p95 tail at 16 threads (8.9–25.8 ms) vs 12 (2.6–3.1 ms); a thread-count override is a follow-up | `crates/greencam-ai/src/ep.rs:614` | §7.1 | 12 |
 | PL-1 | C7 | Low | plugin | Finder-made zips: `__MACOSX/`, `._*`, `.DS_Store` are installed with the package and count against the asset budget (manifest detection itself is exact and unaffected) | `crates/greencam-plugin/src/manager/archive.rs:537` | §8.4 | 6 |
 | UI-1 | U2 | High | ui | Cmd+Q skips the unsaved-Look modal: `winit` 0.30.13's default menu binds Quit to `terminate:`, which ends the process without `CloseRequested` | `crates/greencam-ui/src/frontend/egui/window.rs:1264` | §6 | 14 |
 | UI-2 | U3 | Medium | ui | Window size saved in physical pixels; a Retina-saved window opens twice too large on a scale-1 display, and the reverse | `crates/greencam-ui/src/frontend/egui/window.rs:1046` | §9 | 17 |
@@ -259,7 +259,7 @@ fallback (§7.4).
 | :--- | :--- |
 | AI-6 | `cpu_only` sessions set `ort` auto-device policy `PreferCPU`, so `cpu_only` really runs on the CPU EP and the reported EP is true (today `MaxEfficiency` silently inserts CoreML) |
 | AI-7 | A CoreML session-create failure is not fatal: retry once with the CoreML NeuralNetwork model format, then continue down the EP chain to CPU; the committed EP label names the EP that actually built the session |
-| AI-8 | With no XNNPACK EP, the CPU EP uses the normal intra-op thread count (not the XNNPACK-oriented `1`); measured per model |
+| AI-8 | With no XNNPACK EP, the CPU EP uses `available_parallelism` threads (already true; verified in Task 12) |
 
 The bootstrap script (§7.2), the installer recipe (§7.3), the lookups (§7.4), and the CoreML work
 (§8.3) use this record.
