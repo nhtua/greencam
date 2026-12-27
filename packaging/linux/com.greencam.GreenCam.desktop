@@ -2,7 +2,7 @@
 Version=1.0
 Type=Application
 Name=GreenCam
-Comment=Virtual green backdrop and live effects for your webcam
+Comment=Virtual green backdrop, backgrounds, and live effects for OBS and calls
 Exec=greencam
 Icon=greencam
 Terminal=false
