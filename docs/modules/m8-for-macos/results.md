@@ -1,8 +1,8 @@
 ---
 type: research
 summary: Measured M8 macOS results — capture, system gates, preview demo, AI execution providers, compositor bench, app launch, local gates, and open manual checks and follow-ups
-status: drafting
-date: 2026-12-26
+status: approved
+date: 2026-12-27
 ---
 
 # M8 Results — macOS

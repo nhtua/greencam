@@ -1,8 +1,8 @@
 ---
 type: plan
 summary: Dependency-ordered TDD plan for M8 on macOS — 18 tasks in 5 waves with disjoint file ownership, from build fixes and foundations through capture, desktop shell, runtime dependencies, and adapters to the macOS hardware run
-status: drafting
-date: 2026-12-26
+status: approved
+date: 2026-12-27
 ---
 
 # Implementation Plan: M8 — macOS Preview & Seam Honesty

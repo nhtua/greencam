@@ -1,8 +1,8 @@
 ---
 type: spec
 summary: M8 on macOS — findings register, architecture rules, AVFoundation capture, desktop shell, runtime dependencies (ONNX Runtime, bootstrap, Dependencies Installer, Python), cross-crate adapters, UI fixes, and the test and measurement plan
-status: drafting
-date: 2026-12-26
+status: approved
+date: 2026-12-27
 ---
 
 # M8 Specification — macOS Preview & Seam Honesty

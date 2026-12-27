@@ -1,8 +1,8 @@
 ---
 type: process
 summary: Index and agent handoff guide for M8 on macOS — scope, decisions, open questions, Windows handoff, and reading order
-status: drafting
-date: 2026-12-26
+status: approved
+date: 2026-12-27
 ---
 
 # M8 — macOS Preview & Seam Honesty
