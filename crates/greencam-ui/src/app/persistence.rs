@@ -153,7 +153,11 @@ pub struct DeviceViewPrefs {
     /// `None` = content-aware default (estimated from the layer count);
     /// `Some(r)` = the last user-dragged ratio (clamped at render time).
     pub compact_split_ratio: Option<f32>,
-    /// Final physical inner window size `[width, height]`; `None` uses the default.
+    /// Final inner window size `[width, height]` in logical points (UI-2);
+    /// `None` uses the default. Files written before UI-2 hold physical
+    /// pixels and are read as points: identical at scale 1. A Retina save
+    /// would open doubled; startup clamps it to the primary monitor's logical
+    /// size, and the next exit stores points. No migration.
     pub window_size: Option<[u32; 2]>,
 }
 
