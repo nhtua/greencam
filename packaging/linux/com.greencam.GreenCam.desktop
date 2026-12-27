@@ -2,7 +2,7 @@
 Version=1.0
 Type=Application
 Name=GreenCam
-Comment=Desktop virtual-camera studio with real-time GPU effects and AI matting
+Comment=Virtual green backdrop and live effects for your webcam
 Exec=greencam
 Icon=greencam
 Terminal=false
