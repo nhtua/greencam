@@ -1169,6 +1169,11 @@ fn build_session_once(
         .then(default_coreml_cache_dir)
         .flatten()
         .and_then(|base| coreml_cache_dir_for(&base, model_path));
+    // The MIGraphX label says nothing about CoreML, which has its own cache.
+    let mode_label = match (&coreml_cache_dir, mgx_cache) {
+        (Some(dir), None) => format!("coreml-cache {}", dir.display()),
+        _ => mode_label,
+    };
     let (session, selected_ep) = commit_first_success(&attempts, |attempt| {
         let dispatches: Vec<ExecutionProviderDispatch> = attempt
             .providers
