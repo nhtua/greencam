@@ -551,8 +551,8 @@ pub fn run_system_deps_setup() -> crate::setup_helper::SetupResult {
 
 /// ONNX Runtime shared library for `greencam_ai::ep::set_runtime_library_hint`
 /// (spec §7.4): `ORT_DYLIB_PATH` when it names a file, then the platform
-/// folders (Linux: the installer's `ORT_SEARCH_DIRS`; macOS: Homebrew
-/// prefixes, filled by M8 Task 15). `None` when not found.
+/// folders (Linux: the installer's `ORT_SEARCH_DIRS`; macOS: `$ORT_HOME/lib`,
+/// then the Homebrew prefixes). `None` when not found.
 pub fn onnxruntime_library_path() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {

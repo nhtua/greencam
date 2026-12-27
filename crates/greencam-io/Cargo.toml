@@ -128,6 +128,9 @@ greencam-plugin = { path = "../greencam-plugin" }
 # Dev-only — runtime `[dependencies]` remain AI-free and wgpu-free (00 §3).
 greencam-ai = { path = "../greencam-ai" }
 criterion = "0.7"
+# M8 Task 15: checks the hand-built macOS data dir against `directories` (MIT OR
+# Apache-2.0, already in the lockfile via greencam-ai/ui). Test-only.
+directories = "6"
 countme = { version = "3.0.1", features = ["enable"] }
 
 [[bench]]

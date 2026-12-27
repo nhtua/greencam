@@ -1632,6 +1632,7 @@ dependencies = [
  "block2 0.6.2",
  "countme",
  "criterion",
+ "directories",
  "dispatch2",
  "greencam-ai",
  "greencam-core",

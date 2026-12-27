@@ -434,39 +434,34 @@ pub fn system_setup_modal(
             if let Some(report) = &state.report {
                 all_ready = report.all_ready();
                 needs_elevation = report.needs_elevation();
-                unsupported = needs_elevation
-                    && matches!(
-                        report.distro,
-                        greencam_io::DistroFamily::DebianUbuntu
-                            | greencam_io::DistroFamily::FedoraRhel
-                            | greencam_io::DistroFamily::Unknown
-                    );
+                // Blocked-only (Python needs a missing Homebrew, nothing else to
+                // do) also hides Install; the Homebrew hint stays.
+                unsupported = !report.recipe_available || report.install_blocked();
                 egui::Grid::new("greencam.setup_diag_grid")
                     .num_columns(2)
                     .spacing([theme::spacing::LG, theme::spacing::XS])
                     .show(ui, |ui| {
                         ui.weak(strings.get(StrKey::SetupModalOsLabel));
-                        let os_text = if report.distro_id.is_empty() {
-                            report.distro.to_string()
-                        } else {
-                            format!("{} ({})", report.distro, report.distro_id)
-                        };
-                        ui.label(os_text);
+                        ui.label(&report.os_label);
                         ui.end_row();
 
-                        ui.weak(strings.get(StrKey::SetupModalKernelLabel));
-                        ui.monospace(&report.kernel_release);
-                        ui.end_row();
+                        if !report.kernel_release.is_empty() {
+                            ui.weak(strings.get(StrKey::SetupModalKernelLabel));
+                            ui.monospace(&report.kernel_release);
+                            ui.end_row();
+                        }
 
                         ui.weak(strings.get(StrKey::SetupModalGpuLabel));
                         ui.label(report.gpu_vendor.to_string());
                         ui.end_row();
 
-                        ui.weak(strings.get(StrKey::SetupModalVcamLabel));
-                        status_badge(ui, strings, report.v4l2loopback_ready);
-                        ui.end_row();
+                        if report.vcam_required {
+                            ui.weak(strings.get(StrKey::SetupModalVcamLabel));
+                            status_badge(ui, strings, report.v4l2loopback_ready);
+                            ui.end_row();
+                        }
 
-                        ui.weak(strings.get(StrKey::SetupModalOrtLabel));
+                        ui.weak(strings.setup_ort_label());
                         status_badge(ui, strings, report.onnxruntime_ready);
                         ui.end_row();
 
@@ -478,6 +473,37 @@ pub fn system_setup_modal(
                         status_badge(ui, strings, report.python_tools_ready);
                         ui.end_row();
                     });
+            }
+
+            if state
+                .report
+                .as_ref()
+                .is_some_and(SystemDepsReport::homebrew_missing_for_python)
+            {
+                ui.add_space(theme::spacing::SM);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(strings.get(StrKey::SetupModalHomebrewMissing))
+                            .color(theme::STATE_WARN_TEXT),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+                let brew_cmd = strings.get(StrKey::SetupModalHomebrewInstallCommand);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(brew_cmd)
+                                .font(theme::mono_font())
+                                .color(theme::TEXT_SECONDARY),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                    if ui.small_button(strings.get(StrKey::ActionCopy)).clicked() {
+                        out.intent(crate::frontend::egui::panels::PanelIntent::CopyCommand(
+                            brew_cmd.to_owned(),
+                        ));
+                    }
+                });
             }
 
             if let Some(cmd) = state.command_preview.clone() {
@@ -5443,5 +5469,83 @@ mod tests {
         for banned in ["$", "price", "pricing", "subscription", "paid", "revenue"] {
             assert!(!text.contains(banned), "unexpected pricing term {banned}");
         }
+    }
+
+    /// M8 spec §7.3: the setup modal decides rows and support from the
+    /// OS-aware report fields only (no distro match, no cfg).
+    #[test]
+    fn system_setup_modal_rows_follow_report_flags() {
+        use greencam_core::HostPlatform;
+
+        let strings = StringTable::new();
+        let render = |report: SystemDepsReport| -> (Vec<String>, PanelOut) {
+            let ctx = modal_ctx();
+            ctx.enable_accesskit();
+            let mut state = SystemSetupModalState::default();
+            state.open_with_report(report);
+            let mut out = PanelOut::default();
+            let _ = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+                system_setup_modal(ui, &strings, &mut state, &mut out);
+            });
+            let frame = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+                system_setup_modal(ui, &strings, &mut state, &mut out);
+            });
+            (
+                accesskit_nodes(&frame)
+                    .into_iter()
+                    .map(|(t, _)| t)
+                    .collect(),
+                out,
+            )
+        };
+        let has = |nodes: &[String], text: &str| nodes.iter().any(|t| t == text);
+
+        let mac = SystemDepsReport {
+            os_label: "macOS 27.2 (arm64)".to_owned(),
+            recipe_available: true,
+            kernel_release: "Darwin 27.2.0".to_owned(),
+            python_tools_ready: true,
+            ..SystemDepsReport::empty(HostPlatform::MacOs)
+        };
+        let (nodes, _) = render(SystemDepsReport {
+            onnxruntime_ready: true,
+            ..mac.clone()
+        });
+        assert!(has(&nodes, strings.get(StrKey::SetupModalHomebrewMissing)));
+        assert!(
+            !has(&nodes, strings.get(StrKey::SetupModalInstallNow)),
+            "blocked-only report hides Install"
+        );
+
+        let (nodes, _) = render(mac.clone());
+        assert!(has(&nodes, "macOS 27.2 (arm64)"));
+        assert!(has(&nodes, "Darwin 27.2.0"));
+        assert!(has(&nodes, &strings.setup_ort_label()));
+        assert!(!has(&nodes, strings.get(StrKey::SetupModalVcamLabel)));
+        assert!(has(&nodes, strings.get(StrKey::SetupModalHomebrewMissing)));
+        assert!(has(&nodes, strings.get(StrKey::SetupModalNoPasswordNote)));
+        assert!(has(&nodes, strings.get(StrKey::SetupModalInstallNow)));
+
+        let mac_with_brew = SystemDepsReport {
+            package_manager_ready: true,
+            kernel_release: String::new(),
+            ..mac
+        };
+        let (nodes, _) = render(mac_with_brew);
+        assert!(!has(&nodes, strings.get(StrKey::SetupModalHomebrewMissing)));
+        assert!(!has(&nodes, strings.get(StrKey::SetupModalKernelLabel)));
+
+        let linux_unsupported = SystemDepsReport {
+            os_label: "Fedora / RHEL (fedora)".to_owned(),
+            vcam_required: true,
+            recipe_available: false,
+            kernel_release: "6.12.4".to_owned(),
+            ..SystemDepsReport::empty(HostPlatform::Linux)
+        };
+        let (nodes, _) = render(linux_unsupported);
+        assert!(has(&nodes, "Fedora / RHEL (fedora)"));
+        assert!(has(&nodes, strings.get(StrKey::SetupModalVcamLabel)));
+        assert!(!has(&nodes, strings.get(StrKey::SetupModalInstallNow)));
+        assert!(!has(&nodes, strings.get(StrKey::SetupModalHomebrewMissing)));
     }
 }
