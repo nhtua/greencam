@@ -942,6 +942,7 @@ impl EguiAppRunner {
     /// stashed and returned as [`RunError::Startup`] after the loop ends.
     pub fn run(opts: RunOptions) -> Result<(), RunError> {
         let mut builder = EventLoop::<AppEvent>::with_user_event();
+        greencam_io::shell::configure_event_loop(&mut builder);
         let event_loop = builder.build().map_err(RunError::EventLoop)?;
         let proxy = event_loop.create_proxy();
         let mut runner = Self {
@@ -965,6 +966,9 @@ impl ApplicationHandler<AppEvent> for EguiAppRunner {
         let (Some(opts), Some(proxy)) = (self.opts.take(), self.proxy.take()) else {
             return;
         };
+        // Once (`opts` is taken above), before startup so Cmd+Q works while it
+        // runs: Quit -> `CloseRequested` -> unsaved-Look check (M8 spec §6.3).
+        greencam_io::shell::install_app_menu("GreenCam");
         match Studio::startup(opts, event_loop, proxy) {
             Ok(studio) => self.studio = Some(studio),
             Err(err) => {

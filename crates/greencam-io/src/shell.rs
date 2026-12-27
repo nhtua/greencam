@@ -88,6 +88,8 @@ const APP_MENU: [MenuItemSpec; 7] = [
 
 /// Pure description of the app menu, top to bottom; the same on every OS.
 /// `app_name` is applied by [`MenuTitle::text`] at install time.
+/// `key` is the Cmd-shortcut character only: the macOS backend adds Option to
+/// Hide Others (Cmd+Opt+H, the AppKit standard), which this spec leaves `None`.
 #[must_use]
 pub fn app_menu_spec(app_name: &str) -> &'static [MenuItemSpec] {
     let _ = app_name;
@@ -109,7 +111,12 @@ pub fn configure_event_loop<T: 'static>(builder: &mut winit::event_loop::EventLo
 pub fn install_app_menu(app_name: &str) {
     #[cfg(all(target_os = "macos", feature = "backend-macos"))]
     {
-        let _ = std::panic::catch_unwind(|| crate::macos::shell::install_app_menu(app_name));
+        if std::panic::catch_unwind(|| crate::macos::shell::install_app_menu(app_name)).is_err() {
+            greencam_core::gc_error!(
+                greencam_core::logging::LogChannel::Io,
+                "app menu install panicked"
+            );
+        }
     }
     #[cfg(not(all(target_os = "macos", feature = "backend-macos")))]
     let _ = app_name;
@@ -132,6 +139,17 @@ mod tests {
             .iter()
             .filter(|i| i.title == MenuTitle::QuitApp)
             .all(|i| i.action == MenuAction::CloseMainWindow));
+    }
+
+    /// Off macOS both facade calls return without touching the builder or
+    /// any window system (the builder is never built; no display needed).
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn shell_facade_is_noop_off_macos() {
+        let mut builder = winit::event_loop::EventLoop::<()>::with_user_event();
+        configure_event_loop(&mut builder);
+        install_app_menu("GreenCam");
+        install_app_menu("");
     }
 
     #[test]
