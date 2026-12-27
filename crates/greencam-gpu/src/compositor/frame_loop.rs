@@ -53,8 +53,8 @@ pub(super) struct FrameState {
     /// passes never clobber each other before submit.
     overlay_cursor: u32,
     /// This frame's timestamp readback slot (Task 3b): `None` when the
-    /// 2-slot ring is busy — the frame still writes queries but skips the
-    /// readback copy. Written by [`LayerCompositor::begin_timestamp_frame`].
+    /// 2-slot ring is busy — the frame writes no queries (its slot's range
+    /// may still await the deferred resolve, GPU-1). Written by [`LayerCompositor::begin_timestamp_frame`].
     pub(super) ts_slot: Option<usize>,
     /// Spans recorded into the slot's pre-allocated table this frame.
     pub(super) spans_written: u32,
@@ -159,10 +159,10 @@ impl<'m> LayerCompositor<'m> {
         let cpu_span = self.timestamps.is_none().then(Instant::now);
         self.counters.frames_rendered += 1;
         let mut state = FrameState::default();
-        // Task 3b: pick this frame's timestamp readback slot (stack-only;
-        // `None` when the 2-slot ring is busy — queries still write, the
-        // readback copy skips).
-        self.begin_timestamp_frame(&mut state);
+        // Task 3b: resolve the previous frame's queries, then pick this
+        // frame's timestamp readback slot (stack-only; `None` when the 2-slot
+        // ring is busy — this frame writes no queries).
+        self.begin_timestamp_frame(encoder, &mut state);
         let (pw, ph) = config.output_preset.dimensions();
 
         // Step 1 — zero-pass passthrough (AM-28).
@@ -190,7 +190,7 @@ impl<'m> LayerCompositor<'m> {
             // `blit_aspect` pass into TexA (spec §5.7 step 1), still
             // passthrough.
             self.encode_blit(encoder, camera_base, config, 0, &mut state);
-            self.resolve_timestamps(encoder, &state);
+            self.record_timestamps(&state);
             let target = &self.targets[0];
             let frame = CompositorFrame {
                 texture: &target.texture,
@@ -221,13 +221,12 @@ impl<'m> LayerCompositor<'m> {
         // Step 4 — walk the layer stack in exact list order (AM-30).
         let current = self.execute_layers(encoder, config, inputs, 0, &mut state);
 
-        // Step 5 — timestamps resolve into the pre-allocated staging buffer;
-        // Task 3b additionally copies this frame's resolved range into its
-        // `MAP_READ` readback slot (when the 2-slot ring has a free slot) and
-        // marks the slot `CopyPending` — the pump in
-        // [`LayerCompositor::poll_timestamp_readback`] maps/attributes/unmaps
-        // it non-blockingly from the next frame's start (spec §6.2 item 3).
-        self.resolve_timestamps(encoder, &state);
+        // Step 5 — mark this frame's slot `Recorded`; the NEXT frame's
+        // encoder resolves and copies it (GPU-1: a same-command-buffer
+        // resolve reads Metal's end-of-fragment sample before it lands), and
+        // the pump in [`LayerCompositor::poll_timestamp_readback`]
+        // maps/attributes/unmaps it non-blockingly (spec §6.2 item 3).
+        self.record_timestamps(&state);
 
         // Step 6 — the final active texture.
         let target = &self.targets[current];
@@ -1366,44 +1365,42 @@ impl<'m> LayerCompositor<'m> {
     /// (spec §5.7 step 5; `Features::TIMESTAMP_QUERY`, never
     /// `RenderPass::write_timestamp`).
     fn timestamp_writes(&self, state: &FrameState) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
+        // GPU-1: each readback slot owns its own query range, so a frame
+        // without a slot writes no queries (it would clobber a range still
+        // awaiting its deferred resolve).
+        let slot = u32::try_from(state.ts_slot?).ok()?;
         let ts = match self.timestamps.as_ref() {
             Some(ts) if state.query_idx + 2 <= ts.query_count => ts,
             _ => return None,
         };
+        let q = slot * ts.query_count + state.query_idx;
         Some(wgpu::RenderPassTimestampWrites {
             query_set: &ts.query_set,
-            beginning_of_pass_write_index: Some(state.query_idx),
-            end_of_pass_write_index: Some(state.query_idx + 1),
+            beginning_of_pass_write_index: Some(q),
+            end_of_pass_write_index: Some(q + 1),
         })
     }
 
-    /// Resolve encoded timestamp queries into the pre-allocated
-    /// `QUERY_RESOLVE | COPY_SRC` staging buffer, then (Task 3b) copy the
-    /// frame's resolved range into its `MAP_READ` readback slot and mark the
-    /// slot `CopyPending` — the single `Queue::submit` below carries the copy,
-    /// and the next frame's pump maps/attributes/unmaps it non-blockingly
-    /// (spec §6.2 item 3). When the 2-slot ring is busy (`ts_slot` `None`),
-    /// the resolve still runs but no copy is encoded: attribution drops for
-    /// this frame, the frame never blocks.
-    fn resolve_timestamps(&mut self, encoder: &mut wgpu::CommandEncoder, state: &FrameState) {
+    /// Marks this frame's readback slot `Recorded` with its query count
+    /// (Task 3b, GPU-1). Encodes nothing: the next frame's
+    /// [`LayerCompositor::begin_timestamp_frame`] resolves the slot's query
+    /// range in a later command buffer, after this frame's passes have
+    /// written their end samples. A frame without a slot (`ts_slot` `None`,
+    /// 2-slot ring busy) wrote no queries: attribution drops for it, the
+    /// frame never blocks.
+    fn record_timestamps(&mut self, state: &FrameState) {
         let Some(ts) = self.timestamps.as_mut() else {
+            return;
+        };
+        let Some(slot) = state.ts_slot else {
             return;
         };
         if state.query_idx == 0 {
             return;
         }
-        encoder.resolve_query_set(&ts.query_set, 0..state.query_idx, &ts.staging, 0);
-        if let Some(slot) = state.ts_slot {
-            encoder.copy_buffer_to_buffer(
-                &ts.staging,
-                0,
-                &ts.readback[slot],
-                0,
-                u64::from(state.query_idx) * 8,
-            );
-            let data = &mut ts.slots[slot];
-            data.spans_written = state.spans_written;
-            ts.phases[slot] = TsSlotPhase::CopyPending;
-        }
+        let data = &mut ts.slots[slot];
+        data.spans_written = state.spans_written;
+        data.queries_written = state.query_idx;
+        ts.phases[slot] = TsSlotPhase::Recorded;
     }
 }

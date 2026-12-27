@@ -195,6 +195,10 @@ fn render_one<'a>(
     config: &'a PipelineConfig,
     inputs: &[LayerFrameInput<'static>],
 ) -> CompositorFrame<'a> {
+    // Same placement as `RenderEngine::render_frame`: pump the timestamp
+    // readback at frame start so the measured loop includes timestamp
+    // writes, resolves, and readback copies (GPU-1).
+    compositor.poll_timestamp_readback(ctx.device(), ctx.queue());
     let mut encoder = ctx
         .device()
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
