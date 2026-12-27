@@ -477,7 +477,11 @@ mod linux_tests {
 
         let gate_ms = match diag.raw_format {
             RawCaptureFormat::Mjpg => 5.0_f64,
-            RawCaptureFormat::Yuyv | RawCaptureFormat::Nv12 | RawCaptureFormat::Rgba8 => 1.5_f64,
+            RawCaptureFormat::Yuyv
+            | RawCaptureFormat::Nv12
+            | RawCaptureFormat::Rgba8
+            | RawCaptureFormat::Fmt420v
+            | RawCaptureFormat::Fmt420y => 1.5_f64,
         };
         let cap_median_ms = f64::from(cap_summary.median_ns) / 1_000_000.0;
         let cap_p95_ms = f64::from(cap_summary.p95_ns) / 1_000_000.0;

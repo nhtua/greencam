@@ -130,7 +130,7 @@ pub struct DeviceViewPrefs {
     pub mirror_preview: bool,
     /// Selected output sink id (always `"preview"`-capable).
     pub sink_id: Option<String>,
-    /// `"modnet"` (default) or `"rvm"` (user-loaded GPL-3.0 weights, `05` §3).
+    /// Selected model id; [`DEFAULT_MODEL_ID`] by default. Empty disables AI.
     pub model_id: String,
     /// Mask-quality input: 256 (Fast) or 512 (Detailed).
     pub model_input: u32,
@@ -153,9 +153,17 @@ pub struct DeviceViewPrefs {
     /// `None` = content-aware default (estimated from the layer count);
     /// `Some(r)` = the last user-dragged ratio (clamped at render time).
     pub compact_split_ratio: Option<f32>,
-    /// Final physical inner window size `[width, height]`; `None` uses the default.
+    /// Final inner window size `[width, height]` in logical points (UI-2);
+    /// `None` uses the default. Files written before UI-2 hold physical
+    /// pixels and are read as points: identical at scale 1. A Retina save
+    /// would open doubled; startup clamps it to the primary monitor's logical
+    /// size, and the next exit stores points. No migration.
     pub window_size: Option<[u32; 2]>,
 }
+
+/// Default model: the small catalog model. Until it is installed, loading
+/// it reports `greencam_core::NO_MODEL_INSTALLED`.
+pub const DEFAULT_MODEL_ID: &str = "matting.pp_humansegv2_lite.v1";
 
 impl Default for DeviceViewPrefs {
     fn default() -> Self {
@@ -167,7 +175,7 @@ impl Default for DeviceViewPrefs {
             aspect_fill: false,
             mirror_preview: true,
             sink_id: None,
-            model_id: "modnet".to_owned(),
+            model_id: DEFAULT_MODEL_ID.to_owned(),
             model_input: 256,
             rvm_weights_dir: None,
             rvm_onnx_path: None,
@@ -256,7 +264,7 @@ fn d_output_resolution() -> u32 {
     1080
 }
 fn d_model_id() -> String {
-    "modnet".to_owned()
+    DEFAULT_MODEL_ID.to_owned()
 }
 fn d_model_input() -> u32 {
     256
@@ -412,12 +420,16 @@ pub struct SettingsStore {
 }
 
 impl SettingsStore {
-    /// The default OS config directory (`directories::ProjectDirs::from
-    /// ("io", "greencam", "greencam")`, overridable per-run via
+    /// The default OS config directory (`directories::ProjectDirs` with
+    /// [`greencam_core::APP_DIRS_ID`], overridable per-run via
     /// `--config-dir` → [`SettingsStore::with_root`]).
     #[must_use]
     pub fn open_default() -> Option<Self> {
-        let dirs = directories::ProjectDirs::from("io", "greencam", "greencam")?;
+        let dirs = directories::ProjectDirs::from(
+            greencam_core::APP_DIRS_ID.0,
+            greencam_core::APP_DIRS_ID.1,
+            greencam_core::APP_DIRS_ID.2,
+        )?;
         Some(Self::with_root(dirs.config_dir().to_path_buf()))
     }
 

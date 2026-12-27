@@ -49,6 +49,8 @@ fn ensure_migraphx_cache_env() {
 fn main() -> ExitCode {
     greencam_core::logging::init_from_env();
     ensure_migraphx_cache_env();
+    // Before any ONNX Runtime use, including the precompile subprocess below.
+    greencam_ui::app::pipeline::apply_runtime_library_hint();
     let raw_args: Vec<String> = env::args().skip(1).collect();
     if let Some(exit) = maybe_run_precompile_cli(&raw_args) {
         return exit;
@@ -161,8 +163,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<RunOptions>, 
 /// Resolve the default `.gcplug` scan directory when `--plugins-dir` is omitted:
 /// 1. `./plugins` in the current working directory (existing default),
 /// 2. `<exe_dir>/plugins` (packaged binary layout),
-/// 3. `<exe_dir>/../../plugins` (workspace `target/{debug,release}/greencam`),
-/// 4. `$CARGO_MANIFEST_DIR/../../plugins` (`cargo run` from `crates/greencam-ui`
+/// 3. `<exe_dir>/../Resources/plugins` (app bundle `Contents/Resources`, M8 spec §8.2),
+/// 4. `<exe_dir>/../../plugins` (workspace `target/{debug,release}/greencam`),
+/// 5. `$CARGO_MANIFEST_DIR/../../plugins` (`cargo run` from `crates/greencam-ui`
 ///    with an external `CARGO_TARGET_DIR`).
 ///
 /// Falls back to `cwd_plugins` if none exist.
@@ -175,7 +178,7 @@ fn resolve_default_plugins_dir(
         return cwd_plugins.to_path_buf();
     }
     if let Some(exe_dir) = exe_path.and_then(Path::parent) {
-        for rel in ["plugins", "../../plugins"] {
+        for rel in ["plugins", "../Resources/plugins", "../../plugins"] {
             let candidate = exe_dir.join(rel);
             if candidate.is_dir() {
                 return candidate;
@@ -281,6 +284,18 @@ mod tests {
         assert_eq!(
             resolve_default_plugins_dir(&missing_cwd, Some(&exe_path), Some(&manifest_dir)),
             adj_plugins
+        );
+
+        // App bundle: <exe_dir>/../Resources/plugins beats ../../plugins.
+        let bundle_macos = tmp.0.join("X.app/Contents/MacOS");
+        let bundle_exe = bundle_macos.join("greencam");
+        let bundle_plugins = tmp.0.join("X.app/Contents/Resources/plugins");
+        fs::create_dir_all(&bundle_macos).expect("bundle exe dir");
+        fs::create_dir_all(&bundle_plugins).expect("bundle plugins");
+        fs::create_dir_all(tmp.0.join("X.app/plugins")).expect("decoy ../../plugins");
+        assert_eq!(
+            resolve_default_plugins_dir(&missing_cwd, Some(&bundle_exe), Some(&manifest_dir)),
+            bundle_macos.join("../Resources/plugins")
         );
 
         // cwd/plugins always wins.

@@ -18,22 +18,105 @@ all = { level = "warn", priority = -1 }
 default = ["backend-mock"]
 backend-mock = []
 backend-linux = ["dep:nix", "dep:libc", "dep:turbojpeg", "sink-v4l2loopback"]
-# M5 (spec §6.1B): forwarding feature so `greencam-ui` can request the desktop
-# capture/output stack with zero OS-specific Cargo stanzas of its own. The
-# Linux backend deps above are `cfg(target_os = "linux")`-gated, so enabling
-# `desktop` on non-Linux targets activates no platform dependencies.
-desktop = ["backend-linux"]
+# Forwarding feature (M5 spec §6.1B, M8 spec §4.2): `greencam-ui` requests the
+# desktop capture/output stack and shell with zero OS-specific Cargo stanzas of
+# its own. Every platform dependency is target-gated, so a Linux build never
+# links `objc2-*` and a macOS build never links `nix`/`turbojpeg`.
+desktop = ["backend-linux", "backend-macos", "desktop-shell"]
+# M8 (spec §5): AVFoundation capture (`src/macos/`).
+backend-macos = [
+    "dep:objc2",
+    "dep:objc2-foundation",
+    "dep:objc2-av-foundation",
+    "dep:objc2-core-media",
+    "dep:objc2-core-video",
+    "dep:objc2-core-foundation",
+    "dep:dispatch2",
+    "dep:block2",
+]
+# M8 (spec §6, decision D6): desktop-shell facade (`src/shell.rs`); macOS
+# AppKit menu in `src/macos/shell.rs`.
+desktop-shell = ["dep:winit", "dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit"]
 sink-v4l2loopback = []
 sink-pipewire = ["dep:pipewire"]
 
 [dependencies]
 greencam-core = { path = "../greencam-core" }
+# M8 (spec §6.2): the desktop-shell facade signatures take `winit` builder
+# types. Same requirement as greencam-ui / egui-winit, so it resolves to the
+# one locked winit (0.30.13), Apache-2.0, MSRV 1.73 — no second copy.
+winit = { version = "0.30", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { version = "0.2", optional = true }
 nix = { version = "0.30", default-features = false, features = ["ioctl", "poll", "event", "mman", "fs"], optional = true }
 turbojpeg = { version = "1", default-features = false, features = ["pkg-config", "cmake"], optional = true }
 pipewire = { version = "0.10", optional = true }
+
+# M8 (spec §4.2): objc2 0.6 family, already locked via winit/wgpu except
+# av-foundation/core-media/core-video. Licenses: objc2, objc2-foundation,
+# block2 MIT; the rest Zlib OR Apache-2.0 OR MIT. MSRV 1.71 (≤ 1.92).
+# Only the cargo features the M8 capture (Task 13) and shell (Task 14) use.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.5", optional = true }
+block2 = { version = "0.6.2", optional = true }
+dispatch2 = { version = "0.3.1", optional = true }
+objc2-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "NSArray",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSString",
+    "NSValue",
+], optional = true }
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "dispatch2",
+    "objc2-core-media",
+    "objc2-core-video",
+    "AVCaptureDevice",
+    "AVCaptureInput",
+    "AVCaptureOutputBase",
+    "AVCaptureSession",
+    "AVCaptureVideoDataOutput",
+    "AVMediaFormat",
+], optional = true }
+objc2-core-media = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "objc2-core-video",
+    "CMBase",
+    "CMFormatDescription",
+    "CMSampleBuffer",
+    "CMTime",
+], optional = true }
+objc2-core-video = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVPixelBuffer",
+    "CVReturn",
+], optional = true }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CFBase",
+    "CFString",
+    "CFDictionary",
+], optional = true }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSEvent",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+], optional = true }
 
 [dev-dependencies]
 greencam-gpu = { path = "../greencam-gpu" }
@@ -45,6 +128,9 @@ greencam-plugin = { path = "../greencam-plugin" }
 # Dev-only — runtime `[dependencies]` remain AI-free and wgpu-free (00 §3).
 greencam-ai = { path = "../greencam-ai" }
 criterion = "0.7"
+# M8 Task 15: checks the hand-built macOS data dir against `directories` (MIT OR
+# Apache-2.0, already in the lockfile via greencam-ai/ui). Test-only.
+directories = "6"
 countme = { version = "3.0.1", features = ["enable"] }
 
 [[bench]]

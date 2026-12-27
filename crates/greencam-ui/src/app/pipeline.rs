@@ -79,10 +79,11 @@ use greencam_gpu::{
     CaptureIngestWriter, FilterPluginShaderDesc, GpuContext, GpuInitError, IngestError,
     IngestPipeline,
 };
+use greencam_io::host::OpenedCapture;
 use greencam_io::preview::OutputRouter;
 use greencam_io::{
-    create_output_sink, open_capture, probe_capture_permission, RawCaptureFormat, MOCK_DEVICE_ID,
-    PREVIEW_SINK_ID,
+    capture_open_may_prompt, create_output_sink, open_capture, probe_capture_permission,
+    RawCaptureFormat, MOCK_DEVICE_ID, PREVIEW_SINK_ID,
 };
 use greencam_plugin::catalog::{
     PluginIconRef, PluginListing, PluginSource, UpdateStatus, VerificationBadge,
@@ -177,6 +178,22 @@ enum CaptureStatus {
 /// generic grant-and-restart path (06 §6: the UI prompts deliberately).
 const PERMISSION_REMEDIATION: &str = "Grant camera access to this application, then restart it.";
 
+/// Hands the host's ONNX Runtime library (`greencam_io::onnxruntime_library_path`)
+/// to `greencam-ai` (M8 spec §7.4). Call at startup before any ONNX Runtime
+/// use, and after a successful Dependencies Installer run. Has no effect once
+/// ONNX Runtime has loaded (one library per process).
+pub fn apply_runtime_library_hint() {
+    refresh_runtime_library_hint(greencam_io::onnxruntime_library_path);
+}
+
+/// Sets the ONNX Runtime hint from `lookup` and returns what it set
+/// (`lookup` is injected for tests).
+fn refresh_runtime_library_hint(lookup: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    let path = lookup();
+    greencam_ai::ep::set_runtime_library_hint(path.clone());
+    path
+}
+
 /// Finding 18: probe camera permission BEFORE the first open (06 §6 / §9.1),
 /// so a denial surfaces the named [`HostError::PermissionDenied`] state
 /// instead of an open attempt that aborts startup. `None` = proceed;
@@ -193,6 +210,64 @@ fn permission_block(req: &CaptureReq) -> Option<HostError> {
         });
     }
     None
+}
+
+/// The probed open every constructor runs: a probed denial (finding 18) or
+/// the open's own error.
+fn open_checked(req: CaptureReq) -> Result<OpenedCapture, HostError> {
+    if let Some(err) = permission_block(&req) {
+        return Err(err);
+    }
+    open_capture(req)
+}
+
+/// Task 16b: the capture a windowed startup session is built on.
+struct StartupCapture {
+    opened: OpenedCapture,
+    /// The real request to reopen on the Capture Thread once built.
+    reopen: Option<CaptureReq>,
+    /// The startup open failure to surface as a named state.
+    surfaced: Option<HostError>,
+}
+
+/// Task 16b: startup never blocks the UI thread on a permission prompt and
+/// never exits because the camera is unavailable. A real device whose open
+/// may prompt starts on the mock and reopens on the Capture Thread; a real
+/// device that fails to open starts on the mock and surfaces the error. The
+/// mock request keeps the real request's geometry and rate. `open` is called
+/// only for a direct open (never when a prompt is possible).
+fn plan_startup_capture(
+    req: CaptureReq,
+    may_prompt: bool,
+    open: impl FnOnce(CaptureReq) -> Result<OpenedCapture, HostError>,
+) -> Result<StartupCapture, HostError> {
+    let direct = |opened| StartupCapture {
+        opened,
+        reopen: None,
+        surfaced: None,
+    };
+    if req.device_id.as_deref() == Some(MOCK_DEVICE_ID) {
+        return open(req).map(direct);
+    }
+    let mock = CaptureReq {
+        device_id: Some(MOCK_DEVICE_ID.to_owned()),
+        ..req.clone()
+    };
+    if may_prompt {
+        return Ok(StartupCapture {
+            opened: open_capture(mock)?,
+            reopen: Some(req),
+            surfaced: None,
+        });
+    }
+    match open(req) {
+        Ok(opened) => Ok(direct(opened)),
+        Err(err) => Ok(StartupCapture {
+            opened: open_capture(mock)?,
+            reopen: None,
+            surfaced: Some(err),
+        }),
+    }
 }
 
 /// UI thread → Output Thread control messages.
@@ -644,10 +719,74 @@ impl PipelineSession {
         // Finding 18: probe permission BEFORE opening (06 §6 / §9.1) — a
         // denial surfaces the named PermissionDenied state instead of an open
         // attempt that aborts startup.
-        if let Some(err) = permission_block(&req) {
-            return Err(SessionError::Capture(err));
+        let opened = open_checked(req).map_err(SessionError::Capture)?;
+        Self::from_opened(
+            plugin_dirs,
+            opened,
+            wake,
+            ctx,
+            user_plugins_dir,
+            base_url_override,
+        )
+    }
+
+    /// Windowed startup constructor (Task 16b): like [`Self::with_context`],
+    /// but a camera that may show a permission prompt is opened on the
+    /// Capture Thread (finding-9 reopen) and a camera that fails to open
+    /// falls back to the mock with the error surfaced as a named state. Only
+    /// non-capture failures (GPU, ingest, compositor, spawn) return `Err`.
+    pub fn with_context_for_startup(
+        plugin_dirs: &[&Path],
+        req: CaptureReq,
+        wake: Option<Box<dyn Fn() + Send + Sync>>,
+        ctx: GpuContext,
+    ) -> Result<Self, SessionError> {
+        let startup = plan_startup_capture(req, capture_open_may_prompt(), open_checked)
+            .map_err(SessionError::Capture)?;
+        let user_plugins_dir = PluginManager::default_plugins_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("greencam-plugins"));
+        Self::from_startup(plugin_dirs, startup, wake, ctx, user_plugins_dir)
+    }
+
+    /// Builds on a planned startup capture, then queues its reopen or
+    /// surfaces its error through the reopen-failure path (`sink_state`).
+    fn from_startup(
+        plugin_dirs: &[&Path],
+        startup: StartupCapture,
+        wake: Option<Box<dyn Fn() + Send + Sync>>,
+        ctx: GpuContext,
+        user_plugins_dir: PathBuf,
+    ) -> Result<Self, SessionError> {
+        let mut session = Self::from_opened(
+            plugin_dirs,
+            startup.opened,
+            wake,
+            ctx,
+            user_plugins_dir,
+            None,
+        )?;
+        if let Some(err) = startup.surfaced {
+            greencam_core::gc_error!(
+                greencam_core::LogChannel::Io,
+                "capture open failed at startup ({err}); running on the mock device"
+            );
+            session.sink_state = SinkState::from(err);
         }
-        let opened = open_capture(req).map_err(SessionError::Capture)?;
+        if let Some(req) = startup.reopen {
+            session.reconfigure_capture(req);
+        }
+        Ok(session)
+    }
+
+    /// Builds the session around an already-open capture.
+    fn from_opened(
+        plugin_dirs: &[&Path],
+        opened: OpenedCapture,
+        wake: Option<Box<dyn Fn() + Send + Sync>>,
+        ctx: GpuContext,
+        user_plugins_dir: PathBuf,
+        base_url_override: Option<String>,
+    ) -> Result<Self, SessionError> {
         let layout = opened.layout;
         let ingest = IngestPipeline::new(&ctx, layout.width, layout.height, layout.byte_len())
             .map_err(SessionError::Ingest)?;
@@ -748,7 +887,9 @@ impl PipelineSession {
             inference_hist: StageHistogram::new(),
             postprocess_hist: StageHistogram::new(),
             view: AiTelemetryView::default(),
-            manager: ModelManager::new(models_dir),
+            // Python is resolved per job on the worker thread (spec §7.4).
+            manager: ModelManager::new(models_dir)
+                .with_python_resolver(Arc::new(greencam_io::python3_path)),
             selected_model_id: String::new(),
             selected_user_path: None,
             pending_activate: None,
@@ -1473,6 +1614,7 @@ impl PipelinePort for PipelineSession {
     }
 
     fn retry_ai_model(&mut self) {
+        self.refresh_runtime_lookups();
         if let Some(eng) = self.ai_engine.as_ref() {
             eng.retry_model();
         }
@@ -1977,6 +2119,14 @@ impl PipelinePort for PipelineSession {
 }
 
 impl PipelineSession {
+    /// Re-resolves the ONNX Runtime hint (M8 spec §7.3, §7.4) so a library
+    /// installed while the app runs is used by the next model load. Called by
+    /// `retry_ai_model`, the post-install path. Python needs no refresh: the
+    /// Model Manager resolves it per job.
+    pub fn refresh_runtime_lookups(&self) {
+        apply_runtime_library_hint();
+    }
+
     /// Read-only engine access for the surface presenter (Task 8a): preview
     /// views, timing rings, and counters.
     #[must_use]
@@ -2749,9 +2899,60 @@ mod tests {
     use greencam_io::MOCK_DEVICE_ID;
     use std::path::PathBuf;
 
+    /// M8 spec §7.4: a library that appears after startup (the Dependencies
+    /// Installer finished) is handed to `greencam-ai` by the next refresh,
+    /// which `retry_ai_model` runs. The lookup is injected; the real one
+    /// reads `ORT_DYLIB_PATH` and `HOME`.
+    #[test]
+    fn refresh_sets_the_runtime_hint_when_a_library_appears() {
+        let dir = std::env::temp_dir().join(format!("greencam_ort_hint_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let lib = dir.join("libonnxruntime.dylib");
+        let lookup = || Some(lib.clone()).filter(|p| p.is_file());
+
+        assert_eq!(refresh_runtime_library_hint(lookup), None);
+        assert_eq!(greencam_ai::ep::runtime_library_hint(), None);
+
+        std::fs::write(&lib, b"").expect("install library");
+        assert_eq!(refresh_runtime_library_hint(lookup), Some(lib.clone()));
+        assert_eq!(greencam_ai::ep::runtime_library_hint(), Some(lib));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Repo `plugins/` dir (first-party tint-color + image-sticker fixtures).
     fn plugins_dir() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")
+    }
+
+    /// Task 16b: a possible prompt starts on the mock and queues the real
+    /// reopen without opening the real device on this thread.
+    #[test]
+    fn startup_plan_defers_a_prompting_open_to_the_reopen() {
+        let real = CaptureReq {
+            device_id: Some("real-cam".to_owned()),
+            ..mock_req(640, 360, 30)
+        };
+        let plan = plan_startup_capture(real, true, |_| panic!("opened on the UI thread"))
+            .expect("mock opens");
+        assert_eq!(
+            plan.reopen.and_then(|r| r.device_id).as_deref(),
+            Some("real-cam")
+        );
+        assert!(plan.surfaced.is_none());
+    }
+
+    /// Task 16b: a failed real open falls back to the mock and surfaces it.
+    #[test]
+    fn startup_plan_falls_back_to_the_mock_on_open_failure() {
+        let real = CaptureReq {
+            device_id: Some("real-cam".to_owned()),
+            ..mock_req(640, 360, 30)
+        };
+        let plan =
+            plan_startup_capture(real, false, |_| Err(HostError::DeviceLost)).expect("mock opens");
+        assert!(plan.reopen.is_none());
+        assert!(matches!(plan.surfaced, Some(HostError::DeviceLost)));
     }
 
     fn mock_req(width: u32, height: u32, fps: u32) -> CaptureReq {
@@ -2968,21 +3169,16 @@ mod tests {
 
     /// Finding 9: a reopen whose `open_capture` fails surfaces a named state
     /// (backoff-ladder input) instead of failing silently; the previous device
-    /// keeps running. A bogus non-mock device id cannot open on any platform.
+    /// keeps running. Uses an invalid mock geometry so the reopen fails
+    /// deterministically on every OS without hitting real camera backends or
+    /// macOS TCC permission prompts.
     #[test]
     fn reconfigure_open_failure_publishes_named_state() {
         let mut session = mock_session();
         session.publish_config(layered_config(None));
         tick_n(&mut session, 3);
 
-        session.reconfigure_capture(CaptureReq {
-            device_id: Some("/dev/greencam-no-such-device".to_owned()),
-            width: 160,
-            height: 120,
-            fps: 60,
-            preferred_formats: vec![FrameFormat::Rgba8Unorm],
-            prefer_mjpg: false,
-        });
+        session.reconfigure_capture(mock_req(0, 0, 60));
 
         // Tick until the failed reopen reports a named (non-Ready) state.
         let mut named = false;

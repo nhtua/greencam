@@ -50,13 +50,17 @@ fn bench_cpu_ep_real_256(c: &mut Criterion) {
         return;
     }
 
-    let model_path = directories::ProjectDirs::from("com", "greencam", "GreenCam")
-        .map(|dirs| {
-            dirs.data_local_dir()
-                .join("models")
-                .join(format!("{PP_HUMANSEGV2_MODEL_ID}.onnx"))
-        })
-        .unwrap_or_else(|| PathBuf::from(format!("models/{PP_HUMANSEGV2_MODEL_ID}.onnx")));
+    let model_path = directories::ProjectDirs::from(
+        greencam_core::APP_DIRS_ID.0,
+        greencam_core::APP_DIRS_ID.1,
+        greencam_core::APP_DIRS_ID.2,
+    )
+    .map(|dirs| {
+        dirs.data_local_dir()
+            .join("models")
+            .join(format!("{PP_HUMANSEGV2_MODEL_ID}.onnx"))
+    })
+    .unwrap_or_else(|| PathBuf::from(format!("models/{PP_HUMANSEGV2_MODEL_ID}.onnx")));
 
     if !model_path.is_file() {
         println!(

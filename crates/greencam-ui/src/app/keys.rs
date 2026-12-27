@@ -650,7 +650,8 @@ pub enum StrKey {
     SetupModalGpuLabel,
     /// Setup modal row: `"Virtual Camera (v4l2loopback)"`.
     SetupModalVcamLabel,
-    /// Setup modal row: `"AI Runtime (libonnxruntime.so)"`.
+    /// Setup modal row: `"AI Runtime"`; the modal appends the platform library
+    /// name via [`crate::app::i18n::StringTable::setup_ort_label`].
     SetupModalOrtLabel,
     /// Setup modal row: `"Python 3 (venv)"`.
     SetupModalPythonLabel,
@@ -678,6 +679,10 @@ pub enum StrKey {
     SetupModalLogsLabel,
     /// Setup modal close button: `"Close"`.
     SetupModalClose,
+    /// Setup modal hint when Python 3 and Homebrew are both missing (macOS).
+    SetupModalHomebrewMissing,
+    /// The brew.sh install command shown with a Copy button; never run by the app.
+    SetupModalHomebrewInstallCommand,
     /// Model Manager modal title: `"AI Model Manager"`.
     ModelModalTitle,
     /// Model Manager modal intro text.

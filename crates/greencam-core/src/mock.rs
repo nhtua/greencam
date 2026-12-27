@@ -176,6 +176,10 @@ impl Capture for MockCapture {
             });
         }
 
+        if req.width == 0 || req.height == 0 {
+            return Err(HostError::DeviceLost);
+        }
+
         let format = FrameFormat::Rgba8Unorm;
         let stride_bytes =
             u32::try_from(format.min_row_bytes(req.width)).map_err(|_| HostError::DeviceLost)?;
@@ -655,5 +659,24 @@ mod tests {
             Err(HostError::DeviceLost)
         );
         assert_eq!(out.state(), SinkState::DeviceLost);
+    }
+
+    #[test]
+    fn mock_capture_rejects_zero_dimensions() {
+        let mut cap = MockCapture::fixed();
+        for (width, height) in [(0, 120), (160, 0), (0, 0)] {
+            assert_eq!(
+                cap.open(CaptureReq {
+                    device_id: None,
+                    width,
+                    height,
+                    fps: 30,
+                    preferred_formats: vec![FrameFormat::Rgba8Unorm],
+                    prefer_mjpg: false,
+                }),
+                Err(HostError::DeviceLost)
+            );
+            assert!(cap.layout().is_none());
+        }
     }
 }

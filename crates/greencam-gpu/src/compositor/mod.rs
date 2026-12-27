@@ -292,13 +292,18 @@ struct TimestampState {
     query_set: wgpu::QuerySet,
     /// `QUERY_RESOLVE | COPY_SRC` resolve target, 8 B per query.
     staging: wgpu::Buffer,
-    /// Total timestamp queries allocated (2 per compositor pass).
+    /// Timestamp queries per readback slot (2 per compositor pass). The
+    /// query set holds `TIMESTAMP_READBACK_SLOTS` such ranges; slot `s` owns
+    /// `s * query_count ..` (GPU-1: a range is resolved only after its frame
+    /// completes, so the next frame must write a different one).
     query_count: u32,
     /// 2-slot `MAP_READ | COPY_DST` readback ring, one slot per in-flight
     /// frame: the staging resolve target copies into the frame's slot.
     readback: [wgpu::Buffer; TIMESTAMP_READBACK_SLOTS],
     /// Pre-allocated tri-state map signals (zero-alloc `map_async` arming,
     /// mirroring `output/ring.rs`): `MAP_PENDING` / `MAP_OK` / `MAP_ERR`.
+    /// While a slot is `Fenced` the same signal carries the
+    /// `on_submitted_work_done` completion (`MAP_OK` = done).
     /// Reset when re-armed so a stale completion never outranks the current
     /// copy; `MAP_ERR` recycles the slot instead of wedging it (finding 31).
     map_signals: [Arc<AtomicU8>; TIMESTAMP_READBACK_SLOTS],
@@ -356,7 +361,15 @@ enum TsSlotPhase {
     /// Slot free: unmapped, nothing in flight.
     #[default]
     Unmapped,
-    /// staging -> slot copy encoded (submitted with this frame's single
+    /// This frame's passes wrote the slot's query range (submitted); the
+    /// next pump registers the completion fence (GPU-1).
+    Recorded,
+    /// `on_submitted_work_done` registered; once its signal reads `MAP_OK`
+    /// the frame's command buffer has completed and every end sample has
+    /// landed, so the next `begin_timestamp_frame` resolves the range.
+    Fenced,
+    /// Resolve + staging -> slot copy encoded by a LATER frame's
+    /// `begin_timestamp_frame` (submitted with that frame's single
     /// `Queue::submit`); the next pump arms the map.
     CopyPending,
     /// `map_async(Read)` in flight; the pre-allocated signal decides.
@@ -374,6 +387,8 @@ struct TimestampSlotData {
     spans: RefCell<Vec<PassSpan>>,
     /// Spans recorded this frame (valid prefix of `spans`).
     spans_written: u32,
+    /// Queries written this frame (from the slot's range start).
+    queries_written: u32,
     /// The frame this slot carries (finding 31): stamped monotonically by
     /// `begin_timestamp_frame`, compared against `last_attributed_seq` at
     /// attribution so a stale completion never overwrites newer timings.
@@ -800,7 +815,7 @@ impl<'m> LayerCompositor<'m> {
             let query_set = device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("greencam-compositor-timestamps"),
                 ty: wgpu::QueryType::Timestamp,
-                count: query_count,
+                count: query_count * TIMESTAMP_READBACK_SLOTS as u32,
             });
             let staging = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("greencam-compositor-timestamp-staging"),
@@ -835,6 +850,7 @@ impl<'m> LayerCompositor<'m> {
                         span_slots
                     ]),
                     spans_written: 0,
+                    queries_written: 0,
                     frame_seq: 0,
                 }),
                 next_frame_seq: 0,
@@ -1188,10 +1204,24 @@ impl<'m> LayerCompositor<'m> {
         };
         let period = queue.get_timestamp_period();
 
+        // 0 — GPU-1: fence each `Recorded` slot on the work submitted so far
+        // (its frame's command buffer). The resolve waits for this signal:
+        // Metal writes end-of-fragment samples only when the pass finishes.
+        for slot in 0..TIMESTAMP_READBACK_SLOTS {
+            if matches!(ts.phases[slot], TsSlotPhase::Recorded) {
+                ts.map_signals[slot].store(MAP_PENDING, Ordering::Release);
+                let signal_cb = Arc::clone(&ts.map_signals[slot]);
+                queue.on_submitted_work_done(move || {
+                    signal_cb.store(MAP_OK, Ordering::Release);
+                });
+                ts.phases[slot] = TsSlotPhase::Fenced;
+            }
+        }
+
         // 1 — arm the read map for submitted copies: the tri-state signal
         // resets to `MAP_PENDING` first (a stale completion must never outrank
-        // this copy) and the callback captures only an `Arc` clone — no heap
-        // allocation per arm.
+        // this copy) and the callback captures only an `Arc` clone (wgpu still
+        // boxes the callback internally, as for the step-0 fence).
         for slot in 0..TIMESTAMP_READBACK_SLOTS {
             if matches!(ts.phases[slot], TsSlotPhase::CopyPending) {
                 ts.map_signals[slot].store(MAP_PENDING, Ordering::Release);
@@ -1272,15 +1302,40 @@ impl<'m> LayerCompositor<'m> {
         }
     }
 
-    /// Picks this frame's timestamp readback slot (Task 3b): the first unmapped
-    /// slot of the 2-slot ring. `None` when both slots are in flight — the
-    /// frame still writes queries but skips the readback copy (attribution
-    /// drops, the frame never blocks). Called once per `encode_frame`
-    /// ([`frame_loop`]); no GPU construction, no allocation.
-    fn begin_timestamp_frame(&mut self, state: &mut frame_loop::FrameState) {
+    /// Resolves every `Fenced` slot whose frame completed, then picks this frame's
+    /// timestamp readback slot (Task 3b): the first unmapped slot of the
+    /// 2-slot ring. `None` when both slots are in flight — the frame writes
+    /// no queries (attribution drops, the frame never blocks). Called once
+    /// per `encode_frame` ([`frame_loop`]); no GPU construction, no
+    /// allocation.
+    ///
+    /// GPU-1: the resolve runs only after the slot's frame completed on the
+    /// GPU (`Fenced` + signal `MAP_OK`). On Metal (Apple M4 Max, wgpu 31) a
+    /// resolve encoded before that — in the same command buffer, or in the
+    /// next one while the earlier frame is still executing — read the
+    /// end-of-fragment sample before the GPU wrote it: the end tick held an
+    /// older frame's value (0 on the first frame), so most frames
+    /// attributed 0 ns.
+    fn begin_timestamp_frame(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        state: &mut frame_loop::FrameState,
+    ) {
         let Some(ts) = self.timestamps.as_mut() else {
             return;
         };
+        for slot in 0..TIMESTAMP_READBACK_SLOTS {
+            if !matches!(ts.phases[slot], TsSlotPhase::Fenced)
+                || ts.map_signals[slot].load(Ordering::Acquire) != MAP_OK
+            {
+                continue;
+            }
+            let base = slot as u32 * ts.query_count;
+            let n = ts.slots[slot].queries_written;
+            encoder.resolve_query_set(&ts.query_set, base..base + n, &ts.staging, 0);
+            encoder.copy_buffer_to_buffer(&ts.staging, 0, &ts.readback[slot], 0, u64::from(n) * 8);
+            ts.phases[slot] = TsSlotPhase::CopyPending;
+        }
         if let Some(slot) = ts
             .phases
             .iter()

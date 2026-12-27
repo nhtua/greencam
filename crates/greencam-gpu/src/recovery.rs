@@ -870,11 +870,12 @@ impl RenderEngine {
         // the AssetWorker finished decoding onto the current device.
         self.textures.poll_decoded().map_err(RenderError::Asset)?;
 
-        // Task 3b (spec §6.2 item 3): pump the timestamp readback — the copies
-        // submitted by earlier frames are armed, strict-polled, attributed,
-        // and unmapped here (never blocks). Frame-start placement keeps the
-        // pump disjoint from the live `CompositorFrame` borrow below; per-layer
-        // attribution trails the frame by one pump (diagnostics only). A
+        // Task 3b (spec §6.2 item 3): pump the timestamp readback — recorded
+        // slots are fenced, submitted copies are armed, strict-polled,
+        // attributed, and unmapped here (never blocks). Frame-start placement
+        // keeps the pump disjoint from the live `CompositorFrame` borrow
+        // below; per-layer attribution trails the frame by 2–3 frames plus GPU
+        // completion (GPU-1; diagnostics only). A
         // no-op while the compositor is absent or the adapter lacks
         // `TIMESTAMP_QUERY` (OPEN-UI-10 fallback).
         self.poll_layer_timings();
@@ -1546,14 +1547,16 @@ mod tests {
         cfg.output_preset = OutputPreset::P720;
 
         if supports {
-            // The readback is non-blocking: the copy submitted by frame N is
-            // attributed by a later pump. Render until the ring completes,
-            // bounded well below a stall.
-            for _ in 0..10 {
+            // The readback is non-blocking: frame N's queries are resolved
+            // only after its command buffer completes (GPU-1 fence), then
+            // copied and mapped by later pumps. Render until the ring
+            // completes, giving the GPU time like a real frame interval.
+            for _ in 0..50 {
                 engine.render_frame(&cfg, &[]).expect("blit frame");
                 if engine.last_layer_timings().is_some() {
                     break;
                 }
+                std::thread::sleep(Duration::from_millis(2));
             }
             let timings = engine
                 .last_layer_timings()
@@ -1562,6 +1565,19 @@ mod tests {
             assert!(
                 timings.unattributed_ns > 0,
                 "the blit pass accrues to unattributed_ns"
+            );
+            // GPU-1: steady state must keep measuring. A resolve that reads
+            // the end sample before it lands yields end <= start, i.e. 0 ns.
+            for _ in 0..20 {
+                engine.render_frame(&cfg, &[]).expect("blit frame");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let timings = engine
+                .last_layer_timings()
+                .expect("steady-state timestamp readback");
+            assert!(
+                timings.unattributed_ns > 0,
+                "steady-state blit timing must be nonzero"
             );
         } else {
             // OPEN-UI-10 fallback: no GPU samples ever, CPU ring fills.

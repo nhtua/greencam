@@ -23,7 +23,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use directories::ProjectDirs;
-use greencam_core::PipelineError;
+use greencam_core::{PipelineError, APP_DIRS_ID};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -245,6 +245,10 @@ pub struct ModelManager {
     models_dir: PathBuf,
     allow_http_for_test: bool,
     run_onnxsim: bool,
+    /// Finds the interpreter for the conversion scripts (spec §7.4), called on
+    /// the worker thread when a job starts; `None` fails a conversion with an
+    /// error that names the Dependencies Installer.
+    python_resolver: PythonResolver,
     active_cancels: HashMap<String, Arc<AtomicBool>>,
     event_tx: mpsc::Sender<DownloadEvent>,
     event_rx: mpsc::Receiver<DownloadEvent>,
@@ -259,6 +263,7 @@ impl ModelManager {
             models_dir,
             allow_http_for_test: false,
             run_onnxsim: true,
+            python_resolver: Arc::new(|| None),
             active_cancels: HashMap::new(),
             event_tx,
             event_rx,
@@ -275,11 +280,34 @@ impl ModelManager {
         mgr
     }
 
+    /// Sets how the conversion scripts' Python interpreter is found
+    /// (`greencam_io::python3_path` in the app; spec §7.4). The resolver runs
+    /// on the worker thread each time a download or import starts, so an
+    /// interpreter installed while the app runs is found without a restart.
+    #[must_use]
+    pub fn with_python_resolver(mut self, resolver: PythonResolver) -> Self {
+        self.python_resolver = resolver;
+        self
+    }
+
+    /// Fixed interpreter override (tests and tools).
+    #[must_use]
+    pub fn with_python_exe(self, python: PathBuf) -> Self {
+        self.with_python_resolver(Arc::new(move || Some(python.clone())))
+    }
+
+    /// The interpreter a job started now would use.
+    pub fn resolve_python_exe(&self) -> Option<PathBuf> {
+        (self.python_resolver)()
+    }
+
     /// Resolves the OS user-data directory for GreenCam models (`<data_local_dir>/models`).
     pub fn default_models_dir() -> Result<PathBuf, PipelineError> {
-        let dirs = ProjectDirs::from("", "", "GreenCam").ok_or(PipelineError::ModelLoadFailed(
-            Cow::Borrowed("could not determine OS application data directory for models"),
-        ))?;
+        let dirs = ProjectDirs::from(APP_DIRS_ID.0, APP_DIRS_ID.1, APP_DIRS_ID.2).ok_or(
+            PipelineError::ModelLoadFailed(Cow::Borrowed(
+                "could not determine OS application data directory for models",
+            )),
+        )?;
         Ok(dirs.data_local_dir().join("models"))
     }
 
@@ -307,6 +335,7 @@ impl ModelManager {
         let models_dir = self.models_dir.clone();
         let allow_http_for_test = self.allow_http_for_test;
         let run_onnxsim = self.run_onnxsim;
+        let resolver = Arc::clone(&self.python_resolver);
         let tx = self.event_tx.clone();
         let id_str = entry.id.to_owned();
 
@@ -334,6 +363,7 @@ impl ModelManager {
                     &cancel_worker,
                     allow_http_for_test,
                     run_onnxsim,
+                    &*resolver,
                     &tx,
                     &mut progress_cb,
                 );
@@ -407,6 +437,7 @@ impl ModelManager {
         let cancel_worker = Arc::clone(&cancel);
         let models_dir = self.models_dir.clone();
         let run_onnxsim = self.run_onnxsim;
+        let resolver = Arc::clone(&self.python_resolver);
         let tx = self.event_tx.clone();
         let id_str = id.to_owned();
         let license = if is_rvm { "GPL-3.0" } else { "Custom" };
@@ -446,6 +477,7 @@ impl ModelManager {
                     &validated,
                     &cancel_worker,
                     run_onnxsim,
+                    &*resolver,
                     &tx,
                 );
                 match outcome {
@@ -1013,15 +1045,23 @@ pub fn download_model_sync(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn download_worker(
     models_dir: &Path,
     entry: &CatalogModelEntry,
     cancel: &AtomicBool,
     allow_http_for_test: bool,
     run_onnxsim: bool,
+    resolve_python: &(dyn Fn() -> Option<PathBuf> + Send + Sync),
     tx: &mpsc::Sender<DownloadEvent>,
     on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<DownloadOutcome, PipelineError> {
+    let python = if run_onnxsim && entry.requires_onnxsim {
+        resolve_python()
+    } else {
+        None
+    };
+    let python = python.as_deref();
     let (staging_path, final_path) = validate_and_prepare_paths(models_dir, entry)?;
     let (sha256, size_bytes) = match download_to_staging(
         entry,
@@ -1067,6 +1107,7 @@ fn download_worker(
         });
 
         let outcome = run_onnxsim_process(
+            python,
             &script_path,
             &staging_path,
             &sim_path,
@@ -1305,17 +1346,11 @@ fn finalize_install(
 }
 
 fn locate_script(env_var: &str, rel_path: &str) -> Result<PathBuf, PipelineError> {
-    let mut candidates = Vec::with_capacity(3);
-    if let Some(env_path) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
-        candidates.push(PathBuf::from(env_path));
-    }
-    candidates.push(PathBuf::from(rel_path));
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_dir) = exe.parent() {
-            candidates.push(exe_dir.join("../..").join(rel_path));
-        }
-    }
-
+    let env_path = std::env::var_os(env_var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let exe = std::env::current_exe().ok();
+    let candidates = script_candidates(env_path, rel_path, exe.as_deref());
     for candidate in &candidates {
         if candidate.is_file() {
             return Ok(candidate.clone());
@@ -1327,6 +1362,24 @@ fn locate_script(env_var: &str, rel_path: &str) -> Result<PathBuf, PipelineError
         "could not locate {rel_path} (checked: {})",
         checked.join(", ")
     ))))
+}
+
+/// Script lookup order: `env_path`, `<cwd>/<rel>`, `<exe_dir>/../Resources/<rel>`
+/// (app bundle `Contents/Resources`, spec §8.2), `<exe_dir>/../../<rel>`
+/// (workspace `target/{debug,release}`). Plain paths on every OS.
+fn script_candidates(
+    env_path: Option<PathBuf>,
+    rel_path: &str,
+    exe: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(4);
+    candidates.extend(env_path);
+    candidates.push(PathBuf::from(rel_path));
+    if let Some(exe_dir) = exe.and_then(Path::parent) {
+        candidates.push(exe_dir.join("../Resources").join(rel_path));
+        candidates.push(exe_dir.join("../..").join(rel_path));
+    }
+    candidates
 }
 
 fn locate_simplify_script() -> Result<PathBuf, PipelineError> {
@@ -1370,8 +1423,11 @@ fn import_and_convert_worker(
     imported: &ImportedModel,
     cancel: &AtomicBool,
     run_onnxsim: bool,
+    resolve_python: &(dyn Fn() -> Option<PathBuf> + Send + Sync),
     tx: &mpsc::Sender<DownloadEvent>,
 ) -> Result<DownloadOutcome, PipelineError> {
+    let python = if run_onnxsim { resolve_python() } else { None };
+    let python = python.as_deref();
     let staging_dir = models_dir.join(STAGING_DIR_NAME);
     ensure_safe_dir(&staging_dir)?;
 
@@ -1403,6 +1459,7 @@ fn import_and_convert_worker(
                 });
                 let extra_args = vec!["--rvm-side".to_owned(), preset_side.to_string()];
                 let outcome = run_onnxsim_script(
+                    python,
                     script,
                     &imported.canonical_path,
                     &sim_path,
@@ -1534,6 +1591,7 @@ fn import_and_convert_worker(
                 stage: format!("Exporting {export_model} ({precision}) checkpoint to ONNX…"),
             });
             let outcome = run_checkpoint_export_script(
+                python,
                 &export_script,
                 export_model,
                 label,
@@ -1573,6 +1631,7 @@ fn import_and_convert_worker(
             Vec::new()
         };
         let outcome = run_onnxsim_script(
+            python,
             &script_path,
             &onnx_source,
             &sim_path,
@@ -1646,10 +1705,27 @@ fn import_and_convert_worker(
     })
 }
 
-/// Runs `python3 <script>` and streams stdout/stderr lines into `tx`.
+/// Finds the Python interpreter for a conversion job (see
+/// [`ModelManager::with_python_resolver`]).
+pub type PythonResolver = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
+
+/// Error text when no interpreter was found (spec §7.4).
+const NO_PYTHON_MSG: &str = "Python 3 was not found: run the Dependencies Installer (Install System Dependencies…) to install Python 3 and the ONNX tools, then retry";
+
+/// A `Command` for the resolved interpreter, or the error that names the
+/// Dependencies Installer when there is none.
+fn python_command(python: Option<&Path>) -> Result<Command, PipelineError> {
+    python
+        .map(Command::new)
+        .ok_or(PipelineError::ModelLoadFailed(Cow::Borrowed(NO_PYTHON_MSG)))
+}
+
+/// Runs `<python> <script>` and streams stdout/stderr lines into `tx`.
 ///
 /// Returns `Ok(true)` on exit code 0, `Ok(false)` when cancelled, and `Err` on failure.
+#[allow(clippy::too_many_arguments)]
 fn run_onnxsim_process(
+    python: Option<&Path>,
     script_path: &Path,
     input_path: &Path,
     output_path: &Path,
@@ -1667,6 +1743,7 @@ fn run_onnxsim_process(
         ]
     };
     run_onnxsim_script(
+        python,
         script_path,
         input_path,
         output_path,
@@ -1681,6 +1758,7 @@ fn run_onnxsim_process(
 
 #[allow(clippy::too_many_arguments)]
 fn run_checkpoint_export_script(
+    python: Option<&Path>,
     script_path: &Path,
     model_name: &str,
     label: &str,
@@ -1692,7 +1770,7 @@ fn run_checkpoint_export_script(
     cancel: &AtomicBool,
     tx: &mpsc::Sender<DownloadEvent>,
 ) -> Result<bool, PipelineError> {
-    let mut cmd = Command::new("python3");
+    let mut cmd = python_command(python)?;
     cmd.arg("-u")
         .arg(script_path)
         .arg("--model")
@@ -1718,6 +1796,7 @@ fn run_checkpoint_export_script(
 
 #[allow(clippy::too_many_arguments)]
 fn run_onnxsim_script(
+    python: Option<&Path>,
     script_path: &Path,
     input_path: &Path,
     output_path: &Path,
@@ -1728,7 +1807,7 @@ fn run_onnxsim_script(
     cancel: &AtomicBool,
     tx: &mpsc::Sender<DownloadEvent>,
 ) -> Result<bool, PipelineError> {
-    let mut cmd = Command::new("python3");
+    let mut cmd = python_command(python)?;
     cmd.arg(script_path)
         .arg("--input")
         .arg(input_path)
@@ -1766,7 +1845,8 @@ fn run_streaming_python_script(
         .spawn()
         .map_err(|err| {
             PipelineError::ModelLoadFailed(Cow::Owned(format!(
-                "failed to spawn python3 {}: {err}",
+                "failed to spawn {} {}: {err}",
+                cmd.get_program().to_string_lossy(),
                 script_path.display()
             )))
         })?;
@@ -2053,6 +2133,72 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec §8.2 / §11 "bundle resource candidate": from
+    /// `X.app/Contents/MacOS/greencam`, `Contents/Resources/<rel>` is checked
+    /// after the env var and the working directory, before `<exe>/../..`.
+    #[test]
+    fn script_candidates_include_the_app_bundle_resources() {
+        let root = std::env::temp_dir().join(format!("greencam_bundle_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let exe = root.join("X.app/Contents/MacOS/greencam");
+        let rel = "scripts/simplify-onnx-model.py";
+        let bundled = root.join("X.app/Contents/Resources").join(rel);
+        fs::create_dir_all(bundled.parent().unwrap()).unwrap();
+        fs::write(&bundled, b"# script").unwrap();
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(&exe, b"").unwrap();
+
+        let env = PathBuf::from("/env/simplify.py");
+        let candidates = script_candidates(Some(env.clone()), rel, Some(&exe));
+        let macos_dir = exe.parent().unwrap();
+        assert_eq!(
+            candidates,
+            vec![
+                env,
+                PathBuf::from(rel),
+                macos_dir.join("../Resources").join(rel),
+                macos_dir.join("../..").join(rel),
+            ]
+        );
+        let found = candidates.iter().find(|p| p.is_file()).unwrap();
+        assert_eq!(
+            fs::canonicalize(found).unwrap(),
+            fs::canonicalize(&bundled).unwrap()
+        );
+        assert_eq!(script_candidates(None, rel, None), vec![PathBuf::from(rel)]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Spec §7.4: without an interpreter, the error names the Dependencies
+    /// Installer; with one, the command runs that path.
+    #[test]
+    fn python_command_uses_the_injected_interpreter_or_names_the_installer() {
+        let err = python_command(None).unwrap_err().to_string();
+        assert!(err.contains("Dependencies Installer"), "{err}");
+        let cmd = python_command(Some(Path::new("/opt/homebrew/bin/python3"))).unwrap();
+        assert_eq!(cmd.get_program(), "/opt/homebrew/bin/python3");
+
+        let mgr = ModelManager::new(PathBuf::from("/tmp/greencam_unit_py"));
+        assert_eq!(mgr.resolve_python_exe(), None);
+        let mgr = mgr.with_python_exe(PathBuf::from("/v/bin/python"));
+        assert_eq!(
+            mgr.resolve_python_exe(),
+            Some(PathBuf::from("/v/bin/python"))
+        );
+
+        // The resolver runs per job, so a Python installed later is found.
+        let installed = Arc::new(std::sync::Mutex::new(None::<PathBuf>));
+        let seen = Arc::clone(&installed);
+        let mgr = ModelManager::new(PathBuf::from("/tmp/greencam_unit_py"))
+            .with_python_resolver(Arc::new(move || seen.lock().unwrap().clone()));
+        assert_eq!(mgr.resolve_python_exe(), None);
+        *installed.lock().unwrap() = Some(PathBuf::from("/usr/bin/python3"));
+        assert_eq!(
+            mgr.resolve_python_exe(),
+            Some(PathBuf::from("/usr/bin/python3"))
+        );
+    }
 
     #[test]
     fn parse_onnxsim_step_maps_all_four_markers_and_rejects_other_lines() {

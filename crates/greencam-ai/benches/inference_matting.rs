@@ -24,9 +24,13 @@ use greencam_ai::preprocess::{
 use greencam_core::{FrameFormat, FrameLayout, FrameSeq, ModelInputPreset, ModelOutput};
 
 fn default_models_dir() -> PathBuf {
-    directories::ProjectDirs::from("com", "greencam", "GreenCam")
-        .map(|dirs| dirs.data_local_dir().join("models"))
-        .unwrap_or_else(|| PathBuf::from("models"))
+    directories::ProjectDirs::from(
+        greencam_core::APP_DIRS_ID.0,
+        greencam_core::APP_DIRS_ID.1,
+        greencam_core::APP_DIRS_ID.2,
+    )
+    .map(|dirs| dirs.data_local_dir().join("models"))
+    .unwrap_or_else(|| PathBuf::from("models"))
 }
 
 fn resolve_real_model(model_id: &str, env_override: Option<&str>) -> Option<PathBuf> {

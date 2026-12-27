@@ -186,7 +186,12 @@ impl InstalledPluginsLockfile {
 
 /// Resolves the OS user-data directory for GreenCam plugins (`<data_local_dir>/plugins`).
 pub fn default_plugins_dir() -> Result<PathBuf, PluginManagerError> {
-    let dirs = ProjectDirs::from("", "", "GreenCam").ok_or_else(|| {
+    let dirs = ProjectDirs::from(
+        greencam_core::APP_DIRS_ID.0,
+        greencam_core::APP_DIRS_ID.1,
+        greencam_core::APP_DIRS_ID.2,
+    )
+    .ok_or_else(|| {
         PluginManagerError::Io(
             "could not determine OS application data directory for plugins".to_owned(),
         )

@@ -15,6 +15,15 @@ pub mod metrics;
 pub mod mock;
 pub mod seam;
 
+/// The one app-folder identity `(qualifier, organization, application)` passed to every
+/// `directories::ProjectDirs::from` call (decision D7, spec §8.1).
+///
+/// * Linux: `directories` ignores qualifier and organization and lowercases the application,
+///   so folders stay `~/.local/share/greencam`, `~/.config/greencam`, `~/.cache/greencam`.
+/// * macOS: `~/Library/Application Support/com.greencam.GreenCam` and
+///   `~/Library/Caches/com.greencam.GreenCam`, matching the bundle identifier.
+pub const APP_DIRS_ID: (&str, &str, &str) = ("com", "greencam", "GreenCam");
+
 pub use abi::{
     FrameContext, SilhouetteFrame, SilhouetteSummary, UpdateResult, WasmTrackingInput,
     WasmUpdateInputHeader, HOST_API_VERSION, MAX_UNIFORM_BYTES, SILHOUETTE_GRID_H,
@@ -27,7 +36,7 @@ pub use frame::{
 pub use inference::{
     CapabilityId, DType, EpName, FaceChannelFrame, GestureFlags, HandLandmarks, Handedness,
     Landmark3D, MaskFormat, MatteChannelFrame, ModelInputFrame, ModelOutput, PipelineError,
-    PoseChannelFrame, TensorSpec, TrackingFrame, VisionModel,
+    PoseChannelFrame, TensorSpec, TrackingFrame, VisionModel, NO_MODEL_INSTALLED,
 };
 pub use layer::{
     AspectMode, BlendMode, LayerInstance, LayerKind, LayerScope, MatteEdge, MatteEdgeBand,

@@ -6,7 +6,6 @@ pub mod cancel;
 pub mod capture;
 #[cfg(feature = "backend-linux")]
 pub mod mjpg;
-pub mod negotiate;
 #[cfg(feature = "sink-pipewire")]
 pub mod pipewire_output;
 pub mod setup_helper;

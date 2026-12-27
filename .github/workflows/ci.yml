@@ -15,8 +15,12 @@ env:
 
 jobs:
   test:
-    name: Rust 1.100.0 (fmt, clippy, test, docs)
-    runs-on: ubuntu-latest
+    name: Rust 1.100.0 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -29,6 +33,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install Linux build and headless Vulkan dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake nasm pkg-config libvulkan1 mesa-vulkan-drivers \
@@ -40,7 +45,8 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-      - name: Run workspace unit and integration tests
+      - name: Run workspace unit and integration tests (Linux)
+        if: runner.os == 'Linux'
         # Pin the Vulkan loader to Mesa's software driver (the only adapter a GPU-less
         # runner has). With several ICDs installed and no GPU, loader 1.4.341 dlclose()s
         # every ICD that reports no device inside vkEnumeratePhysicalDevices, while a
@@ -56,6 +62,10 @@ jobs:
           test -n "$lvp_icd" || { echo "::error::lavapipe ICD not found; is mesa-vulkan-drivers installed?" >&2; exit 1; }
           echo "VK_DRIVER_FILES=$lvp_icd"
           VK_DRIVER_FILES="$lvp_icd" cargo test --locked --workspace
+
+      - name: Run workspace unit and integration tests (macOS)
+        if: runner.os == 'macOS'
+        run: cargo test --locked --workspace
 
       - name: Check docs gate
         run: python3 scripts/check-docs.py --strict

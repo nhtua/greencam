@@ -1851,7 +1851,7 @@ impl AppController {
         result
     }
 
-    /// Remember the final physical inner window size without dirty-tracking
+    /// Remember the final logical inner window size without dirty-tracking
     /// the Look or advancing the view model. Zero-sized windows are ignored.
     pub fn remember_window_size(
         &mut self,

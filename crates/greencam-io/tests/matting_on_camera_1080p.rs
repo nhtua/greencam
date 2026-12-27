@@ -11,6 +11,7 @@
 //!   cargo test -p greencam-io --test matting_on_camera_1080p -- --ignored --nocapture
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use greencam_ai::channel::ai_channel_bus;
@@ -81,13 +82,20 @@ fn matting_on_camera_1080p() {
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    let ai_engine = InferenceEngine::spawn(input_rx, producers, models_dir);
+    let ai_engine = Arc::new(InferenceEngine::spawn(input_rx, producers, models_dir));
     let stages = bus.stages.clone();
+    // Wake the worker per model-input frame, as the app does; a no-op hook
+    // leaves it asleep after the first command-triggered inference.
+    let wake_ai = Arc::downgrade(&ai_engine);
     engine.attach_ai_channels(
         input_tx,
         bus.matting,
         ModelInputPreset::M256,
-        Box::new(|| {}),
+        Box::new(move || {
+            if let Some(eng) = wake_ai.upgrade() {
+                eng.notify_input_ready();
+            }
+        }),
         Box::new(|| {}),
     );
 
@@ -150,5 +158,7 @@ fn matting_on_camera_1080p() {
     );
 
     engine.detach_ai_channels();
-    ai_engine.shutdown();
+    Arc::into_inner(ai_engine)
+        .expect("wake hook released on detach")
+        .shutdown();
 }

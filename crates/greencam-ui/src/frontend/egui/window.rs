@@ -143,6 +143,12 @@ pub enum AppEvent {
     },
     /// Streaming event emitted by the guided system dependencies installer.
     SystemSetupEvent(SetupEvent),
+    /// A Dependencies diagnosis finished on its worker; applied only when
+    /// `generation` is still the latest (see [`DepsCheck`]).
+    SystemDepsDiagnosed {
+        generation: u64,
+        report: greencam_io::SystemDepsReport,
+    },
 }
 
 impl From<egui_winit::accesskit_winit::Event> for AppEvent {
@@ -928,6 +934,8 @@ struct Studio {
     fps_window_start: Instant,
     tdr_reported: bool,
     setup_in_flight: bool,
+    /// Off-thread `diagnose_system_deps` state for the Dependencies modal.
+    deps_check: DepsCheck,
     /// Last `PluginManagerView::revision` synchronized into `EguiFrontend.manifests`.
     last_plugin_revision: u64,
     /// Finding 11: the deadline of the pending egui repaint, as ns since
@@ -942,6 +950,7 @@ impl EguiAppRunner {
     /// stashed and returned as [`RunError::Startup`] after the loop ends.
     pub fn run(opts: RunOptions) -> Result<(), RunError> {
         let mut builder = EventLoop::<AppEvent>::with_user_event();
+        greencam_io::shell::configure_event_loop(&mut builder);
         let event_loop = builder.build().map_err(RunError::EventLoop)?;
         let proxy = event_loop.create_proxy();
         let mut runner = Self {
@@ -965,6 +974,9 @@ impl ApplicationHandler<AppEvent> for EguiAppRunner {
         let (Some(opts), Some(proxy)) = (self.opts.take(), self.proxy.take()) else {
             return;
         };
+        // Once (`opts` is taken above), before startup so Cmd+Q works while it
+        // runs: Quit -> `CloseRequested` -> unsaved-Look check (M8 spec §6.3).
+        greencam_io::shell::install_app_menu("GreenCam");
         match Studio::startup(opts, event_loop, proxy) {
             Ok(studio) => self.studio = Some(studio),
             Err(err) => {
@@ -999,15 +1011,44 @@ impl ApplicationHandler<AppEvent> for EguiAppRunner {
     }
 }
 
-/// A saved physical inner size is usable only when both dimensions are nonzero.
-fn saved_initial_size(prefs: &DeviceViewPrefs) -> Option<(u32, u32)> {
+/// UI-2: the saved inner size is in logical points, so a window saved on a
+/// Retina display opens at the same points on a scale-1 display. Usable only
+/// when both dimensions are nonzero.
+fn saved_initial_size(prefs: &DeviceViewPrefs) -> Option<winit::dpi::LogicalSize<f64>> {
     match prefs.window_size {
-        Some([width, height]) if width > 0 && height > 0 => Some((width, height)),
+        Some([width, height]) if width > 0 && height > 0 => Some(winit::dpi::LogicalSize::new(
+            f64::from(width),
+            f64::from(height),
+        )),
         _ => None,
     }
 }
 
-/// Finish a normal exit, saving the physical size unless the window is
+/// UI-2: the startup inner size. A saved size is clamped to the primary
+/// monitor's logical size (an old physical Retina save read as points would
+/// otherwise open doubled); `None` monitor means no clamp. No saved size
+/// keeps the 1600x1000 default.
+fn initial_window_size(
+    saved: Option<winit::dpi::LogicalSize<f64>>,
+    monitor: Option<winit::dpi::LogicalSize<f64>>,
+) -> winit::dpi::LogicalSize<f64> {
+    match (saved, monitor) {
+        (Some(size), Some(screen)) => winit::dpi::LogicalSize::new(
+            size.width.min(screen.width),
+            size.height.min(screen.height),
+        ),
+        (Some(size), None) => size,
+        (None, _) => winit::dpi::LogicalSize::new(1600.0, 1000.0),
+    }
+}
+
+/// UI-2: convert the final physical inner size to whole logical points.
+fn logical_window_size(physical: winit::dpi::PhysicalSize<u32>, scale: f64) -> [u32; 2] {
+    let logical = physical.to_logical::<u32>(scale);
+    [logical.width, logical.height]
+}
+
+/// Finish a normal exit, saving the logical size unless the window is
 /// minimized or zero-sized. The exit is requested even when saving fails.
 fn finish_exit_with_size_save(
     is_minimized: Option<bool>,
@@ -1043,12 +1084,10 @@ impl Studio {
         let attrs = WindowAttributes::default()
             .with_title(TITLE_CLEAN)
             .with_visible(false);
-        let attrs = match saved_initial_size(&prefs) {
-            Some((width, height)) => {
-                attrs.with_inner_size(winit::dpi::PhysicalSize::new(width, height))
-            }
-            None => attrs.with_inner_size(winit::dpi::LogicalSize::new(1600.0, 1000.0)),
-        };
+        let monitor = event_loop
+            .primary_monitor()
+            .map(|m| m.size().to_logical::<f64>(m.scale_factor()));
+        let attrs = attrs.with_inner_size(initial_window_size(saved_initial_size(&prefs), monitor));
         let window: Arc<Window> = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -1078,7 +1117,9 @@ impl Studio {
         let wake: Option<Box<dyn Fn() + Send + Sync>> = Some(Box::new(move || {
             let _ = wake_proxy.send_event(AppEvent::FrameReady);
         }));
-        let session = PipelineSession::with_context(&dirs, req, wake, ctx)
+        // Task 16b: a camera permission prompt or an unavailable camera never
+        // blocks or aborts startup (the session falls back to the mock).
+        let session = PipelineSession::with_context_for_startup(&dirs, req, wake, ctx)
             .map_err(|err| format!("pipeline session failed: {err}"))?;
         let port = PortHandle::new(session);
 
@@ -1211,6 +1252,7 @@ impl Studio {
             fps_window_start: Instant::now(),
             tdr_reported: false,
             setup_in_flight: false,
+            deps_check: DepsCheck::default(),
             last_plugin_revision: 0,
             repaint_deadline_ns,
         };
@@ -1323,9 +1365,11 @@ impl Studio {
                 self.presenter.reconfigure_for_size(target_surface);
             }
             WindowEvent::ScaleFactorChanged { .. } => {
-                // F33: physical size is unchanged, so no surface reconfigure;
-                // scale-dependent state is read per pass by the frontend and
-                // egui-winit requested the repaint for the new scale.
+                // F33/UI-4: no surface reconfigure here. winit 0.30.13 macOS
+                // (`handle_scale_factor_changed`) always emits `Resized` with
+                // the new physical size right after this event, and the
+                // `Resized` arm reconfigures. Scale-dependent state is read
+                // per pass by the frontend; egui-winit requested the repaint.
             }
             _ => {}
         }
@@ -1395,6 +1439,16 @@ impl Studio {
             return Some(applied);
         }
         None
+    }
+
+    /// Run `diagnose_system_deps` on a worker; the result returns as
+    /// [`AppEvent::SystemDepsDiagnosed`] tagged with `generation`.
+    fn spawn_deps_diagnose(&self, generation: u64) {
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let report = diagnose_system_deps();
+            let _ = proxy.send_event(AppEvent::SystemDepsDiagnosed { generation, report });
+        });
     }
 
     /// Reconfigure the swapchain after a synchronous `request_inner_size`
@@ -1488,11 +1542,20 @@ impl Studio {
                     ) {
                         greencam_core::gc_error!(greencam_core::LogChannel::Io, "{summary}");
                     }
-                    self.frontend
-                        .update_system_setup_report(diagnose_system_deps());
+                    // Supersedes any Re-check still running.
+                    let generation = self.deps_check.begin_forced();
+                    self.spawn_deps_diagnose(generation);
                 }
                 self.frontend.apply_system_setup_event(event);
                 self.ctx.request_repaint();
+            }
+            AppEvent::SystemDepsDiagnosed { generation, report } => {
+                if self.deps_check.accept(generation) {
+                    self.frontend.update_system_setup_report(report);
+                    // M8 Task 16: refresh the runtime lookup here once its
+                    // pub fn lands (after a post-install report is applied).
+                    self.ctx.request_repaint();
+                }
             }
             AppEvent::PluginFilePicked {
                 instance_id,
@@ -1753,10 +1816,14 @@ impl Studio {
         self.dispatch_effects(effects, event_loop);
 
         // 6a. Guided system setup modal intents (re-check / start streaming install).
+        // The diagnosis runs child processes (on macOS: `uname`, `sw_vers`
+        // and the Python import probes), so it runs on a worker and returns
+        // through the proxy.
         if self.frontend.take_setup_reprobe() {
             self.reprobe();
-            self.frontend
-                .update_system_setup_report(diagnose_system_deps());
+            if let Some(generation) = self.deps_check.begin_recheck() {
+                self.spawn_deps_diagnose(generation);
+            }
         }
         if let Some(password) = self.frontend.take_setup_start() {
             if !self.setup_in_flight {
@@ -1886,12 +1953,13 @@ impl Studio {
         }
     }
 
-    /// Save the final physical inner size, report a failure, then exit either way.
+    /// Save the final inner size in logical points (UI-2), report a failure,
+    /// then exit either way.
     fn exit_with_remembered_size(&mut self, event_loop: &ActiveEventLoop) {
-        let size = self.window.inner_size();
+        let size = logical_window_size(self.window.inner_size(), self.window.scale_factor());
         let result = finish_exit_with_size_save(
             self.window.is_minimized(),
-            [size.width, size.height],
+            size,
             |size| {
                 self.frontend
                     .with_controller(|ctrl| ctrl.remember_window_size(size))
@@ -2031,6 +2099,8 @@ impl Studio {
                     });
                 }
                 AppEffect::LaunchVcamSetupHelper => {
+                    // Synchronous apply: any in-flight worker result is now stale.
+                    self.deps_check.note_sync_apply();
                     self.frontend.open_system_setup(diagnose_system_deps());
                     self.ctx.request_repaint();
                 }
@@ -2350,6 +2420,41 @@ fn window_lock_action(
     }
 }
 
+/// Off-thread Dependencies diagnosis. Every spawn and every synchronous
+/// report apply bumps `deps_report_gen`; a worker result applies only when
+/// its generation is still current, so a slow result never overwrites a
+/// newer report.
+#[derive(Debug, Default)]
+struct DepsCheck {
+    deps_report_gen: u64,
+    in_flight: bool,
+}
+
+impl DepsCheck {
+    /// Re-check: spawn unless a diagnosis is already running.
+    fn begin_recheck(&mut self) -> Option<u64> {
+        (!self.in_flight).then(|| self.begin_forced())
+    }
+
+    /// Spawn unconditionally (post-install); supersedes a running one.
+    fn begin_forced(&mut self) -> u64 {
+        self.in_flight = true;
+        self.deps_report_gen += 1;
+        self.deps_report_gen
+    }
+
+    /// A report was applied on the UI thread; in-flight results are stale.
+    fn note_sync_apply(&mut self) {
+        self.deps_report_gen += 1;
+    }
+
+    /// A worker result arrived: always clears in-flight; `true` = apply it.
+    fn accept(&mut self, generation: u64) -> bool {
+        self.in_flight = false;
+        generation == self.deps_report_gen
+    }
+}
+
 /// Only `None` defers an echo; an immediate `Some` must not leave a stale slot.
 fn lock_request_has_deferred_echo(applied: Option<(u32, u32)>) -> bool {
     applied.is_none()
@@ -2370,12 +2475,109 @@ mod tests {
     use super::*;
 
     #[test]
-    fn saved_initial_size_returns_valid_physical_dimensions() {
+    fn saved_initial_size_returns_valid_logical_dimensions() {
         let prefs = DeviceViewPrefs {
             window_size: Some([1440, 900]),
             ..DeviceViewPrefs::default()
         };
-        assert_eq!(saved_initial_size(&prefs), Some((1440, 900)));
+        assert_eq!(
+            saved_initial_size(&prefs),
+            Some(winit::dpi::LogicalSize::new(1440.0, 900.0))
+        );
+    }
+
+    #[test]
+    fn deps_recheck_starts_once_until_its_result_arrives() {
+        let mut check = DepsCheck::default();
+        let first = check.begin_recheck().expect("first Re-check spawns");
+        assert!(
+            check.begin_recheck().is_none(),
+            "a second click while running is dropped"
+        );
+        assert!(check.accept(first), "the current result applies");
+        assert!(
+            check.begin_recheck().is_some(),
+            "the next Re-check spawns again"
+        );
+    }
+
+    #[test]
+    fn deps_stale_generation_is_dropped() {
+        // A Re-check result that lands after a synchronous apply is stale.
+        let mut check = DepsCheck::default();
+        let recheck = check.begin_recheck().expect("spawn");
+        check.note_sync_apply();
+        assert!(!check.accept(recheck), "stale result after a sync apply");
+        assert!(
+            check.begin_recheck().is_some(),
+            "in-flight is cleared even when dropped"
+        );
+
+        // A post-install diagnose supersedes a Re-check still running.
+        let mut check = DepsCheck::default();
+        let recheck = check.begin_recheck().expect("spawn");
+        let post_install = check.begin_forced();
+        assert!(!check.accept(recheck), "older Re-check result is dropped");
+        assert!(check.accept(post_install), "post-install result applies");
+    }
+
+    #[test]
+    fn initial_size_clamps_saved_size_to_the_monitor() {
+        let monitor = Some(winit::dpi::LogicalSize::new(1512.0, 982.0));
+        // An old physical Retina save read as points is clamped to the screen.
+        assert_eq!(
+            initial_window_size(Some(winit::dpi::LogicalSize::new(2880.0, 1800.0)), monitor),
+            winit::dpi::LogicalSize::new(1512.0, 982.0)
+        );
+        // A size that fits is kept.
+        assert_eq!(
+            initial_window_size(Some(winit::dpi::LogicalSize::new(1440.0, 900.0)), monitor),
+            winit::dpi::LogicalSize::new(1440.0, 900.0)
+        );
+        // No monitor reported (Wayland): no clamp.
+        assert_eq!(
+            initial_window_size(Some(winit::dpi::LogicalSize::new(2880.0, 1800.0)), None),
+            winit::dpi::LogicalSize::new(2880.0, 1800.0)
+        );
+        // No saved size: the 1600x1000 default.
+        assert_eq!(
+            initial_window_size(None, monitor),
+            winit::dpi::LogicalSize::new(1600.0, 1000.0)
+        );
+    }
+
+    #[test]
+    fn window_size_saves_and_restores_logical_points() {
+        // UI-2: a Retina (2.0) save and a scale-1 save both store points and
+        // restore to the same physical size on the same display.
+        for (scale, physical, logical) in [
+            (2.0, (2880, 1800), [1440, 900]),
+            (1.0, (1440, 900), [1440, 900]),
+        ] {
+            let saved =
+                logical_window_size(winit::dpi::PhysicalSize::new(physical.0, physical.1), scale);
+            assert_eq!(saved, logical, "scale {scale}");
+            let prefs = DeviceViewPrefs {
+                window_size: Some(saved),
+                ..DeviceViewPrefs::default()
+            };
+            let restored = saved_initial_size(&prefs).expect("valid saved size");
+            assert_eq!(
+                restored.to_physical::<u32>(scale),
+                winit::dpi::PhysicalSize::new(physical.0, physical.1),
+                "scale {scale}"
+            );
+        }
+        // A Retina-saved size opens at the same points on a scale-1 display.
+        let saved = logical_window_size(winit::dpi::PhysicalSize::new(2880, 1800), 2.0);
+        let prefs = DeviceViewPrefs {
+            window_size: Some(saved),
+            ..DeviceViewPrefs::default()
+        };
+        assert_eq!(
+            saved_initial_size(&prefs).map(|size| size.to_physical::<u32>(1.0)),
+            Some(winit::dpi::PhysicalSize::new(1440, 900))
+        );
     }
 
     #[test]
@@ -2390,7 +2592,7 @@ mod tests {
     }
 
     #[test]
-    fn exit_save_uses_physical_size_and_always_exits() {
+    fn exit_save_uses_given_size_and_always_exits() {
         let mut saved = None;
         let mut exited = false;
         let result = finish_exit_with_size_save(

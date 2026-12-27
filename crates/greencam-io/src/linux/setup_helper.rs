@@ -1,17 +1,21 @@
-//! Linux system dependency diagnosis, privileged OS installer, and user-space
-//! Python ONNX tooling bootstrap.
+//! Linux system dependency diagnosis and privileged OS installer. The
+//! user-space Python ONNX tooling bootstrap is shared (`crate::python_tools`).
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc;
-use std::thread;
+use std::process::{Command, Stdio};
 
+use greencam_core::HostPlatform;
+
+use crate::python_tools::{bootstrap_python_tools, python_has_venv};
 use crate::setup_helper::{
-    build_install_script, parse_os_release, parse_pacman_progress, select_gpu_vendor, SetupEvent,
-    SetupResult, SystemDepsReport,
+    build_install_script, linux_os_label, linux_recipe_available, parse_os_release,
+    parse_pacman_progress, select_gpu_vendor, stream_command, SetupEvent, SetupResult,
+    SystemDepsReport,
 };
+
+/// Linux base interpreter: `python3` on `PATH` (spec §7.4, Linux row).
+const LINUX_PYTHON: &str = "python3";
 
 const ORT_SEARCH_DIRS: [&str; 4] = [
     "/usr/lib",
@@ -43,59 +47,34 @@ fn binary_available(abs: &str, name: &str) -> bool {
 /// Returns `true` when `libonnxruntime.so` is present via `ORT_DYLIB_PATH` or standard lib dirs.
 #[must_use]
 pub fn onnxruntime_installed() -> bool {
+    onnxruntime_library_path().is_some()
+}
+
+/// Resolves `libonnxruntime.so`: `ORT_DYLIB_PATH` when it names a file, else
+/// the first of [`ORT_SEARCH_DIRS`] that holds it (spec §7.4, Linux row).
+#[must_use]
+pub fn onnxruntime_library_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("ORT_DYLIB_PATH").filter(|v| !v.is_empty()) {
         if Path::new(&p).is_file() {
-            return true;
+            return Some(PathBuf::from(p));
         }
     }
     ORT_SEARCH_DIRS
         .iter()
-        .any(|dir| Path::new(dir).join("libonnxruntime.so").exists())
-}
-
-/// Resolves the shared `onnxsim` venv directory (`$XDG_CACHE_HOME/greencam/onnxsim-venv`
-/// or `~/.cache/greencam/onnxsim-venv`), matching `scripts/simplify-onnx-model.py`.
-#[must_use]
-pub fn onnxsim_venv_dir() -> Option<PathBuf> {
-    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(xdg).join("greencam").join("onnxsim-venv"));
-    }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|home| {
-            PathBuf::from(home)
-                .join(".cache")
-                .join("greencam")
-                .join("onnxsim-venv")
-        })
-}
-
-fn python_imports_ok(python: &Path, imports: &str) -> bool {
-    Command::new(python)
-        .args(["-c", imports])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+        .map(|dir| Path::new(dir).join("libonnxruntime.so"))
+        .find(|path| path.exists())
 }
 
 /// Returns `true` when `python3` is available with stdlib `venv` and `ensurepip`.
 #[must_use]
 pub fn python_ready() -> bool {
-    python_imports_ok(Path::new("python3"), "import venv, ensurepip")
+    python_has_venv(Path::new(LINUX_PYTHON))
 }
 
 /// Returns `true` when `onnx` and `onnxsim` are importable from `onnxsim-venv` or `python3`.
 #[must_use]
 pub fn python_tools_ready() -> bool {
-    if let Some(venv_dir) = onnxsim_venv_dir() {
-        let venv_python = venv_dir.join("bin").join("python");
-        if venv_python.is_file() && python_imports_ok(&venv_python, "import onnx, onnxsim") {
-            return true;
-        }
-    }
-    python_imports_ok(Path::new("python3"), "import onnx, onnxsim")
+    crate::python_tools::python_tools_ready(Some(Path::new(LINUX_PYTHON)))
 }
 
 fn read_kernel_release() -> String {
@@ -141,7 +120,14 @@ fn v4l2loopback_ready() -> bool {
 pub fn diagnose_system_deps() -> SystemDepsReport {
     let os_release = fs::read_to_string("/etc/os-release").unwrap_or_default();
     let (distro, distro_id) = parse_os_release(&os_release);
-    SystemDepsReport {
+    let pkexec_available = pkexec_available();
+    let sudo_available = sudo_available();
+    let mut report = SystemDepsReport {
+        platform: HostPlatform::Linux,
+        os_label: linux_os_label(distro, &distro_id),
+        vcam_required: true,
+        recipe_available: false,
+        package_manager_ready: pkexec_available || sudo_available,
         distro,
         distro_id,
         kernel_release: read_kernel_release(),
@@ -150,188 +136,11 @@ pub fn diagnose_system_deps() -> SystemDepsReport {
         onnxruntime_ready: onnxruntime_installed(),
         python_ready: python_ready(),
         python_tools_ready: python_tools_ready(),
-        pkexec_available: pkexec_available(),
-        sudo_available: sudo_available(),
-    }
-}
-
-fn stream_command(
-    cmd: &mut Command,
-    secret: Option<String>,
-    mut on_line: impl FnMut(bool, String),
-) -> Result<(ExitStatus, Vec<String>), String> {
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| format!("Failed to launch installer: {err}"))?;
-
-    if let (Some(mut secret), Some(mut stdin)) = (secret, child.stdin.take()) {
-        let write_res = stdin
-            .write_all(secret.as_bytes())
-            .and_then(|()| stdin.write_all(b"\n"))
-            .and_then(|()| stdin.flush());
-        secret.clear();
-        drop(secret);
-        drop(stdin);
-        if let Err(err) = write_res {
-            on_line(true, format!("stdin write warning: {err}"));
-        }
-    }
-
-    let (tx, rx) = mpsc::channel::<(bool, String)>();
-    let out_handle = child.stdout.take().map(|stdout| {
-        let tx = tx.clone();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if tx.send((false, line)).is_err() {
-                    break;
-                }
-            }
-        })
-    });
-    let err_handle = child.stderr.take().map(|stderr| {
-        let tx = tx.clone();
-        thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                if tx.send((true, line)).is_err() {
-                    break;
-                }
-            }
-        })
-    });
-    drop(tx);
-
-    let mut stderr_lines: Vec<String> = Vec::new();
-    for (is_err, line) in rx {
-        if is_err {
-            stderr_lines.push(line.clone());
-        }
-        on_line(is_err, line);
-    }
-
-    if let Some(h) = out_handle {
-        let _ = h.join();
-    }
-    if let Some(h) = err_handle {
-        let _ = h.join();
-    }
-
-    let status = child
-        .wait()
-        .map_err(|err| format!("Failed while waiting for installer: {err}"))?;
-    Ok((status, stderr_lines))
-}
-
-fn bootstrap_python_tools(
-    base_progress: f32,
-    on_event: &mut impl FnMut(SetupEvent),
-) -> Result<(), String> {
-    if python_tools_ready() {
-        return Ok(());
-    }
-    if !python_ready() {
-        return Err(
-            "Python 3 with venv/ensurepip is not available. Install python3 and python3-venv, then retry."
-                .to_owned(),
-        );
-    }
-    let venv_dir = onnxsim_venv_dir().ok_or_else(|| {
-        "Cannot determine cache directory for onnxsim-venv (HOME/XDG_CACHE_HOME unset).".to_owned()
-    })?;
-    let venv_python = venv_dir.join("bin").join("python");
-    let venv_pip = venv_dir.join("bin").join("pip");
-    let span = (0.98 - base_progress).max(0.05);
-
-    if let Some(parent) = venv_dir.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("Failed to create {}: {err}", parent.display()))?;
-    }
-
-    if !venv_python.is_file() || !venv_pip.is_file() {
-        on_event(SetupEvent::Progress {
-            fraction: base_progress,
-            stage: "Creating Python virtual environment (onnxsim-venv)…".to_owned(),
-        });
-        on_event(SetupEvent::Log(format!(
-            "Creating user-space virtual environment at {}…",
-            venv_dir.display()
-        )));
-        let mut venv_cmd = Command::new("python3");
-        venv_cmd
-            .args(["-m", "venv"])
-            .arg(&venv_dir)
-            .stdin(Stdio::null());
-        let (status, stderr_lines) = stream_command(&mut venv_cmd, None, |_is_err, line| {
-            on_event(SetupEvent::Log(line));
-        })?;
-        if !status.success() {
-            let detail = stderr_lines.join("\n");
-            return Err(if detail.trim().is_empty() {
-                format!("Failed to create venv (exit status {status}).")
-            } else {
-                format!("Failed to create venv: {}", detail.trim())
-            });
-        }
-    }
-
-    let pip_start = base_progress + span * 0.35;
-    on_event(SetupEvent::Progress {
-        fraction: pip_start,
-        stage: "Installing onnx and onnxsim…".to_owned(),
-    });
-    on_event(SetupEvent::Log(format!(
-        "Installing onnx and onnxsim into {}…",
-        venv_dir.display()
-    )));
-    let mut pip_cmd = Command::new(&venv_pip);
-    pip_cmd
-        .args(["install", "--upgrade", "pip", "onnx", "onnxsim"])
-        .env("PYTHONUNBUFFERED", "1")
-        .stdin(Stdio::null());
-    let mut last_fraction = pip_start;
-    let (status, stderr_lines) = stream_command(&mut pip_cmd, None, |_is_err, line| {
-        let lower = line.to_ascii_lowercase();
-        let bump = if lower.contains("installing collected packages") {
-            Some((base_progress + span * 0.80, "Installing onnx and onnxsim…"))
-        } else if lower.contains("downloading ") {
-            Some((base_progress + span * 0.55, "Downloading Python packages…"))
-        } else if lower.contains("successfully installed") {
-            Some((base_progress + span * 0.92, "Verifying onnx and onnxsim…"))
-        } else {
-            None
-        };
-        if let Some((frac, stage)) = bump {
-            if frac > last_fraction {
-                last_fraction = frac;
-                on_event(SetupEvent::Progress {
-                    fraction: frac,
-                    stage: stage.to_owned(),
-                });
-            }
-        }
-        on_event(SetupEvent::Log(line));
-    })?;
-    if !status.success() {
-        let detail = stderr_lines.join("\n");
-        return Err(if detail.trim().is_empty() {
-            format!("pip install failed (exit status {status}).")
-        } else {
-            format!("pip install failed: {}", detail.trim())
-        });
-    }
-
-    if !python_imports_ok(&venv_python, "import onnx, onnxsim") {
-        return Err(format!(
-            "onnx and onnxsim could not be imported from {} after install.",
-            venv_python.display()
-        ));
-    }
-    on_event(SetupEvent::Log(
-        "ONNX tools ready (onnx/onnxsim). Optional .pth/.safetensors exports install PyTorch on demand in Model Manager."
-            .to_owned(),
-    ));
-    Ok(())
+        pkexec_available,
+        sudo_available,
+    };
+    report.recipe_available = linux_recipe_available(&report);
+    report
 }
 
 /// Runs the OS-appropriate system dependency installer, streaming progress & log lines.
@@ -454,7 +263,9 @@ pub fn run_system_deps_setup_streaming(
 
     if !python_tools_ready() {
         let base_progress = if ran_elevated { 0.72 } else { 0.10 };
-        if let Err(message) = bootstrap_python_tools(base_progress, &mut on_event) {
+        if let Err(message) =
+            bootstrap_python_tools(Path::new(LINUX_PYTHON), base_progress, &mut on_event)
+        {
             on_event(SetupEvent::Finished(SetupResult::Failed { message }));
             return;
         }

@@ -395,11 +395,11 @@ impl StringTable {
             StrKey::SetupModalKernelLabel => "Kernel",
             StrKey::SetupModalGpuLabel => "GPU",
             StrKey::SetupModalVcamLabel => "Virtual Camera (v4l2loopback)",
-            StrKey::SetupModalOrtLabel => "AI Runtime (libonnxruntime.so)",
+            StrKey::SetupModalOrtLabel => "AI Runtime",
             StrKey::SetupModalPythonLabel => "Python 3 (venv)",
             StrKey::SetupModalPythonToolsLabel => "ONNX tools (onnx / onnxsim)",
             StrKey::SetupModalNoPasswordNote => {
-                "Only user-space Python tools are missing — no administrator password is required."
+                "Everything missing installs for your user only — no administrator password is required."
             }
             StrKey::SetupModalReady => "Ready",
             StrKey::SetupModalMissing => "Missing",
@@ -411,6 +411,12 @@ impl StringTable {
             StrKey::SetupModalInstalling => "Installing…",
             StrKey::SetupModalLogsLabel => "Installation log",
             StrKey::SetupModalClose => "Close",
+            StrKey::SetupModalHomebrewMissing => {
+                "Python 3 needs Homebrew, which is not installed. Install Homebrew from https://brew.sh with this command in Terminal, then click Re-check:"
+            }
+            StrKey::SetupModalHomebrewInstallCommand => {
+                r#"/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)""#
+            }
             StrKey::ModelModalTitle => "AI Model Manager",
             StrKey::ModelModalIntro => "Review model details, download weights, and run local ONNX optimization for GPU compatibility.",
             StrKey::ModelModalTierLabel => "Tier",
@@ -918,6 +924,17 @@ impl StringTable {
     pub fn plugin_a11y_all_up_to_date(&self) -> &'static str {
         "All installed plugins are up to date"
     }
+
+    /// Setup modal ONNX Runtime row: `"AI Runtime (libonnxruntime.dylib)"` on
+    /// macOS, `.so` on Linux, `onnxruntime.dll` on Windows (M8 spec §7.3).
+    #[must_use]
+    pub fn setup_ort_label(&self) -> String {
+        use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+        format!(
+            "{} ({DLL_PREFIX}onnxruntime{DLL_SUFFIX})",
+            self.get(StrKey::SetupModalOrtLabel)
+        )
+    }
 }
 
 /// The copyable command inside a remediation string, or `None` when the
@@ -1247,6 +1264,8 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         SetupModalInstalling,
         SetupModalLogsLabel,
         SetupModalClose,
+        SetupModalHomebrewMissing,
+        SetupModalHomebrewInstallCommand,
         ModelModalTitle,
         ModelModalIntro,
         ModelModalTierLabel,
@@ -1751,5 +1770,15 @@ mod tests {
                 "unexpected monetary word {banned:?} in {mkt:?}"
             );
         }
+    }
+
+    #[test]
+    fn setup_ort_label_names_the_platform_library() {
+        use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
+        let label = StringTable::new().setup_ort_label();
+        assert_eq!(
+            label,
+            format!("AI Runtime ({DLL_PREFIX}onnxruntime{DLL_SUFFIX})")
+        );
     }
 }

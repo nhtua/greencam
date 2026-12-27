@@ -16,14 +16,18 @@
 //! * [`vcam_setup_helper_available`] is `false` in M5.
 
 use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+#[cfg(any(test, target_os = "linux"))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use greencam_core::{
     Capture, CaptureReq, FrameLayout, HostError, HostPlatform, Output, PermissionState, SinkKind,
     SinkState,
 };
 
-use crate::{LinuxCaptureDevice, RawCaptureFormat};
+#[cfg(any(test, all(target_os = "linux", feature = "backend-linux")))]
+use crate::LinuxCaptureDevice;
+use crate::RawCaptureFormat;
 
 /// Stable `device_id` selecting the built-in mock capture backend (opens on
 /// every OS, no permission step).
@@ -37,6 +41,7 @@ pub const V4L2LOOPBACK_SINK_ID: &str = "v4l2loopback";
 pub const PIPEWIRE_SINK_ID: &str = "pipewire";
 
 /// Kernel driver name reported by `v4l2loopback` capture-exposed nodes.
+#[cfg(any(test, all(target_os = "linux", feature = "backend-linux")))]
 const V4L2LOOPBACK_DRIVER: &str = "v4l2 loopback";
 
 /// OS-blind metadata for one selectable capture device (spec §6.1B).
@@ -98,9 +103,20 @@ pub fn current_platform() -> HostPlatform {
 /// virtual-camera output nodes, are excluded so a capture stream can never
 /// feed the virtual camera back into itself (spec §6.1B).
 pub fn enumerate_capture_devices() -> Vec<CaptureDeviceInfo> {
+    #[cfg_attr(
+        not(any(
+            all(target_os = "linux", feature = "backend-linux"),
+            all(target_os = "macos", feature = "backend-macos")
+        )),
+        allow(unused_mut)
+    )]
     let mut devices = vec![mock_capture_device_info()];
     #[cfg(all(target_os = "linux", feature = "backend-linux"))]
     devices.extend(enumerate_linux_capture_devices());
+    // M8 spec §5.4: AVFoundation devices. M10: apply the self-capture filter
+    // here once GreenCam ships its own macOS virtual camera.
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    devices.extend(crate::macos::capture::enumerate_devices());
     devices
 }
 
@@ -115,6 +131,7 @@ fn mock_capture_device_info() -> CaptureDeviceInfo {
 /// Self-capture loopback filter predicate (spec §6.1B): a node is excluded
 /// when its V4L2 driver is `v4l2 loopback` **or** its path is one of
 /// GreenCam's own virtual-camera output nodes.
+#[cfg(any(test, all(target_os = "linux", feature = "backend-linux")))]
 fn is_self_capture_node(driver: &str, path: &Path, own_output_nodes: &[PathBuf]) -> bool {
     driver.eq_ignore_ascii_case(V4L2LOOPBACK_DRIVER)
         || own_output_nodes
@@ -128,6 +145,7 @@ fn is_self_capture_node(driver: &str, path: &Path, own_output_nodes: &[PathBuf])
 /// itself. An explicit `v4l2 loopback` (or own-output) id is rejected with
 /// [`HostError::DeviceLost`]; `None` resolves to the first non-filtered device.
 /// Pure and self-contained: unit-testable without `/dev` and on any OS.
+#[cfg(any(test, all(target_os = "linux", feature = "backend-linux")))]
 fn resolve_open_device(
     devices: &[LinuxCaptureDevice],
     device_id: Option<&str>,
@@ -145,6 +163,7 @@ fn resolve_open_device(
 
 /// Maps enumerated V4L2 capture devices through the loopback filter into the
 /// OS-blind [`CaptureDeviceInfo`] view (pure: unit-testable without `/dev`).
+#[cfg(any(test, all(target_os = "linux", feature = "backend-linux")))]
 fn capture_device_infos(
     devices: &[LinuxCaptureDevice],
     own_output_nodes: &[PathBuf],
@@ -283,9 +302,35 @@ fn platform_probe_capture_permission() -> PermissionState {
     crate::linux::probe_permission(None)
 }
 
-#[cfg(not(all(target_os = "linux", feature = "backend-linux")))]
+#[cfg(all(target_os = "macos", feature = "backend-macos"))]
+fn platform_probe_capture_permission() -> PermissionState {
+    crate::macos::permission::probe()
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", feature = "backend-linux"),
+    all(target_os = "macos", feature = "backend-macos")
+)))]
 fn platform_probe_capture_permission() -> PermissionState {
     PermissionState::Unknown
+}
+
+/// `true` when [`open_capture`] on a real camera would show an OS permission
+/// prompt and wait for the answer (macOS: camera access not yet determined).
+/// Never prompts itself: the prompt stays inside `open` (§9.2). `false` on
+/// Linux and on builds without a camera backend.
+pub fn capture_open_may_prompt() -> bool {
+    platform_capture_open_may_prompt()
+}
+
+#[cfg(all(target_os = "macos", feature = "backend-macos"))]
+fn platform_capture_open_may_prompt() -> bool {
+    crate::macos::permission::probe() == PermissionState::Unknown
+}
+
+#[cfg(not(all(target_os = "macos", feature = "backend-macos")))]
+fn platform_capture_open_may_prompt() -> bool {
+    false
 }
 
 /// Result of a successful [`open_capture`]: the capture device, already
@@ -358,7 +403,15 @@ fn platform_open_capture(req: CaptureReq) -> Result<OpenedCapture, HostError> {
     })
 }
 
-#[cfg(not(all(target_os = "linux", feature = "backend-linux")))]
+#[cfg(all(target_os = "macos", feature = "backend-macos"))]
+fn platform_open_capture(req: CaptureReq) -> Result<OpenedCapture, HostError> {
+    crate::macos::capture::open(req)
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", feature = "backend-linux"),
+    all(target_os = "macos", feature = "backend-macos")
+)))]
 fn platform_open_capture(_req: CaptureReq) -> Result<OpenedCapture, HostError> {
     Err(HostError::NeedsSystemInstall {
         remediation: Cow::Borrowed(
@@ -439,39 +492,50 @@ pub fn vcam_setup_helper_available() -> bool {
     }
 }
 
-/// Diagnoses OS/distro, kernel, GPU vendor, `v4l2loopback`, `libonnxruntime.so`, `pkexec`, and `sudo`.
+/// Diagnoses the OS-aware dependency report (spec §7.3): OS label, virtual
+/// camera (Linux), ONNX Runtime, Python 3, ONNX tools, and the package manager.
 pub fn diagnose_system_deps() -> crate::setup_helper::SystemDepsReport {
     #[cfg(target_os = "linux")]
     {
         crate::linux::setup_helper::diagnose_system_deps()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
     {
-        crate::setup_helper::SystemDepsReport {
-            distro: crate::setup_helper::DistroFamily::Unknown,
-            distro_id: String::new(),
-            kernel_release: String::new(),
-            gpu_vendor: crate::setup_helper::GpuVendor::Unknown,
-            v4l2loopback_ready: false,
-            onnxruntime_ready: false,
-            python_ready: false,
-            python_tools_ready: false,
-            pkexec_available: false,
-            sudo_available: false,
-        }
+        crate::macos::setup_helper::diagnose_system_deps()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "backend-macos")
+    )))]
+    {
+        crate::setup_helper::SystemDepsReport::empty(current_platform())
     }
 }
 
 /// Runs the user-initiated system dependency installer, streaming progress & log lines.
 pub fn run_system_deps_setup_streaming(
     password: Option<String>,
-    on_event: impl FnMut(crate::setup_helper::SetupEvent),
+    #[cfg_attr(
+        any(
+            target_os = "linux",
+            all(target_os = "macos", feature = "backend-macos")
+        ),
+        allow(unused_mut)
+    )]
+    mut on_event: impl FnMut(crate::setup_helper::SetupEvent),
 ) {
     #[cfg(target_os = "linux")]
     {
         crate::linux::setup_helper::run_system_deps_setup_streaming(password, on_event);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    {
+        crate::macos::setup_helper::run_system_deps_setup_streaming(password, on_event);
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "backend-macos")
+    )))]
     {
         let _ = password;
         on_event(crate::setup_helper::SetupEvent::Finished(
@@ -488,11 +552,74 @@ pub fn run_system_deps_setup() -> crate::setup_helper::SetupResult {
     {
         crate::linux::setup_helper::run_system_deps_setup()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    {
+        crate::macos::setup_helper::run_system_deps_setup()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "backend-macos")
+    )))]
     {
         crate::setup_helper::SetupResult::Unsupported {
             message: "Automated system dependency setup is currently Linux-only.".to_owned(),
         }
+    }
+}
+
+/// ONNX Runtime shared library for `greencam_ai::ep::set_runtime_library_hint`
+/// (spec §7.4): `ORT_DYLIB_PATH` when it names a file, then the platform
+/// folders (Linux: the installer's `ORT_SEARCH_DIRS`; macOS: `$ORT_HOME/lib`,
+/// then the Homebrew prefixes). `None` when not found.
+pub fn onnxruntime_library_path() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::setup_helper::onnxruntime_library_path()
+    }
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    {
+        crate::macos::setup_helper::onnxruntime_library_path()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "backend-macos")
+    )))]
+    {
+        None
+    }
+}
+
+/// Python 3 interpreter for `ModelManager::with_python_exe` (spec §7.4):
+/// the onnxsim venv `bin/python` first, then platform interpreters. `None`
+/// makes the Model Manager error name the Dependencies Installer.
+/// macOS: Homebrew, then `/usr/bin/python3` only with the Command Line Tools;
+/// Linux: `python3` resolved on `PATH` (no spawning).
+pub fn python3_path() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::setup_helper::{find_on_path, is_executable, python3_lookup};
+        python3_lookup(
+            crate::python_tools::onnxsim_venv_dir().as_deref(),
+            is_executable,
+            || {
+                find_on_path(
+                    "python3",
+                    std::env::var_os("PATH").as_deref(),
+                    is_executable,
+                )
+            },
+        )
+    }
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    {
+        crate::macos::setup_helper::python3_path()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "backend-macos")
+    )))]
+    {
+        None
     }
 }
 
@@ -590,6 +717,22 @@ mod tests {
             resolve_open_device(&[], None, &[]).unwrap_err(),
             HostError::DeviceLost
         );
+    }
+
+    /// Task 16b: a prompt is only possible while the permission is not
+    /// determined; a decided state (granted or denied) never prompts.
+    #[test]
+    fn capture_open_may_prompt_only_when_permission_is_undetermined() {
+        if capture_open_may_prompt() {
+            assert_eq!(probe_capture_permission(), PermissionState::Unknown);
+        }
+    }
+
+    /// Task 16b: Linux and backend-less builds never show a camera prompt.
+    #[cfg(not(all(target_os = "macos", feature = "backend-macos")))]
+    #[test]
+    fn capture_open_never_prompts_without_the_macos_backend() {
+        assert!(!capture_open_may_prompt());
     }
 
     #[test]

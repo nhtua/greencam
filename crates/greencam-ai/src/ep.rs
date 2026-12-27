@@ -52,23 +52,64 @@
 //!   `Apache-2.0 OR GPL-2.0-only`).
 
 use std::borrow::Cow;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use greencam_core::{EpName, PipelineError};
 use ort::environment::Environment;
 use ort::ep::{self, ExecutionProvider, ExecutionProviderDispatch};
-use ort::session::builder::GraphOptimizationLevel;
+use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel};
 use ort::session::Session;
 
 /// Returns the default OS app-cache directory for compiled MIGraphX models.
 pub fn default_migraphx_cache_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("com", "greencam", "GreenCam")
-        .map(|d| d.cache_dir().join("migraphx-cache"))
+    directories::ProjectDirs::from(
+        greencam_core::APP_DIRS_ID.0,
+        greencam_core::APP_DIRS_ID.1,
+        greencam_core::APP_DIRS_ID.2,
+    )
+    .map(|d| d.cache_dir().join("migraphx-cache"))
+}
+
+/// Returns the default OS app-cache directory for compiled CoreML models (AI-4).
+pub fn default_coreml_cache_dir() -> Option<PathBuf> {
+    directories::ProjectDirs::from(
+        greencam_core::APP_DIRS_ID.0,
+        greencam_core::APP_DIRS_ID.1,
+        greencam_core::APP_DIRS_ID.2,
+    )
+    .map(|d| d.cache_dir().join("coreml-cache"))
+}
+
+/// Returns `<base>/<first 16 hex digits of the model's SHA-256>`, the CoreML cache dir for
+/// `model_path`, or `None` when the model cannot be read.
+///
+/// ORT 1.32 keys its CoreML cache by `COREML_CACHE_KEY` model metadata, else by a hash of the
+/// model path, and never checks that the cached compile still matches the file
+/// (`coreml_provider_factory.h`). Keying the directory by content makes a replaced model
+/// recompile instead of loading a stale compile. Directories of replaced models are not removed.
+/// MLProgram and NeuralNetwork compiles do not collide: ORT stores them in separate
+/// `<n>_dynamic_mlprogram` and `<n>_dynamic_nn` subdirectories.
+fn coreml_cache_dir_for(base: &Path, model_path: &Path) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let mut file = File::open(model_path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let key: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    Some(base.join(key))
 }
 
 /// Returns the default thread count for MIGraphX parallel GPU compilation
@@ -760,6 +801,115 @@ pub fn ep_is_available(ep: EpName) -> ort::Result<bool> {
     }
 }
 
+/// CoreML model format used by one session attempt (AI-7).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CoreMlFormat {
+    MlProgram,
+    NeuralNetwork,
+}
+
+/// One `commit_from_file` attempt: the providers to register and the EP that builds the session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SessionAttempt {
+    pub(crate) providers: Vec<EpName>,
+    /// First available provider: the EP reported when this attempt commits.
+    pub(crate) label: EpName,
+    pub(crate) coreml_format: CoreMlFormat,
+    /// Sets `AutoDevicePolicy::PreferCPU` so ORT cannot insert CoreML on its own (AI-6).
+    pub(crate) prefer_cpu: bool,
+}
+
+impl SessionAttempt {
+    /// Log suffix naming the CoreML model format when CoreML builds this attempt.
+    const fn format_note(&self) -> &'static str {
+        match (self.label, self.coreml_format) {
+            (EpName::CoreMl, CoreMlFormat::MlProgram) => " (MLProgram)",
+            (EpName::CoreMl, CoreMlFormat::NeuralNetwork) => " (NeuralNetwork)",
+            _ => "",
+        }
+    }
+}
+
+/// Plans session attempts for `order` (AI-6, AI-7).
+///
+/// A chain led by CoreML gets a retry with the NeuralNetwork format, then one attempt per later
+/// available EP down to the CPU EP. Any other chain has a single attempt. Attempts after the
+/// CoreML ones set `prefer_cpu`: `ort` only logs a failed EP registration, and the default
+/// `MaxEfficiency` policy would then re-insert CoreML under another EP's label.
+pub(crate) fn session_attempts(
+    order: &[EpName],
+    cpu_only: bool,
+    available: impl Fn(EpName) -> bool,
+) -> Vec<SessionAttempt> {
+    let label_of = |eps: &[EpName]| {
+        eps.iter()
+            .copied()
+            .find(|&ep| available(ep))
+            .unwrap_or(EpName::Cpu)
+    };
+    let first = SessionAttempt {
+        providers: order.to_vec(),
+        label: label_of(order),
+        coreml_format: CoreMlFormat::MlProgram,
+        prefer_cpu: cpu_only,
+    };
+    if first.label != EpName::CoreMl {
+        return vec![first];
+    }
+    let mut attempts = vec![
+        first.clone(),
+        SessionAttempt {
+            coreml_format: CoreMlFormat::NeuralNetwork,
+            ..first
+        },
+    ];
+    let mut head = EpName::CoreMl;
+    while let Some(at) = order.iter().position(|&ep| ep == head) {
+        let rest = &order[at + 1..];
+        let label = label_of(rest);
+        attempts.push(SessionAttempt {
+            providers: rest.to_vec(),
+            label,
+            coreml_format: CoreMlFormat::MlProgram,
+            prefer_cpu: true,
+        });
+        if is_cpu_ep(label) {
+            break;
+        }
+        head = label;
+    }
+    attempts
+}
+
+/// Runs `build` for each attempt in order and returns the first session with its attempt's
+/// label, or the last error.
+fn commit_first_success<T>(
+    attempts: &[SessionAttempt],
+    mut build: impl FnMut(&SessionAttempt) -> Result<T, PipelineError>,
+) -> Result<(T, EpName), PipelineError> {
+    let mut last_err = PipelineError::ModelLoadFailed(Cow::Borrowed("no session attempts"));
+    for (i, attempt) in attempts.iter().enumerate() {
+        match build(attempt) {
+            Ok(built) => return Ok((built, attempt.label)),
+            Err(err) => {
+                if let Some(next) = attempts.get(i + 1) {
+                    greencam_core::gc_info!(
+                        greencam_core::LogChannel::Ai,
+                        "build_session: {}{} failed: {err}; trying {}{}",
+                        attempt.label,
+                        attempt.format_note(),
+                        next.label,
+                        next.format_note()
+                    );
+                }
+                last_err = err;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+#[derive(Clone, Copy)]
 enum MiGraphXCacheMode<'a> {
     Load(&'a Path),
     Save(&'a Path),
@@ -798,6 +948,8 @@ fn dispatch_for_ep(
     ep: EpName,
     cfg: &EpChainConfig,
     mgx_cache: Option<MiGraphXCacheMode<'_>>,
+    coreml_format: CoreMlFormat,
+    coreml_cache_dir: Option<&Path>,
 ) -> ExecutionProviderDispatch {
     match ep {
         EpName::TensorRt => {
@@ -828,12 +980,21 @@ fn dispatch_for_ep(
             mgx.build()
         }
         EpName::Rocm => ep::ROCm::default().build(),
-        EpName::CoreMl => ep::CoreML::default()
-            .with_subgraphs(true)
-            .with_model_format(ep::coreml::ModelFormat::MLProgram)
-            .with_static_input_shapes(true)
-            .with_compute_units(ep::coreml::ComputeUnits::CPUAndNeuralEngine)
-            .build(),
+        EpName::CoreMl => {
+            let format = match coreml_format {
+                CoreMlFormat::MlProgram => ep::coreml::ModelFormat::MLProgram,
+                CoreMlFormat::NeuralNetwork => ep::coreml::ModelFormat::NeuralNetwork,
+            };
+            let mut coreml = ep::CoreML::default()
+                .with_subgraphs(true)
+                .with_model_format(format)
+                .with_static_input_shapes(true)
+                .with_compute_units(ep::coreml::ComputeUnits::CPUAndNeuralEngine);
+            if let Some(dir) = coreml_cache_dir {
+                coreml = coreml.with_model_cache_dir(dir.to_string_lossy());
+            }
+            coreml.build()
+        }
         EpName::DirectMl => ep::DirectML::default().build(),
         EpName::OpenVino => ep::OpenVINO::default().build(),
         EpName::WebGpu => ep::WebGPU::default().build(),
@@ -844,20 +1005,63 @@ fn dispatch_for_ep(
     }
 }
 
+/// ONNX Runtime library found by the host (`greencam_io::onnxruntime_library_path()`),
+/// set by the app at startup and after the Dependencies Installer (spec §7.4).
+/// A value here, not an environment variable, so it can change after threads start.
+static RUNTIME_LIBRARY_HINT: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Sets (or clears) the ONNX Runtime library hint used by [`init_environment`].
+///
+/// Only an `init_environment` that has not yet succeeded reads it: once ONNX
+/// Runtime is loaded, the library and the global environment are fixed for
+/// the process, so a later hint has no effect. A failed load leaves nothing
+/// cached, so a hint set after an install makes the next attempt use it.
+pub fn set_runtime_library_hint(path: Option<PathBuf>) {
+    *RUNTIME_LIBRARY_HINT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+}
+
+/// The current [`set_runtime_library_hint`] value.
+pub fn runtime_library_hint() -> Option<PathBuf> {
+    RUNTIME_LIBRARY_HINT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// The library [`init_environment`] loads: `ORT_DYLIB_PATH` when it names a
+/// file (`is_file`), then `hint`, then the platform default name.
+fn runtime_library_path(
+    env_path: Option<OsString>,
+    hint: Option<PathBuf>,
+    is_file: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    env_path
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && is_file(p))
+        .or(hint)
+        .unwrap_or_else(|| {
+            PathBuf::from(format!(
+                "{}onnxruntime{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            ))
+        })
+}
+
 /// Initializes the global ONNX Runtime environment without panicking when
 /// `ORT_DYLIB_PATH` is unset or `libonnxruntime` is missing under `load-dynamic`.
 ///
-/// Always prefers `ORT_DYLIB_PATH` (if set and non-empty), otherwise tries the
-/// platform default library name (`libonnxruntime.so` / `.dylib` / `.dll`).
+/// Library order: `ORT_DYLIB_PATH` (if it names a file), the
+/// [`set_runtime_library_hint`] value, then the platform default library name
+/// (`libonnxruntime.so` / `.dylib` / `.dll`).
 pub fn init_environment() -> Result<Environment, PipelineError> {
-    let env_path = std::env::var_os("ORT_DYLIB_PATH").filter(|v| !v.is_empty());
-    let default_name = format!(
-        "{}onnxruntime{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    );
-    let path = env_path.map_or_else(|| PathBuf::from(&default_name), PathBuf::from);
-    init_environment_from(&path)
+    init_environment_from(&runtime_library_path(
+        std::env::var_os("ORT_DYLIB_PATH"),
+        runtime_library_hint(),
+        Path::is_file,
+    ))
 }
 
 static ORT_ENV: OnceLock<Environment> = OnceLock::new();
@@ -943,21 +1147,6 @@ fn build_session_once(
     thread_cfg: &SessionThreadConfig,
     mgx_cache: Option<MiGraphXCacheMode<'_>>,
 ) -> Result<(Session, EpName), PipelineError> {
-    let dispatches: Vec<ExecutionProviderDispatch> = thread_cfg
-        .provider_order
-        .iter()
-        .map(|&ep| {
-            dispatch_for_ep(
-                ep,
-                cfg,
-                mgx_cache.as_ref().map(|m| match *m {
-                    MiGraphXCacheMode::Load(p) => MiGraphXCacheMode::Load(p),
-                    MiGraphXCacheMode::Save(p) => MiGraphXCacheMode::Save(p),
-                }),
-            )
-        })
-        .collect();
-
     let mode_label = match mgx_cache {
         Some(MiGraphXCacheMode::Load(p)) => format!("load-cache {}", p.display()),
         Some(MiGraphXCacheMode::Save(p)) => format!("save-cache {}", p.display()),
@@ -973,28 +1162,53 @@ fn build_session_once(
         cfg.cpu_only,
         cfg.migraphx_fp16
     );
-    let session = Session::builder(env)
-        .map_err(map_load_err)?
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .map_err(map_load_err)?
-        .with_intra_threads(cfg.effective_intra_threads_for(xnnpack_available))
-        .map_err(map_load_err)?
-        .with_config_entry(
-            "session.intra_op.allow_spinning",
-            cfg.effective_allow_spinning_for(xnnpack_available),
-        )
-        .map_err(map_load_err)?
-        .with_execution_providers(dispatches)
-        .map_err(map_load_err)?
-        .commit_from_file(model_path)
-        .map_err(map_load_err)?;
-
-    let selected_ep = thread_cfg
-        .provider_order
-        .iter()
-        .copied()
-        .find(|&ep| ep_is_available(ep).unwrap_or(false))
-        .unwrap_or(EpName::Cpu);
+    let attempts = session_attempts(&thread_cfg.provider_order, cfg.cpu_only, |ep| {
+        ep_is_available(ep).unwrap_or(false)
+    });
+    let coreml_cache_dir = (attempts[0].label == EpName::CoreMl)
+        .then(default_coreml_cache_dir)
+        .flatten()
+        .and_then(|base| coreml_cache_dir_for(&base, model_path));
+    // The MIGraphX label says nothing about CoreML, which has its own cache.
+    let mode_label = match (&coreml_cache_dir, mgx_cache) {
+        (Some(dir), None) => format!("coreml-cache {}", dir.display()),
+        _ => mode_label,
+    };
+    let (session, selected_ep) = commit_first_success(&attempts, |attempt| {
+        let dispatches: Vec<ExecutionProviderDispatch> = attempt
+            .providers
+            .iter()
+            .map(|&ep| {
+                dispatch_for_ep(
+                    ep,
+                    cfg,
+                    mgx_cache,
+                    attempt.coreml_format,
+                    coreml_cache_dir.as_deref(),
+                )
+            })
+            .collect();
+        let mut builder = Session::builder(env).map_err(map_load_err)?;
+        if attempt.prefer_cpu {
+            builder = builder
+                .with_auto_device(AutoDevicePolicy::PreferCPU)
+                .map_err(map_load_err)?;
+        }
+        builder
+            .with_optimization_level(GraphOptimizationLevel::Level3)
+            .map_err(map_load_err)?
+            .with_intra_threads(cfg.effective_intra_threads_for(xnnpack_available))
+            .map_err(map_load_err)?
+            .with_config_entry(
+                "session.intra_op.allow_spinning",
+                cfg.effective_allow_spinning_for(xnnpack_available),
+            )
+            .map_err(map_load_err)?
+            .with_execution_providers(dispatches)
+            .map_err(map_load_err)?
+            .commit_from_file(model_path)
+            .map_err(map_load_err)
+    })?;
     greencam_core::gc_info!(
         greencam_core::LogChannel::Ai,
         "build_session: committed in {:.1} ms on {selected_ep} ({mode_label})",
@@ -1304,6 +1518,43 @@ mod tests {
         assert!(is_cpu_ep(EpName::Cpu));
     }
 
+    /// Spec §7.4: `ORT_DYLIB_PATH` naming a file beats the hint; a missing
+    /// or empty one falls through; the hint beats the platform default name.
+    #[test]
+    fn runtime_library_path_prefers_env_then_hint_then_default() {
+        let hint = PathBuf::from("/ort/lib/libonnxruntime.dylib");
+        let default_name = PathBuf::from(format!(
+            "{}onnxruntime{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        ));
+        let env = || Some(OsString::from("/env/libort"));
+        let exists = |p: &Path| p == Path::new("/env/libort");
+        assert_eq!(
+            runtime_library_path(env(), Some(hint.clone()), exists),
+            PathBuf::from("/env/libort")
+        );
+        assert_eq!(
+            runtime_library_path(env(), Some(hint.clone()), |_| false),
+            hint,
+            "ORT_DYLIB_PATH names no file"
+        );
+        assert_eq!(
+            runtime_library_path(env(), None, |_| false),
+            default_name,
+            "ORT_DYLIB_PATH names no file, no hint"
+        );
+        assert_eq!(
+            runtime_library_path(Some(OsString::new()), Some(hint.clone()), |_| true),
+            hint
+        );
+        assert_eq!(
+            runtime_library_path(None, Some(hint.clone()), |_| true),
+            hint
+        );
+        assert_eq!(runtime_library_path(None, None, |_| true), default_name);
+    }
+
     #[test]
     fn init_environment_from_missing_dylib_errors_without_panicking() {
         let err = init_environment_from(Path::new("/nonexistent/libonnxruntime.so"))
@@ -1569,6 +1820,159 @@ mod tests {
         greencam_core::logging::set_channel_enabled(greencam_core::LogChannel::Ort, false);
         greencam_core::logging::set_enabled(false);
         assert_eq!(desired_ort_log_level(), ort::logging::LogLevel::Fatal);
+    }
+
+    fn attempt(
+        providers: &[EpName],
+        label: EpName,
+        coreml_format: CoreMlFormat,
+        prefer_cpu: bool,
+    ) -> SessionAttempt {
+        SessionAttempt {
+            providers: providers.to_vec(),
+            label,
+            coreml_format,
+            prefer_cpu,
+        }
+    }
+
+    #[test]
+    fn cpu_only_attempt_sets_prefer_cpu_and_reports_a_cpu_ep() {
+        let order = EpChainConfig::cpu_fallback().provider_order();
+        // macOS: no XNNPACK, ORT would otherwise insert CoreML (AI-6).
+        let mac = session_attempts(&order, true, |ep| {
+            matches!(ep, EpName::CoreMl | EpName::Cpu)
+        });
+        assert_eq!(
+            mac,
+            vec![attempt(&order, EpName::Cpu, CoreMlFormat::MlProgram, true)]
+        );
+        let linux = session_attempts(&order, true, is_cpu_ep);
+        assert_eq!(
+            linux,
+            vec![attempt(
+                &order,
+                EpName::Xnnpack,
+                CoreMlFormat::MlProgram,
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn coreml_failure_retries_neural_network_then_walks_the_chain_to_cpu() {
+        let order = EpChainConfig::default().provider_order();
+        let after = |ep| &order[order.iter().position(|&e| e == ep).unwrap() + 1..];
+        let attempts = session_attempts(&order, false, |ep| {
+            matches!(ep, EpName::CoreMl | EpName::WebGpu | EpName::Cpu)
+        });
+        assert_eq!(
+            attempts,
+            vec![
+                attempt(&order, EpName::CoreMl, CoreMlFormat::MlProgram, false),
+                attempt(&order, EpName::CoreMl, CoreMlFormat::NeuralNetwork, false),
+                attempt(
+                    after(EpName::CoreMl),
+                    EpName::WebGpu,
+                    CoreMlFormat::MlProgram,
+                    true
+                ),
+                attempt(
+                    after(EpName::WebGpu),
+                    EpName::Cpu,
+                    CoreMlFormat::MlProgram,
+                    true
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn chains_without_coreml_keep_a_single_attempt() {
+        let order = EpChainConfig::default().provider_order();
+        let attempts = session_attempts(&order, false, |ep| {
+            matches!(ep, EpName::Cuda | EpName::Xnnpack | EpName::Cpu)
+        });
+        assert_eq!(
+            attempts,
+            vec![attempt(
+                &order,
+                EpName::Cuda,
+                CoreMlFormat::MlProgram,
+                false
+            )]
+        );
+    }
+
+    #[test]
+    fn fallback_commits_the_label_of_the_attempt_that_built_the_session() {
+        let order = EpChainConfig::default().provider_order();
+        let attempts = session_attempts(&order, false, |ep| {
+            matches!(ep, EpName::CoreMl | EpName::Cpu)
+        });
+        let mut tried = Vec::new();
+        let (built, ep) = commit_first_success(&attempts, |a| {
+            tried.push((a.label, a.coreml_format));
+            if a.label == EpName::CoreMl {
+                Err(PipelineError::ModelLoadFailed(Cow::Borrowed("parse")))
+            } else {
+                Ok(a.prefer_cpu)
+            }
+        })
+        .expect("cpu attempt succeeds");
+        assert_eq!(ep, EpName::Cpu);
+        assert!(built, "the CPU fallback must set PreferCPU");
+        assert_eq!(
+            tried,
+            vec![
+                (EpName::CoreMl, CoreMlFormat::MlProgram),
+                (EpName::CoreMl, CoreMlFormat::NeuralNetwork),
+                (EpName::Cpu, CoreMlFormat::MlProgram),
+            ]
+        );
+
+        let err = commit_first_success(&attempts, |a| {
+            Err::<(), _>(PipelineError::ModelLoadFailed(Cow::Owned(format!(
+                "{}",
+                a.label
+            ))))
+        })
+        .expect_err("all attempts fail");
+        assert!(err.to_string().contains(&EpName::Cpu.to_string()));
+    }
+
+    #[test]
+    fn coreml_cache_dir_is_under_the_app_cache_dir() {
+        let dir = default_coreml_cache_dir().expect("home dir resolves in tests");
+        assert!(dir.ends_with("coreml-cache"));
+        assert_eq!(
+            dir.parent(),
+            default_migraphx_cache_dir()
+                .as_deref()
+                .and_then(Path::parent)
+        );
+    }
+
+    #[test]
+    fn coreml_cache_dir_changes_when_the_model_file_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("greencam_coreml_key_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("model.onnx");
+        let base = Path::new("/cache/coreml-cache");
+
+        std::fs::write(&model, b"weights-v1").unwrap();
+        let v1 = coreml_cache_dir_for(base, &model).expect("readable model");
+        assert_eq!(v1.parent(), Some(base));
+        assert_eq!(v1.file_name().unwrap().len(), 16);
+        assert_eq!(coreml_cache_dir_for(base, &model), Some(v1.clone()));
+
+        std::fs::write(&model, b"weights-v2").unwrap();
+        let v2 = coreml_cache_dir_for(base, &model).expect("readable model");
+        assert_ne!(v1, v2, "a replaced model must not reuse the old compile");
+
+        assert_eq!(coreml_cache_dir_for(base, &dir.join("missing.onnx")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[allow(dead_code)]
