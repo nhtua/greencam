@@ -133,3 +133,52 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
         run: gh release upload "$RELEASE_TAG" dist/* --clobber
+
+      - name: Upload release artifacts to VirusTotal
+        uses: cssnr/virustotal-action@v2
+        with:
+          vt_api_key: ${{ secrets.VT_API_KEY }}
+          file_globs: |
+            dist/*.dmg
+            dist/*.AppImage
+            dist/*.tar.gz
+          sha256: true
+          update_release: false
+
+      - name: Prepend VirusTotal badges to release notes
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+        run: |
+          badges=""
+          add_badge() {
+            local label="$1" pattern="$2" file hash
+            for file in $pattern; do
+              [[ -f "$file" ]] || continue
+              hash="$(sha256sum "$file" | awk '{print $1}')"
+              badges+="${badges:+ }[![VirusTotal ${label//_/ }](https://img.shields.io/badge/${label}-View_Report-2ea44f?labelColor=394EFF&logo=virustotal&logoColor=white)](https://www.virustotal.com/gui/file/${hash})"
+            done
+          }
+          add_badge "macOS_DMG" "dist/*.dmg"
+          add_badge "Linux_AppImage" "dist/*.AppImage"
+          add_badge "Linux_Tarball" "dist/*.tar.gz"
+          [[ -n "$badges" ]] || exit 0
+
+          block="$(printf '<!-- virustotal-badges:start -->\n%s\n<!-- virustotal-badges:end -->' "$badges")"
+          body="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json body -q .body)"
+          notes_file="$(mktemp)"
+          trap 'rm -f "$notes_file"' EXIT
+          VT_BLOCK="$block" VT_BODY="$body" python3 - <<'PY' > "$notes_file"
+          import os, re
+          block = os.environ["VT_BLOCK"]
+          body = os.environ["VT_BODY"].rstrip("\n")
+          pat = re.compile(r"<!-- virustotal-badges:start -->.*?<!-- virustotal-badges:end -->", re.DOTALL)
+          if pat.search(body):
+              print(pat.sub(block, body, count=1))
+          elif body:
+              print(f"{block}\n\n{body}")
+          else:
+              print(block)
+          PY
+          gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --notes-file "$notes_file"
