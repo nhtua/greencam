@@ -5,6 +5,7 @@
 #   Contents/MacOS/greencam                   release binary (debug with GREENCAM_APP_PROFILE=debug)
 #   Contents/Resources/scripts/{simplify-onnx-model,export-paddle-onnx}.py  Model Manager helper scripts
 #   Contents/Resources/plugins/*.gcplug       bundled first-party plugins (wasm-src/ is source, excluded)
+#   Contents/Resources/AppIcon.icns          app icon from crates/greencam-ui/assets/icon-512x512.png
 #   Contents/Info.plist                       bundle id com.greencam.GreenCam (D7) + camera/display keys
 #
 # Signed ad hoc (`codesign -s -`) so TCC attributes camera access to GreenCam, not the terminal.
@@ -49,6 +50,20 @@ for plug in plugins/*.gcplug; do
 done
 find "$app/Contents/Resources" -name .DS_Store -delete
 
+# App icon: every iconset size from the 512 px source (sips and iconutil ship with macOS).
+icon_src="crates/greencam-ui/assets/icon-512x512.png"
+iconset="$(mktemp -d)/AppIcon.iconset"
+mkdir -p "$iconset"
+for size in 16 32 128 256 512; do
+  sips -z "$size" "$size" "$icon_src" --out "$iconset/icon_${size}x${size}.png" >/dev/null
+  double=$((size * 2))
+  if ((double <= 512)); then
+    sips -z "$double" "$double" "$icon_src" --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
+  fi
+done
+iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
+rm -rf "$(dirname "$iconset")"
+
 cat >"$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -60,6 +75,8 @@ cat >"$app/Contents/Info.plist" <<EOF
   <string>GreenCam</string>
   <key>CFBundleExecutable</key>
   <string>$bin_name</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
