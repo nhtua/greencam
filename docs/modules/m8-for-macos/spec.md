@@ -247,7 +247,7 @@ the default ONNX Runtime:
 | SHA-256 | `8ddca23f532b9d4fbb279ba9b08dab6c0ac94fdc9aec2eb44a1db7049216c043` |
 | Install dir (`ORT_HOME`) | `<data_dir(APP_DIRS_ID)>/runtime/onnxruntime-1.32.0` = `~/Library/Application Support/com.greencam.GreenCam/runtime/onnxruntime-1.32.0` |
 | Library | `$ORT_HOME/lib/libonnxruntime.dylib` |
-| Steps | `curl -fL` to a temp file in the same parent → `shasum -a 256` must match → `tar -xzf` into `<ORT_HOME>.partial` → `mv` to `ORT_HOME` (atomic); any mismatch deletes the temp file and fails |
+| Steps | `curl -fL` to a temp file in the same parent → `shasum -a 256` must match → `tar -xzf --strip-components 1` (the archive's top folder is `onnxruntime-osx-arm64-1.32.0/`) into `<ORT_HOME>.partial` → `mv` to `ORT_HOME` (atomic); any mismatch deletes the temp file and fails |
 | Single source | the four values are `pub const`s in `crates/greencam-io/src/macos/setup_helper.rs`; a unit test asserts `scripts/bootstrap/MacOS.sh` carries the same URL, SHA-256, and version |
 
 No root, no Homebrew, no network access from `greencam-ai`. Homebrew `onnxruntime` is only a lookup
