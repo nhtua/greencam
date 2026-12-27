@@ -13,7 +13,7 @@ use greencam_core::{
 use half::f16;
 use ort::environment::Environment;
 use ort::session::Session;
-use ort::value::{Outlet, TensorElementType, TensorRef};
+use ort::value::{Outlet, Tensor, TensorElementType};
 
 use super::{prepare_mask_output, quantize_alpha, validate_model_path, ModelAdapter, ModelConfig};
 use crate::ep::build_session;
@@ -286,12 +286,15 @@ impl RvmAdapter {
             Err(err) => return Err(self.fail_run("create_binding", err)),
         };
 
+        // Owned tensors only: ort rc.15 `bind_input` copies a borrowed
+        // `TensorRef` through its identity session, which re-binds while
+        // holding its global lock and deadlocks the AI worker.
         let bind_src_res = match self.src_dtype {
-            RvmDType::F32 => TensorRef::from_array_view((src_shape, self.src_buf.as_slice()))
+            RvmDType::F32 => Tensor::from_array((src_shape, self.src_buf.to_vec()))
                 .and_then(|tensor| binding.bind_input("src", &tensor)),
             RvmDType::F16 => {
                 convert_f32_to_f16_into(&self.src_buf, &mut self.src_buf_f16);
-                TensorRef::from_array_view((src_shape, self.src_buf_f16.as_slice()))
+                Tensor::from_array((src_shape, self.src_buf_f16.to_vec()))
                     .and_then(|tensor| binding.bind_input("src", &tensor))
             }
         };
@@ -303,9 +306,9 @@ impl RvmAdapter {
             let ratio_f32 = [self.downsample_ratio];
             let ratio_f16 = [f16::from_f32(self.downsample_ratio)];
             let bind_ratio_res = match ratio_dtype {
-                RvmDType::F32 => TensorRef::from_array_view(([1usize], ratio_f32.as_slice()))
+                RvmDType::F32 => Tensor::from_array(([1usize], ratio_f32.to_vec()))
                     .and_then(|tensor| binding.bind_input("downsample_ratio", &tensor)),
-                RvmDType::F16 => TensorRef::from_array_view(([1usize], ratio_f16.as_slice()))
+                RvmDType::F16 => Tensor::from_array(([1usize], ratio_f16.to_vec()))
                     .and_then(|tensor| binding.bind_input("downsample_ratio", &tensor)),
             };
             if let Err(err) = bind_ratio_res {
@@ -315,14 +318,10 @@ impl RvmAdapter {
 
         for (name, state) in RECURRENT_INPUT_NAMES.iter().zip(self.recurrent.iter()) {
             let res = match &state.data {
-                RecurrentData::F32(data) => {
-                    TensorRef::from_array_view((state.shape, data.as_slice()))
-                        .and_then(|tensor| binding.bind_input(*name, &tensor))
-                }
-                RecurrentData::F16(data) => {
-                    TensorRef::from_array_view((state.shape, data.as_slice()))
-                        .and_then(|tensor| binding.bind_input(*name, &tensor))
-                }
+                RecurrentData::F32(data) => Tensor::from_array((state.shape, data.to_vec()))
+                    .and_then(|tensor| binding.bind_input(*name, &tensor)),
+                RecurrentData::F16(data) => Tensor::from_array((state.shape, data.to_vec()))
+                    .and_then(|tensor| binding.bind_input(*name, &tensor)),
             };
             if let Err(err) = res {
                 return Err(self.fail_run(&format!("bind input '{name}'"), err));
