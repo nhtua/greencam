@@ -9,10 +9,18 @@ use greencam_core::{FrameFormat, FrameLayout, YuvColorSpace};
 pub mod host;
 pub mod mock;
 pub mod negotiate;
-// Used by the macOS capture backend (M8 Task 13); its unit tests run on every
-// OS. Task 13 narrows this to `cfg_attr(not(all(target_os = "macos",
-// feature = "backend-macos")), allow(dead_code))` once `poll` calls it.
-#[allow(dead_code)]
+// Pure AVFoundation mapping tables and frame mailbox (M8 Task 13) and the
+// stride-aware plane copy `poll` uses. Called only by the macOS capture
+// backend; their unit tests run on every OS (spec §4.1).
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "backend-macos")),
+    allow(dead_code)
+)]
+mod avfoundation_map;
+#[cfg_attr(
+    not(all(target_os = "macos", feature = "backend-macos")),
+    allow(dead_code)
+)]
 mod plane_copy;
 pub mod preview;
 mod python_tools;
