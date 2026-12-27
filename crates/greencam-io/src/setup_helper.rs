@@ -15,7 +15,7 @@
 
 use std::fmt;
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -577,6 +577,61 @@ pub(crate) fn stream_command(
     Ok((status, stderr_lines))
 }
 
+/// `true` when `path` is a file with an execute bit (any file off Unix).
+/// Follows symlinks, so a venv `bin/python` left dangling by a Python
+/// upgrade is not executable.
+#[must_use]
+pub(crate) fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// Model Manager Python lookup order (spec §7.4): the onnxsim venv
+/// `bin/python` when `is_executable`, else the platform interpreter from
+/// `platform` (called only when the venv misses).
+#[must_use]
+#[cfg_attr(
+    not(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "backend-macos")
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn python3_lookup(
+    venv_dir: Option<&Path>,
+    is_executable: impl Fn(&Path) -> bool,
+    platform: impl FnOnce() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    venv_dir
+        .map(|dir| dir.join("bin").join("python"))
+        .filter(|p| is_executable(p))
+        .or_else(platform)
+}
+
+/// First `<dir>/<name>` that `is_executable`, for each `dir` in the
+/// `PATH`-style list `path_var` (spec §7.4, Linux row). Empty entries are
+/// skipped (POSIX reads them as the working directory). Pure: no spawning.
+#[must_use]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn find_on_path(
+    name: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    is_executable: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    std::env::split_paths(path_var?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(name))
+        .find(|p| is_executable(p))
+}
+
 /// macOS Dependencies Installer recipe and lookups (M8 spec §7.1 "Install
 /// decision", §7.3, §7.4). Pure and OS-blind so the tests run on every OS;
 /// `crate::macos::setup_helper` drives it on macOS.
@@ -666,19 +721,26 @@ pub mod macos_recipe {
             .map(Path::to_path_buf)
     }
 
-    /// `true` when `path` is a file with an execute bit (any file off Unix).
+    pub(crate) use super::is_executable;
+
+    /// macOS base interpreter order (spec §7.4): [`HOMEBREW_PYTHON_PATHS`]
+    /// that are `usable`, then [`SYSTEM_PYTHON`] only when `clt_installed`
+    /// (asked only after Homebrew misses; running the stub without the
+    /// Command Line Tools opens the install dialog).
     #[must_use]
-    pub fn is_executable(path: &Path) -> bool {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            path.metadata()
-                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        }
-        #[cfg(not(unix))]
-        {
-            path.is_file()
-        }
+    pub fn base_python3(
+        usable: impl Fn(&Path) -> bool,
+        clt_installed: impl FnOnce() -> bool,
+    ) -> Option<PathBuf> {
+        HOMEBREW_PYTHON_PATHS
+            .iter()
+            .map(Path::new)
+            .find(|p| usable(p))
+            .or_else(|| {
+                let system = Path::new(SYSTEM_PYTHON);
+                (clt_installed() && usable(system)).then_some(system)
+            })
+            .map(Path::to_path_buf)
     }
 
     /// The ONNX Runtime archive ([`ORT_URL`]) is arm64-only, so the macOS
@@ -1204,6 +1266,82 @@ mod tests {
             "macOS 15.2 (arm64)"
         );
         assert_eq!(macos_recipe::os_label("", "arm64"), "macOS");
+    }
+
+    /// Spec §7.4 / §11 "python3_path order": venv `bin/python` first, else
+    /// the platform interpreter (asked only when the venv misses).
+    #[test]
+    fn python3_lookup_prefers_the_venv_then_the_platform() {
+        let venv = Path::new("/c/greencam/onnxsim-venv");
+        let venv_py = venv.join("bin/python");
+        let platform = || Some(PathBuf::from("/opt/homebrew/bin/python3"));
+        assert_eq!(
+            python3_lookup(Some(venv), |p| p == venv_py, || panic!("venv hit")),
+            Some(venv_py.clone())
+        );
+        assert_eq!(
+            python3_lookup(Some(venv), |_| false, platform),
+            Some(PathBuf::from("/opt/homebrew/bin/python3")),
+            "venv python missing or dangling"
+        );
+        assert_eq!(
+            python3_lookup(None, |_| true, platform),
+            Some(PathBuf::from("/opt/homebrew/bin/python3")),
+            "no cache dir"
+        );
+        assert_eq!(python3_lookup(None, |_| true, || None), None);
+    }
+
+    /// Spec §7.4 macOS row: Homebrew arm64, Homebrew Intel, then
+    /// `/usr/bin/python3` only when `xcode-select -p` succeeds.
+    #[test]
+    fn macos_base_python3_order_gates_the_system_stub_on_clt() {
+        let only = |want: &'static str| move |p: &Path| p == Path::new(want);
+        assert_eq!(
+            macos_recipe::base_python3(|_| true, || panic!("brew hit")),
+            Some(PathBuf::from("/opt/homebrew/bin/python3"))
+        );
+        assert_eq!(
+            macos_recipe::base_python3(only("/usr/local/bin/python3"), || panic!("brew hit")),
+            Some(PathBuf::from("/usr/local/bin/python3"))
+        );
+        assert_eq!(
+            macos_recipe::base_python3(only("/usr/bin/python3"), || true),
+            Some(PathBuf::from("/usr/bin/python3"))
+        );
+        assert_eq!(
+            macos_recipe::base_python3(
+                |p| {
+                    assert_ne!(p, Path::new("/usr/bin/python3"), "stub probed without CLT");
+                    false
+                },
+                || false
+            ),
+            None
+        );
+        assert_eq!(macos_recipe::base_python3(|_| false, || true), None);
+    }
+
+    /// Spec §7.4 Linux row: `python3` resolved on `PATH` in order, empty
+    /// entries skipped, no `PATH` → `None`.
+    #[test]
+    fn find_on_path_returns_the_first_executable_entry() {
+        let path = std::env::join_paths(["", "/a/bin", "/b/bin"]).expect("join");
+        assert_eq!(
+            find_on_path("python3", Some(&path), |p| p.starts_with("/b")
+                || p.starts_with("/a")),
+            Some(PathBuf::from("/a/bin/python3"))
+        );
+        assert_eq!(
+            find_on_path("python3", Some(&path), |p| p == Path::new("/b/bin/python3")),
+            Some(PathBuf::from("/b/bin/python3"))
+        );
+        assert_eq!(
+            find_on_path("python3", Some(&path), |p| p == Path::new("python3")),
+            None,
+            "empty entry must not resolve to the working directory"
+        );
+        assert_eq!(find_on_path("python3", None, |_| true), None);
     }
 
     /// Spec §7.1: `scripts/bootstrap/MacOS.sh` carries the same ORT values as

@@ -574,13 +574,32 @@ pub fn onnxruntime_library_path() -> Option<PathBuf> {
 /// Python 3 interpreter for `ModelManager::with_python_exe` (spec §7.4):
 /// the onnxsim venv `bin/python` first, then platform interpreters. `None`
 /// makes the Model Manager error name the Dependencies Installer.
-/// Linux returns `None` until M8 Task 15/16 fills the lookup.
+/// macOS: Homebrew, then `/usr/bin/python3` only with the Command Line Tools;
+/// Linux: `python3` resolved on `PATH` (no spawning).
 pub fn python3_path() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::setup_helper::{find_on_path, is_executable, python3_lookup};
+        python3_lookup(
+            crate::python_tools::onnxsim_venv_dir().as_deref(),
+            is_executable,
+            || {
+                find_on_path(
+                    "python3",
+                    std::env::var_os("PATH").as_deref(),
+                    is_executable,
+                )
+            },
+        )
+    }
     #[cfg(all(target_os = "macos", feature = "backend-macos"))]
     {
         crate::macos::setup_helper::python3_path()
     }
-    #[cfg(not(all(target_os = "macos", feature = "backend-macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "backend-macos")
+    )))]
     {
         None
     }

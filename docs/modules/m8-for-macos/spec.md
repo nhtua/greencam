@@ -117,7 +117,7 @@ GPL/AGPL.
 | Crate | Change | Spec |
 | :--- | :--- | :--- |
 | core | `pub const APP_DIRS_ID: (&str, &str, &str) = ("com", "greencam", "GreenCam")` (D7) | §8.1 |
-| ai | `APP_DIRS_ID` call sites; `ModelManager::with_python_exe`; bundle candidate in `locate_script`; `ep::set_runtime_library_hint`; CoreML cache dir | §7.4, §8 |
+| ai | `APP_DIRS_ID` call sites; `ModelManager::with_python_resolver`; bundle candidate in `locate_script`; `ep::set_runtime_library_hint`; CoreML cache dir | §7.4, §8 |
 | plugin | `APP_DIRS_ID` call sites; archive metadata skip | §8.1, §8.4 |
 | gpu | GPU-1 fix, if production code is at fault | plan Task 3 |
 | ui | `APP_DIRS_ID` call site; shell facade calls; OS-blind Dependencies modal; runtime-lookup wiring; bundle candidate for plugins; logical window size | §6, §7, §8, §9 |
@@ -332,8 +332,8 @@ Both are `greencam-io` facade functions; `greencam-ai` receives the result and s
 
 | Facade | Order | Consumer |
 | :--- | :--- | :--- |
-| `onnxruntime_library_path() -> Option<PathBuf>` | `ORT_DYLIB_PATH` if a file → macOS: `$ORT_HOME/lib` (§7.1), then `/opt/homebrew/opt/onnxruntime/lib`, `/usr/local/opt/onnxruntime/lib`; Linux: existing `ORT_SEARCH_DIRS` | `greencam-ui` calls `greencam_ai::ep::set_runtime_library_hint(path)` at startup and after a successful install. `init_environment` uses `ORT_DYLIB_PATH`, then the hint, then the platform default name. A hint is a value in `greencam-ai`, not an environment variable, so it can change after threads start |
-| `python3_path() -> Option<PathBuf>` | onnxsim venv `bin/python` → macOS: `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, then `/usr/bin/python3` only when `xcode-select -p` succeeds (avoids the install dialog); Linux: `python3` on `PATH` | `greencam-ui` builds `ModelManager::new(dir).with_python_exe(path)` (`crates/greencam-ui/src/app/pipeline.rs:751`); `None` makes the Model Manager error name the Dependencies Installer |
+| `onnxruntime_library_path() -> Option<PathBuf>` | `ORT_DYLIB_PATH` if a file → macOS: `$ORT_HOME/lib` (§7.1), then `/opt/homebrew/opt/onnxruntime/lib`, `/usr/local/opt/onnxruntime/lib`; Linux: existing `ORT_SEARCH_DIRS` | `greencam-ui` calls `greencam_ai::ep::set_runtime_library_hint(path)` at startup and in `retry_ai_model`, the post-install path (`crates/greencam-ui/src/app/pipeline.rs:1493`). `init_environment` uses `ORT_DYLIB_PATH` if it names a file, then the hint, then the platform default name. A hint is a value in `greencam-ai`, not an environment variable, so it can change after threads start |
+| `python3_path() -> Option<PathBuf>` | onnxsim venv `bin/python` → macOS: `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, then `/usr/bin/python3` only when `xcode-select -p` succeeds (avoids the install dialog); Linux: `python3` on `PATH` | `greencam-ui` builds `ModelManager::new(dir).with_python_resolver(Arc::new(greencam_io::python3_path))` (`crates/greencam-ui/src/app/pipeline.rs:769`); the resolver runs on the worker thread when a download or import starts, so an interpreter installed while the app runs is found without a restart. `None` makes the Model Manager error name the Dependencies Installer. `with_python_exe(path)` is a fixed override for tests |
 
 ## 8. Cross-crate adapters
 

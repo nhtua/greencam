@@ -52,12 +52,13 @@
 //!   `Apache-2.0 OR GPL-2.0-only`).
 
 use std::borrow::Cow;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use greencam_core::{EpName, PipelineError};
 use ort::environment::Environment;
@@ -1004,20 +1005,63 @@ fn dispatch_for_ep(
     }
 }
 
+/// ONNX Runtime library found by the host (`greencam_io::onnxruntime_library_path()`),
+/// set by the app at startup and after the Dependencies Installer (spec §7.4).
+/// A value here, not an environment variable, so it can change after threads start.
+static RUNTIME_LIBRARY_HINT: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Sets (or clears) the ONNX Runtime library hint used by [`init_environment`].
+///
+/// Only an `init_environment` that has not yet succeeded reads it: once ONNX
+/// Runtime is loaded, the library and the global environment are fixed for
+/// the process, so a later hint has no effect. A failed load leaves nothing
+/// cached, so a hint set after an install makes the next attempt use it.
+pub fn set_runtime_library_hint(path: Option<PathBuf>) {
+    *RUNTIME_LIBRARY_HINT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
+}
+
+/// The current [`set_runtime_library_hint`] value.
+pub fn runtime_library_hint() -> Option<PathBuf> {
+    RUNTIME_LIBRARY_HINT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// The library [`init_environment`] loads: `ORT_DYLIB_PATH` when it names a
+/// file (`is_file`), then `hint`, then the platform default name.
+fn runtime_library_path(
+    env_path: Option<OsString>,
+    hint: Option<PathBuf>,
+    is_file: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    env_path
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && is_file(p))
+        .or(hint)
+        .unwrap_or_else(|| {
+            PathBuf::from(format!(
+                "{}onnxruntime{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            ))
+        })
+}
+
 /// Initializes the global ONNX Runtime environment without panicking when
 /// `ORT_DYLIB_PATH` is unset or `libonnxruntime` is missing under `load-dynamic`.
 ///
-/// Always prefers `ORT_DYLIB_PATH` (if set and non-empty), otherwise tries the
-/// platform default library name (`libonnxruntime.so` / `.dylib` / `.dll`).
+/// Library order: `ORT_DYLIB_PATH` (if it names a file), the
+/// [`set_runtime_library_hint`] value, then the platform default library name
+/// (`libonnxruntime.so` / `.dylib` / `.dll`).
 pub fn init_environment() -> Result<Environment, PipelineError> {
-    let env_path = std::env::var_os("ORT_DYLIB_PATH").filter(|v| !v.is_empty());
-    let default_name = format!(
-        "{}onnxruntime{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    );
-    let path = env_path.map_or_else(|| PathBuf::from(&default_name), PathBuf::from);
-    init_environment_from(&path)
+    init_environment_from(&runtime_library_path(
+        std::env::var_os("ORT_DYLIB_PATH"),
+        runtime_library_hint(),
+        Path::is_file,
+    ))
 }
 
 static ORT_ENV: OnceLock<Environment> = OnceLock::new();
@@ -1467,6 +1511,43 @@ mod tests {
         assert!(!is_cpu_ep(EpName::Cuda));
         assert!(is_cpu_ep(EpName::Xnnpack));
         assert!(is_cpu_ep(EpName::Cpu));
+    }
+
+    /// Spec §7.4: `ORT_DYLIB_PATH` naming a file beats the hint; a missing
+    /// or empty one falls through; the hint beats the platform default name.
+    #[test]
+    fn runtime_library_path_prefers_env_then_hint_then_default() {
+        let hint = PathBuf::from("/ort/lib/libonnxruntime.dylib");
+        let default_name = PathBuf::from(format!(
+            "{}onnxruntime{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        ));
+        let env = || Some(OsString::from("/env/libort"));
+        let exists = |p: &Path| p == Path::new("/env/libort");
+        assert_eq!(
+            runtime_library_path(env(), Some(hint.clone()), exists),
+            PathBuf::from("/env/libort")
+        );
+        assert_eq!(
+            runtime_library_path(env(), Some(hint.clone()), |_| false),
+            hint,
+            "ORT_DYLIB_PATH names no file"
+        );
+        assert_eq!(
+            runtime_library_path(env(), None, |_| false),
+            default_name,
+            "ORT_DYLIB_PATH names no file, no hint"
+        );
+        assert_eq!(
+            runtime_library_path(Some(OsString::new()), Some(hint.clone()), |_| true),
+            hint
+        );
+        assert_eq!(
+            runtime_library_path(None, Some(hint.clone()), |_| true),
+            hint
+        );
+        assert_eq!(runtime_library_path(None, None, |_| true), default_name);
     }
 
     #[test]

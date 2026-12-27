@@ -177,6 +177,22 @@ enum CaptureStatus {
 /// generic grant-and-restart path (06 §6: the UI prompts deliberately).
 const PERMISSION_REMEDIATION: &str = "Grant camera access to this application, then restart it.";
 
+/// Hands the host's ONNX Runtime library (`greencam_io::onnxruntime_library_path`)
+/// to `greencam-ai` (M8 spec §7.4). Call at startup before any ONNX Runtime
+/// use, and after a successful Dependencies Installer run. Has no effect once
+/// ONNX Runtime has loaded (one library per process).
+pub fn apply_runtime_library_hint() {
+    refresh_runtime_library_hint(greencam_io::onnxruntime_library_path);
+}
+
+/// Sets the ONNX Runtime hint from `lookup` and returns what it set
+/// (`lookup` is injected for tests).
+fn refresh_runtime_library_hint(lookup: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    let path = lookup();
+    greencam_ai::ep::set_runtime_library_hint(path.clone());
+    path
+}
+
 /// Finding 18: probe camera permission BEFORE the first open (06 §6 / §9.1),
 /// so a denial surfaces the named [`HostError::PermissionDenied`] state
 /// instead of an open attempt that aborts startup. `None` = proceed;
@@ -748,7 +764,9 @@ impl PipelineSession {
             inference_hist: StageHistogram::new(),
             postprocess_hist: StageHistogram::new(),
             view: AiTelemetryView::default(),
-            manager: ModelManager::new(models_dir),
+            // Python is resolved per job on the worker thread (spec §7.4).
+            manager: ModelManager::new(models_dir)
+                .with_python_resolver(Arc::new(greencam_io::python3_path)),
             selected_model_id: String::new(),
             selected_user_path: None,
             pending_activate: None,
@@ -1473,6 +1491,7 @@ impl PipelinePort for PipelineSession {
     }
 
     fn retry_ai_model(&mut self) {
+        self.refresh_runtime_lookups();
         if let Some(eng) = self.ai_engine.as_ref() {
             eng.retry_model();
         }
@@ -1977,6 +1996,14 @@ impl PipelinePort for PipelineSession {
 }
 
 impl PipelineSession {
+    /// Re-resolves the ONNX Runtime hint (M8 spec §7.3, §7.4) so a library
+    /// installed while the app runs is used by the next model load. Called by
+    /// `retry_ai_model`, the post-install path. Python needs no refresh: the
+    /// Model Manager resolves it per job.
+    pub fn refresh_runtime_lookups(&self) {
+        apply_runtime_library_hint();
+    }
+
     /// Read-only engine access for the surface presenter (Task 8a): preview
     /// views, timing rings, and counters.
     #[must_use]
@@ -2748,6 +2775,27 @@ mod tests {
     use greencam_core::FrameFormat;
     use greencam_io::MOCK_DEVICE_ID;
     use std::path::PathBuf;
+
+    /// M8 spec §7.4: a library that appears after startup (the Dependencies
+    /// Installer finished) is handed to `greencam-ai` by the next refresh,
+    /// which `retry_ai_model` runs. The lookup is injected; the real one
+    /// reads `ORT_DYLIB_PATH` and `HOME`.
+    #[test]
+    fn refresh_sets_the_runtime_hint_when_a_library_appears() {
+        let dir = std::env::temp_dir().join(format!("greencam_ort_hint_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let lib = dir.join("libonnxruntime.dylib");
+        let lookup = || Some(lib.clone()).filter(|p| p.is_file());
+
+        assert_eq!(refresh_runtime_library_hint(lookup), None);
+        assert_eq!(greencam_ai::ep::runtime_library_hint(), None);
+
+        std::fs::write(&lib, b"").expect("install library");
+        assert_eq!(refresh_runtime_library_hint(lookup), Some(lib.clone()));
+        assert_eq!(greencam_ai::ep::runtime_library_hint(), Some(lib));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Repo `plugins/` dir (first-party tint-color + image-sticker fixtures).
     fn plugins_dir() -> PathBuf {

@@ -12,7 +12,9 @@ use std::process::{Command, Stdio};
 
 use greencam_core::HostPlatform;
 
-use crate::python_tools::{bootstrap_python_tools, python_has_venv, python_tools_ready};
+use crate::python_tools::{
+    bootstrap_python_tools, onnxsim_venv_dir, python_has_venv, python_tools_ready,
+};
 use crate::setup_helper::{
     build_install_script, macos_recipe, parse_brew_progress, stream_command, SetupEvent,
     SetupResult, SystemDepsReport,
@@ -56,23 +58,15 @@ fn homebrew() -> Option<PathBuf> {
     macos_recipe::homebrew_path(macos_recipe::is_executable)
 }
 
-/// Base Python 3 with `venv` + `ensurepip` for the diagnosis and the venv
-/// step: Homebrew `python3`, then `/usr/bin/python3` only when the Command
-/// Line Tools are installed (running the stub otherwise opens the install
-/// dialog). M8 Task 16 owns `python3_path` (venv first) and can route its
-/// non-venv tail through this helper.
+/// Base Python 3 with `venv` + `ensurepip` for the diagnosis, the venv
+/// step, and the [`python3_path`] tail: Homebrew `python3`, then
+/// `/usr/bin/python3` only when the Command Line Tools are installed (running
+/// the stub otherwise opens the install dialog).
 fn base_python3() -> Option<PathBuf> {
-    let homebrew = macos_recipe::HOMEBREW_PYTHON_PATHS
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| macos_recipe::is_executable(p) && python_has_venv(p));
-    homebrew.or_else(|| {
-        let system = Path::new(macos_recipe::SYSTEM_PYTHON);
-        (command_line_tools_installed()
-            && macos_recipe::is_executable(system)
-            && python_has_venv(system))
-        .then(|| system.to_path_buf())
-    })
+    macos_recipe::base_python3(
+        |p| macos_recipe::is_executable(p) && python_has_venv(p),
+        command_line_tools_installed,
+    )
 }
 
 /// Diagnoses macOS dependencies (spec §7.3): Homebrew (absolute paths), ONNX
@@ -219,15 +213,34 @@ pub(crate) fn onnxruntime_library_path() -> Option<PathBuf> {
     macos_recipe::onnxruntime_library_path(env.as_deref(), ort_home().as_deref(), Path::is_file)
 }
 
-/// Python 3 interpreter for the Model Manager (spec §7.4). Stub until
-/// Task 16: `None`.
+/// Python 3 interpreter for the Model Manager (spec §7.4): the onnxsim venv
+/// `bin/python`, then [`base_python3`].
 pub(crate) fn python3_path() -> Option<PathBuf> {
-    None
+    crate::setup_helper::python3_lookup(
+        onnxsim_venv_dir().as_deref(),
+        macos_recipe::is_executable,
+        base_python3,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Real lookup on this Mac (M8 plan Task 16): prints the interpreter the
+    /// Model Manager would use and checks it runs. Needs a venv, Homebrew
+    /// Python, or the Command Line Tools. Run with
+    /// `cargo test -p greencam-io --all-features --lib python3_path_real_lookup -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "depends on this machine's Python installs"]
+    fn python3_path_real_lookup() {
+        let python = python3_path().expect("no Python 3 found");
+        println!("python3_path() = {}", python.display());
+        assert!(crate::python_tools::python_imports_ok(
+            &python,
+            "import sys"
+        ));
+    }
 
     /// Real-run acceptance (M8 plan Task 15): with the ONNX Runtime folder
     /// moved aside, the runner downloads, verifies, extracts, and the lookup
