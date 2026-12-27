@@ -20,6 +20,17 @@
 //!    (22.0 ms) by capture class (AM-25). The gate constants are imported
 //!    from `greencam_core::budget` and never redefined here.
 //!
+//! 3. `host_capture_system_gate_p95` — `#[ignore]` OS-blind real-hardware
+//!    gate (M8 spec §11): the first real device from
+//!    `greencam_io::enumerate_capture_devices()`, opened through the host
+//!    facade `greencam_io::open_capture` → the same five-layer composite →
+//!    pack / readback ring → `MockOutput`. Same stage rows and the same
+//!    capture-class gate as test 2, with no platform `cfg`, so it runs on
+//!    every OS whose capture backend has landed. Its `Capture` row differs
+//!    from test 2: it times busy fill time only — the successful staging
+//!    fill, excluding the idle wait for the next camera frame (design doc §5
+//!    busy-time definition) — while test 2 times the whole `feed_with` wait.
+//!
 //! Stage attribution (design doc §5): `RenderEngine::render_frame` is one
 //! monolithic encoder (ingest-unpack + composite + pack encode + submit +
 //! poll in a single submit per frame), so the gated loop times `Capture`
@@ -49,12 +60,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use greencam_core::{
+    budget::{SYSTEM_GATE_MJPG_30HZ_P95_NS, SYSTEM_GATE_RAW_YUV_P95_NS},
     layer::{
         BlendMode, LayerInstance, LayerKind, LayerScope, OutputPreset, ParamValue, PassScale,
         PipelineConfig,
     },
     Capture, CaptureReq, FrameFormat, FrameLayout, MockCapture, MockOutput, Output, SinkKind,
-    StageHistogram, YuvColorSpace,
+    StageHistogram, StageSummary, YuvColorSpace,
 };
 use greencam_gpu::{
     compositor::{LayerFrameInput, OverlayInstanceInput},
@@ -65,6 +77,7 @@ use greencam_gpu::{
     recovery::RenderEngine,
     texture::{AssetSource, TextureHandle, TextureManager},
 };
+use greencam_io::{enumerate_capture_devices, open_capture, RawCaptureFormat};
 
 /// P360 headless dimensions: capture and output preset match 1:1 (no aspect
 /// scaling in the scenario path).
@@ -398,6 +411,209 @@ fn framework_baseline_300_frames_headless() {
     }
     eprintln!("headless framework baseline: no AM-25 gate assertion headless (software rendering; the gate runs on hardware only)");
 }
+
+/// AM-25 capture class: an MJPG wire format takes the 30 Hz MJPG gate; every
+/// other wire format (raw YUYV/NV12/RGBA and any platform raw variant) or an
+/// unreported one takes the stricter raw-YUV gate.
+fn gate_for_wire(wire: Option<RawCaptureFormat>) -> (u64, &'static str) {
+    if matches!(wire, Some(RawCaptureFormat::Mjpg)) {
+        (SYSTEM_GATE_MJPG_30HZ_P95_NS, "MJPG 30 Hz")
+    } else {
+        (SYSTEM_GATE_RAW_YUV_P95_NS, "raw-YUV")
+    }
+}
+
+fn report_stage(name: &str, summary: StageSummary) {
+    eprintln!(
+        "{name} (n={}): median={} ns ({:.3} ms), p95={} ns ({:.3} ms)",
+        summary.count,
+        summary.median_ns,
+        f64::from(summary.median_ns) / 1_000_000.0,
+        summary.p95_ns,
+        f64::from(summary.p95_ns) / 1_000_000.0,
+    );
+}
+
+/// Fills one real-capture frame and returns the cost of the successful fill
+/// only: the idle wait for the camera's next frame (up to one frame period)
+/// is excluded, so `Capture` reports staging-copy cost, not camera cadence.
+fn fill_timed(
+    engine: &mut RenderEngine,
+    writer: &mut CaptureIngestWriter,
+    capture: &mut dyn Capture,
+) -> u32 {
+    for _ in 0..20_000u32 {
+        let start = Instant::now();
+        if writer
+            .fill_from_capture(capture)
+            .expect("fill_from_capture should succeed")
+            .is_some()
+        {
+            return elapsed_ns(start);
+        }
+        let device = engine.ctx().device().clone();
+        engine
+            .ingest_mut()
+            .ring_mut()
+            .render_prepare_slots(&device)
+            .expect("render_prepare_slots should succeed");
+        std::thread::sleep(Duration::from_micros(500));
+    }
+    panic!("no capture frame within ~10 s (camera stalled or ring stall)");
+}
+
+/// Non-blocking Output-Thread semantics: pump the ring once and deliver at
+/// most one published frame (latest-frame-wins, never blocks; AM-26, AM-29).
+fn deliver_one(engine: &mut RenderEngine, reader: &OutputReadbackReader, sink: &mut MockOutput) {
+    let device = engine.ctx().device().clone();
+    if let Some(ring) = engine.output_ring_mut() {
+        ring.poll_and_publish(&device);
+    }
+    if let Some(result) = reader.try_consume(|frame| sink.submit(*frame)) {
+        result.expect("mock output submit should succeed");
+    }
+}
+
+// Setup (per OS):
+//   macOS: connect or enable a camera and grant the terminal camera access in
+//          System Settings › Privacy & Security › Camera.
+//   Linux: plug a UVC camera; the user must be in the `video` group.
+// Run:
+//   cargo test -p greencam-io --all-features --test system_gate_framework_p95 host_capture_system_gate_p95 -- --ignored --nocapture
+//
+// Gate (AM-25): total active p95 (Capture + Composite + Output per frame)
+// against SYSTEM_GATE_RAW_YUV_P95_NS (11.5 ms) or, for an MJPG wire format,
+// SYSTEM_GATE_MJPG_30HZ_P95_NS (22.0 ms).
+#[test]
+#[ignore = "requires a real camera (macOS: terminal camera access in System Settings › Privacy & Security › Camera; Linux: a plugged UVC camera)"]
+fn host_capture_system_gate_p95() {
+    // 1 — capture through the OS-blind host facade.
+    let device = enumerate_capture_devices()
+        .into_iter()
+        .find(|device| !device.is_mock)
+        .expect("no real capture device enumerated (connect a camera)");
+    let opened = open_capture(CaptureReq {
+        device_id: Some(device.device_id.clone()),
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        preferred_formats: vec![FrameFormat::Nv12, FrameFormat::Yuyv],
+        prefer_mjpg: false,
+    })
+    .expect("open_capture should open the first real device");
+    let (gate_ns, gate_label) = gate_for_wire(opened.wire_format);
+    let gate_ms = gate_ns as f64 / 1_000_000.0;
+    let layout = opened.layout;
+    let mut capture = opened.capture;
+    eprintln!(
+        "capture: id={} label={} wire={:?} layout={}x{}@{:?}",
+        device.device_id,
+        device.label,
+        opened.wire_format,
+        layout.width,
+        layout.height,
+        layout.format
+    );
+
+    // 2 — engine, five-layer stack, pack ring → MockOutput at 1080p YUYV.
+    let ctx = GpuContext::new_headless().expect("headless wgpu context should initialize");
+    let ingest = IngestPipeline::new(&ctx, layout.width, layout.height, layout.byte_len())
+        .expect("IngestPipeline::new should succeed");
+    let textures = TextureManager::new(ctx.device(), ctx.queue(), GpuLimits::default());
+    let mut engine =
+        RenderEngine::new(ctx, ingest, textures).expect("RenderEngine::new should succeed");
+    engine.upload_matte_mask(&half_mask(255));
+    let overlay_slot = register_png_overlay(&mut engine);
+
+    let out_layout = FrameLayout {
+        width: 1920,
+        height: 1080,
+        stride_bytes: 1920 * 2,
+        format: FrameFormat::Yuyv,
+    };
+    let mut sink = MockOutput::new(SinkKind::VirtualCamera);
+    sink.start(out_layout)
+        .expect("MockOutput::start should succeed");
+    let color = YuvColorSpace::for_raw_yuv(out_layout.height);
+    let reader = engine
+        .attach_output(&RingConfig::new(out_layout, color))
+        .expect("attach_output should succeed");
+
+    let config = five_layer_config(OutputPreset::P1080);
+    let inputs = five_layer_inputs(overlay_slot);
+    let mut writer = engine.ingest_mut().writer();
+
+    for _ in 0..WARMUP {
+        fill_timed(&mut engine, &mut writer, &mut *capture);
+        let frame = engine
+            .render_frame(&config, &inputs)
+            .expect("warmup frame should render");
+        assert_eq!(frame.render_passes_executed, PASSES, "warmup passes");
+        assert_eq!(frame.ping_pong_swaps, SWAPS, "warmup swaps");
+        deliver_one(&mut engine, &reader, &mut sink);
+    }
+
+    // 3 — measured loop (no allocation: histograms are fixed arrays).
+    let mut capture_hist = StageHistogram::new();
+    let mut composite_hist = StageHistogram::new();
+    let mut output_hist = StageHistogram::new();
+    let mut total_hist = StageHistogram::new();
+    for _ in 0..FRAMES {
+        let cap_ns = fill_timed(&mut engine, &mut writer, &mut *capture);
+
+        let comp_start = Instant::now();
+        let frame = engine
+            .render_frame(&config, &inputs)
+            .expect("real-capture frame should render");
+        let comp_ns = elapsed_ns(comp_start);
+        assert_eq!(frame.render_passes_executed, PASSES, "real-capture passes");
+        assert_eq!(frame.ping_pong_swaps, SWAPS, "real-capture swaps");
+        assert!(
+            !frame.passthrough,
+            "real-capture five-layer frame is not passthrough"
+        );
+
+        let out_start = Instant::now();
+        deliver_one(&mut engine, &reader, &mut sink);
+        let out_ns = elapsed_ns(out_start);
+
+        capture_hist.record_ns(cap_ns);
+        composite_hist.record_ns(comp_ns);
+        output_hist.record_ns(out_ns);
+        total_hist.record_ns(cap_ns.saturating_add(comp_ns).saturating_add(out_ns));
+    }
+
+    // 4 — report and gate.
+    let total = total_hist.summary().expect("total summary");
+    report_stage("StageId::Capture", capture_hist.summary().expect("capture"));
+    report_stage(
+        "StageId::Composite (incl. unpack+pack encode)",
+        composite_hist.summary().expect("composite"),
+    );
+    report_stage("StageId::Output", output_hist.summary().expect("output"));
+    report_stage("Total active", total);
+    eprintln!(
+        "sink: frames_received={} | AM-25 {gate_label} gate <= {gate_ms:.1} ms: {}",
+        sink.received_count(),
+        if u64::from(total.p95_ns) <= gate_ns {
+            "PASS"
+        } else {
+            "OVER"
+        },
+    );
+    assert_eq!(total.count, FRAMES as u64);
+    assert!(
+        sink.received_count() > 0,
+        "no frame reached the mock output"
+    );
+    assert!(
+        u64::from(total.p95_ns) <= gate_ns,
+        "AM-25 system gate: total active p95 {} ns exceeds the {gate_ms:.1} ms {gate_label} gate (wire={:?})",
+        total.p95_ns,
+        opened.wire_format
+    );
+}
+
 #[cfg(all(target_os = "linux", feature = "backend-linux"))]
 mod linux_system_gate {
     use std::path::PathBuf;
