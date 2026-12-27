@@ -215,17 +215,23 @@ The critical path is 2 → 8 → 15 → 16 → 18.
 * **Files:** `scripts/bootstrap/MacOS.sh`, root `README.md` bootstrap line,
   `docs/decisions/2026-12-18-virtual-camera-setup-helper.md` (macOS section, date bump).
 * **Change:** spec §7.2.
-* **Acceptance:** [ ] `bash -n` clean; `shellcheck` clean if installed · [ ] second run installs
-  nothing, exits 0 · [ ] with the ONNX Runtime removed, it reinstalls and verifies · [ ] non-macOS
+* **Acceptance:** [ ] `bash -n` clean; `shellcheck` clean if installed · [ ] ONNX Runtime from the
+  §7.1 archive into `ORT_HOME` with SHA-256 check; URL, SHA-256, version match the Rust constants
+  (Task 15's unit test) · [ ] second run installs nothing, exits 0 · [ ] with `ORT_HOME` removed,
+  it reinstalls and verifies · [ ] non-macOS
   run exits 2 · [ ] `python3 scripts/check-docs.py` exit 0.
 
-#### Task 12 — CoreML model cache
+#### Task 12 — CoreML cache and EP correctness
 
-* **Findings:** AI-4. **Depends on:** 4, 5. **Skill:** `rust-performance`.
-* **Files:** `crates/greencam-ai/src/ep.rs`.
-* **Change:** spec §8.3.
-* **Acceptance:** [ ] `first_run_warmup` cold vs warm, median and p95 · [ ] no effect → written
-  finding, change reverted.
+* **Findings:** AI-4, AI-6, AI-7, AI-8. **Depends on:** 4, 5. **Skill:** `systematic-debugging`,
+  `test-driven-development`, `rust-performance`.
+* **Files:** `crates/greencam-ai/src/ep.rs` (and its tests).
+* **Change:** spec §8.3 and the §7.1 EP-correctness table.
+* **Acceptance:** [ ] unit tests: `cpu_only` sets `PreferCPU`; the fallback chain commits the EP
+  that built the session · [ ] on this Mac with `ORT_DYLIB_PATH` = the §7.1 library: all three
+  catalog models build a session with the default chain, each with its EP label, inference median
+  and p95 · [ ] `first_run_warmup` cold vs warm, median and p95; no effect → written finding, cache
+  change reverted · [ ] Linux EP behavior unchanged except `PreferCPU` under `cpu_only` — reported gap.
 
 ### Wave B
 

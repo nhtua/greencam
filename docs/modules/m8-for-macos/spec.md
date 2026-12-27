@@ -70,6 +70,9 @@ IDs are by area. "Was" maps earlier draft IDs.
 | AI-3 | C3 | Medium | ai, ui | Resource lookup ignores app bundles: `locate_script` tries the working directory and `<exe>/../..`; `resolve_default_plugins_dir` tries `<exe>/plugins` and `<exe>/../../plugins`. In `GreenCam.app/Contents/MacOS/` these miss `Contents/Resources/`, and a Finder launch has working directory `/` | `crates/greencam-ai/src/manager.rs:1307`, `crates/greencam-ui/src/main.rs:169` | §8.2 | 16 |
 | AI-4 | C5 | Medium | ai | CoreML EP has no model cache (`with_model_cache_dir` unset), so the MLProgram recompiles on every session create. Whether a given ONNX Runtime build includes CoreML and XNNPACK is unverified | `crates/greencam-ai/src/ep.rs:831` | §7.1, §8.3 | 4, 12 |
 | AI-5 | C6 | Medium | ai | Model conversion tooling (`export-paddle-onnx.py` Paddle stack, `simplify-onnx-model.py` `onnxsim` wheels) unverified on macOS arm64 | `scripts/export-paddle-onnx.py`, `scripts/simplify-onnx-model.py` | §7.1 | 4 |
+| AI-6 | — | High | ai | `cpu_only` is not CPU on macOS: `ort` rc.15 sets the `MaxEfficiency` auto-device policy, so ORT inserts CoreML when no other EP registers; the reported EP is wrong | `crates/greencam-ai/src/ep.rs:942` | §7.1 | 12 |
+| AI-7 | — | High | ai | A CoreML session-create failure ends the model load; both Paddle catalog models fail the CoreML MLProgram parse (`AveragePool` `pad`) and never reach CPU | `crates/greencam-ai/src/ep.rs:942` | §7.1 | 12 |
+| AI-8 | — | Low | ai | No macOS ONNX Runtime build has XNNPACK; CPU sessions get the XNNPACK-oriented intra-op thread count | `crates/greencam-ai/src/ep.rs:614` | §7.1 | 12 |
 | PL-1 | C7 | Low | plugin | Finder-made zips: `__MACOSX/`, `._*`, `.DS_Store` are installed with the package and count against the asset budget (manifest detection itself is exact and unaffected) | `crates/greencam-plugin/src/manager/archive.rs:537` | §8.4 | 6 |
 | UI-1 | U2 | High | ui | Cmd+Q skips the unsaved-Look modal: `winit` 0.30.13's default menu binds Quit to `terminate:`, which ends the process without `CloseRequested` | `crates/greencam-ui/src/frontend/egui/window.rs:1264` | §6 | 14 |
 | UI-2 | U3 | Medium | ui | Window size saved in physical pixels; a Retina-saved window opens twice too large on a scale-1 display, and the reverse | `crates/greencam-ui/src/frontend/egui/window.rs:1046` | §9 | 17 |
@@ -235,8 +238,31 @@ Candidates: Homebrew `onnxruntime` (1.32.0 on 2026-12-26), or Microsoft's
 `ort` rc.15 sets ORT's `MaxEfficiency` auto-device policy on every session; on macOS it adds the
 CoreML EP whenever no other EP registers, so `cpu_only` runs CoreML (NeuralNetwork format), not CPU.
 
-The bootstrap script (§7.2), the installer recipe (§7.3), and the CoreML cache (§8.3) use this
-record.
+**Install decision (lead, from this record).** macOS uses the Microsoft archive, never Homebrew, as
+the default ONNX Runtime:
+
+| Item | Value |
+| :--- | :--- |
+| URL | `https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-osx-arm64-1.32.0.tgz` |
+| SHA-256 | `8ddca23f532b9d4fbb279ba9b08dab6c0ac94fdc9aec2eb44a1db7049216c043` |
+| Install dir (`ORT_HOME`) | `<data_dir(APP_DIRS_ID)>/runtime/onnxruntime-1.32.0` = `~/Library/Application Support/com.greencam.GreenCam/runtime/onnxruntime-1.32.0` |
+| Library | `$ORT_HOME/lib/libonnxruntime.dylib` |
+| Steps | `curl -fL` to a temp file in the same parent → `shasum -a 256` must match → `tar -xzf` into `<ORT_HOME>.partial` → `mv` to `ORT_HOME` (atomic); any mismatch deletes the temp file and fails |
+| Single source | the four values are `pub const`s in `crates/greencam-io/src/macos/setup_helper.rs`; a unit test asserts `scripts/bootstrap/MacOS.sh` carries the same URL, SHA-256, and version |
+
+No root, no Homebrew, no network access from `greencam-ai`. Homebrew `onnxruntime` is only a lookup
+fallback (§7.4).
+
+**EP correctness on macOS (plan Task 12).** From the per-model row above:
+
+| ID | Rule |
+| :--- | :--- |
+| AI-6 | `cpu_only` sessions set `ort` auto-device policy `PreferCPU`, so `cpu_only` really runs on the CPU EP and the reported EP is true (today `MaxEfficiency` silently inserts CoreML) |
+| AI-7 | A CoreML session-create failure is not fatal: retry once with the CoreML NeuralNetwork model format, then continue down the EP chain to CPU; the committed EP label names the EP that actually built the session |
+| AI-8 | With no XNNPACK EP, the CPU EP uses the normal intra-op thread count (not the XNNPACK-oriented `1`); measured per model |
+
+The bootstrap script (§7.2), the installer recipe (§7.3), the lookups (§7.4), and the CoreML work
+(§8.3) use this record.
 
 ### 7.2 Developer bootstrap (`scripts/bootstrap/MacOS.sh`)
 
@@ -250,10 +276,10 @@ build, test, and QA on macOS. Never runs as root and never uses `sudo` (Homebrew
 | Homebrew | `brew` on `PATH`, else `/opt/homebrew/bin/brew` or `/usr/local/bin/brew` | print the brew.sh install command, exit 2 (never pipes a remote installer into a shell) |
 | Rust | `rustup`, `cargo` on `PATH` | print the rustup.rs install command, exit 2 |
 | Rust target | `rustup target list --installed` | `rustup target add wasm32-unknown-unknown` |
-| ONNX Runtime | §7.1 source present | install per §7.1 (e.g. `brew install onnxruntime`) |
+| ONNX Runtime | `$ORT_HOME/lib/libonnxruntime.dylib` (§7.1) | download, verify SHA-256, extract per §7.1 steps |
 | Python | Homebrew `python3` | `brew install python` |
 | ONNX tools venv | `import onnx, onnxsim` in `${XDG_CACHE_HOME:-$HOME/.cache}/greencam/onnxsim-venv` | create the venv, `pip install onnx onnxsim` (same path as the app and the scripts) |
-| Shell hint | — | print the `ORT_DYLIB_PATH` export for terminals that run tests |
+| Shell hint | — | print `export ORT_DYLIB_PATH="$ORT_HOME/lib/libonnxruntime.dylib"` for terminals that run tests |
 
 Verify section prints `MISSING: <item>` and exits 1, else prints next steps (`cargo test --workspace`,
 `scripts/macos-dev-app.sh`, the plan Task 18 commands). Not installed: `nasm`, `v4l2loopback`,
@@ -272,7 +298,7 @@ distributions.
 | `platform: HostPlatform` | from `current_platform()` |
 | `os_label: String` | `"Arch / Manjaro (manjaro)"` on Linux; `"macOS 15.2 (arm64)"` from `sw_vers -productVersion` and `uname -m` |
 | `vcam_required: bool` | `true` on Linux, `false` on macOS until M10; when `false`, `all_ready()` and `needs_elevation()` ignore `v4l2loopback_ready` |
-| `recipe_available: bool` | an automated recipe exists here (Arch/Manjaro, or macOS with Homebrew); replaces the `DistroFamily` match in `greencam-ui` |
+| `recipe_available: bool` | an automated recipe exists here (Arch/Manjaro; always on macOS, because the ONNX Runtime step needs only `curl`, `shasum`, `tar`); replaces the `DistroFamily` match in `greencam-ui` |
 | `package_manager_ready: bool` | Homebrew on macOS; `pkexec` or `sudo` on Linux |
 | `distro`, `distro_id`, `kernel_release` | unchanged on Linux; `Unknown`, empty, Darwin release on macOS |
 
@@ -283,13 +309,13 @@ distributions.
 
 | Item | Ready when | Recipe line |
 | :--- | :--- | :--- |
-| Homebrew | `/opt/homebrew/bin/brew` or `/usr/local/bin/brew` executable (absolute: Finder launches have no Homebrew on `PATH`) | none; missing → `recipe_available = false`, modal shows the brew.sh command with Copy |
-| ONNX Runtime | `onnxruntime_library_path()` (§7.4) returns a file | per §7.1 |
+| Homebrew | `/opt/homebrew/bin/brew` or `/usr/local/bin/brew` executable (absolute: Finder launches have no Homebrew on `PATH`) | none; needed only for the Python line; missing while Python is missing → the modal shows the brew.sh command with Copy and the Python line is skipped |
+| ONNX Runtime | `onnxruntime_library_path()` (§7.4) returns a file | §7.1 steps into `ORT_HOME` (no Homebrew) |
 | Python 3 | `python3_path()` (§7.4) returns an interpreter with `venv` and `ensurepip` | `brew install python` |
 | ONNX tools | shared `python_tools` check | shared user-space venv step |
 | Virtual camera | not checked | — |
 
-`build_install_script` gains a macOS branch emitting `<absolute brew> install <missing formulae>`;
+`build_install_script` gains a macOS branch emitting the §7.1 ONNX Runtime steps and `<absolute brew> install python` when needed;
 `parse_brew_progress` maps `==> Fetching`, `==> Downloading`, `==> Pouring`, `==> Installing`,
 `==> Summary` to progress fractions. The runner streams through `/bin/bash -c` without elevation; a
 non-zero exit maps to `SetupResult::Failed` with the last log lines.
@@ -306,7 +332,7 @@ Both are `greencam-io` facade functions; `greencam-ai` receives the result and s
 
 | Facade | Order | Consumer |
 | :--- | :--- | :--- |
-| `onnxruntime_library_path() -> Option<PathBuf>` | `ORT_DYLIB_PATH` if a file → macOS: `/opt/homebrew/lib`, `/usr/local/lib`, the §7.1 install location; Linux: existing `ORT_SEARCH_DIRS` | `greencam-ui` calls `greencam_ai::ep::set_runtime_library_hint(path)` at startup and after a successful install. `init_environment` uses `ORT_DYLIB_PATH`, then the hint, then the platform default name. A hint is a value in `greencam-ai`, not an environment variable, so it can change after threads start |
+| `onnxruntime_library_path() -> Option<PathBuf>` | `ORT_DYLIB_PATH` if a file → macOS: `$ORT_HOME/lib` (§7.1), then `/opt/homebrew/opt/onnxruntime/lib`, `/usr/local/opt/onnxruntime/lib`; Linux: existing `ORT_SEARCH_DIRS` | `greencam-ui` calls `greencam_ai::ep::set_runtime_library_hint(path)` at startup and after a successful install. `init_environment` uses `ORT_DYLIB_PATH`, then the hint, then the platform default name. A hint is a value in `greencam-ai`, not an environment variable, so it can change after threads start |
 | `python3_path() -> Option<PathBuf>` | onnxsim venv `bin/python` → macOS: `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, then `/usr/bin/python3` only when `xcode-select -p` succeeds (avoids the install dialog); Linux: `python3` on `PATH` | `greencam-ui` builds `ModelManager::new(dir).with_python_exe(path)` (`crates/greencam-ui/src/app/pipeline.rs:751`); `None` makes the Model Manager error name the Dependencies Installer |
 
 ## 8. Cross-crate adapters
@@ -342,7 +368,8 @@ a plain path candidate on every OS.
 ### 8.3 CoreML model cache (AI-4)
 
 `EpName::CoreMl` builds with `with_model_cache_dir(<cache_dir(APP_DIRS_ID)>/coreml-cache)`. The
-effect is measured as cold vs warm session creation (`first_run_warmup`).
+effect is measured as cold vs warm session creation (`first_run_warmup`; BEN3 cold create was 62 s
+in Task 4). The same task applies AI-6, AI-7, AI-8 (§7.1).
 
 ### 8.4 Plugin archive hygiene (PL-1)
 
