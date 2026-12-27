@@ -2,7 +2,7 @@
 type: spec
 summary: Crates, frozen contract rows, dependency direction, slice assignments, conflicts C1–C27
 status: approved
-date: 2026-12-23
+date: 2026-12-26
 ---
 
 # 00 — Component map
@@ -72,7 +72,7 @@ sketches are signatures, not implementations. Field and parameter detail lands w
 | `PluginState` | `greencam-plugin` | plugin boundary | **FROZEN** (AM-4) | Exactly `Enabled`, `Disabled`, `Trapped`, `Rejected(reason)`; an `api_version` mismatch is `Rejected(api_version)` with no conversion. |
 | `PipelineError` | the plane that raises it | control → render → ui | **FROZEN** (AM-3, AM-6, AM-18) | Exactly `ModelLoadFailed` (`greencam-ai`), `ModelRunFailed(EpName)` (`greencam-ai`, AM-18), `ShaderRejected`, `PluginTrapped`, `ProviderUnavailable`, `AssetBudgetExceeded` (AM-6). `EpName` (`TensorRt \| Cuda \| CoreMl \| DirectMl \| OpenVino \| Xnnpack \| Cpu`, AM-28) is core vocabulary. Pipeline-side failures use `PipelineError`, never a sink state. |
 | `MatteEdge` | the render plane (`greencam-gpu`) | render ↔ ui | **FROZEN** (AM-3, AM-28) | `MatteEdge { feather_px: 0..=32, threshold: 0.0..=1.0 }`, owned by the render plane; feather blur executes at **256×256 mask resolution** before upsampling (AM-28). |
-| `RawCaptureFormat` | `greencam-io` | input seam | **FROZEN** (AM-2, AM-1) | The ingest-side formats (YUYV, NV12, `kCVPixelFormatType_24RGB`, `24BGR`, MJPG→planar YUV) live here, not in `FrameFormat`; the seam carries raw/YUV bytes + stride-carrying `FrameLayout` + `YuvColorSpace` (§8.2.1, AM-33). |
+| `RawCaptureFormat` | `greencam-io` | input seam | **FROZEN** (AM-2, AM-1) | The ingest-side formats (YUYV, NV12, `kCVPixelFormatType_24RGB`, `24BGR` *(macOS `Fmt24` not implemented: AM-37)*, MJPG→planar YUV) live here, not in `FrameFormat`; the seam carries raw/YUV bytes + stride-carrying `FrameLayout` + `YuvColorSpace` (§8.2.1, AM-33). |
 
 Genuinely **OPEN** after the §10 rulings — nothing below may be presented as settled: the per-sink
 format/stride table numbers (`01`, measured at M3/M9/M10), the TensorRT engine-cache cost, the `ort`
@@ -259,7 +259,7 @@ runs the WGSL unpack compute pass to `Rgba8Unorm`.
 ### C5 — ingest formats outside `FrameFormat`
 
 **RESOLVED by AM-2/AM-5/AM-34:** raw bytes + a stride-carrying `FrameLayout`, unpacked in compute
-(§8.2.1); `kCVPixelFormatType_24RGB` and `24BGR` are accepted ingest formats with the byte order
+(§8.2.1); `kCVPixelFormatType_24RGB` and `24BGR` *(not implemented on macOS: AM-37)* are accepted ingest formats with the byte order
 recorded per device. The per-sink format/stride table is owned by `01` and measured at M3 (Linux) /
 M9–M10 (Windows/macOS).
 

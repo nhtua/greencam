@@ -64,7 +64,7 @@ For the separate Windows review, not this plan:
   `01-io-portability.md` §3–§4 are not started.
 * Reusable from this plan: the OS-blind tests (`preview_demo_windows`, `host_capture_system_gate_p95`,
   `host_capture_total_active_p95`), the shell facade (no-op off macOS), the OS-aware installer report,
-  and `APP_DIRS_ID` (Windows folder `%APPDATA%\greencam\GreenCam`).
+  and `APP_DIRS_ID` (Windows folders under `%LOCALAPPDATA%\greencam\GreenCam` and `%APPDATA%\greencam\GreenCam`, spec §8.1).
 
 ## Documents
 

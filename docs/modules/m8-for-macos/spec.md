@@ -318,7 +318,7 @@ convention:
 | :--- | :--- |
 | Linux | `~/.local/share/greencam`, `~/.config/greencam`, `~/.cache/greencam` (unchanged) |
 | macOS | `~/Library/Application Support/com.greencam.GreenCam`, `~/Library/Caches/com.greencam.GreenCam` |
-| Windows | `%APPDATA%\greencam\GreenCam` (not shipped) |
+| Windows | `%LOCALAPPDATA%\greencam\GreenCam\data` (models, plugins), `%APPDATA%\greencam\GreenCam\config` (settings) (not shipped) |
 
 No migration code: macOS was never supported and Linux paths do not change. The onnxsim venv stays at
 `~/.cache/greencam/onnxsim-venv` on every OS (shared with the Python scripts).
