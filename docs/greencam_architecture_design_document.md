@@ -1,8 +1,8 @@
 ---
 type: architecture
-summary: Pipeline stages, crate boundaries, host contracts, and the AM-1…AM-36 rulings that own them
+summary: Pipeline stages, crate boundaries, host contracts, and the AM-1…AM-37 rulings that own them
 status: approved
-date: 2026-12-23
+date: 2026-12-26
 ---
 
 # Architecture Design Document: `greencam` Real-Time Video Processing Engine
@@ -472,8 +472,8 @@ Five rules make the seam real rather than decorative:
 | | Linux | macOS | Windows |
 | :--- | :--- | :--- | :--- |
 | Mechanism | V4L2 (mmap streaming) | AVFoundation / Core Media I/O device graph | Media Foundation capture engine (`IMFSourceReader`) |
-| Rust path | `nokhwa` `input-native`, or `v4l` directly | `nokhwa` `input-native` (AVFoundation) | `nokhwa` `input-native` (MSMF) |
-| Native formats at ingest | `YUYV`, `NV12`, `MJPG` | `420v`, `420y`, `24`, `MJPG` | `NV12`, `YUY2`, `RGB32`, `MJPG` |
+| Rust path | `nokhwa` `input-native`, or `v4l` directly | direct AVFoundation bindings (`objc2-av-foundation`, `objc2-core-media`, `objc2-core-video`); no `nokhwa` on macOS (AM-37) | `nokhwa` `input-native` (MSMF) |
+| Native formats at ingest | `YUYV`, `NV12`, `MJPG` | `420v`, `420f` (other subtypes, incl. MJPG, converted by AVFoundation; AM-37) | `NV12`, `YUY2`, `RGB32`, `MJPG` |
 | Permission gate | device node access (`video` group); camera portal for sandboxed apps | TCC: `NSCameraUsageDescription`, prompt on **open**, not on enumerate | Capability Access Manager: today one global "let desktop apps access the camera" toggle for Win32; Windows 11 Insider builds 26340.x add per-app prompts for desktop apps |
 | Hot-plug reality | device disappears → node gone | Continuity Camera / sidecar devices enumerate, then disconnect mid-session | device-change notifications, `IMFSourceReader` fails on unplug |
 
@@ -554,7 +554,8 @@ extension approved but switched off.
 ### 9.6 Portability engineering rules
 
 * `#[cfg(target_os)]` lives in `greencam-io` only, one module per OS backend; the rest of the
-  workspace is OS-blind. Per-OS dependencies are Cargo features, so a Linux build never links
+  workspace is OS-blind. The rule covers every platform predicate (`unix`, `windows`,
+  `target_family`), with a reviewed allowlist (AM-37). Per-OS dependencies are Cargo features, so a Linux build never links
   `windows`, and a Windows build never links `objc2-*`.
 * Targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`,
   `x86_64-pc-windows-msvc`. **Unified workspace MSRV: Rust 1.92 (AM-32, supersedes per-crate
@@ -564,7 +565,7 @@ extension approved but switched off.
   `Cargo.toml` (pin `egui = 0.35` so 0.36+'s 1.95 bump is opt-in, and re-verify `ort = 2.0.0-rc.15`
   at M0).
 * Toolchain by OS: Linux — libc/ioctl only, no frameworks; macOS — full Xcode for the extension
-  target, Homebrew `nasm` for nokhwa's `decoding` feature (§8.2.9), codesign/notarize in the release
+  target, Homebrew `nasm` for nokhwa's `decoding` feature (§8.2.9; *not needed on macOS since AM-37 drops `nokhwa` there*), codesign/notarize in the release
   script; Windows — MSVC, the `windows` crate (MIT/Apache-2.0), `libclang` if bindgen is used.
 * `unsafe` at the seam: every `as_hal`/ioctl/COM call site gets a `// SAFETY:` line, per the
   AGENTS.md boundary; COM objects are `#[repr(C)]` with compile-time size assertions and
@@ -594,7 +595,10 @@ extension approved but switched off.
    **only** while a producer streams — OUTPUT-only caps when idle, CAPTURE-only when streaming — so
    the `exclusive_caps=1` check passes.
 4. **Seam honesty**: the same render thread and the same pipeline code drive preview on all three OS
-   with no `#[cfg]` outside `greencam-io`.
+   with no `#[cfg]` outside `greencam-io`. *M8 note (AM-37):* `cfg_scan_only_greencam_io` scans
+   every platform predicate (`cfg(target_os`, `cfg(unix`, `cfg(windows`, their `not(...)` forms,
+   `target_family`) and `[target.'cfg(` tables in `Cargo.toml` outside `greencam-io`, with a reviewed
+   `(path, reason)` allowlist (`m8-for-macos/spec.md` §10).
 5. Deferred: DMA-BUF export (§8.2.3), NDI bridge.
 
 ### 9.8 Open risks from this pass
@@ -622,7 +626,7 @@ independent projects feeding `CMIOStreamCopyBufferQueue` + `CMSimpleQueueEnqueue
 
 ---
 
-## 10. Contract rulings (AM-1 … AM-36)
+## 10. Contract rulings (AM-1 … AM-37)
 
 The design docs in `docs/design/` implement these rulings. A ruling is the record of *what was
 frozen and where it is consumed*; re-opening one needs a new challenge entry in
@@ -635,6 +639,8 @@ are the lead's rulings on the 2026-12-11 architecture review (PR #22) and its au
 plugins), interactive AI plugin readiness (Energy Orb class), free-order composable `Vec<Layer>`,
 demand-driven multi-capability inference, single GPU submitter, real-time video correctness fixes,
 framework-first roadmap re-sequencing, and live layer experimentation + Plugin Manager (`M5b`).
+**AM-37** records the 2026-12-26 M8 macOS decisions (`modules/m8-for-macos/README.md` D1, D6, D7,
+H1, H2).
 
 | Ruling | What it froze | Consumed by |
 | :--- | :--- | :--- |
@@ -674,6 +680,7 @@ framework-first roadmap re-sequencing, and live layer experimentation + Plugin M
 | AM-34 | **Framework-first roadmap sequencing & minimal proof-plugin scope:** Build and visually verify the Linux real-time video processing framework before plugins, UI, or AI (**M0 core contracts → M1 Linux capture → M2 render framework → M3 Linux virtual-camera output & visual QA**). Defer `greencam-ai` to **M6**, directly ahead of Tier-2 interactive `wasmi` plugins + `hands` ROI tracking (**M7**, v2.1), so AI never blocks M2–M5. Both plugin milestones (**M4** Tier-1 declarative and **M7** Tier-2 interactive) implement only **1–2 minimal reference proof plugins** to validate external plugin discovery, portability, composability, and budget without expanding core milestone scope into a broad effect catalog. Cross-OS preview lands at **M8**, Windows output at **M9**, macOS output at **M10**, deferred spikes at **M11**, and CPU-EP fallback (`M-C1`) alongside/after **M6**. (Challenge C25.) | `06` §1–§6, `00` §2–§6, `01` §5, `02` §3/§11, `03` §1/§5/§8/§10, `04` §1/§12, `05` §11–§12 |
 | AM-35 | **Live layer experimentation (`LayerInstance` + explicit Save/Revert) & Plugin Manager (`M5b`):** Each placed layer in `PipelineConfig.layers: Vec<LayerInstance>` carries a unique `instance_id: u64` referencing `plugin_id` (allowing multiple independent instances of the same plugin at different positions in the pipeline). Drag-drop reordering, adding/removing layers, and slider tweaks update the live preview immediately with zero shader recompile, while disk persistence uses explicit **Save / Save-as-Preset / Revert** (`*` dirty state, superseding `05` §7 auto-save on commit/quit). **Plugin Manager (`M5b`, label kept; scheduled after M6 AI):** installs/removes `.gcplug` bundles from pinned GitHub/GitLab release tags/assets over HTTPS on a background worker (`ureq` + `rustls` + `zip`, MIT/Apache-2.0 — no OpenSSL, no `tokio`, no `git` CLI; plugin execution sandbox stays 100% network-blind). Allowlist covers `github.com`, `gitlab.com`, and official release-asset CDN redirect hosts (`objects.githubusercontent.com`, `release-assets.githubusercontent.com`); enforces 32 MiB compressed / 64 MiB uncompressed caps, zip-slip/symlink rejection, pre-install manifest permission preview (`requires[]`, `wasm`, `sha256`), atomic `.staging/<tmp>` validate-before-move, extensible `PluginSource` + `installed.toml` lockfile (`id`, `version`, `source`, `resolved_ref`, `sha256`, `signature`), `trusted` derived strictly from signature verification (GitHub/GitLab installs stay `trusted = false`), and safe hot-uninstall (strip active `LayerInstance`s → wait 1 frame for GPU/AI/`wasmi` release → delete directory). (Challenge C26.) | design doc §4, `00` §2–§3, §6, `03` §3, §6, §12, `05` §3, §7, §10, `06` §2–§3, §6 |
 | AM-36 | **4-tier matting registry (3 direct-download + RVM guided `.onnx` import), Model Manager & `ort 2.0.0-rc.15` / RVM corrections (supersedes bundled `MODNet` in AM-3 / AM-7):** No model weights are bundled in the repo or base installer. A compact Model Manager (`02` §3.1–§3.2) uses a background `ureq` + `rustls` HTTPS downloader (same stack adopted by M5b, adding HuggingFace Hub/Xet/LFS redirect allowlist, separate model size cap `1,200 MiB` proposed vs M5b 32/64 MiB, `models/.staging/` + `sha256` + atomic rename, `models/installed.toml` in OS user data dir, session drain on uninstall) for the 3 permissive tiers only: (1) `matting.birefnet_lite.v1` (**BiRefNet-lite**, MIT, best quality / slow / dGPU required); (3) `matting.pp_mattingv2.v1` (**PP-MattingV2-STDC1**, Apache-2.0, balanced); (4) `matting.pp_humansegv2_lite.v1` (**PP-HumanSegV2-Lite**, Apache-2.0, low-tier / CPU-EP). Tier (2) `matting.rvm.v1` (**RVM**, GPL-3.0, good quality / fast / dGPU recommended; `mobilenetv3` also runs on iGPU/CoreML/CPU) is excluded from the in-app downloader and uses **guided manual import only**: project summary, attribution, accurate GPL-3.0 notice, recommended `.onnx` filename, `[Go to download]` (opens upstream Releases in browser), and `[Import .onnx file]` (native picker → `model.user_path`, not `.pth`). Exact hardcoded GitHub/HuggingFace URLs, `sha256` digests, and `paddle2onnx` exports for Paddle models are left for M6 implementation; custom `model.user_path` stays supported. Corrects RVM ONNX outputs to `fgr` (`[B,3,H,W]`) + `pha` (`[B,1,H,W]`) + `r1o..r4o` (`Rgba8Unorm`: `R/G/B = fgr`, `A = pha`, never `fgv/mgv/bgv`) and `downsample_ratio` semantics (backbone `256–512 px`; never `256²` + `0.4`). Updates `ort 2.0.0-rc.15` EP guidance: `Session::builder()`, TensorRT engine cache, CoreML `MLProgram` + static shapes, XNNPACK threadpool (`intra_threads = 1`, `allow_spinning = "0"`), OpenVINO standalone plugin EP, and DirectML maintenance mode. Leaves `EpName::WebGpu`, `ModelOutput::Mask` buffer-return/letterbox/`TensorSpec`, RVM full-res readback cap, EMA/FGF/decontamination, and `ort-artifacts` bundle verification as M6 open items (`02` §11 `#15–#20`). (Challenge C27.) | design doc §3 Stage 2, §4–§7, §8.2, `00` §4, §6, `02` §1–§11, `04` §7, §12, `05` §3–§4, §7, `06` §3–§4, §6, `m5-desktop-ui/ui-ux.md`, `AGENTS.md` |
+| AM-37 | **M8 macOS host boundary: direct AVFoundation bindings, raw-NV12 capture class, two OS-facing areas of `greencam-io`, widened seam scan, one app-folder identity (amends §9.2, §9.6, §9.7 item 4, `01` §3–§4, §7; decisions D1, D6, D7, H1, H2):** (1) **D1:** macOS capture binds AVFoundation directly (`objc2-av-foundation`, `objc2-core-media`, `objc2-core-video`, feature `backend-macos`) behind the `Capture` trait, matching the Linux backend's direct ioctls; `nokhwa` is dropped on macOS, so the macOS build needs no `nasm`. (2) **H2:** AVFoundation delivers bi-planar NV12: `420v` → `Fmt420v` (limited range), `420f` → `Fmt420y` (full range); every other native subtype (`yuvs`, `2vuy`, `dmb1` MJPG) is requested as `420v` and converted by AVFoundation; `Fmt24` is not implemented. MJPG cameras are therefore decoded by AVFoundation before the delegate: that cost lies outside the per-stage histogram and is **unmeasured**, and the macOS capture class for the AM-25 per-class system-gate re-run is **raw NV12 at ingest**. No §5 number changes. (3) **D6:** `greencam-io` owns two OS-facing areas — **host I/O** (capture, output, permissions, Dependencies Installer, runtime-library lookup) and the **desktop shell** (`greencam-io::shell`, feature `desktop-shell`: window-shell hooks `winit` does not abstract). Selection rule: a **trait object** when several implementations coexist in one build and one is chosen at runtime (`Capture`, `Output`); a **conditional facade** (`host.rs` style: OS-blind functions dispatching with `#[cfg(target_os)]`, no-op or `Unsupported` elsewhere) when there is exactly one implementation per target. New OS-specific UI behavior is another shell facade function, never `cfg` in `greencam-ui`. (4) **H1:** the seam rule covers every platform predicate, not only `target_os`: `cfg_scan_only_greencam_io` fails on `cfg(target_os`, `cfg(unix`, `cfg(windows`, `cfg(not(unix`, `cfg(not(windows`, `target_family`, and `[target.'cfg(` Cargo tables outside `crates/greencam-io/`, unless the hit is on a `(path, reason)` allowlist in the test file; the allowlist starts with the four test-only `cfg(unix)` sites (CORE-1) and each new entry is a reviewed change. (5) **D7:** one app-folder identity on every OS, `greencam-core::APP_DIRS_ID = ("com", "greencam", "GreenCam")`, used by every `ProjectDirs::from` call and matching the bundle identifier `com.greencam.GreenCam`; Linux paths are unchanged, so no migration. (M8, 2026-12-26.) | design doc §9.2, §9.6, §9.7 item 4, `01` §3–§4, §7, `06` §3 (M8), `modules/m8-for-macos/spec.md` §2.2–§2.3, §5.3, §8.1, §10 |
 
 ---
 

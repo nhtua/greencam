@@ -2,7 +2,7 @@
 type: spec
 summary: Capture and sink adapters per OS, host states with remediation strings, ingest formats, spikes
 status: approved
-date: 2026-12-17
+date: 2026-12-26
 ---
 
 # Slice A — IO portability (`greencam-io`)
@@ -65,8 +65,8 @@ pub struct OutputFrame<'a> { pub seq: FrameSeq, pub pts_ns: u64, pub layout: Fra
 
 | | Linux | macOS | Windows |
 | :--- | :--- | :--- | :--- |
-| Backend | V4L2 mmap streaming (`nokhwa` input-native, or `v4l` directly) | AVFoundation / Core Media I/O device graph (`nokhwa` input-native) | Media Foundation capture engine, `IMFSourceReader` (`nokhwa` input-native, MSMF) (§9.2) |
-| `RawCaptureFormat` | `Yuyv`, `Nv12`, `Mjpg` | `Fmt420v`, `Fmt420y`, `Fmt24`, `Mjpg` | `Nv12`, `Yuy2`, `Rgb32`, `Mjpg` (§9.2) |
+| Backend | V4L2 mmap streaming (`nokhwa` input-native, or `v4l` directly) | AVFoundation via direct `objc2-av-foundation` bindings; no `nokhwa` on macOS (AM-37) | Media Foundation capture engine, `IMFSourceReader` (`nokhwa` input-native, MSMF) (§9.2) |
+| `RawCaptureFormat` | `Yuyv`, `Nv12`, `Mjpg` | `Fmt420v` (`420v`), `Fmt420y` (`420f`); every other subtype, MJPG included, is requested as `420v` and converted by AVFoundation; capture class **raw NV12 at ingest** (AM-37) | `Nv12`, `Yuy2`, `Rgb32`, `Mjpg` (§9.2) |
 | Permission gate | device node access (`video` group); camera portal for sandboxed apps | TCC: `NSCameraUsageDescription`, prompt fires on **open**, not on enumerate | Capability Access Manager: today one global "let desktop apps access the camera" toggle for Win32; **Insider builds 26340.x add per-app prompts for desktop apps** (§9.2 — Insider-only) |
 | Hot-plug & stable ID (AM-33) | device disappears → node gone; match by stable `v4l2_capability.bus_info` (never integer `/dev/videoN` index) | Continuity Camera / sidecar disconnects; match by `AVCaptureDevice.uniqueID` | device-change notifications; match by `MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK` (§9.2) |
 | Hot-plug reaction | `DeviceLost` → enumerate on a backoff timer, reopen matching stable hardware ID; never a hot loop (§9.5 rules) | same, plus extension-owned placeholder frame so picker never shows black-and-dead (§9.3, AM-24) | same; re-acquire only after device-change notification settles (§9.2) |
@@ -74,7 +74,8 @@ pub struct OutputFrame<'a> { pub seq: FrameSeq, pub pts_ns: u64, pub layout: Fra
 **Ingest rule (all three OS, §8.2.1 / §3 Stage 1 / AM-24 / AM-29):** Capture writes raw/YUV bytes directly into a Render-owned `MAP_WRITE | COPY_SRC` staging slot (eliminating `Queue::write_buffer`'s internal `StagingBelt` copy); Render unmaps the slot and unpacks to `Rgba8Unorm` in a WGSL compute pass. **No direct YUV compute texture write**: while wgpu 31 grants `NV12` `COPY_DST` (AM-24), `NV12` has no compute storage bindings and requires per-plane `TextureAspect`, and `YUYV` is not a `wgpu` texture format at all — **an estimate of** ~0.1 ms either way (§8.2.1), measured at M1.
 
 `nokhwa`'s default `decoding` feature is gated explicitly: it pulls mozjpeg, which needs `nasm`, and Xcode's bundled nasm is too
-old (Homebrew nasm on macOS) — §3 Stage 1, §8.2.9. **USB bandwidth decides the capture mode** (AM-14): raw NV12/YUYV 1080p60 is
+old (Homebrew nasm on macOS) — §3 Stage 1, §8.2.9. macOS does not use `nokhwa` (AM-37): AVFoundation decodes MJPG before
+GreenCam sees the frame, and that decode cost is unmeasured. **USB bandwidth decides the capture mode** (AM-14): raw NV12/YUYV 1080p60 is
 ≈ 248.8 MB/s, above the USB2 high-speed **isochronous** ceiling of 24.6 MB/s (3 × 1024 B × 8000 microframes), so **on a USB2 webcam the only 1080p60 mode is MJPG**. MJPEG decode is a **CPU** cost
 and is **priced** in design §5's **MJPG 1080p60** row (AM-14). Decode via `libjpeg-turbo` **`tjDecompressToYUV2` directly to planar YUV** (3.1–4.15 MB/frame, half the memory bandwidth of 8.3 MB RGBA and skipping CPU YUV→RGB, AM-29), never a pure-Rust baseline decoder on the hot path; chosen decode mode prints in diagnostics (AM-2).
 
@@ -84,11 +85,11 @@ and is **priced** in design §5's **MJPG 1080p60** row (AM-14). Decode via `libj
 | :--- | :--- | :--- | :--- | :--- |
 | `Yuyv` | Linux, Windows (`Yuy2`) | 2.0 | `unpack_yuyv` | 2 px per thread; YUY2 is the same byte layout, so it shares the pass. V4L2/MSMF deliver **limited-range (Y: `16–235`, Cb/Cr: `16–240`)**; matrix uniform BT.709 for ≥720p sources, BT.601 for legacy SD (AM-17, corrected by AM-33) |
 | `Nv12` | Linux, Windows | 1.5 | `unpack_nv12` | bi-planar: luma plane + half-height interleaved UV (`FrameLayout::byte_len`, core lib.rs). Same limited-range (`16–235` / `16–240`) + matrix-uniform rule as `Yuyv` (AM-17, AM-33) |
-| `Fmt420v` | macOS | 1.5 | `unpack_nv12` + `range = Video` | same plane layout as NV12, video-range (`16–235` / `16–240`) luma/chroma coefficients |
-| `Fmt420y` | macOS | 1.5 | `unpack_nv12` + `range = Full` | full-range (`0–255`) coefficients; the flag is a uniform, not a second shader |
-| `Fmt24` | macOS | 3.0 | `swizzle_rgb` | 8-bit packed triple; both `24RGB` and `24BGR` accepted with byte order recorded per device (AM-2) |
+| `Fmt420v` | macOS | 1.5 | `unpack_nv12` + `range = Video` | native `420v`, and every subtype requested as `420v` (`yuvs`, `2vuy`, `dmb1` MJPG; AVFoundation converts); same plane layout as NV12, limited-range (`16–235` / `16–240`) luma/chroma coefficients; BT.709 for ≥720p, BT.601 below (AM-37) |
+| `Fmt420y` | macOS | 1.5 | `unpack_nv12` + `range = Full` | native `420f`; full-range (`0–255`) coefficients; the flag is a uniform, not a second shader (AM-37) |
+| `Fmt24` | macOS | 3.0 | `swizzle_rgb` | **not implemented** (AM-37): AVFoundation always offers `420v`/`420f`. Kept as a name only; was 8-bit packed triple, `24RGB`/`24BGR` (AM-2) |
 | `Rgb32` | Windows | 4.0 | `swizzle_rgba` | 8BPP; byte order to `Rgba8Unorm` in the shader |
-| `Mjpg` | all three | variable (~0.15–1.0) | `tjDecompressToYUV2` (CPU) → `unpack_yuv` | decodes directly into planar YUV420/422 inside the mapped staging slot (3.1–4.15 MB, **full-range `0–255` JFIF default**, AM-29, AM-33) — charged to design §5 **MJPG 1080p60** row, measured at M1 (AM-14) |
+| `Mjpg` | Linux, Windows (macOS: AVFoundation decodes, frames arrive as `Fmt420v`, AM-37) | variable (~0.15–1.0) | `tjDecompressToYUV2` (CPU) → `unpack_yuv` | decodes directly into planar YUV420/422 inside the mapped staging slot (3.1–4.15 MB, **full-range `0–255` JFIF default**, AM-29, AM-33) — charged to design §5 **MJPG 1080p60** row, measured at M1 (AM-14) |
 | `Rgba8` (mock/test) | mock backend | 4.0 | none (identity) | `MockCapture` feeds this so §2 traits are testable with no shader on any OS |
 
 Range/matrix rule (AM-17, AM-33): **limited-range (Y: `16–235`, Cb/Cr: `16–240`)** is the default for
@@ -160,7 +161,9 @@ with a remediation naming the correct build — never as its own UI state.
 crates/greencam-io/src/
   lib.rs          # traits are re-exported from core; HostError, SinkState, RawCaptureFormat
   linux.rs        # v4l2 mmap capture + v4l2loopback sink + readback ring
-  macos.rs        # AVFoundation capture + CMIO sink-stream producer (IOSurface / CVPixelBuffer)
+  shell.rs        # desktop-shell facade (feature `desktop-shell`): OS-blind functions, cfg dispatch (AM-37)
+  macos/          # mod.rs, capture.rs (AVFoundation), permission.rs, setup_helper.rs, shell.rs (AM-37);
+                  # CMIO sink-stream producer (IOSurface / CVPixelBuffer) lands at M10
   windows.rs      # IMFSourceReader capture + MFCreateVirtualCamera + DXGI surface buffer
   mock.rs         # MockCapture + Preview sink: the headless backend, all OS
 ```
@@ -168,15 +171,16 @@ crates/greencam-io/src/
 | Feature | Pulls | Selected by | License (advisor research pass, Dec 2026) |
 | :--- | :--- | :--- | :--- |
 | `backend-linux` | v4l2 ioctls via `libc`/`nix`, `nokhwa` input-native | Linux target (`greencam-io` manifest only) | `libc` MIT OR Apache-2.0; `nix` MIT; `nokhwa` **Apache-2.0 from 0.5.1** (0.5.0 and every 0.4.x are **MPL-2.0** — crates.io version list; latest 0.10.11, AM-24 closes the "verify at M1" gap, pin `≥ 0.5.1`) |
-| `backend-macos` | `nokhwa` input-native (AVFoundation), `objc2-core-video`/`objc2-core-media-io` (or `apple-cf-rs`), bindgen + `libclang` | macOS target | `objc2-*` Zlib OR Apache-2.0 OR MIT; `nokhwa` **Apache-2.0 from 0.5.1** (0.5.0 and every 0.4.x are **MPL-2.0** — crates.io version list; latest 0.10.11, AM-24 closes the "verify at M1" gap, pin `≥ 0.5.1`) |
+| `backend-macos` | `objc2`, `objc2-foundation`, `objc2-av-foundation`, `objc2-core-media`, `objc2-core-video`, `dispatch2`, `block2`; no `nokhwa` (AM-37). M10 adds `objc2-core-media-io` (or `apple-cf-rs`) for the CMIO sink | macOS target | `objc2-*`, `dispatch2` Zlib OR Apache-2.0 OR MIT; `block2` MIT (versions pinned after MSRV 1.92 + license check) |
+| `desktop-shell` | `winit = "0.30"`; macOS: `objc2-app-kit` | `desktop` feature, forwarded by `greencam-ui` (AM-37) | `winit` Apache-2.0; `objc2-app-kit` Zlib OR Apache-2.0 OR MIT |
 | `backend-windows` | `windows` crate `Win32::Media::MediaFoundation::{MFCreateVirtualCamera, IMFVirtualCamera, IMFCameraSyncObject, MFCreateDXGISurfaceBuffer}` + COM impls of `IMFMediaSource`/`IMFActivate` | Windows target | `windows` MIT OR Apache-2.0 (MSRV 1.74) |
 | `backend-mock` | none | default for tests and headless CI-less runs | none — no third party pulled |
 | `bridge-ndi`, `bridge-syphon` | `grafton-ndi`, Syphon | off by default; `SinkKind::Bridge` only (§9.4) | `grafton-ndi` Apache-2.0 AND MIT; `syphon-rs` MIT (bundled Syphon.framework BSD-3-Clause). The **NDI SDK/runtime is proprietary** (Vizrt NDI AB): its terms **permit** bundling the NDI binaries/redist inside your own installer, keeping the DLLs in the application folder, with obligations — a link to ndi.video wherever NDI is used, and the notice "NDI® is a registered trademark of Vizrt NDI AB"; NDI **Tools** may not be redistributed. GreenCam's install model is **our policy, not the license**: the runtime is user-installed and never bundled (§9.4) |
 
 | Rule | Spec |
 | :--- | :--- |
-| cfg scope | `#[cfg(target_os)]` appears in `greencam-io` and **nowhere else** in the workspace (§9.6) |
-| Gate | `grep -rn 'cfg(target_os' crates/ --include='*.rs' \| grep -v 'crates/greencam-io/'` must be empty, as part of the AGENTS.md gates |
+| cfg scope | `#[cfg(target_os)]` and every other platform predicate (`unix`, `windows`, `target_family`) appear in `greencam-io` and **nowhere else** in the workspace, except reviewed allowlist entries (§9.6, AM-37) |
+| Gate | `cfg_scan_only_greencam_io` fails on `cfg(target_os`, `cfg(unix`, `cfg(windows`, `cfg(not(unix`, `cfg(not(windows`, `target_family`, or a `[target.'cfg(` Cargo table outside `crates/greencam-io/`, unless the hit is on its `(path, reason)` allowlist (AM-37, `m8-for-macos/spec.md` §10) |
 | Link hygiene | per-OS deps are target-gated features of `greencam-io`: a Linux build never links `windows`, a Windows build never links `objc2-*` (§9.6, AGENTS.md) |
 | Targets | `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`; unified workspace MSRV 1.92 (AM-32) |
 | `unsafe` | confined to `greencam-io` platform modules, `greencam-gpu` HAL interop, plugin FFI (AM-10); every block carries a `// SAFETY:` line; COM objects `#[repr(C)]` with compile-time size assertions and `catch_unwind` at every `extern "C"`/COM entry (§9.6) |
