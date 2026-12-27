@@ -1,0 +1,135 @@
+name: release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach artifacts to (empty = dry-run workflow artifacts only)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.100.0"
+  APPIMAGETOOL_VERSION: "1.9.1"
+
+jobs:
+  build-linux:
+    name: Build Linux AppImage and Portable Tarball (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build and AppImage packaging dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake nasm pkg-config desktop-file-utils
+
+      - name: Download appimagetool ${{ env.APPIMAGETOOL_VERSION }}
+        run: |
+          curl -fsSL --retry 3 \
+            -o "$RUNNER_TEMP/appimagetool" \
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
+          chmod +x "$RUNNER_TEMP/appimagetool"
+
+      - name: Build and verify Linux AppImage and portable tarball
+        env:
+          APPIMAGETOOL: ${{ runner.temp }}/appimagetool
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          GREENCAM_VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+        run: |
+          scripts/package-linux-appimage.sh --out-dir dist
+          scripts/package-linux-tarball.sh --skip-build --out-dir dist
+
+      - name: Upload Linux workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: greencam-linux-x86_64
+          path: |
+            dist/*.AppImage
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS DMG (arm64)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build and verify macOS DMG
+        env:
+          GREENCAM_VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+        run: scripts/package-macos-dmg.sh --out-dir dist
+
+      - name: Smoke-test mounted DMG contents
+        run: |
+          dmg="$(ls dist/*.dmg | head -n 1)"
+          mount_dir="$(mktemp -d)"
+          cleanup() {
+            hdiutil detach "$mount_dir" -quiet 2>/dev/null || hdiutil detach "$mount_dir" -force -quiet 2>/dev/null || true
+            rm -rf "$mount_dir"
+          }
+          trap cleanup EXIT
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount_dir"
+          test -L "$mount_dir/Applications"
+          "$mount_dir/GreenCam.app/Contents/MacOS/greencam" --help >/dev/null
+
+      - name: Upload macOS DMG workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: greencam-macos-arm64
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  publish:
+    name: Attach artifacts to GitHub Release
+    needs: [build-linux, build-macos]
+    if: github.event_name == 'release' || inputs.tag != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download built release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          (cd dist && sha256sum *.AppImage *.tar.gz *.dmg > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+        run: gh release upload "$RELEASE_TAG" dist/* --clobber

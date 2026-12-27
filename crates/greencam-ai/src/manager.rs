@@ -1364,19 +1364,23 @@ fn locate_script(env_var: &str, rel_path: &str) -> Result<PathBuf, PipelineError
     ))))
 }
 
-/// Script lookup order: `env_path`, `<cwd>/<rel>`, `<exe_dir>/../Resources/<rel>`
-/// (app bundle `Contents/Resources`, spec §8.2), `<exe_dir>/../../<rel>`
+/// Script lookup order: `env_path`, `<cwd>/<rel>`, `<exe_dir>/<rel>`
+/// (portable archive layout), `<exe_dir>/../Resources/<rel>` (app bundle
+/// `Contents/Resources`, spec §8.2), `<exe_dir>/../share/greencam/<rel>`
+/// (Linux AppImage / FHS `usr/bin` -> `usr/share/greencam`), `<exe_dir>/../../<rel>`
 /// (workspace `target/{debug,release}`). Plain paths on every OS.
 fn script_candidates(
     env_path: Option<PathBuf>,
     rel_path: &str,
     exe: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut candidates = Vec::with_capacity(4);
+    let mut candidates = Vec::with_capacity(6);
     candidates.extend(env_path);
     candidates.push(PathBuf::from(rel_path));
     if let Some(exe_dir) = exe.and_then(Path::parent) {
+        candidates.push(exe_dir.join(rel_path));
         candidates.push(exe_dir.join("../Resources").join(rel_path));
+        candidates.push(exe_dir.join("../share/greencam").join(rel_path));
         candidates.push(exe_dir.join("../..").join(rel_path));
     }
     candidates
@@ -2157,7 +2161,9 @@ mod tests {
             vec![
                 env,
                 PathBuf::from(rel),
+                macos_dir.join(rel),
                 macos_dir.join("../Resources").join(rel),
+                macos_dir.join("../share/greencam").join(rel),
                 macos_dir.join("../..").join(rel),
             ]
         );
@@ -2166,6 +2172,42 @@ mod tests {
             fs::canonicalize(found).unwrap(),
             fs::canonicalize(&bundled).unwrap()
         );
+
+        // Portable tarball layout: <dir>/greencam -> <dir>/<rel>.
+        let portable_exe = root.join("portable/greencam");
+        let portable_script = root.join("portable").join(rel);
+        fs::create_dir_all(portable_script.parent().unwrap()).unwrap();
+        fs::write(&portable_script, b"# portable script").unwrap();
+        fs::write(&portable_exe, b"").unwrap();
+        let portable_candidates = script_candidates(None, rel, Some(&portable_exe));
+        let found_portable = portable_candidates
+            .iter()
+            .skip(1)
+            .find(|p| p.is_file())
+            .unwrap();
+        assert_eq!(
+            fs::canonicalize(found_portable).unwrap(),
+            fs::canonicalize(&portable_script).unwrap()
+        );
+
+        // Linux AppImage / FHS layout: AppDir/usr/bin/greencam -> AppDir/usr/share/greencam/<rel>.
+        let appimage_exe = root.join("AppDir/usr/bin/greencam");
+        let appimage_script = root.join("AppDir/usr/share/greencam").join(rel);
+        fs::create_dir_all(appimage_script.parent().unwrap()).unwrap();
+        fs::write(&appimage_script, b"# appimage script").unwrap();
+        fs::create_dir_all(appimage_exe.parent().unwrap()).unwrap();
+        fs::write(&appimage_exe, b"").unwrap();
+        let appimage_candidates = script_candidates(None, rel, Some(&appimage_exe));
+        let found_appimage = appimage_candidates
+            .iter()
+            .skip(1)
+            .find(|p| p.is_file())
+            .unwrap();
+        assert_eq!(
+            fs::canonicalize(found_appimage).unwrap(),
+            fs::canonicalize(&appimage_script).unwrap()
+        );
+
         assert_eq!(script_candidates(None, rel, None), vec![PathBuf::from(rel)]);
         let _ = fs::remove_dir_all(&root);
     }

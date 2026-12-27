@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=GreenCam
+Comment=Desktop virtual-camera studio with real-time GPU effects and AI matting
+Exec=greencam
+Icon=greencam
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+StartupNotify=true

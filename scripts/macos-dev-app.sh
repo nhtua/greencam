@@ -21,9 +21,13 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 profile="${GREENCAM_APP_PROFILE:-release}"
+cargo_args=(-p greencam-ui)
+if [[ "${GREENCAM_CARGO_LOCKED:-0}" == "1" ]]; then
+  cargo_args+=(--locked)
+fi
 case "$profile" in
-  release) cargo build --release -p greencam-ui ;;
-  debug) cargo build -p greencam-ui ;;
+  release) cargo build --release "${cargo_args[@]}" ;;
+  debug) cargo build "${cargo_args[@]}" ;;
   *)
     echo "GREENCAM_APP_PROFILE must be 'release' or 'debug', got '$profile'" >&2
     exit 2
@@ -36,14 +40,23 @@ bin_name="greencam"
 bin_path="$target_dir/$profile/$bin_name"
 [[ -x "$bin_path" ]] || { echo "missing binary: $bin_path" >&2; exit 1; }
 
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+version="${GREENCAM_VERSION:-}"
+version="${version#v}"
+if [[ -z "$version" ]]; then
+  version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+fi
 [[ -n "$version" ]] || { echo "cannot read workspace version from Cargo.toml" >&2; exit 1; }
+bundle_version="${version%%[-+]*}"
+[[ -n "$bundle_version" ]] || bundle_version="$version"
 
 app="$target_dir/GreenCam.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/scripts" "$app/Contents/Resources/plugins"
 
 cp "$bin_path" "$app/Contents/MacOS/$bin_name"
+if [[ "${GREENCAM_STRIP:-0}" == "1" && "$profile" == "release" ]]; then
+  strip -x "$app/Contents/MacOS/$bin_name"
+fi
 cp scripts/simplify-onnx-model.py scripts/export-paddle-onnx.py "$app/Contents/Resources/scripts/"
 for plug in plugins/*.gcplug; do
   cp -R "$plug" "$app/Contents/Resources/plugins/"
@@ -82,7 +95,7 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key>
   <string>$version</string>
   <key>CFBundleVersion</key>
-  <string>$version</string>
+  <string>$bundle_version</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>NSCameraUsageDescription</key>
