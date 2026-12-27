@@ -385,6 +385,7 @@ fn extract_zip_safe(
     // Phase 1: validate every entry's metadata BEFORE writing any byte to disk.
     let mut planned = Vec::with_capacity(archive.len());
     let mut seen_lower = HashSet::with_capacity(archive.len());
+    let mut skipped_metadata = 0usize;
     for i in 0..archive.len() {
         if cancel.load(Ordering::Acquire) {
             return Err(PluginManagerError::Cancelled);
@@ -398,6 +399,11 @@ fn extract_zip_safe(
                 PluginManagerError::ArchiveInvalid(format!("invalid zip entry {i} filename: {err}"))
             })?
             .into_owned();
+        // Finder metadata is never written, validated, or counted (M8 spec §8.4, PL-1).
+        if is_os_metadata_entry(&raw_name) {
+            skipped_metadata += 1;
+            continue;
+        }
         if let Some(mode) = entry.unix_mode() {
             let file_type = mode & 0o170000;
             if !matches!(file_type, 0 | 0o100000 | 0o040000) {
@@ -434,6 +440,13 @@ fn extract_zip_safe(
             rel_parts,
             is_dir,
         });
+    }
+
+    if skipped_metadata > 0 {
+        greencam_core::gc_debug!(
+            greencam_core::LogChannel::Plugin,
+            "plugin archive: skipped {skipped_metadata} macOS metadata entries"
+        );
     }
 
     // Detect single GitHub wrapper directory (`<repo>-<branch>/`). Preserve direct `plugins/`
@@ -780,6 +793,15 @@ fn is_safe_plugin_id(id: &str) -> bool {
         && !id.starts_with('.')
         && !id.ends_with('.')
         && !id.contains("..")
+}
+
+/// True for macOS archive metadata: any `__MACOSX/` subtree, AppleDouble `._*` files, and
+/// `.DS_Store`. OS-blind: such entries are skipped in archives from any OS.
+/// Skipped entries still count toward `MAX_ARCHIVE_ENTRIES`.
+fn is_os_metadata_entry(raw: &str) -> bool {
+    let trimmed = raw.trim_end_matches('/');
+    let last = trimmed.rsplit('/').next().unwrap_or("");
+    trimmed.split('/').any(|s| s == "__MACOSX") || last.starts_with("._") || last == ".DS_Store"
 }
 
 fn detect_single_wrapper_dir(planned: &[PlannedEntry]) -> bool {
@@ -1640,6 +1662,116 @@ mod tests {
             "expected ManifestInvalid, got {err:?}"
         );
         assert!(!s_long.join(EXTRACT_DIR_NAME).exists());
+    }
+
+    fn collect_names(dir: &Path, out: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            out.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            if path.is_dir() {
+                collect_names(&path, out);
+            }
+        }
+    }
+
+    #[test]
+    fn archive_skips_macos_metadata() {
+        let tmp = TempDir::new("macos-meta");
+        let zip_path = tmp.0.join("finder.zip");
+        let staging = tmp.0.join("staging-finder");
+        let manifest = overlay_manifest("alpha");
+        let file = File::create(&zip_path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        for (name, data) in [
+            ("manifest.toml", manifest.as_bytes()),
+            ("assets/dot.png", b"\x89PNG\r\n\x1a\n".as_slice()),
+            ("._manifest.toml", b"appledouble".as_slice()),
+            (".DS_Store", b"dsstore".as_slice()),
+            ("assets/.DS_Store", b"dsstore".as_slice()),
+            ("__MACOSX/._manifest.toml", b"appledouble".as_slice()),
+            ("__MACOSX/assets/._dot.png", b"appledouble".as_slice()),
+        ] {
+            zip.start_file(name, opts).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        // Metadata over the uncompressed cap: would fail with ArchiveLimit if it were counted.
+        zip.start_file("__MACOSX/._big.bin", opts).unwrap();
+        let chunk = vec![0u8; 1024 * 1024];
+        for _ in 0..65 {
+            zip.write_all(&chunk).unwrap();
+        }
+        zip.finish().unwrap();
+
+        let found = extract_and_discover_archive(
+            &zip_path,
+            &staging,
+            &HashSet::new(),
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "alpha");
+        assert!(found[0].loaded.is_ok());
+        assert!(found[0].package_dir.join("manifest.toml").is_file());
+        assert!(found[0].package_dir.join("assets/dot.png").is_file());
+
+        let mut names = Vec::new();
+        collect_names(&staging, &mut names);
+        for name in &names {
+            assert!(
+                name != "__MACOSX" && name != ".DS_Store" && !name.starts_with("._"),
+                "macOS metadata installed: {name} in {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_skips_macos_metadata_in_finder_folder_zip() {
+        let tmp = TempDir::new("finder-folder");
+        let zip_path = tmp.0.join("finder-folder.zip");
+        let staging = tmp.0.join("staging-finder-folder");
+        let manifest = overlay_manifest("alpha");
+        write_zip(
+            &zip_path,
+            &[
+                ("alpha/", b"", None),
+                ("alpha/manifest.toml", manifest.as_bytes(), None),
+                ("alpha/assets/dot.png", b"\x89PNG\r\n\x1a\n", None),
+                ("alpha/assets/not__MACOSX/x.png", b"keep", None),
+                ("alpha/assets/a._b.png", b"keep", None),
+                ("__MACOSX/", b"", None),
+                ("__MACOSX/alpha/", b"", None),
+                ("__MACOSX/alpha/._manifest.toml", b"appledouble", None),
+            ],
+        );
+
+        let found = extract_and_discover_archive(
+            &zip_path,
+            &staging,
+            &HashSet::new(),
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        // `__MACOSX/` is skipped, so `alpha/` is the single wrapper and is stripped.
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "alpha");
+        assert_eq!(found[0].subpath, None);
+        assert!(found[0].loaded.is_ok());
+        let pkg = &found[0].package_dir;
+        assert!(pkg.join("manifest.toml").is_file());
+        // Names that only resemble metadata are kept.
+        assert!(pkg.join("assets/not__MACOSX/x.png").is_file());
+        assert!(pkg.join("assets/a._b.png").is_file());
+
+        let mut names = Vec::new();
+        collect_names(&staging, &mut names);
+        assert!(
+            !names.iter().any(|n| n == "__MACOSX" || n.starts_with("._")),
+            "macOS metadata installed: {names:?}"
+        );
     }
 
     #[test]
