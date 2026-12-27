@@ -36,9 +36,9 @@ mod macos;
 /// M5 Task 2 (spec §6.1B): the OS-blind host facade `greencam-ui` uses to
 /// enumerate/open devices and sinks without any `target_os` cfg of its own.
 pub use host::{
-    create_output_sink, current_platform, diagnose_system_deps, enumerate_capture_devices,
-    enumerate_output_sinks, onnxruntime_library_path, open_capture, probe_capture_permission,
-    python3_path, run_system_deps_setup, run_system_deps_setup_streaming,
+    capture_open_may_prompt, create_output_sink, current_platform, diagnose_system_deps,
+    enumerate_capture_devices, enumerate_output_sinks, onnxruntime_library_path, open_capture,
+    probe_capture_permission, python3_path, run_system_deps_setup, run_system_deps_setup_streaming,
     vcam_setup_helper_available, CaptureDeviceInfo, OutputSinkDescriptor, MOCK_DEVICE_ID,
     PIPEWIRE_SINK_ID, PREVIEW_SINK_ID, V4L2LOOPBACK_SINK_ID,
 };

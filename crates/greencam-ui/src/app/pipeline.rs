@@ -79,10 +79,11 @@ use greencam_gpu::{
     CaptureIngestWriter, FilterPluginShaderDesc, GpuContext, GpuInitError, IngestError,
     IngestPipeline,
 };
+use greencam_io::host::OpenedCapture;
 use greencam_io::preview::OutputRouter;
 use greencam_io::{
-    create_output_sink, open_capture, probe_capture_permission, RawCaptureFormat, MOCK_DEVICE_ID,
-    PREVIEW_SINK_ID,
+    capture_open_may_prompt, create_output_sink, open_capture, probe_capture_permission,
+    RawCaptureFormat, MOCK_DEVICE_ID, PREVIEW_SINK_ID,
 };
 use greencam_plugin::catalog::{
     PluginIconRef, PluginListing, PluginSource, UpdateStatus, VerificationBadge,
@@ -209,6 +210,64 @@ fn permission_block(req: &CaptureReq) -> Option<HostError> {
         });
     }
     None
+}
+
+/// The probed open every constructor runs: a probed denial (finding 18) or
+/// the open's own error.
+fn open_checked(req: CaptureReq) -> Result<OpenedCapture, HostError> {
+    if let Some(err) = permission_block(&req) {
+        return Err(err);
+    }
+    open_capture(req)
+}
+
+/// Task 16b: the capture a windowed startup session is built on.
+struct StartupCapture {
+    opened: OpenedCapture,
+    /// The real request to reopen on the Capture Thread once built.
+    reopen: Option<CaptureReq>,
+    /// The startup open failure to surface as a named state.
+    surfaced: Option<HostError>,
+}
+
+/// Task 16b: startup never blocks the UI thread on a permission prompt and
+/// never exits because the camera is unavailable. A real device whose open
+/// may prompt starts on the mock and reopens on the Capture Thread; a real
+/// device that fails to open starts on the mock and surfaces the error. The
+/// mock request keeps the real request's geometry and rate. `open` is called
+/// only for a direct open (never when a prompt is possible).
+fn plan_startup_capture(
+    req: CaptureReq,
+    may_prompt: bool,
+    open: impl FnOnce(CaptureReq) -> Result<OpenedCapture, HostError>,
+) -> Result<StartupCapture, HostError> {
+    let direct = |opened| StartupCapture {
+        opened,
+        reopen: None,
+        surfaced: None,
+    };
+    if req.device_id.as_deref() == Some(MOCK_DEVICE_ID) {
+        return open(req).map(direct);
+    }
+    let mock = CaptureReq {
+        device_id: Some(MOCK_DEVICE_ID.to_owned()),
+        ..req.clone()
+    };
+    if may_prompt {
+        return Ok(StartupCapture {
+            opened: open_capture(mock)?,
+            reopen: Some(req),
+            surfaced: None,
+        });
+    }
+    match open(req) {
+        Ok(opened) => Ok(direct(opened)),
+        Err(err) => Ok(StartupCapture {
+            opened: open_capture(mock)?,
+            reopen: None,
+            surfaced: Some(err),
+        }),
+    }
 }
 
 /// UI thread → Output Thread control messages.
@@ -660,10 +719,74 @@ impl PipelineSession {
         // Finding 18: probe permission BEFORE opening (06 §6 / §9.1) — a
         // denial surfaces the named PermissionDenied state instead of an open
         // attempt that aborts startup.
-        if let Some(err) = permission_block(&req) {
-            return Err(SessionError::Capture(err));
+        let opened = open_checked(req).map_err(SessionError::Capture)?;
+        Self::from_opened(
+            plugin_dirs,
+            opened,
+            wake,
+            ctx,
+            user_plugins_dir,
+            base_url_override,
+        )
+    }
+
+    /// Windowed startup constructor (Task 16b): like [`Self::with_context`],
+    /// but a camera that may show a permission prompt is opened on the
+    /// Capture Thread (finding-9 reopen) and a camera that fails to open
+    /// falls back to the mock with the error surfaced as a named state. Only
+    /// non-capture failures (GPU, ingest, compositor, spawn) return `Err`.
+    pub fn with_context_for_startup(
+        plugin_dirs: &[&Path],
+        req: CaptureReq,
+        wake: Option<Box<dyn Fn() + Send + Sync>>,
+        ctx: GpuContext,
+    ) -> Result<Self, SessionError> {
+        let startup = plan_startup_capture(req, capture_open_may_prompt(), open_checked)
+            .map_err(SessionError::Capture)?;
+        let user_plugins_dir = PluginManager::default_plugins_dir()
+            .unwrap_or_else(|_| std::env::temp_dir().join("greencam-plugins"));
+        Self::from_startup(plugin_dirs, startup, wake, ctx, user_plugins_dir)
+    }
+
+    /// Builds on a planned startup capture, then queues its reopen or
+    /// surfaces its error through the reopen-failure path (`sink_state`).
+    fn from_startup(
+        plugin_dirs: &[&Path],
+        startup: StartupCapture,
+        wake: Option<Box<dyn Fn() + Send + Sync>>,
+        ctx: GpuContext,
+        user_plugins_dir: PathBuf,
+    ) -> Result<Self, SessionError> {
+        let mut session = Self::from_opened(
+            plugin_dirs,
+            startup.opened,
+            wake,
+            ctx,
+            user_plugins_dir,
+            None,
+        )?;
+        if let Some(err) = startup.surfaced {
+            greencam_core::gc_error!(
+                greencam_core::LogChannel::Io,
+                "capture open failed at startup ({err}); running on the mock device"
+            );
+            session.sink_state = SinkState::from(err);
         }
-        let opened = open_capture(req).map_err(SessionError::Capture)?;
+        if let Some(req) = startup.reopen {
+            session.reconfigure_capture(req);
+        }
+        Ok(session)
+    }
+
+    /// Builds the session around an already-open capture.
+    fn from_opened(
+        plugin_dirs: &[&Path],
+        opened: OpenedCapture,
+        wake: Option<Box<dyn Fn() + Send + Sync>>,
+        ctx: GpuContext,
+        user_plugins_dir: PathBuf,
+        base_url_override: Option<String>,
+    ) -> Result<Self, SessionError> {
         let layout = opened.layout;
         let ingest = IngestPipeline::new(&ctx, layout.width, layout.height, layout.byte_len())
             .map_err(SessionError::Ingest)?;
@@ -2800,6 +2923,36 @@ mod tests {
     /// Repo `plugins/` dir (first-party tint-color + image-sticker fixtures).
     fn plugins_dir() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins")
+    }
+
+    /// Task 16b: a possible prompt starts on the mock and queues the real
+    /// reopen without opening the real device on this thread.
+    #[test]
+    fn startup_plan_defers_a_prompting_open_to_the_reopen() {
+        let real = CaptureReq {
+            device_id: Some("real-cam".to_owned()),
+            ..mock_req(640, 360, 30)
+        };
+        let plan = plan_startup_capture(real, true, |_| panic!("opened on the UI thread"))
+            .expect("mock opens");
+        assert_eq!(
+            plan.reopen.and_then(|r| r.device_id).as_deref(),
+            Some("real-cam")
+        );
+        assert!(plan.surfaced.is_none());
+    }
+
+    /// Task 16b: a failed real open falls back to the mock and surfaces it.
+    #[test]
+    fn startup_plan_falls_back_to_the_mock_on_open_failure() {
+        let real = CaptureReq {
+            device_id: Some("real-cam".to_owned()),
+            ..mock_req(640, 360, 30)
+        };
+        let plan =
+            plan_startup_capture(real, false, |_| Err(HostError::DeviceLost)).expect("mock opens");
+        assert!(plan.reopen.is_none());
+        assert!(matches!(plan.surfaced, Some(HostError::DeviceLost)));
     }
 
     fn mock_req(width: u32, height: u32, fps: u32) -> CaptureReq {

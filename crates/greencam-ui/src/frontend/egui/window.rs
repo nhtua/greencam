@@ -1117,7 +1117,9 @@ impl Studio {
         let wake: Option<Box<dyn Fn() + Send + Sync>> = Some(Box::new(move || {
             let _ = wake_proxy.send_event(AppEvent::FrameReady);
         }));
-        let session = PipelineSession::with_context(&dirs, req, wake, ctx)
+        // Task 16b: a camera permission prompt or an unavailable camera never
+        // blocks or aborts startup (the session falls back to the mock).
+        let session = PipelineSession::with_context_for_startup(&dirs, req, wake, ctx)
             .map_err(|err| format!("pipeline session failed: {err}"))?;
         let port = PortHandle::new(session);
 

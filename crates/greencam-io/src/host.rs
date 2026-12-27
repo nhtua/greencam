@@ -315,6 +315,24 @@ fn platform_probe_capture_permission() -> PermissionState {
     PermissionState::Unknown
 }
 
+/// `true` when [`open_capture`] on a real camera would show an OS permission
+/// prompt and wait for the answer (macOS: camera access not yet determined).
+/// Never prompts itself: the prompt stays inside `open` (§9.2). `false` on
+/// Linux and on builds without a camera backend.
+pub fn capture_open_may_prompt() -> bool {
+    platform_capture_open_may_prompt()
+}
+
+#[cfg(all(target_os = "macos", feature = "backend-macos"))]
+fn platform_capture_open_may_prompt() -> bool {
+    crate::macos::permission::probe() == PermissionState::Unknown
+}
+
+#[cfg(not(all(target_os = "macos", feature = "backend-macos")))]
+fn platform_capture_open_may_prompt() -> bool {
+    false
+}
+
 /// Result of a successful [`open_capture`]: the capture device, already
 /// open, plus the negotiated frame layout and the wire codec the device
 /// actually negotiated (finding 17 / ui-ux §4.1 "negotiated/requested format
@@ -699,6 +717,22 @@ mod tests {
             resolve_open_device(&[], None, &[]).unwrap_err(),
             HostError::DeviceLost
         );
+    }
+
+    /// Task 16b: a prompt is only possible while the permission is not
+    /// determined; a decided state (granted or denied) never prompts.
+    #[test]
+    fn capture_open_may_prompt_only_when_permission_is_undetermined() {
+        if capture_open_may_prompt() {
+            assert_eq!(probe_capture_permission(), PermissionState::Unknown);
+        }
+    }
+
+    /// Task 16b: Linux and backend-less builds never show a camera prompt.
+    #[cfg(not(all(target_os = "macos", feature = "backend-macos")))]
+    #[test]
+    fn capture_open_never_prompts_without_the_macos_backend() {
+        assert!(!capture_open_may_prompt());
     }
 
     #[test]
