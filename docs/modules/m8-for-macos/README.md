@@ -72,6 +72,7 @@ For the separate Windows review, not this plan:
 | :--- | :--- | :--- |
 | [`spec.md`](spec.md) | `spec` | Method and baseline, architecture rules, findings register, target layout, capture, desktop shell, runtime dependencies, adapters, UI fixes, seam scan, tests, compatible areas |
 | [`plan.md`](plan.md) | `plan` | 18 tasks in 5 waves, dependency table, file-ownership map, per-task acceptance, risks, exit checklist |
+| [`results.md`](results.md) | `research` | Measured macOS results, app launch, local gates, open manual checks, follow-ups |
 
 ## Reading order for implementing agents
 
