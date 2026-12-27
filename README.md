@@ -94,20 +94,20 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
 
-Two toolchain gotchas up front: `nokhwa`'s default `decoding` feature pulls in mozjpeg, which
-needs `nasm` on x86 (Xcode's copy is too old — use Homebrew), and macOS virtual cameras need a
-signed, notarized system extension, so unsigned dev builds use the in-app preview.
+One platform note up front: macOS virtual cameras need a signed, notarized system extension, so
+unsigned dev builds use the in-app preview.
 
 ### Getting started: OS dependencies
 
-Don't hand-install OS packages one by one. Each distro has a bootstrap script that installs and
-verifies the full developer dependency set (nasm, build chain, v4l2loopback virtual camera,
-optionally PipeWire):
+Don't hand-install OS packages one by one. Each OS has a bootstrap script that installs and
+verifies the full developer dependency set. The Linux scripts install nasm, the build chain, the
+v4l2loopback virtual camera, and optionally PipeWire; the macOS script installs its own list
+(Command Line Tools check, Rust wasm target, ONNX Runtime, Python venv):
 
 ```sh
 scripts/bootstrap/ArchLinux.sh              # Arch / Manjaro — implemented; add --persist, --with-pipewire
 scripts/bootstrap/Ubuntu.sh                 # placeholder — to be filled in by an Ubuntu dev
-scripts/bootstrap/MacOS.sh                  # placeholder — to be filled in by a macOS dev
+scripts/bootstrap/MacOS.sh                  # macOS arm64 — implemented; ONNX Runtime, Rust wasm target, Python venv
 ```
 
 The Arch script is the verified reference shape; its header cites the decision record

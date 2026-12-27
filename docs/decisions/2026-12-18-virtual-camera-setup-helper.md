@@ -2,7 +2,7 @@
 type: process
 summary: Linux virtual-camera setup for non-expert users becomes a polkit-privileged helper behind a UI button, deferred until greencam-ui lands
 status: approved
-date: 2026-12-18
+date: 2026-12-26
 ---
 
 # Decision record: virtual-camera setup helper (Linux)
@@ -55,6 +55,22 @@ v4l2-ctl --list-devices
 ### Ubuntu / Debian — recipe pending a verified real-hardware run
 
 ### Fedora — recipe pending a verified real-hardware run (RPM Fusion enable + Secure Boot MOK)
+
+### macOS — developer bootstrap (no virtual camera until M10)
+
+Amendment 2026-12-26 (M8, finding DEV-1). macOS has no `v4l2loopback` equivalent: a virtual camera
+needs a signed, notarized system extension (M10), so dev builds use the in-app preview and no
+privileged step exists. `scripts/bootstrap/MacOS.sh` installs per user, never with `sudo`; the
+steps and the ONNX Runtime values are owned by
+[M8 spec §7.1–§7.2](../modules/m8-for-macos/spec.md). Verified on this Mac (arm64), 2026-12-26:
+first run installs ONNX Runtime 1.32.0 into
+`~/Library/Application Support/com.greencam.GreenCam/runtime/onnxruntime-1.32.0`, a second run
+installs nothing, and a wrong SHA-256 deletes the download and exits 1.
+
+```sh
+scripts/bootstrap/MacOS.sh
+export ORT_DYLIB_PATH="$HOME/Library/Application Support/com.greencam.GreenCam/runtime/onnxruntime-1.32.0/lib/libonnxruntime.dylib"
+```
 
 ## Decision
 
