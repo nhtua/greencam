@@ -3169,21 +3169,16 @@ mod tests {
 
     /// Finding 9: a reopen whose `open_capture` fails surfaces a named state
     /// (backoff-ladder input) instead of failing silently; the previous device
-    /// keeps running. A bogus non-mock device id cannot open on any platform.
+    /// keeps running. Uses an invalid mock geometry so the reopen fails
+    /// deterministically on every OS without hitting real camera backends or
+    /// macOS TCC permission prompts.
     #[test]
     fn reconfigure_open_failure_publishes_named_state() {
         let mut session = mock_session();
         session.publish_config(layered_config(None));
         tick_n(&mut session, 3);
 
-        session.reconfigure_capture(CaptureReq {
-            device_id: Some("/dev/greencam-no-such-device".to_owned()),
-            width: 160,
-            height: 120,
-            fps: 60,
-            preferred_formats: vec![FrameFormat::Rgba8Unorm],
-            prefer_mjpg: false,
-        });
+        session.reconfigure_capture(mock_req(0, 0, 60));
 
         // Tick until the failed reopen reports a named (non-Ready) state.
         let mut named = false;
