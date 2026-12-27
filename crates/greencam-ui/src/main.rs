@@ -164,8 +164,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<RunOptions>, 
 /// 1. `./plugins` in the current working directory (existing default),
 /// 2. `<exe_dir>/plugins` (packaged binary layout),
 /// 3. `<exe_dir>/../Resources/plugins` (app bundle `Contents/Resources`, M8 spec §8.2),
-/// 4. `<exe_dir>/../../plugins` (workspace `target/{debug,release}/greencam`),
-/// 5. `$CARGO_MANIFEST_DIR/../../plugins` (`cargo run` from `crates/greencam-ui`
+/// 4. `<exe_dir>/../share/greencam/plugins` (Linux AppImage / FHS `usr/bin` -> `usr/share/greencam`),
+/// 5. `<exe_dir>/../../plugins` (workspace `target/{debug,release}/greencam`),
+/// 6. `$CARGO_MANIFEST_DIR/../../plugins` (`cargo run` from `crates/greencam-ui`
 ///    with an external `CARGO_TARGET_DIR`).
 ///
 /// Falls back to `cwd_plugins` if none exist.
@@ -178,7 +179,12 @@ fn resolve_default_plugins_dir(
         return cwd_plugins.to_path_buf();
     }
     if let Some(exe_dir) = exe_path.and_then(Path::parent) {
-        for rel in ["plugins", "../Resources/plugins", "../../plugins"] {
+        for rel in [
+            "plugins",
+            "../Resources/plugins",
+            "../share/greencam/plugins",
+            "../../plugins",
+        ] {
             let candidate = exe_dir.join(rel);
             if candidate.is_dir() {
                 return candidate;
@@ -296,6 +302,18 @@ mod tests {
         assert_eq!(
             resolve_default_plugins_dir(&missing_cwd, Some(&bundle_exe), Some(&manifest_dir)),
             bundle_macos.join("../Resources/plugins")
+        );
+
+        // Linux AppImage / FHS: <exe_dir>/../share/greencam/plugins beats ../../plugins.
+        let appimage_bin = tmp.0.join("AppDir/usr/bin");
+        let appimage_exe = appimage_bin.join("greencam");
+        let appimage_plugins = tmp.0.join("AppDir/usr/share/greencam/plugins");
+        fs::create_dir_all(&appimage_bin).expect("appimage bin dir");
+        fs::create_dir_all(&appimage_plugins).expect("appimage plugins");
+        fs::create_dir_all(tmp.0.join("AppDir/plugins")).expect("decoy ../../plugins");
+        assert_eq!(
+            resolve_default_plugins_dir(&missing_cwd, Some(&appimage_exe), Some(&manifest_dir)),
+            appimage_bin.join("../share/greencam/plugins")
         );
 
         // cwd/plugins always wins.

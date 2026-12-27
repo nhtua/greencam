@@ -6,6 +6,7 @@
 #   Contents/Resources/scripts/{simplify-onnx-model,export-paddle-onnx}.py  Model Manager helper scripts
 #   Contents/Resources/plugins/*.gcplug       bundled first-party plugins (wasm-src/ is source, excluded)
 #   Contents/Resources/AppIcon.icns          app icon from crates/greencam-ui/assets/icon-512x512.png
+#   Contents/Resources/Credits.html          About panel description
 #   Contents/Info.plist                       bundle id com.greencam.GreenCam (D7) + camera/display keys
 #
 # Signed ad hoc (`codesign -s -`) so TCC attributes camera access to GreenCam, not the terminal.
@@ -21,9 +22,13 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 
 profile="${GREENCAM_APP_PROFILE:-release}"
+cargo_args=(-p greencam-ui)
+if [[ "${GREENCAM_CARGO_LOCKED:-0}" == "1" ]]; then
+  cargo_args+=(--locked)
+fi
 case "$profile" in
-  release) cargo build --release -p greencam-ui ;;
-  debug) cargo build -p greencam-ui ;;
+  release) cargo build --release "${cargo_args[@]}" ;;
+  debug) cargo build "${cargo_args[@]}" ;;
   *)
     echo "GREENCAM_APP_PROFILE must be 'release' or 'debug', got '$profile'" >&2
     exit 2
@@ -36,14 +41,23 @@ bin_name="greencam"
 bin_path="$target_dir/$profile/$bin_name"
 [[ -x "$bin_path" ]] || { echo "missing binary: $bin_path" >&2; exit 1; }
 
-version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+version="${GREENCAM_VERSION:-}"
+version="${version#v}"
+if [[ -z "$version" ]]; then
+  version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+fi
 [[ -n "$version" ]] || { echo "cannot read workspace version from Cargo.toml" >&2; exit 1; }
+bundle_version="${version%%[-+]*}"
+[[ -n "$bundle_version" ]] || bundle_version="$version"
 
 app="$target_dir/GreenCam.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/scripts" "$app/Contents/Resources/plugins"
 
 cp "$bin_path" "$app/Contents/MacOS/$bin_name"
+if [[ "${GREENCAM_STRIP:-0}" == "1" && "$profile" == "release" ]]; then
+  strip -x "$app/Contents/MacOS/$bin_name"
+fi
 cp scripts/simplify-onnx-model.py scripts/export-paddle-onnx.py "$app/Contents/Resources/scripts/"
 for plug in plugins/*.gcplug; do
   cp -R "$plug" "$app/Contents/Resources/plugins/"
@@ -64,6 +78,19 @@ done
 iconutil -c icns "$iconset" -o "$app/Contents/Resources/AppIcon.icns"
 rm -rf "$(dirname "$iconset")"
 
+app_description="Virtual green backdrop, backgrounds, and live effects for OBS and calls"
+
+cat >"$app/Contents/Resources/Credits.html" <<EOF
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><style>
+body { font-family: -apple-system, sans-serif; font-size: 11px; text-align: center; margin: 0; background: transparent; color: #1d1d1f; }
+@media (prefers-color-scheme: dark) { body { color: #f5f5f7; } }
+</style></head>
+<body>$app_description</body>
+</html>
+EOF
+
 cat >"$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -73,6 +100,10 @@ cat >"$app/Contents/Info.plist" <<EOF
   <string>com.greencam.GreenCam</string>
   <key>CFBundleName</key>
   <string>GreenCam</string>
+  <key>CFBundleGetInfoString</key>
+  <string>$app_description</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.video</string>
   <key>CFBundleExecutable</key>
   <string>$bin_name</string>
   <key>CFBundleIconFile</key>
@@ -82,7 +113,7 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key>
   <string>$version</string>
   <key>CFBundleVersion</key>
-  <string>$version</string>
+  <string>$bundle_version</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
   <key>NSCameraUsageDescription</key>

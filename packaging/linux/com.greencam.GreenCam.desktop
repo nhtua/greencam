@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=GreenCam
+Comment=Virtual green backdrop, backgrounds, and live effects for OBS and calls
+Exec=greencam
+Icon=greencam
+Terminal=false
+Categories=AudioVideo;Video;Recorder;
+StartupNotify=true
