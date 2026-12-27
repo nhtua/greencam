@@ -16,6 +16,7 @@
 //! * [`vcam_setup_helper_available`] is `false` in M5.
 
 use std::borrow::Cow;
+#[cfg(any(test, target_os = "linux"))]
 use std::path::{Path, PathBuf};
 
 use greencam_core::{
@@ -23,7 +24,9 @@ use greencam_core::{
     SinkState,
 };
 
-use crate::{LinuxCaptureDevice, RawCaptureFormat};
+#[cfg(any(test, all(target_os = "linux", feature = "backend-linux")))]
+use crate::LinuxCaptureDevice;
+use crate::RawCaptureFormat;
 
 /// Stable `device_id` selecting the built-in mock capture backend (opens on
 /// every OS, no permission step).
@@ -37,6 +40,7 @@ pub const V4L2LOOPBACK_SINK_ID: &str = "v4l2loopback";
 pub const PIPEWIRE_SINK_ID: &str = "pipewire";
 
 /// Kernel driver name reported by `v4l2loopback` capture-exposed nodes.
+#[cfg(any(test, all(target_os = "linux", feature = "backend-linux")))]
 const V4L2LOOPBACK_DRIVER: &str = "v4l2 loopback";
 
 /// OS-blind metadata for one selectable capture device (spec §6.1B).
@@ -98,6 +102,10 @@ pub fn current_platform() -> HostPlatform {
 /// virtual-camera output nodes, are excluded so a capture stream can never
 /// feed the virtual camera back into itself (spec §6.1B).
 pub fn enumerate_capture_devices() -> Vec<CaptureDeviceInfo> {
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "backend-linux")),
+        allow(unused_mut)
+    )]
     let mut devices = vec![mock_capture_device_info()];
     #[cfg(all(target_os = "linux", feature = "backend-linux"))]
     devices.extend(enumerate_linux_capture_devices());
@@ -115,6 +123,7 @@ fn mock_capture_device_info() -> CaptureDeviceInfo {
 /// Self-capture loopback filter predicate (spec §6.1B): a node is excluded
 /// when its V4L2 driver is `v4l2 loopback` **or** its path is one of
 /// GreenCam's own virtual-camera output nodes.
+#[cfg(any(test, all(target_os = "linux", feature = "backend-linux")))]
 fn is_self_capture_node(driver: &str, path: &Path, own_output_nodes: &[PathBuf]) -> bool {
     driver.eq_ignore_ascii_case(V4L2LOOPBACK_DRIVER)
         || own_output_nodes
@@ -128,6 +137,7 @@ fn is_self_capture_node(driver: &str, path: &Path, own_output_nodes: &[PathBuf])
 /// itself. An explicit `v4l2 loopback` (or own-output) id is rejected with
 /// [`HostError::DeviceLost`]; `None` resolves to the first non-filtered device.
 /// Pure and self-contained: unit-testable without `/dev` and on any OS.
+#[cfg(any(test, all(target_os = "linux", feature = "backend-linux")))]
 fn resolve_open_device(
     devices: &[LinuxCaptureDevice],
     device_id: Option<&str>,
@@ -145,6 +155,7 @@ fn resolve_open_device(
 
 /// Maps enumerated V4L2 capture devices through the loopback filter into the
 /// OS-blind [`CaptureDeviceInfo`] view (pure: unit-testable without `/dev`).
+#[cfg(any(test, all(target_os = "linux", feature = "backend-linux")))]
 fn capture_device_infos(
     devices: &[LinuxCaptureDevice],
     own_output_nodes: &[PathBuf],
@@ -465,7 +476,9 @@ pub fn diagnose_system_deps() -> crate::setup_helper::SystemDepsReport {
 /// Runs the user-initiated system dependency installer, streaming progress & log lines.
 pub fn run_system_deps_setup_streaming(
     password: Option<String>,
-    on_event: impl FnMut(crate::setup_helper::SetupEvent),
+    #[cfg_attr(target_os = "linux", allow(unused_mut))] mut on_event: impl FnMut(
+        crate::setup_helper::SetupEvent,
+    ),
 ) {
     #[cfg(target_os = "linux")]
     {
