@@ -23,7 +23,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use directories::ProjectDirs;
-use greencam_core::PipelineError;
+use greencam_core::{PipelineError, APP_DIRS_ID};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -277,9 +277,11 @@ impl ModelManager {
 
     /// Resolves the OS user-data directory for GreenCam models (`<data_local_dir>/models`).
     pub fn default_models_dir() -> Result<PathBuf, PipelineError> {
-        let dirs = ProjectDirs::from("", "", "GreenCam").ok_or(PipelineError::ModelLoadFailed(
-            Cow::Borrowed("could not determine OS application data directory for models"),
-        ))?;
+        let dirs = ProjectDirs::from(APP_DIRS_ID.0, APP_DIRS_ID.1, APP_DIRS_ID.2).ok_or(
+            PipelineError::ModelLoadFailed(Cow::Borrowed(
+                "could not determine OS application data directory for models",
+            )),
+        )?;
         Ok(dirs.data_local_dir().join("models"))
     }
 

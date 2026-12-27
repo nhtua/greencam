@@ -412,12 +412,16 @@ pub struct SettingsStore {
 }
 
 impl SettingsStore {
-    /// The default OS config directory (`directories::ProjectDirs::from
-    /// ("io", "greencam", "greencam")`, overridable per-run via
+    /// The default OS config directory (`directories::ProjectDirs` with
+    /// [`greencam_core::APP_DIRS_ID`], overridable per-run via
     /// `--config-dir` → [`SettingsStore::with_root`]).
     #[must_use]
     pub fn open_default() -> Option<Self> {
-        let dirs = directories::ProjectDirs::from("io", "greencam", "greencam")?;
+        let dirs = directories::ProjectDirs::from(
+            greencam_core::APP_DIRS_ID.0,
+            greencam_core::APP_DIRS_ID.1,
+            greencam_core::APP_DIRS_ID.2,
+        )?;
         Some(Self::with_root(dirs.config_dir().to_path_buf()))
     }
 

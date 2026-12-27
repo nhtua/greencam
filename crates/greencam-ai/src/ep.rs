@@ -67,8 +67,12 @@ use ort::session::Session;
 
 /// Returns the default OS app-cache directory for compiled MIGraphX models.
 pub fn default_migraphx_cache_dir() -> Option<PathBuf> {
-    directories::ProjectDirs::from("com", "greencam", "GreenCam")
-        .map(|d| d.cache_dir().join("migraphx-cache"))
+    directories::ProjectDirs::from(
+        greencam_core::APP_DIRS_ID.0,
+        greencam_core::APP_DIRS_ID.1,
+        greencam_core::APP_DIRS_ID.2,
+    )
+    .map(|d| d.cache_dir().join("migraphx-cache"))
 }
 
 /// Returns the default thread count for MIGraphX parallel GPU compilation
