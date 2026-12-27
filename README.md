@@ -4,128 +4,161 @@
   <h1>GreenCam v2</h1>
 
   <p>
+    <a href="https://github.com/nhtua/greencam/releases"><img src="https://img.shields.io/github/v/release/nhtua/greencam?style=flat-square&amp;label=release" alt="Latest release" /></a>
     <a href="https://github.com/nhtua/greencam/stargazers"><img src="https://img.shields.io/github/stars/nhtua/greencam?style=flat-square&amp;logo=github" alt="GitHub stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/nhtua/greencam?style=flat-square" alt="License" /></a>
-    <a href="Cargo.toml"><img src="https://img.shields.io/badge/rust-1.92%2B-orange?style=flat-square&amp;logo=rust" alt="Rust 1.92+" /></a>
-    <a href="https://github.com/nhtua/greencam"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-informational?style=flat-square" alt="Platforms" /></a>
+    <a href="https://github.com/nhtua/greencam"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20(planned)-informational?style=flat-square" alt="Platforms" /></a>
     <a href="https://greencam.netlify.app"><img src="https://img.shields.io/badge/v1%20demo-greencam.netlify.app-00C7B7?style=flat-square&amp;logo=netlify&amp;logoColor=white" alt="Live v1 demo" /></a>
-    <a href="https://github.com/nhtua/greencam/commits"><img src="https://img.shields.io/github/last-commit/nhtua/greencam?style=flat-square" alt="Last commit" /></a>
   </p>
 </div>
 
-**Stop fighting browser tabs, ugly green-screen fringes, or single-app webcam locks.** GreenCam turns
-any ordinary webcam into a live, GPU-composited studio feed — swap your room for a sharp virtual
-background, key out a green backdrop, stack animated stickers and color filters, and publish the
-finished video as a **real virtual webcam** that works seamlessly across **OBS, Zoom, Discord,
-Google Meet, Chrome, and any app that opens a camera**.
+**Turn any ordinary webcam into a live studio camera — no physical green screen, no browser-tab hacks, no sluggish effects.** GreenCam replaces your background with AI, layers custom stickers, color grades, and interactive effects in real time, and feeds the result straight into **OBS, Zoom, Discord, Google Meet, Chrome**, and any other app that uses a webcam.
 
-Built from the ground up in Rust, GreenCam keeps your video frames in VRAM from capture to output,
-runs real AI person matting only when a layer actually needs it (**0 ms AI cost when idle**), and
-never lets a plugin stall your frame loop. Configure it once in the studio app, click **Start**,
-and pick **GreenCam** as your camera everywhere you stream or call.
+---
 
-## Why rewrite
+## Features
 
-The v1 app ran BodyPix in TensorFlow.js through HTML canvases. The frame loop did `drawImage` →
-hidden canvas → `segmentPerson` → `toMask` → `drawMask` — a CPU readback and re-upload on every
-frame — and published the result by asking OBS to screenshot a browser tab. In testing, v1 only
-reached 10–15 FPS. In v2, we promise to keep camera output between 30 FPS and 60 FPS. v1 is frozen
-in [`boneyard/`](boneyard/) and keeps publishing at <https://greencam.netlify.app>.
+* **AI Virtual Backgrounds & Virtual Green Screen:** Swap your room for built-in studio scenes, your own PNG/JPEG/animated GIF backgrounds, or a clean chroma-key backdrop with edge feathering and spill suppression.
+* **Flexible Layer Stack & Saved Looks:** Combine as many backgrounds, filters, stickers, and interactive effects as you like. Drag to reorder layers, toggle them live, tweak sliders in real time, and save your favorite setups as reusable **Looks**.
+* **Built-in AI Model Manager:** Download open-license matting models directly in the app across quality tiers — from lightweight models for laptops/CPUs to high-precision models for discrete GPUs — or import your own `.onnx` models. When no active layer needs background removal, AI goes completely to sleep (**0 ms overhead**).
+* **Real Virtual Camera Output:** Preview your studio feed in the app while publishing to a virtual webcam at the same time (Linux virtual camera via `v4l2loopback` and PipeWire today; macOS studio preview today, with macOS Camera Extension and Windows virtual camera coming next).
+* **Open Source & Local-First:** Everything runs locally on your machine — your camera feed never leaves your computer.
 
-## How v2 is built
+---
 
-* **Frames stay in VRAM.** One frame type through the pipeline, GPU→GPU, with zero allocations in
-  the render loop. CPU contact happens only at camera ingest and in the mapped readback ring.
-* **4-tier AI matting + Model Manager.** Demand-driven matting behind a trait with direct
-  downloads for permissive models (**BiRefNet-lite**, **PP-MattingV2-STDC1**,
-  **PP-HumanSegV2-Lite**), guided manual `.onnx` import for **RVM** (GPL-3.0, never bundled or
-  downloaded in-app), and custom `.onnx` support. Sleeps at **0 ms** when no enabled layer needs
-  matting. Includes automatic `onnxsim` conversion and subprocess-isolated GPU cache precompilation.
-* **Inference via `ort`** (ONNX Runtime, `load-dynamic`) with an execution-provider chain —
-  TensorRT / CUDA / MIGraphX / ROCm / CoreML / DirectML / OpenVINO / XNNPACK / WebGPU → CPU — so
-  the fastest available backend runs automatically and unsupported operators fall back cleanly.
-* **Compositing in `wgpu`** (Metal / Vulkan / D3D12): a free-order layer DAG over two ping-pong
-  `Rgba8Unorm` textures — virtual backgrounds, green backdrops, filters, stickers, and matte-edge
-  feathering.
-* **Plugins are two planes, not one.** Wasm (`wasmtime`, fuel + epoch limits) is the brain: state,
-  animation curves, physics, UI parameters, *what* to draw. WGSL shader passes are the muscle:
-  pixel math and blending in VRAM. Plugins receive parameters and emit draw commands; they never
-  touch raw frame memory.
-* **Outputs fan out** behind one trait, so the in-app preview and the virtual camera coexist:
-  v4l2loopback on Linux, CMIO Camera Extension on macOS, MF virtual camera on Windows.
-* **One codebase, three OSes.** The OS-facing seam is a single pair of traits: V4L2, AVFoundation and
-  Media Foundation on the input side, v4l2loopback / CMIO camera extension / `MFCreateVirtualCamera`
-  on the output side, with the frame handoff done natively per OS (mapped buffer ring, IOSurface,
-  DXGI surface). PipeWire is a Linux backend behind that seam — it is a Linux-only project and is not
-  the abstraction. `#[cfg(target_os)]` is allowed only in `greencam-io`. Design doc §9 is the contract.
+## Built for Performance
 
-Per-frame budget at 1080p60: **16.67 ms total, ~7.5–11.5 ms active**, GPU-provider assumption.
-The CPU fallback has its own stated target (256px input, ≥20 FPS) — 1080p60 is not reachable on CPU.
+The original GreenCam v1 (preserved in [`boneyard/`](boneyard/) and still live at <https://greencam.netlify.app>) ran inside a browser tab and topped out around 10–15 FPS. **GreenCam v2 is a complete native rewrite in Rust** built for smooth video calls and streams:
 
-## Status
+* **Smooth 30–60 FPS at 1080p:** Designed around a strict real-time frame budget so your camera stays crisp and responsive during calls, streams, and screen recordings.
+* **GPU-First Video Pipeline:** Video frames stay on your graphics card from camera capture through compositing and effects, avoiding slow CPU frame copies.
+* **Hardware Acceleration Everywhere:** Automatically picks the fastest available graphics and AI accelerator on your machine (Metal/CoreML on macOS, Vulkan/CUDA/ROCm/OpenVINO on Linux, and more), with a clean CPU fallback on machines without a dedicated GPU.
+* **Stall-Free Effect Sandboxing:** Plugins are isolated so a heavy or misbehaving effect can never freeze your camera feed.
 
-Milestones **M0, M1, M2, M3, M4, M5, and M6** (pending merge of PR #35) are complete per
-[`docs/design/06-roadmap.md`](docs/design/06-roadmap.md). Next up: **M5b** (Plugin Manager),
-**M7** (Tier-2 `wasmi` + `hands` ROI tracking), and cross-OS bring-up (**M8–M10**).
+---
 
-> **Platform testing status:** GreenCam v2 has currently been tested **only on Arch Linux**
-> (V4L2/MJPG capture, `v4l2loopback` + PipeWire virtual cameras, and AMD MIGraphX inference).
-> **Ubuntu**, **Windows**, and **macOS** are next and are not yet tested on hardware.
+## Plugin Ecosystem
 
-| Crate | What it owns | Milestones | Today |
-| :--- | :--- | :--- | :--- |
-| `greencam-core` | frame geometry, pixel formats, budgets, mailboxes, pipeline types | M0 | **complete** |
-| `greencam-io` | camera capture + virtual-camera sinks (only crate linking platform frameworks) | M1, M3, M9, M10 | **Arch Linux complete** (V4L2/MJPG capture, `v4l2loopback` + PipeWire sinks, Linux setup helper; Ubuntu/Windows/macOS next) |
-| `greencam-gpu` | wgpu ingest unpack, AI downscale ring, ping-pong compositor, matte-edge blur, texture manager, YUV pack + readback ring, TDR recovery | M1–M4, M6 | **complete** |
-| `greencam-plugin` | `.gcplug` discovery, manifest validation, shader lint, uniform ABI, group-1 filter assets | M4, M6 | **complete** (Tier-1 declarative incl. `green-backdrop`, `virtual-background`, `tint-color`, `image-sticker`; Tier-2 `wasmi` in M7) |
-| `greencam-ui` | desktop studio app (`winit` + `egui` on `wgpu`), layer stack, inspector, AI Models tab, Model Manager modal, Look persistence | M5, M6 | **complete** |
-| `greencam-ai` | `ort` wrapper, EP chain, MIGraphX cache, 4-tier matting registry, Model Manager, `hands` ROI tracking | M6, M7 | **complete for matting** (M6; `hands` ROI tracking in M7) |
+GreenCam is built around a modular `.gcplug` plugin ecosystem so you can customize your camera look or build your own effects.
 
-A crate directory appears only when its code lands.
+### Included Out of the Box
 
-## Working on it
+| Plugin | Type | What it does |
+| :--- | :--- | :--- |
+| **Virtual Background** | Background | Replaces your room with built-in scenes or your own image / animated GIF, with fill/fit and dimming controls. |
+| **Green Backdrop** | Chroma Key | Swaps your background to Chroma Green, Chroma Blue, Studio White, or a custom color with spill suppression. |
+| **Image Sticker** | Overlay | Places positioned PNG, JPEG, or animated GIF stickers anywhere on screen (built-in or custom files). |
+| **Tint Color** | Filter | Applies an adjustable color tint across the frame. |
+| **Golden Aura** | Interactive | Emits a pulsing golden energy aura around your silhouette that responds to your movement. |
+| **Soap Bubble Play** | Interactive | Spawns floating soap bubbles that bounce or pop when you touch them on camera. |
 
-Rust **1.92+** (recommended / CI: **1.100.0**). Targets: `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`,
-`x86_64-apple-darwin`, `x86_64-pc-windows-msvc`. Gates:
+### Install Community Plugins or Build Your Own
+
+* **In-App Plugin Manager:** Paste a public GitHub repository URL to install single plugins or multi-plugin packs directly inside GreenCam, and uninstall them cleanly at any time.
+* **Easy to Create:** Simple filters, backgrounds, and sticker packs need **zero build tools** — just a small `manifest.toml`, a shader file, and standard PNG/JPEG/GIF assets. Want physics, particles, or motion-reactive animations? Pair your shader with a sandboxed WebAssembly module.
+* Ready to make one? See the [**Plugin Developer Guide**](docs/plugin-developer-guide.md) and [**Plugin Framework SDK**](docs/plugin-framework-sdk.md).
+
+---
+
+## How to Install
+
+Download the latest release package for your platform from [**GitHub Releases**](https://github.com/nhtua/greencam/releases). Every release includes a `SHA256SUMS.txt` file so you can verify downloads.
+
+### Linux — AppImage (`x86_64`)
+
+Best for a single self-contained file that runs across most Linux distributions without installing system packages.
+
+1. Download `GreenCam-<version>-linux-x86_64.AppImage` from [GitHub Releases](https://github.com/nhtua/greencam/releases).
+2. Make it executable and launch it:
 
 ```sh
-cargo fmt --all -- --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --workspace
+chmod +x GreenCam-<version>-linux-x86_64.AppImage
+./GreenCam-<version>-linux-x86_64.AppImage
 ```
 
-One platform note up front: macOS virtual cameras need a signed, notarized system extension, so
-unsigned dev builds use the in-app preview.
+> If your system does not have FUSE installed, run it with `APPIMAGE_EXTRACT_AND_RUN=1 ./GreenCam-<version>-linux-x86_64.AppImage` (or use the portable tarball below).
 
-### Getting started: OS dependencies
+### Linux — Portable Tarball (`x86_64`)
 
-Don't hand-install OS packages one by one. Each OS has a bootstrap script that installs and
-verifies the full developer dependency set. The Linux scripts install nasm, the build chain, the
-v4l2loopback virtual camera, and optionally PipeWire; the macOS script installs its own list
-(Command Line Tools check, Rust wasm target, ONNX Runtime, Python venv):
+Best if you prefer a plain native directory with no FUSE requirement (includes the desktop launcher entry and app icon).
+
+1. Download `GreenCam-<version>-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/nhtua/greencam/releases).
+2. Extract and run:
 
 ```sh
-scripts/bootstrap/ArchLinux.sh              # Arch / Manjaro — implemented; add --persist, --with-pipewire
-scripts/bootstrap/Ubuntu.sh                 # placeholder — to be filled in by an Ubuntu dev
-scripts/bootstrap/MacOS.sh                  # macOS arm64 — implemented; ONNX Runtime, Rust wasm target, Python venv
+tar -xzf GreenCam-<version>-linux-x86_64.tar.gz
+./GreenCam-<version>-linux-x86_64/greencam
 ```
 
-The Arch script is the verified reference shape; its header cites the decision record
-([`docs/decisions/2026-12-18-virtual-camera-setup-helper.md`](docs/decisions/2026-12-18-virtual-camera-setup-helper.md))
-as the source of truth for the distro matrix — keep both in sync.
+> **Linux virtual camera note:** To expose GreenCam as a virtual webcam in OBS, Zoom, or browsers, make sure `v4l2loopback` (or PipeWire virtual camera support) is enabled on your system. Arch/Manjaro users can run `scripts/bootstrap/ArchLinux.sh` for one-step setup.
 
-| Read next | |
+### macOS — Disk Image (`.dmg`, Apple Silicon `arm64`)
+
+1. Download `GreenCam-<version>-macos-arm64.dmg` from [GitHub Releases](https://github.com/nhtua/greencam/releases).
+2. Open the `.dmg` and drag **GreenCam.app** into your **Applications** folder.
+3. Launch **GreenCam** from Applications and allow camera access when prompted.
+
+> **macOS preview note:** macOS builds currently provide the full in-app studio preview (camera capture, AI backgrounds, and plugins). System-wide virtual camera output (CMIO Camera Extension) requires Apple Developer ID signing and notarization and is scheduled for a future milestone.
+
+> [!IMPORTANT]
+> **Temporary Notice for macOS Users (Gatekeeper Warning)**
+>
+> Pre-notarization macOS builds are currently **ad-hoc signed** (not yet signed with an Apple Developer ID certificate). Because of this, macOS will block the downloaded file with:
+> *"Apple could not verify 'GreenCam-…-macos-arm64.dmg' is free of malware that may harm your Mac or compromise your privacy."*
+>
+> **Verify before opening:** Check the **VirusTotal scan link** attached in the [GitHub Release notes](https://github.com/nhtua/greencam/releases), or upload and scan the downloaded `.dmg` (and `GreenCam.app`) yourself at **[virustotal.com](https://www.virustotal.com/)** and verify its hash against `SHA256SUMS.txt`.
+>
+> **How to open the `.dmg` and app on macOS:**
+>
+> * **Option 1 — Terminal (fastest):**
+>   ```sh
+>   xattr -d com.apple.quarantine ~/Downloads/GreenCam-<version>-macos-arm64.dmg
+>   ```
+>   Open the `.dmg` and drag **GreenCam.app** into `/Applications`. If `GreenCam.app` shows the same warning on first launch, run:
+>   ```sh
+>   xattr -dr com.apple.quarantine /Applications/GreenCam.app
+>   ```
+> * **Option 2 — System Settings (macOS 15+):**
+>   1. Click **Done** on the warning dialog.
+>   2. Open **System Settings → Privacy & Security**, scroll down to **Security**, and click **Open Anyway** next to the blocked GreenCam `.dmg`.
+>   3. Repeat once for **GreenCam.app** on first launch after copying it to **Applications**.
+
+### Windows
+
+Windows builds and virtual camera output are planned next and are not yet included in release downloads.
+
+---
+
+## Building from Source & Contributing
+
+Want to hack on GreenCam, build plugins, or read the technical architecture?
+
+* **Prerequisites:** Rust **1.92+** (CI uses **1.100.0**). OS bootstrap scripts install the native dependencies for you:
+  ```sh
+  scripts/bootstrap/ArchLinux.sh   # Arch / Manjaro (add --persist, --with-pipewire)
+  scripts/bootstrap/MacOS.sh       # macOS Apple Silicon (ONNX Runtime, wasm target, Python venv)
+  ```
+* **Run checks:**
+  ```sh
+  cargo fmt --all -- --check
+  cargo clippy --locked --all-targets --all-features -- -D warnings
+  cargo test --workspace
+  ```
+
+### Documentation
+
+| Topic | Document |
 | :--- | :--- |
-| Architecture, decisions, and what research verified | [`docs/greencam_architecture_design_document.md`](docs/greencam_architecture_design_document.md) |
-| The docs process: metadata block, status vocabulary, the doc gate | [`docs/README.md`](docs/README.md) |
-| The v2 design stack: component map, five plane specs, roadmap | [`docs/design/README.md`](docs/design/README.md) |
-| Plugin developer guide: repo layouts, `manifest.toml`, starters, publishing | [`docs/plugin-developer-guide.md`](docs/plugin-developer-guide.md) |
-| Plugin framework SDK: pipeline flow, data channels, Tier-1/Tier-2 ABI, limits | [`docs/plugin-framework-sdk.md`](docs/plugin-framework-sdk.md) |
-| Host-OS boundary: capture, virtual cameras, install and permission states (design doc §9) | same document, §9 |
-| contributor and coding-agent workflow | [`AGENTS.md`](AGENTS.md) |
-| Frozen v1 app (bug fixes only) | [`boneyard/README.md`](boneyard/README.md) |
+| Architecture, pipeline design & benchmarks | [`docs/greencam_architecture_design_document.md`](docs/greencam_architecture_design_document.md) |
+| Subsystem design docs & roadmap | [`docs/design/README.md`](docs/design/README.md) |
+| Creating & publishing `.gcplug` plugins | [`docs/plugin-developer-guide.md`](docs/plugin-developer-guide.md) |
+| Plugin SDK & ABI reference | [`docs/plugin-framework-sdk.md`](docs/plugin-framework-sdk.md) |
+| Documentation rules & status workflow | [`docs/README.md`](docs/README.md) |
+| Contributor & coding-agent workflow | [`AGENTS.md`](AGENTS.md) |
+| Legacy v1 web app (frozen) | [`boneyard/README.md`](boneyard/README.md) |
+
+---
 
 ## License
 
-Apache-2.0, same as v1. GPL-3.0 model weights (RVM) are never bundled: they are user-loaded at
-runtime. `boneyard/` and the published v1 site stay Apache-2.0 too.
+Apache-2.0, same as v1. GPL-3.0 model weights (such as RVM) are never bundled or downloaded in-app; users may optionally import them manually at runtime.
