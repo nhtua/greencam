@@ -8,9 +8,11 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 
+use greencam_core::HostPlatform;
+
 use crate::setup_helper::{
-    build_install_script, parse_os_release, parse_pacman_progress, select_gpu_vendor, SetupEvent,
-    SetupResult, SystemDepsReport,
+    build_install_script, linux_os_label, linux_recipe_available, parse_os_release,
+    parse_pacman_progress, select_gpu_vendor, SetupEvent, SetupResult, SystemDepsReport,
 };
 
 const ORT_SEARCH_DIRS: [&str; 4] = [
@@ -43,14 +45,22 @@ fn binary_available(abs: &str, name: &str) -> bool {
 /// Returns `true` when `libonnxruntime.so` is present via `ORT_DYLIB_PATH` or standard lib dirs.
 #[must_use]
 pub fn onnxruntime_installed() -> bool {
+    onnxruntime_library_path().is_some()
+}
+
+/// Resolves `libonnxruntime.so`: `ORT_DYLIB_PATH` when it names a file, else
+/// the first of [`ORT_SEARCH_DIRS`] that holds it (spec §7.4, Linux row).
+#[must_use]
+pub fn onnxruntime_library_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("ORT_DYLIB_PATH").filter(|v| !v.is_empty()) {
         if Path::new(&p).is_file() {
-            return true;
+            return Some(PathBuf::from(p));
         }
     }
     ORT_SEARCH_DIRS
         .iter()
-        .any(|dir| Path::new(dir).join("libonnxruntime.so").exists())
+        .map(|dir| Path::new(dir).join("libonnxruntime.so"))
+        .find(|path| path.exists())
 }
 
 /// Resolves the shared `onnxsim` venv directory (`$XDG_CACHE_HOME/greencam/onnxsim-venv`
@@ -141,7 +151,14 @@ fn v4l2loopback_ready() -> bool {
 pub fn diagnose_system_deps() -> SystemDepsReport {
     let os_release = fs::read_to_string("/etc/os-release").unwrap_or_default();
     let (distro, distro_id) = parse_os_release(&os_release);
-    SystemDepsReport {
+    let pkexec_available = pkexec_available();
+    let sudo_available = sudo_available();
+    let mut report = SystemDepsReport {
+        platform: HostPlatform::Linux,
+        os_label: linux_os_label(distro, &distro_id),
+        vcam_required: true,
+        recipe_available: false,
+        package_manager_ready: pkexec_available || sudo_available,
         distro,
         distro_id,
         kernel_release: read_kernel_release(),
@@ -150,9 +167,11 @@ pub fn diagnose_system_deps() -> SystemDepsReport {
         onnxruntime_ready: onnxruntime_installed(),
         python_ready: python_ready(),
         python_tools_ready: python_tools_ready(),
-        pkexec_available: pkexec_available(),
-        sudo_available: sudo_available(),
-    }
+        pkexec_available,
+        sudo_available,
+    };
+    report.recipe_available = linux_recipe_available(&report);
+    report
 }
 
 fn stream_command(

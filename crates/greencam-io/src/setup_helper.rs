@@ -12,6 +12,8 @@
 
 use std::fmt;
 
+use greencam_core::HostPlatform;
+
 /// Detected Linux distribution family from `/etc/os-release`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DistroFamily {
@@ -55,8 +57,26 @@ impl fmt::Display for GpuVendor {
 }
 
 /// Diagnostic snapshot used to decide which system dependencies need installing.
+///
+/// M8 (spec §7.3): the OS-aware fields (`platform` … `package_manager_ready`)
+/// let `greencam-ui` render the Dependencies modal without reasoning about
+/// Linux distributions or operating systems.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SystemDepsReport {
+    /// OS this report describes (`host::current_platform()`).
+    pub platform: HostPlatform,
+    /// OS row text: `"Arch / Manjaro (manjaro)"` on Linux, `"macOS 15.2 (arm64)"` on macOS.
+    pub os_label: String,
+    /// `true` when the virtual camera (`v4l2loopback`) is part of this OS's
+    /// dependency set: Linux yes, macOS no until M10. When `false`,
+    /// [`Self::all_ready`] and [`Self::needs_elevation`] ignore `v4l2loopback_ready`.
+    pub vcam_required: bool,
+    /// An automated install recipe exists here (Arch/Manjaro, or macOS with Homebrew).
+    pub recipe_available: bool,
+    /// The package manager the recipe needs is usable: `pkexec` or `sudo` on
+    /// Linux, Homebrew on macOS.
+    pub package_manager_ready: bool,
+    /// Linux distribution family; `Unknown` off Linux.
     pub distro: DistroFamily,
     pub distro_id: String,
     pub kernel_release: String,
@@ -70,19 +90,70 @@ pub struct SystemDepsReport {
 }
 
 impl SystemDepsReport {
-    /// `true` when every diagnosed dependency is already present.
+    /// A report with nothing detected: no recipe, nothing ready, Unknown
+    /// distro. Platform backends start from it and fill what they diagnose.
     #[must_use]
-    pub const fn all_ready(&self) -> bool {
-        self.v4l2loopback_ready
-            && self.onnxruntime_ready
-            && self.python_ready
-            && self.python_tools_ready
+    pub fn empty(platform: HostPlatform) -> Self {
+        Self {
+            platform,
+            os_label: String::new(),
+            vcam_required: false,
+            recipe_available: false,
+            package_manager_ready: false,
+            distro: DistroFamily::Unknown,
+            distro_id: String::new(),
+            kernel_release: String::new(),
+            gpu_vendor: GpuVendor::Unknown,
+            v4l2loopback_ready: false,
+            onnxruntime_ready: false,
+            python_ready: false,
+            python_tools_ready: false,
+            pkexec_available: false,
+            sudo_available: false,
+        }
     }
 
-    /// `true` when at least one privileged OS package or kernel-module step is needed.
+    const fn vcam_ok(&self) -> bool {
+        !self.vcam_required || self.v4l2loopback_ready
+    }
+
+    /// `true` when every diagnosed dependency is already present
+    /// (`v4l2loopback_ready` counts only when `vcam_required`).
+    #[must_use]
+    pub const fn all_ready(&self) -> bool {
+        self.vcam_ok() && self.onnxruntime_ready && self.python_ready && self.python_tools_ready
+    }
+
+    /// `true` when at least one privileged OS package or kernel-module step is
+    /// needed. Always `false` on macOS: Homebrew and the venv run as the user
+    /// (spec §7.3).
     #[must_use]
     pub const fn needs_elevation(&self) -> bool {
-        !self.v4l2loopback_ready || !self.onnxruntime_ready || !self.python_ready
+        if matches!(self.platform, HostPlatform::MacOs) {
+            return false;
+        }
+        !self.vcam_ok() || !self.onnxruntime_ready || !self.python_ready
+    }
+}
+
+/// Whether the Linux installer can act on `report` (spec §7.3
+/// `recipe_available`). Mirrors the pre-M8 modal, which marked a report
+/// unsupported when `needs_elevation() && distro ∈ {Debian/Ubuntu,
+/// Fedora/RHEL, Unknown}`: Arch/Manjaro always has a recipe, and any distro
+/// does when only the user-space venv step is missing.
+#[must_use]
+pub fn linux_recipe_available(report: &SystemDepsReport) -> bool {
+    report.distro == DistroFamily::ArchManjaro || !report.needs_elevation()
+}
+
+/// Linux OS row text, as the Dependencies modal showed it before M8:
+/// `"Arch / Manjaro (manjaro)"`, or just the family when the id is empty.
+#[must_use]
+pub fn linux_os_label(distro: DistroFamily, distro_id: &str) -> String {
+    if distro_id.is_empty() {
+        distro.to_string()
+    } else {
+        format!("{distro} ({distro_id})")
     }
 }
 
@@ -418,6 +489,11 @@ mod tests {
     #[test]
     fn builds_minimal_arch_script_and_rejects_unverified_distros() {
         let all_missing = SystemDepsReport {
+            platform: HostPlatform::Linux,
+            os_label: "Arch / Manjaro (manjaro)".to_owned(),
+            vcam_required: true,
+            recipe_available: true,
+            package_manager_ready: true,
             distro: DistroFamily::ArchManjaro,
             distro_id: "manjaro".to_owned(),
             kernel_release: "7.3.9-1-MANJARO".to_owned(),
@@ -487,6 +563,98 @@ mod tests {
             ..fedora
         };
         assert_eq!(build_install_script(&fedora_tools_only), Ok(String::new()));
+    }
+
+    fn linux_report() -> SystemDepsReport {
+        SystemDepsReport {
+            vcam_required: true,
+            v4l2loopback_ready: true,
+            onnxruntime_ready: true,
+            python_ready: true,
+            python_tools_ready: true,
+            ..SystemDepsReport::empty(HostPlatform::Linux)
+        }
+    }
+
+    #[test]
+    fn report_flags_count_vcam_only_when_required() {
+        let ready = linux_report();
+        assert!(ready.all_ready());
+        assert!(!ready.needs_elevation());
+
+        let no_vcam = SystemDepsReport {
+            v4l2loopback_ready: false,
+            ..linux_report()
+        };
+        assert!(!no_vcam.all_ready());
+        assert!(no_vcam.needs_elevation());
+
+        let vcam_not_required = SystemDepsReport {
+            vcam_required: false,
+            ..no_vcam
+        };
+        assert!(vcam_not_required.all_ready());
+        assert!(!vcam_not_required.needs_elevation());
+    }
+
+    #[test]
+    fn report_never_needs_elevation_on_macos() {
+        let mac_missing_ort = SystemDepsReport {
+            onnxruntime_ready: false,
+            python_ready: false,
+            ..linux_report()
+        };
+        assert!(mac_missing_ort.needs_elevation());
+        let mac = SystemDepsReport {
+            platform: HostPlatform::MacOs,
+            vcam_required: false,
+            ..mac_missing_ort
+        };
+        assert!(!mac.needs_elevation());
+        assert!(!mac.all_ready());
+    }
+
+    #[test]
+    fn empty_report_has_nothing_ready_and_no_recipe() {
+        let report = SystemDepsReport::empty(HostPlatform::MacOs);
+        assert_eq!(report.platform, HostPlatform::MacOs);
+        assert!(!report.recipe_available);
+        assert!(!report.package_manager_ready);
+        assert!(!report.vcam_required);
+        assert!(!report.all_ready());
+        assert_eq!(report.distro, DistroFamily::Unknown);
+    }
+
+    #[test]
+    fn linux_recipe_available_matches_pre_m8_modal_rule() {
+        let fedora_venv_only = SystemDepsReport {
+            distro: DistroFamily::FedoraRhel,
+            python_tools_ready: false,
+            ..linux_report()
+        };
+        assert!(!fedora_venv_only.needs_elevation());
+        assert!(linux_recipe_available(&fedora_venv_only));
+
+        let fedora_needs_ort = SystemDepsReport {
+            onnxruntime_ready: false,
+            ..fedora_venv_only.clone()
+        };
+        assert!(!linux_recipe_available(&fedora_needs_ort));
+
+        let arch_needs_ort = SystemDepsReport {
+            distro: DistroFamily::ArchManjaro,
+            ..fedora_needs_ort
+        };
+        assert!(linux_recipe_available(&arch_needs_ort));
+    }
+
+    #[test]
+    fn linux_os_label_matches_pre_m8_modal_text() {
+        assert_eq!(
+            linux_os_label(DistroFamily::ArchManjaro, "manjaro"),
+            "Arch / Manjaro (manjaro)"
+        );
+        assert_eq!(linux_os_label(DistroFamily::Unknown, ""), "Unknown Linux");
     }
 
     #[test]

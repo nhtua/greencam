@@ -1,8 +1,10 @@
-//! Pure, OS-free V4L2 mode ranking and negotiated format validation.
+//! Pure, OS-free capture mode ranking and negotiated format validation
+//! (V4L2 and AVFoundation share the AM-33 ranking; spec §5.1). No `target_os`
+//! cfg: its unit tests run on every OS (spec §4.1).
 
 use std::cmp::Reverse;
 
-use greencam_core::{CaptureReq, FrameFormat, FrameLayout, HostError, YuvColorSpace};
+use greencam_core::{CaptureReq, FrameFormat, FrameLayout, HostError, YuvColorSpace, YuvRange};
 
 use crate::RawCaptureFormat;
 
@@ -209,12 +211,25 @@ pub fn validate_negotiated_format(
             let layout = validate_raw_layout(width, height, bytesperline, FrameFormat::Rgba8Unorm)?;
             Ok((layout, YuvColorSpace::default()))
         }
+        // macOS `420v` / `420f` (spec §5.3): NV12 bytes, limited / full range.
+        RawCaptureFormat::Fmt420v => {
+            let layout = validate_raw_layout(width, height, bytesperline, FrameFormat::Nv12)?;
+            Ok((layout, YuvColorSpace::for_raw_yuv(height)))
+        }
+        RawCaptureFormat::Fmt420y => {
+            let layout = validate_raw_layout(width, height, bytesperline, FrameFormat::Nv12)?;
+            let color = YuvColorSpace {
+                range: YuvRange::Full,
+                ..YuvColorSpace::for_raw_yuv(height)
+            };
+            Ok((layout, color))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use greencam_core::{CaptureReq, FrameFormat, FrameLayout, HostError, YuvColorSpace};
+    use greencam_core::{CaptureReq, FrameFormat, FrameLayout, HostError, YuvColorSpace, YuvRange};
 
     use super::*;
 
@@ -508,6 +523,37 @@ mod tests {
         );
         assert_eq!(
             validate_negotiated_format(RawCaptureFormat::Mjpg, 1920, 0, 0, 1024),
+            Err(HostError::DeviceLost)
+        );
+    }
+
+    #[test]
+    fn macos_420_formats_map_to_nv12_with_limited_and_full_range() {
+        let expected_layout = FrameLayout {
+            width: 1920,
+            height: 1080,
+            stride_bytes: 1984,
+            format: FrameFormat::Nv12,
+        };
+        let (layout, color) =
+            validate_negotiated_format(RawCaptureFormat::Fmt420v, 1920, 1080, 1984, 0)
+                .expect("420v");
+        assert_eq!(layout, expected_layout);
+        assert_eq!(color, YuvColorSpace::for_raw_yuv(1080));
+        assert_eq!(color.range, YuvRange::Limited);
+
+        let (layout, color) =
+            validate_negotiated_format(RawCaptureFormat::Fmt420y, 1920, 1080, 1984, 0)
+                .expect("420f");
+        assert_eq!(layout, expected_layout);
+        assert_eq!(color.range, YuvRange::Full);
+        assert_eq!(color.matrix, YuvColorSpace::for_raw_yuv(1080).matrix);
+
+        let (_, sd) = validate_negotiated_format(RawCaptureFormat::Fmt420y, 640, 480, 640, 0)
+            .expect("420f SD");
+        assert_eq!(sd.matrix, YuvColorSpace::for_raw_yuv(480).matrix);
+        assert_eq!(
+            validate_negotiated_format(RawCaptureFormat::Fmt420v, 1920, 1080, 1919, 0),
             Err(HostError::DeviceLost)
         );
     }

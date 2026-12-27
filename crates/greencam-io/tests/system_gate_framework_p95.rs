@@ -730,9 +730,11 @@ mod linux_system_gate {
 
         let (gate_ns, gate_label) = match diag.raw_format {
             RawCaptureFormat::Mjpg => (SYSTEM_GATE_MJPG_30HZ_P95_NS, "MJPG 30 Hz"),
-            RawCaptureFormat::Yuyv | RawCaptureFormat::Nv12 | RawCaptureFormat::Rgba8 => {
-                (SYSTEM_GATE_RAW_YUV_P95_NS, "raw-YUV")
-            }
+            RawCaptureFormat::Yuyv
+            | RawCaptureFormat::Nv12
+            | RawCaptureFormat::Rgba8
+            | RawCaptureFormat::Fmt420v
+            | RawCaptureFormat::Fmt420y => (SYSTEM_GATE_RAW_YUV_P95_NS, "raw-YUV"),
         };
         let gate_ms = gate_ns as f64 / 1_000_000.0;
 

@@ -17,7 +17,8 @@
 
 use std::borrow::Cow;
 #[cfg(any(test, target_os = "linux"))]
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 
 use greencam_core::{
     Capture, CaptureReq, FrameLayout, HostError, HostPlatform, Output, PermissionState, SinkKind,
@@ -103,12 +104,19 @@ pub fn current_platform() -> HostPlatform {
 /// feed the virtual camera back into itself (spec §6.1B).
 pub fn enumerate_capture_devices() -> Vec<CaptureDeviceInfo> {
     #[cfg_attr(
-        not(all(target_os = "linux", feature = "backend-linux")),
+        not(any(
+            all(target_os = "linux", feature = "backend-linux"),
+            all(target_os = "macos", feature = "backend-macos")
+        )),
         allow(unused_mut)
     )]
     let mut devices = vec![mock_capture_device_info()];
     #[cfg(all(target_os = "linux", feature = "backend-linux"))]
     devices.extend(enumerate_linux_capture_devices());
+    // M8 spec §5.4: AVFoundation devices. M10: apply the self-capture filter
+    // here once GreenCam ships its own macOS virtual camera.
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    devices.extend(crate::macos::capture::enumerate_devices());
     devices
 }
 
@@ -294,7 +302,15 @@ fn platform_probe_capture_permission() -> PermissionState {
     crate::linux::probe_permission(None)
 }
 
-#[cfg(not(all(target_os = "linux", feature = "backend-linux")))]
+#[cfg(all(target_os = "macos", feature = "backend-macos"))]
+fn platform_probe_capture_permission() -> PermissionState {
+    crate::macos::permission::probe()
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", feature = "backend-linux"),
+    all(target_os = "macos", feature = "backend-macos")
+)))]
 fn platform_probe_capture_permission() -> PermissionState {
     PermissionState::Unknown
 }
@@ -369,7 +385,15 @@ fn platform_open_capture(req: CaptureReq) -> Result<OpenedCapture, HostError> {
     })
 }
 
-#[cfg(not(all(target_os = "linux", feature = "backend-linux")))]
+#[cfg(all(target_os = "macos", feature = "backend-macos"))]
+fn platform_open_capture(req: CaptureReq) -> Result<OpenedCapture, HostError> {
+    crate::macos::capture::open(req)
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", feature = "backend-linux"),
+    all(target_os = "macos", feature = "backend-macos")
+)))]
 fn platform_open_capture(_req: CaptureReq) -> Result<OpenedCapture, HostError> {
     Err(HostError::NeedsSystemInstall {
         remediation: Cow::Borrowed(
@@ -450,41 +474,50 @@ pub fn vcam_setup_helper_available() -> bool {
     }
 }
 
-/// Diagnoses OS/distro, kernel, GPU vendor, `v4l2loopback`, `libonnxruntime.so`, `pkexec`, and `sudo`.
+/// Diagnoses the OS-aware dependency report (spec §7.3): OS label, virtual
+/// camera (Linux), ONNX Runtime, Python 3, ONNX tools, and the package manager.
 pub fn diagnose_system_deps() -> crate::setup_helper::SystemDepsReport {
     #[cfg(target_os = "linux")]
     {
         crate::linux::setup_helper::diagnose_system_deps()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
     {
-        crate::setup_helper::SystemDepsReport {
-            distro: crate::setup_helper::DistroFamily::Unknown,
-            distro_id: String::new(),
-            kernel_release: String::new(),
-            gpu_vendor: crate::setup_helper::GpuVendor::Unknown,
-            v4l2loopback_ready: false,
-            onnxruntime_ready: false,
-            python_ready: false,
-            python_tools_ready: false,
-            pkexec_available: false,
-            sudo_available: false,
-        }
+        crate::macos::setup_helper::diagnose_system_deps()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "backend-macos")
+    )))]
+    {
+        crate::setup_helper::SystemDepsReport::empty(current_platform())
     }
 }
 
 /// Runs the user-initiated system dependency installer, streaming progress & log lines.
 pub fn run_system_deps_setup_streaming(
     password: Option<String>,
-    #[cfg_attr(target_os = "linux", allow(unused_mut))] mut on_event: impl FnMut(
-        crate::setup_helper::SetupEvent,
-    ),
+    #[cfg_attr(
+        any(
+            target_os = "linux",
+            all(target_os = "macos", feature = "backend-macos")
+        ),
+        allow(unused_mut)
+    )]
+    mut on_event: impl FnMut(crate::setup_helper::SetupEvent),
 ) {
     #[cfg(target_os = "linux")]
     {
         crate::linux::setup_helper::run_system_deps_setup_streaming(password, on_event);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    {
+        crate::macos::setup_helper::run_system_deps_setup_streaming(password, on_event);
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "backend-macos")
+    )))]
     {
         let _ = password;
         on_event(crate::setup_helper::SetupEvent::Finished(
@@ -501,11 +534,55 @@ pub fn run_system_deps_setup() -> crate::setup_helper::SetupResult {
     {
         crate::linux::setup_helper::run_system_deps_setup()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    {
+        crate::macos::setup_helper::run_system_deps_setup()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "backend-macos")
+    )))]
     {
         crate::setup_helper::SetupResult::Unsupported {
             message: "Automated system dependency setup is currently Linux-only.".to_owned(),
         }
+    }
+}
+
+/// ONNX Runtime shared library for `greencam_ai::ep::set_runtime_library_hint`
+/// (spec §7.4): `ORT_DYLIB_PATH` when it names a file, then the platform
+/// folders (Linux: the installer's `ORT_SEARCH_DIRS`; macOS: Homebrew
+/// prefixes, filled by M8 Task 15). `None` when not found.
+pub fn onnxruntime_library_path() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux::setup_helper::onnxruntime_library_path()
+    }
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    {
+        crate::macos::setup_helper::onnxruntime_library_path()
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "macos", feature = "backend-macos")
+    )))]
+    {
+        None
+    }
+}
+
+/// Python 3 interpreter for `ModelManager::with_python_exe` (spec §7.4):
+/// the onnxsim venv `bin/python` first, then platform interpreters. `None`
+/// makes the Model Manager error name the Dependencies Installer.
+/// Linux returns `None` until M8 Task 15/16 fills the lookup.
+pub fn python3_path() -> Option<PathBuf> {
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    {
+        crate::macos::setup_helper::python3_path()
+    }
+    #[cfg(not(all(target_os = "macos", feature = "backend-macos")))]
+    {
+        None
     }
 }
 

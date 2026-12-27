@@ -8,22 +8,35 @@ use greencam_core::{FrameFormat, FrameLayout, YuvColorSpace};
 
 pub mod host;
 pub mod mock;
+pub mod negotiate;
+// Used by the macOS capture backend (M8 Task 13); its unit tests run on every
+// OS. Task 13 narrows this to `cfg_attr(not(all(target_os = "macos",
+// feature = "backend-macos")), allow(dead_code))` once `poll` calls it.
+#[allow(dead_code)]
+mod plane_copy;
 pub mod preview;
+mod python_tools;
 pub mod setup_helper;
+#[cfg(feature = "desktop-shell")]
+pub mod shell;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(all(target_os = "macos", feature = "backend-macos"))]
+mod macos;
 
 /// M5 Task 2 (spec §6.1B): the OS-blind host facade `greencam-ui` uses to
 /// enumerate/open devices and sinks without any `target_os` cfg of its own.
 pub use host::{
     create_output_sink, current_platform, diagnose_system_deps, enumerate_capture_devices,
-    enumerate_output_sinks, open_capture, probe_capture_permission, run_system_deps_setup,
-    run_system_deps_setup_streaming, vcam_setup_helper_available, CaptureDeviceInfo,
-    OutputSinkDescriptor, MOCK_DEVICE_ID, PIPEWIRE_SINK_ID, PREVIEW_SINK_ID, V4L2LOOPBACK_SINK_ID,
+    enumerate_output_sinks, onnxruntime_library_path, open_capture, probe_capture_permission,
+    python3_path, run_system_deps_setup, run_system_deps_setup_streaming,
+    vcam_setup_helper_available, CaptureDeviceInfo, OutputSinkDescriptor, MOCK_DEVICE_ID,
+    PIPEWIRE_SINK_ID, PREVIEW_SINK_ID, V4L2LOOPBACK_SINK_ID,
 };
 pub use setup_helper::{
-    preview_install_command, DistroFamily, GpuVendor, SetupEvent, SetupResult, SystemDepsReport,
+    linux_os_label, linux_recipe_available, preview_install_command, DistroFamily, GpuVendor,
+    SetupEvent, SetupResult, SystemDepsReport,
 };
 
 #[cfg(all(target_os = "linux", feature = "backend-linux"))]
@@ -42,6 +55,12 @@ pub enum RawCaptureFormat {
     Nv12,
     Mjpg,
     Rgba8,
+    /// macOS `420v` (`kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`): NV12
+    /// bytes, limited range (01 §4, M8 spec §5.3).
+    Fmt420v,
+    /// macOS `420f` (`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`): NV12
+    /// bytes, full range (01 §4 name, M8 spec §5.3).
+    Fmt420y,
 }
 
 impl RawCaptureFormat {
@@ -56,6 +75,17 @@ impl RawCaptureFormat {
             | FrameFormat::PlanarYuv420
             | FrameFormat::PlanarYuv422
             | FrameFormat::PlanarYuv444 => None,
+        }
+    }
+
+    /// Staging encoding of formats copied as-is (no decode). `None` for
+    /// `Mjpg`: its decoded subsampling decides ([`MjpgSubsampling`]).
+    pub const fn ingest_encoding(self) -> Option<IngestEncoding> {
+        match self {
+            Self::Yuyv => Some(IngestEncoding::Yuyv),
+            Self::Nv12 | Self::Fmt420v | Self::Fmt420y => Some(IngestEncoding::Nv12),
+            Self::Rgba8 => Some(IngestEncoding::Rgba8),
+            Self::Mjpg => None,
         }
     }
 }
@@ -167,5 +197,30 @@ mod tests {
             RawCaptureFormat::from_frame_format(FrameFormat::Bgra8Unorm),
             None
         );
+    }
+
+    #[test]
+    fn raw_capture_format_ingest_encoding_maps_macos_420_to_nv12() {
+        assert_eq!(
+            RawCaptureFormat::Fmt420v.ingest_encoding(),
+            Some(IngestEncoding::Nv12)
+        );
+        assert_eq!(
+            RawCaptureFormat::Fmt420y.ingest_encoding(),
+            Some(IngestEncoding::Nv12)
+        );
+        assert_eq!(
+            RawCaptureFormat::Nv12.ingest_encoding(),
+            Some(IngestEncoding::Nv12)
+        );
+        assert_eq!(
+            RawCaptureFormat::Yuyv.ingest_encoding(),
+            Some(IngestEncoding::Yuyv)
+        );
+        assert_eq!(
+            RawCaptureFormat::Rgba8.ingest_encoding(),
+            Some(IngestEncoding::Rgba8)
+        );
+        assert_eq!(RawCaptureFormat::Mjpg.ingest_encoding(), None);
     }
 }

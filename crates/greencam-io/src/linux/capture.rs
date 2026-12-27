@@ -16,10 +16,6 @@ use nix::sys::stat::Mode;
 
 use super::cancel::{CancelHandle, WaitOutcome};
 use super::mjpg::MjpgDecoder;
-use super::negotiate::{
-    clamp_fps_to_range, discrete_interval_to_fps, interval_to_fps_range, rank_candidates,
-    validate_negotiated_format, CaptureModeCandidate,
-};
 use super::v4l2_sys::{
     self, v4l2_buffer, v4l2_captureparm, v4l2_fmtdesc, v4l2_format, v4l2_format_union, v4l2_fract,
     v4l2_frmivalenum, v4l2_frmsizeenum, v4l2_pix_format, v4l2_requestbuffers, v4l2_streamparm,
@@ -30,6 +26,10 @@ use super::v4l2_sys::{
     V4L2_MEMORY_MMAP, V4L2_PIX_FMT_MJPEG, V4L2_PIX_FMT_NV12, V4L2_PIX_FMT_YUYV,
 };
 use super::{enumerate_devices, errno_to_host_error, probe_permission, select_device};
+use crate::negotiate::{
+    clamp_fps_to_range, discrete_interval_to_fps, interval_to_fps_range, rank_candidates,
+    validate_negotiated_format, CaptureModeCandidate,
+};
 use crate::{CaptureDiagnostics, IngestEncoding, LinuxCaptureDevice, RawCaptureFormat};
 
 const RING_BUFFER_COUNT: u32 = 4;
@@ -139,7 +139,7 @@ fn format_to_fourcc(format: RawCaptureFormat) -> Option<u32> {
         RawCaptureFormat::Yuyv => Some(V4L2_PIX_FMT_YUYV),
         RawCaptureFormat::Nv12 => Some(V4L2_PIX_FMT_NV12),
         RawCaptureFormat::Mjpg => Some(V4L2_PIX_FMT_MJPEG),
-        RawCaptureFormat::Rgba8 => None,
+        RawCaptureFormat::Rgba8 | RawCaptureFormat::Fmt420v | RawCaptureFormat::Fmt420y => None,
     }
 }
 
@@ -731,6 +731,10 @@ impl<B: V4l2Backend> V4l2Capture<B> {
                 ),
                 RawCaptureFormat::Yuyv => (None, IngestEncoding::Yuyv, "raw-yuv-zero-copy"),
                 RawCaptureFormat::Nv12 => (None, IngestEncoding::Nv12, "raw-yuv-zero-copy"),
+                // macOS-only formats: `fourcc_to_format` never yields them on V4L2.
+                RawCaptureFormat::Fmt420v | RawCaptureFormat::Fmt420y => {
+                    (None, IngestEncoding::Nv12, "raw-yuv-zero-copy")
+                }
                 RawCaptureFormat::Rgba8 => (None, IngestEncoding::Rgba8, "raw-rgba-zero-copy"),
             };
 
@@ -867,7 +871,11 @@ impl<B: V4l2Backend> V4l2Capture<B> {
                         Err(_) => DecodeOutcome::Corrupt,
                     }
                 }
-                RawCaptureFormat::Yuyv | RawCaptureFormat::Nv12 | RawCaptureFormat::Rgba8 => {
+                RawCaptureFormat::Yuyv
+                | RawCaptureFormat::Nv12
+                | RawCaptureFormat::Rgba8
+                | RawCaptureFormat::Fmt420v
+                | RawCaptureFormat::Fmt420y => {
                     let needed = active.layout.byte_len();
                     if dst.len() < needed {
                         DecodeOutcome::DstTooSmall
@@ -1084,7 +1092,7 @@ mod tests {
                     let bpl = self.bytesperline_override.unwrap_or(width * 2);
                     (bpl, bpl * height)
                 }
-                RawCaptureFormat::Nv12 => {
+                RawCaptureFormat::Nv12 | RawCaptureFormat::Fmt420v | RawCaptureFormat::Fmt420y => {
                     let bpl = self.bytesperline_override.unwrap_or(width);
                     (bpl, bpl * height + bpl * height.div_ceil(2))
                 }
