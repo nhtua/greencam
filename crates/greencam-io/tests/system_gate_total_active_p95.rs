@@ -4,8 +4,9 @@
 //! - raw YUV capture: total active p95 <= 11.5 ms (`SYSTEM_GATE_RAW_YUV_P95_NS`)
 //! - MJPG 30 Hz capture: total active p95 <= 22.0 ms (`SYSTEM_GATE_MJPG_30HZ_P95_NS`)
 //!
-//! * `system_gate_total_active_p95` — the M6 gate: default device, capture +
-//!   render total only.
+//! * `system_gate_total_active_p95` — the M6 gate: default device, busy
+//!   capture fill + render total over real camera frames; asserts the AI
+//!   worker produced inference samples.
 //! * `host_capture_total_active_p95` — the OS-blind M8 row: first real device
 //!   from `enumerate_capture_devices()` through `open_capture`, pack / readback
 //!   ring → `MockOutput`, with `Capture`, `Composite`, `Output`, and
@@ -85,7 +86,7 @@ fn report_stage(name: &str, summary: StageSummary) {
 /// AI worker's inference timing ring.
 struct LiveMatting {
     engine: RenderEngine,
-    ai_engine: InferenceEngine,
+    ai_engine: Arc<InferenceEngine>,
     cfg: PipelineConfig,
     inference_ring: Arc<StageTimingRing>,
 }
@@ -132,12 +133,20 @@ fn setup_live_matting(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
-    let ai_engine = InferenceEngine::spawn(input_rx, producers, models_dir);
+    let ai_engine = Arc::new(InferenceEngine::spawn(input_rx, producers, models_dir));
+    // Wake the worker per model-input frame, as the app does
+    // (`greencam-ui` `pipeline.rs`); a no-op hook leaves it asleep after the
+    // first command-triggered inference.
+    let wake_ai = Arc::downgrade(&ai_engine);
     engine.attach_ai_channels(
         input_tx,
         bus.matting,
         ModelInputPreset::M256,
-        Box::new(|| {}),
+        Box::new(move || {
+            if let Some(eng) = wake_ai.upgrade() {
+                eng.notify_input_ready();
+            }
+        }),
         Box::new(|| {}),
     );
     ai_engine.set_model(ModelReloadKey {
@@ -186,20 +195,31 @@ fn system_gate_total_active_p95() {
         mut engine,
         ai_engine,
         cfg,
-        ..
+        inference_ring,
     } = setup_live_matting(opened.layout, model);
 
     let mut writer = engine.ingest_mut().writer();
     let mut total_hist = StageHistogram::new();
+    let mut inference_hist = StageHistogram::new();
 
+    // Each iteration waits for a real camera frame; only the busy fill +
+    // render time counts (design doc §5 busy-time definition).
     for _ in 0..FRAMES {
+        let cap_ns = fill_timed(&mut engine, &mut writer, &mut *capture);
         let t0 = Instant::now();
-        let _ = writer.fill_from_capture(&mut *capture);
-        let _ = engine.render_frame(&cfg, &[]);
-        total_hist.record_ns(t0.elapsed().as_nanos() as u32);
+        engine
+            .render_frame(&cfg, &[])
+            .expect("real-capture frame should render");
+        total_hist.record_ns(cap_ns.saturating_add(elapsed_ns(t0)));
+        inference_ring.drain_into(&mut inference_hist);
     }
+    inference_ring.drain_into(&mut inference_hist);
 
     let summary = total_hist.summary().expect("300 samples");
+    let inference = inference_hist
+        .summary()
+        .expect("no inference samples during the measured loop");
+    report_stage("StageId::Inference (AI worker)", inference);
     println!(
         "system_gate_total_active_p95 (mjpg={is_mjpg}, gate={:.2} ms): median={:.2} ms, p95={:.2} ms",
         gate_ns as f64 / 1_000_000.0,
@@ -213,7 +233,9 @@ fn system_gate_total_active_p95() {
     );
 
     engine.detach_ai_channels();
-    ai_engine.shutdown();
+    Arc::into_inner(ai_engine)
+        .expect("wake hook released on detach")
+        .shutdown();
 }
 
 /// Fills one real-capture frame and returns the cost of the successful fill
@@ -384,7 +406,9 @@ fn host_capture_total_active_p95() {
     );
 
     engine.detach_ai_channels();
-    ai_engine.shutdown();
+    Arc::into_inner(ai_engine)
+        .expect("wake hook released on detach")
+        .shutdown();
 
     assert_eq!(total.count, FRAMES as u64);
     assert!(
