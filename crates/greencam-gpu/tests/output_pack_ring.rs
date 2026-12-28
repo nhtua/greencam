@@ -16,7 +16,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use greencam_core::{
     Capture, CaptureReq, FrameFormat, FrameLayout, FrameSeq, HostError, MockCapture,
@@ -1139,7 +1139,8 @@ fn passthrough_config() -> PipelineConfig {
 }
 
 /// Pumps the ring (publishing completed maps) until `target_seq` is consumed
-/// with exact bytes. Bounded: panics after ~5 s if the readback never lands.
+/// with exact bytes. Bounded by wall-clock time so slow software adapters
+/// (WARP / lavapipe under parallel test load) never time out prematurely.
 fn pump_consume(
     engine: &mut RenderEngine,
     reader: &OutputReadbackReader,
@@ -1147,8 +1148,10 @@ fn pump_consume(
     expected: &[u8],
     target_seq: u64,
 ) {
+    const READBACK_TIMEOUT: Duration = Duration::from_secs(10);
     let device = engine.ctx().device().clone();
-    for attempt in 0..5000u32 {
+    let deadline = Instant::now() + READBACK_TIMEOUT;
+    loop {
         if let Some(ring) = engine.output_ring_mut() {
             ring.poll_and_publish(&device);
         }
@@ -1173,12 +1176,11 @@ fn pump_consume(
             );
             return;
         }
-        if attempt % 32 == 0 {
-            let _ = device.poll(wgpu::PollType::Poll);
-            std::thread::sleep(Duration::from_millis(1));
+        if Instant::now() >= deadline {
+            panic!("readback for seq {target_seq} never published within {READBACK_TIMEOUT:?}");
         }
+        std::thread::sleep(Duration::from_millis(1));
     }
-    panic!("readback for seq {target_seq} never published");
 }
 
 /// (a) 300 steady-state frames through `RenderEngine` + ring + reader produce
@@ -1500,7 +1502,8 @@ fn stretch_two_slot_mode_caps_in_flight_and_engine_honors_depth() {
     ctx.queue().submit([encoder.finish()]);
     let device = ctx.device().clone();
     let mut latest_seq = 0u64;
-    for attempt in 0..5000u32 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
         ring.poll_and_publish(&device);
         if let Some((seq, _)) = reader.try_consume(|frame| {
             assert_eq!(frame.layout, layout);
@@ -1511,10 +1514,10 @@ fn stretch_two_slot_mode_caps_in_flight_and_engine_honors_depth() {
                 break;
             }
         }
-        if attempt % 32 == 0 {
-            let _ = device.poll(wgpu::PollType::Poll);
-            std::thread::sleep(Duration::from_millis(1));
+        if Instant::now() >= deadline {
+            break;
         }
+        std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(latest_seq, 2, "latest-frame-wins delivers seq 2");
     ring.poll_and_publish(&device);

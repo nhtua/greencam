@@ -397,10 +397,13 @@ fn control_and_render<'a>(
 }
 
 /// Pumps the attached ring until one published frame is delivered to `sink`
-/// (headless determinism: every frame lands; bounded ~5 s).
+/// (headless determinism: every frame lands; bounded by wall-clock time so
+/// slow software adapters never time out prematurely).
 fn pump_deliver(engine: &mut RenderEngine, reader: &OutputReadbackReader, sink: &mut MockOutput) {
+    const READBACK_TIMEOUT: Duration = Duration::from_secs(10);
     let device = engine.ctx().device().clone();
-    for attempt in 0..5_000u32 {
+    let deadline = Instant::now() + READBACK_TIMEOUT;
+    loop {
         if let Some(ring) = engine.output_ring_mut() {
             ring.poll_and_publish(&device);
         }
@@ -409,11 +412,11 @@ fn pump_deliver(engine: &mut RenderEngine, reader: &OutputReadbackReader, sink: 
             Some(Err(err)) => panic!("mock output submit failed: {err:?}"),
             None => {}
         }
-        if attempt % 32 == 0 {
-            std::thread::sleep(Duration::from_millis(1));
+        if Instant::now() >= deadline {
+            panic!("readback never published within {READBACK_TIMEOUT:?} (headless stall)");
         }
+        std::thread::sleep(Duration::from_millis(1));
     }
-    panic!("readback never published (headless stall)");
 }
 
 fn report_stage(name: &str, summary: greencam_core::StageSummary) {

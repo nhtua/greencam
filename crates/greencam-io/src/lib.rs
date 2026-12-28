@@ -11,16 +11,18 @@ pub mod host;
 pub mod mf_map;
 pub mod mock;
 pub mod negotiate;
-// Pure AVFoundation mapping tables and frame mailbox (M8 Task 13) and the
-// stride-aware plane copy `poll` uses. Called only by the macOS capture
-// backend; their unit tests run on every OS (spec §4.1).
+// Pure AVFoundation mapping tables (M8 Task 13). Called only by the macOS
+// capture backend; unit tests run on every OS (spec §4.1).
 #[cfg_attr(
     not(all(target_os = "macos", feature = "backend-macos")),
     allow(dead_code)
 )]
 mod avfoundation_map;
+// Pure stride-aware plane copies used by macOS (`copy_nv12`) and Windows
+// (`copy_nv12`, `copy_plane_lock`, `copy_plane_lock2d`). Only the Windows
+// backend exercises every helper; unit tests run on every OS (M8 spec §4.1).
 #[cfg_attr(
-    not(all(target_os = "macos", feature = "backend-macos")),
+    not(all(target_os = "windows", feature = "backend-windows")),
     allow(dead_code)
 )]
 mod plane_copy;
