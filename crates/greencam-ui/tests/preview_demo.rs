@@ -130,6 +130,14 @@ fn next_arrival(
                     "no capture arrival within {ARRIVAL_TIMEOUT:?}"
                 );
                 session.tick_render().expect("idle tick_render");
+                // Drain in-flight work before looping so slow software adapters
+                // (WARP / lavapipe) return ingest slots instead of building an
+                // unbounded queue backlog.
+                let _ = session
+                    .engine()
+                    .ctx()
+                    .device()
+                    .poll(wgpu::PollType::wait_indefinitely());
             }
             Err(RecvTimeoutError::Disconnected) => panic!("capture thread wake channel closed"),
         }

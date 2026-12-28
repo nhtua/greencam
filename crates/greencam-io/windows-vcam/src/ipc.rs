@@ -303,8 +303,8 @@ impl IpcReader {
                 let fps = h.fps.load(Ordering::Acquire);
                 if (2..=VCAM_MAX_WIDTH).contains(&w)
                     && (2..=VCAM_MAX_HEIGHT).contains(&ht)
-                    && w % 2 == 0
-                    && ht % 2 == 0
+                    && w.is_multiple_of(2)
+                    && ht.is_multiple_of(2)
                     && stride >= w
                     && fps <= 240
                 {

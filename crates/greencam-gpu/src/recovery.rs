@@ -1549,14 +1549,18 @@ mod tests {
         if supports {
             // The readback is non-blocking: frame N's queries are resolved
             // only after its command buffer completes (GPU-1 fence), then
-            // copied and mapped by later pumps. Render until the ring
-            // completes, giving the GPU time like a real frame interval.
+            // copied and mapped by later pumps. Wait between frames in the test
+            // so slow software adapters (WARP / lavapipe) complete the fence
+            // and map instead of saturating the queue across 50 rapid submits.
             for _ in 0..50 {
                 engine.render_frame(&cfg, &[]).expect("blit frame");
                 if engine.last_layer_timings().is_some() {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(2));
+                let _ = engine
+                    .ctx()
+                    .device()
+                    .poll(wgpu::PollType::wait_indefinitely());
             }
             let timings = engine
                 .last_layer_timings()
@@ -2073,12 +2077,17 @@ mod tests {
             .collect();
 
         // Render until the 2-slot readback ring completes an attribution.
+        // Wait between frames in the test so software adapters (WARP / lavapipe)
+        // finish each fence/map before the next frame saturates the queue.
         for _ in 0..50 {
             engine.render_frame(&cfg, &inputs).expect("frame");
             if engine.last_layer_timings().is_some() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(2));
+            let _ = engine
+                .ctx()
+                .device()
+                .poll(wgpu::PollType::wait_indefinitely());
         }
         let timings = engine
             .last_layer_timings()

@@ -150,7 +150,7 @@ pub struct VcamShmLayout {
 }
 
 const _: () = assert!(VCAM_SLOT_BYTES == 3_110_400);
-const _: () = assert!(VCAM_SLOT_BYTES % 8 == 0);
+const _: () = assert!(VCAM_SLOT_BYTES.is_multiple_of(8));
 const _: () = assert!(size_of::<VcamCtrlPage>() == 64);
 const _: () = assert!(align_of::<VcamCtrlPage>() == 64);
 const _: () = assert!(offset_of!(VcamCtrlPage, consumer_attached) == 8);
