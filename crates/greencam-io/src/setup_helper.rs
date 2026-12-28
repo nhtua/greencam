@@ -98,6 +98,15 @@ pub struct SystemDepsReport {
     pub sudo_available: bool,
 }
 
+/// Package manager missing when Python 3 is not installed (M8 spec §7.3, Windows §8.3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PackageManagerHint {
+    /// macOS: Python 3 is missing and Homebrew is not installed.
+    Homebrew,
+    /// Windows: Python 3 is missing and `winget` is not available.
+    Winget,
+}
+
 impl SystemDepsReport {
     /// A report with nothing detected: no recipe, nothing ready, Unknown
     /// distro. Platform backends start from it and fill what they diagnose.
@@ -134,14 +143,28 @@ impl SystemDepsReport {
     }
 
     /// `true` when at least one privileged OS package or kernel-module step is
-    /// needed. Always `false` on macOS: Homebrew and the venv run as the user
-    /// (spec §7.3).
+    /// needed. Always `false` on macOS and Windows: per-user installs run
+    /// without elevation (spec §7.3, Windows §8.3).
     #[must_use]
     pub const fn needs_elevation(&self) -> bool {
-        if matches!(self.platform, HostPlatform::MacOs) {
+        if matches!(self.platform, HostPlatform::MacOs | HostPlatform::Windows) {
             return false;
         }
         !self.vcam_ok() || !self.onnxruntime_ready || !self.python_ready
+    }
+
+    /// Returns the missing package manager hint when Python 3 cannot be
+    /// installed automatically (macOS Homebrew, Windows `winget`).
+    #[must_use]
+    pub const fn missing_package_manager_hint(&self) -> Option<PackageManagerHint> {
+        if self.python_ready || self.package_manager_ready {
+            return None;
+        }
+        match self.platform {
+            HostPlatform::MacOs => Some(PackageManagerHint::Homebrew),
+            HostPlatform::Windows => Some(PackageManagerHint::Winget),
+            HostPlatform::Linux | HostPlatform::Unknown => None,
+        }
     }
 
     /// `true` when the modal must show the brew.sh install command: macOS,
@@ -149,17 +172,18 @@ impl SystemDepsReport {
     /// recipe then skips the Python line.
     #[must_use]
     pub const fn homebrew_missing_for_python(&self) -> bool {
-        matches!(self.platform, HostPlatform::MacOs)
-            && !self.python_ready
-            && !self.package_manager_ready
+        matches!(
+            self.missing_package_manager_hint(),
+            Some(PackageManagerHint::Homebrew)
+        )
     }
 
     /// `true` when the only missing items cannot be installed here: Python 3
-    /// needs Homebrew, which is missing, and the ONNX Runtime needs nothing.
-    /// The modal keeps the Homebrew hint and hides Install.
+    /// needs a missing package manager, and ONNX Runtime needs nothing.
+    /// The modal keeps the package-manager hint and hides Install.
     #[must_use]
     pub const fn install_blocked(&self) -> bool {
-        self.homebrew_missing_for_python() && self.onnxruntime_ready
+        self.missing_package_manager_hint().is_some() && self.onnxruntime_ready
     }
 }
 
@@ -276,6 +300,36 @@ pub fn parse_brew_progress(line: &str) -> Option<(f32, &'static str)> {
     }
 }
 
+/// Maps one Windows installer output line to an approximate `(fraction, stage)`
+/// using the `==> GreenCam:` markers emitted by [`windows_recipe`] (spec §8.3).
+#[must_use]
+pub fn parse_windows_progress(line: &str) -> Option<(f32, &'static str)> {
+    let line = line.trim_start();
+    if line.starts_with(windows_recipe::MARK_DOWNLOAD_ORT) {
+        Some((0.10, "Downloading ONNX Runtime…"))
+    } else if line.starts_with(windows_recipe::MARK_VERIFY_ORT) {
+        Some((0.28, "Verifying ONNX Runtime…"))
+    } else if line.starts_with(windows_recipe::MARK_DOWNLOAD_WEBGPU_EP) {
+        Some((0.36, "Downloading WebGPU Plugin EP…"))
+    } else if line.starts_with(windows_recipe::MARK_VERIFY_WEBGPU_EP) {
+        Some((0.48, "Verifying WebGPU Plugin EP…"))
+    } else if line.starts_with(windows_recipe::MARK_EXTRACT_ORT) {
+        Some((0.55, "Extracting ONNX Runtime…"))
+    } else if line.starts_with(windows_recipe::MARK_EXTRACT_WEBGPU_EP) {
+        Some((0.62, "Extracting WebGPU Plugin EP…"))
+    } else if line.starts_with(windows_recipe::MARK_DONE_ORT) {
+        Some((0.70, "ONNX Runtime installed"))
+    } else if line.starts_with(windows_recipe::MARK_INSTALL_PYTHON) {
+        Some((0.78, "Installing Python 3.12…"))
+    } else if line.starts_with(windows_recipe::MARK_DONE_PYTHON) {
+        Some((0.92, "Python 3.12 installed"))
+    } else if line.starts_with(windows_recipe::MARK_SKIP_PYTHON) {
+        Some((0.92, "Skipped Python 3.12 (winget unavailable)"))
+    } else {
+        None
+    }
+}
+
 const USER_VENV_PREVIEW: &str = "\
 # User-space ONNX tools (runs without sudo)\n\
 python3 -m venv --clear \"${XDG_CACHE_HOME:-$HOME/.cache}/greencam/onnxsim-venv\"\n\
@@ -284,8 +338,20 @@ python3 -m venv --clear \"${XDG_CACHE_HOME:-$HOME/.cache}/greencam/onnxsim-venv\
 /// Returns the human-readable shell script preview if an automated recipe applies.
 #[must_use]
 pub fn preview_install_command(report: &SystemDepsReport) -> Option<String> {
-    let mut preview = build_install_script(report).ok()?;
-    if !report.python_tools_ready {
+    let base_dir = if matches!(report.platform, HostPlatform::Windows) {
+        std::env::var_os("LOCALAPPDATA")
+    } else {
+        std::env::var_os("HOME")
+    };
+    preview_install_command_with_home(report, base_dir.as_deref())
+}
+
+fn preview_install_command_with_home(
+    report: &SystemDepsReport,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    let mut preview = build_install_script_with_home(report, home).ok()?;
+    if !report.python_tools_ready && !matches!(report.platform, HostPlatform::Windows) {
         if !preview.is_empty() && !preview.ends_with('\n') {
             preview.push('\n');
         }
@@ -417,25 +483,47 @@ pub const fn arch_onnxruntime_pkg(gpu_vendor: GpuVendor) -> &'static str {
 /// **Arch / Manjaro** recipe executes privileged commands; unverified distros
 /// return `Err(SetupResult::Unsupported { .. })` with exact manual guidance.
 pub fn build_install_script(report: &SystemDepsReport) -> Result<String, SetupResult> {
+    let base_dir = if matches!(report.platform, HostPlatform::Windows) {
+        std::env::var_os("LOCALAPPDATA")
+    } else {
+        std::env::var_os("HOME")
+    };
+    build_install_script_with_home(report, base_dir.as_deref())
+}
+
+fn build_install_script_with_home(
+    report: &SystemDepsReport,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<String, SetupResult> {
     if report.all_ready() {
         return Err(SetupResult::AlreadyReady);
     }
-    // macOS before the elevation check: `needs_elevation()` is always false
-    // there, yet the user-level recipe still has steps (spec §7.3).
+    // macOS/Windows before the elevation check: `needs_elevation()` is always
+    // false there, yet the user-level recipe still has steps (spec §7.3, §8.3).
     if matches!(report.platform, HostPlatform::MacOs) {
-        let home = std::env::var_os("HOME")
+        let home = home
             .filter(|h| !h.is_empty())
             .ok_or_else(|| SetupResult::Failed {
                 message: "HOME is not set: cannot locate the ONNX Runtime install folder."
                     .to_owned(),
             })?;
-        let ort_home = macos_recipe::ort_home(&macos_recipe::app_data_dir(Path::new(&home)));
+        let ort_home = macos_recipe::ort_home(&macos_recipe::app_data_dir(Path::new(home)));
         let brew = macos_recipe::homebrew_path(macos_recipe::is_executable);
         return Ok(macos_recipe::install_script(
             report,
             &ort_home,
             brew.as_deref(),
         ));
+    }
+    if matches!(report.platform, HostPlatform::Windows) {
+        let local_app_data = home
+            .filter(|h| !h.is_empty())
+            .ok_or_else(|| SetupResult::Failed {
+                message: "LOCALAPPDATA is not set: cannot locate the ONNX Runtime install folder."
+                    .to_owned(),
+            })?;
+        let app_data_dir = windows_recipe::app_data_dir(Path::new(local_app_data));
+        return Ok(windows_recipe::install_script(report, &app_data_dir, None));
     }
     if !report.needs_elevation() {
         return Ok(String::new());
@@ -505,7 +593,8 @@ pub fn build_install_script(report: &SystemDepsReport) -> Result<String, SetupRe
 #[cfg_attr(
     not(any(
         target_os = "linux",
-        all(target_os = "macos", feature = "backend-macos")
+        all(target_os = "macos", feature = "backend-macos"),
+        all(target_os = "windows", feature = "backend-windows")
     )),
     allow(dead_code)
 )]
@@ -821,6 +910,291 @@ pub mod macos_recipe {
             }
         }
         script
+    }
+}
+
+/// Windows Dependencies Installer recipe and lookups (M8/M9 spec §8.1–§8.4).
+/// Pure and OS-blind so unit tests run on every OS;
+/// `crate::windows::setup_helper` drives it on Windows.
+///
+/// The ONNX Runtime and WebGPU Plugin EP constants are the single source for
+/// the app: `scripts/bootstrap/Windows.ps1` must carry the same values
+/// (`bootstrap_script_matches_windows_ort_constants` checks it).
+pub mod windows_recipe {
+    use std::path::{Path, PathBuf};
+
+    use super::SystemDepsReport;
+
+    /// Microsoft ONNX Runtime release installed on Windows x64 (spec §8.1).
+    pub const ORT_VERSION: &str = "1.32.0";
+    /// Release archive URL (`onnxruntime-win-x64-<ORT_VERSION>.zip`).
+    pub const ORT_URL: &str = "https://github.com/microsoft/onnxruntime/releases/download/v1.32.0/onnxruntime-win-x64-1.32.0.zip";
+    /// SHA-256 of [`ORT_URL`]; any mismatch fails the install.
+    pub const ORT_SHA256: &str = "aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127";
+    /// Core runtime DLL inside `%ORT_HOME%\lib`.
+    pub const ORT_LIB_NAME: &str = "onnxruntime.dll";
+
+    /// Microsoft WebGPU Plugin EP NuGet version (spec §8.1).
+    pub const WEBGPU_EP_VERSION: &str = "0.6.0";
+    /// NuGet `.nupkg` URL for `Microsoft.ML.OnnxRuntime.EP.WebGpu`.
+    pub const WEBGPU_EP_URL: &str = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.ep.webgpu/0.6.0/microsoft.ml.onnxruntime.ep.webgpu.0.6.0.nupkg";
+    /// SHA-256 of [`WEBGPU_EP_URL`]; any mismatch fails the install.
+    pub const WEBGPU_EP_SHA256: &str =
+        "ec1123d85edff3dd4aa6ed40adcf55df6d69c60319f4430732d930e3db5f83e7";
+    /// WebGPU Plugin EP DLL inside `%ORT_HOME%\lib`.
+    pub const WEBGPU_EP_LIB_NAME: &str = "onnxruntime_providers_webgpu.dll";
+
+    /// Progress markers printed by [`install_script`];
+    /// [`super::parse_windows_progress`] maps them.
+    pub const MARK_DOWNLOAD_ORT: &str = "==> GreenCam: downloading ONNX Runtime";
+    pub const MARK_VERIFY_ORT: &str = "==> GreenCam: verifying ONNX Runtime";
+    pub const MARK_DOWNLOAD_WEBGPU_EP: &str = "==> GreenCam: downloading WebGPU Plugin EP";
+    pub const MARK_VERIFY_WEBGPU_EP: &str = "==> GreenCam: verifying WebGPU Plugin EP";
+    pub const MARK_EXTRACT_ORT: &str = "==> GreenCam: extracting ONNX Runtime";
+    pub const MARK_EXTRACT_WEBGPU_EP: &str = "==> GreenCam: extracting WebGPU Plugin EP";
+    pub const MARK_DONE_ORT: &str = "==> GreenCam: ONNX Runtime installed";
+    pub const MARK_INSTALL_PYTHON: &str = "==> GreenCam: installing Python 3.12";
+    pub const MARK_DONE_PYTHON: &str = "==> GreenCam: Python 3.12 installed";
+    pub const MARK_SKIP_PYTHON: &str = "==> GreenCam: Python 3.12 skipped";
+
+    /// Windows `data_local_dir` matching `greencam_core::APP_DIRS_ID`:
+    /// `<LOCALAPPDATA>\greencam\GreenCam\data` (D7).
+    #[must_use]
+    pub fn app_data_dir(local_app_data: &Path) -> PathBuf {
+        let (_qualifier, organization, application) = greencam_core::APP_DIRS_ID;
+        local_app_data
+            .join(organization)
+            .join(application)
+            .join("data")
+    }
+
+    /// `%ORT_HOME%` = `<data_local_dir>\runtime\onnxruntime-<ORT_VERSION>`.
+    #[must_use]
+    pub fn ort_home(data_dir: &Path) -> PathBuf {
+        data_dir
+            .join("runtime")
+            .join(format!("onnxruntime-{ORT_VERSION}"))
+    }
+
+    /// `%LOCALAPPDATA%\greencam\GreenCam\cache\onnxsim-venv` derived from
+    /// `data_dir` when its parent exists.
+    #[must_use]
+    pub fn onnxsim_venv_dir(data_dir: &Path) -> PathBuf {
+        data_dir
+            .parent()
+            .unwrap_or(data_dir)
+            .join("cache")
+            .join("onnxsim-venv")
+    }
+
+    /// ONNX Runtime lookup order (spec §8.4, Windows row): `ORT_DYLIB_PATH`
+    /// if a file, `%ORT_HOME%\lib\onnxruntime.dll`, then `<exe_dir>\onnxruntime.dll`.
+    #[must_use]
+    pub fn onnxruntime_library_path(
+        env_dylib: Option<&Path>,
+        ort_home: Option<&Path>,
+        exe_dir: Option<&Path>,
+        is_file: impl Fn(&Path) -> bool,
+    ) -> Option<PathBuf> {
+        if let Some(env) = env_dylib.filter(|p| !p.as_os_str().is_empty() && is_file(p)) {
+            return Some(env.to_path_buf());
+        }
+        ort_home
+            .map(|home| home.join("lib").join(ORT_LIB_NAME))
+            .into_iter()
+            .chain(exe_dir.map(|dir| dir.join(ORT_LIB_NAME)))
+            .find(|p| is_file(p))
+    }
+
+    /// `true` when `path` points to a Microsoft Store alias stub under
+    /// `\Microsoft\WindowsApps\` (case-insensitive).
+    #[must_use]
+    pub fn is_windows_apps_stub(path: &Path) -> bool {
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        lower.contains(r"\microsoft\windowsapps\") || lower.contains("/microsoft/windowsapps/")
+    }
+
+    /// The Windows ORT + WebGPU Plugin EP bundle is x86_64-only.
+    #[must_use]
+    pub fn recipe_available(arch: &str) -> bool {
+        matches!(arch.trim(), "x86_64" | "AMD64" | "amd64")
+    }
+
+    /// OS row text: `"Windows 11 (26300, x86_64)"` (build >= 22000 is Windows 11).
+    #[must_use]
+    pub fn os_label(build_number: u32, arch: &str) -> String {
+        let product = if build_number >= 22000 {
+            "Windows 11"
+        } else {
+            "Windows 10"
+        };
+        match (build_number, arch.trim()) {
+            (0, "") => product.to_owned(),
+            (0, a) => format!("{product} ({a})"),
+            (b, "") => format!("{product} ({b})"),
+            (b, a) => format!("{product} ({b}, {a})"),
+        }
+    }
+
+    /// Single-quotes `s` for PowerShell (`'` becomes `''`).
+    fn ps_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "''"))
+    }
+
+    /// Emits a PowerShell 5.1+ user-level install script for `report`
+    /// (spec §8.1–§8.3). Never requires Administrator.
+    #[must_use]
+    pub fn install_script(
+        report: &SystemDepsReport,
+        app_data_dir: &Path,
+        python_path: Option<&Path>,
+    ) -> String {
+        let need_ort = !report.onnxruntime_ready && report.recipe_available;
+        let need_python = !report.python_ready;
+        let need_venv = !report.python_tools_ready
+            && (report.python_ready || report.package_manager_ready || python_path.is_some());
+        if !need_ort && !need_python && !need_venv {
+            return String::new();
+        }
+
+        let mut s = String::new();
+        s.push_str("$ErrorActionPreference = 'Stop'\n");
+        s.push_str("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n");
+        s.push_str("$ProgressPreference = 'SilentlyContinue'\n");
+        s.push_str("trap { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }\n");
+
+        if need_ort {
+            let ort_home_path = ort_home(app_data_dir);
+            let ort_parent_path = ort_home_path.parent().unwrap_or(app_data_dir);
+            s.push_str(&format!(
+                "$ortHome = {}\n",
+                ps_quote(&ort_home_path.to_string_lossy())
+            ));
+            s.push_str(&format!(
+                "$ortParent = {}\n",
+                ps_quote(&ort_parent_path.to_string_lossy())
+            ));
+            s.push_str(&format!("$ortUrl = {}\n", ps_quote(ORT_URL)));
+            s.push_str(&format!("$ortSha = {}\n", ps_quote(ORT_SHA256)));
+            s.push_str(&format!("$epUrl = {}\n", ps_quote(WEBGPU_EP_URL)));
+            s.push_str(&format!("$epSha = {}\n", ps_quote(WEBGPU_EP_SHA256)));
+            s.push_str(&format!(
+                "$ortLib = Join-Path $ortHome 'lib\\{ORT_LIB_NAME}'\n"
+            ));
+            s.push_str(&format!(
+                "$epLib = Join-Path $ortHome 'lib\\{WEBGPU_EP_LIB_NAME}'\n"
+            ));
+            s.push_str("if (-not ((Test-Path -LiteralPath $ortLib -PathType Leaf) -and (Test-Path -LiteralPath $epLib -PathType Leaf))) {\n");
+            s.push_str("  if (-not (Test-Path -LiteralPath $ortParent -PathType Container)) { New-Item -ItemType Directory -Path $ortParent -Force | Out-Null }\n");
+            s.push_str("  $runId = [System.Guid]::NewGuid().ToString('N').Substring(0, 8)\n");
+            s.push_str(&format!(
+                "  $ortTmp = Join-Path $ortParent \"onnxruntime-win-x64-{ORT_VERSION}-$runId.zip\"\n"
+            ));
+            s.push_str(&format!(
+                "  $epTmp = Join-Path $ortParent \"onnxruntime-ep-webgpu-{WEBGPU_EP_VERSION}-$runId.nupkg\"\n"
+            ));
+            s.push_str("  $ortExt = Join-Path $ortParent \"ort-extract-$runId\"\n");
+            s.push_str("  $epExt = Join-Path $ortParent \"ep-extract-$runId\"\n");
+            s.push_str("  $partial = \"$ortHome.partial\"\n");
+            s.push_str("  try {\n");
+            s.push_str("    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12\n");
+            s.push_str(&format!(
+                "    Write-Host '{MARK_DOWNLOAD_ORT} {ORT_VERSION}'\n"
+            ));
+            s.push_str("    Invoke-WebRequest -UseBasicParsing -Uri $ortUrl -OutFile $ortTmp\n");
+            s.push_str(&format!("    Write-Host '{MARK_VERIFY_ORT} SHA-256'\n"));
+            s.push_str("    $got = (Get-FileHash -LiteralPath $ortTmp -Algorithm SHA256).Hash.ToLowerInvariant()\n");
+            s.push_str(
+                "    if ($got -ne $ortSha) { throw \"SHA-256 mismatch for $ortUrl (got $got)\" }\n",
+            );
+            s.push_str(&format!(
+                "    Write-Host '{MARK_DOWNLOAD_WEBGPU_EP} {WEBGPU_EP_VERSION}'\n"
+            ));
+            s.push_str("    Invoke-WebRequest -UseBasicParsing -Uri $epUrl -OutFile $epTmp\n");
+            s.push_str(&format!(
+                "    Write-Host '{MARK_VERIFY_WEBGPU_EP} SHA-256'\n"
+            ));
+            s.push_str("    $got = (Get-FileHash -LiteralPath $epTmp -Algorithm SHA256).Hash.ToLowerInvariant()\n");
+            s.push_str(
+                "    if ($got -ne $epSha) { throw \"SHA-256 mismatch for $epUrl (got $got)\" }\n",
+            );
+            s.push_str("    Add-Type -AssemblyName System.IO.Compression.FileSystem\n");
+            s.push_str("    if (Test-Path -LiteralPath $partial) { Remove-Item -LiteralPath $partial -Recurse -Force }\n");
+            s.push_str("    New-Item -ItemType Directory -Path $partial -Force | Out-Null\n");
+            s.push_str(&format!("    Write-Host '{MARK_EXTRACT_ORT}'\n"));
+            s.push_str(
+                "    [System.IO.Compression.ZipFile]::ExtractToDirectory($ortTmp, $ortExt)\n",
+            );
+            s.push_str(&format!(
+                "    $ortRoot = Join-Path $ortExt 'onnxruntime-win-x64-{ORT_VERSION}'\n"
+            ));
+            s.push_str("    if (-not (Test-Path -LiteralPath $ortRoot -PathType Container)) { $ortRoot = (Get-ChildItem -LiteralPath $ortExt -Directory | Select-Object -First 1).FullName }\n");
+            s.push_str("    Get-ChildItem -LiteralPath $ortRoot | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $partial -Recurse -Force }\n");
+            s.push_str(&format!("    Write-Host '{MARK_EXTRACT_WEBGPU_EP}'\n"));
+            s.push_str("    [System.IO.Compression.ZipFile]::ExtractToDirectory($epTmp, $epExt)\n");
+            s.push_str("    $epNative = Join-Path $epExt 'runtimes\\win-x64\\native'\n");
+            s.push_str("    $partialLib = Join-Path $partial 'lib'\n");
+            s.push_str("    if (-not (Test-Path -LiteralPath $partialLib -PathType Container)) { New-Item -ItemType Directory -Path $partialLib -Force | Out-Null }\n");
+            s.push_str("    Get-ChildItem -LiteralPath $epNative | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $partialLib -Recurse -Force }\n");
+            s.push_str("    if (-not ((Test-Path -LiteralPath (Join-Path $partialLib 'onnxruntime.dll') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $partialLib 'onnxruntime_providers_webgpu.dll') -PathType Leaf))) { throw 'Staged ONNX Runtime directory missing required DLLs.' }\n");
+            s.push_str("    if (Test-Path -LiteralPath $ortHome) { Remove-Item -LiteralPath $ortHome -Recurse -Force }\n");
+            s.push_str("    Move-Item -LiteralPath $partial -Destination $ortHome\n");
+            s.push_str(&format!("    Write-Host \"{MARK_DONE_ORT}: $ortHome\"\n"));
+            s.push_str("  } finally {\n");
+            s.push_str("    foreach ($t in @($ortTmp, $epTmp, $ortExt, $epExt, $partial)) { if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Recurse -Force -ErrorAction SilentlyContinue } }\n");
+            s.push_str("  }\n");
+            s.push_str("}\n");
+        }
+
+        if need_python {
+            if report.package_manager_ready {
+                s.push_str(&format!("Write-Host '{MARK_INSTALL_PYTHON}'\n"));
+                s.push_str("$prevPref = $ErrorActionPreference\n");
+                s.push_str("try {\n");
+                s.push_str("  $ErrorActionPreference = 'Continue'\n");
+                s.push_str("  & winget install --id Python.Python.3.12 -e --scope user --silent --accept-package-agreements --accept-source-agreements\n");
+                s.push_str("  if ($LASTEXITCODE -ne 0) { throw \"winget failed to install Python 3.12 (exit code $LASTEXITCODE).\" }\n");
+                s.push_str("} finally { $ErrorActionPreference = $prevPref }\n");
+                s.push_str(&format!("Write-Host '{MARK_DONE_PYTHON}'\n"));
+            } else {
+                s.push_str(&format!("Write-Host '{MARK_SKIP_PYTHON}'\n"));
+            }
+        }
+
+        if need_venv {
+            let venv_dir = onnxsim_venv_dir(app_data_dir);
+            let venv_parent = venv_dir.parent().unwrap_or(app_data_dir);
+            s.push_str(&format!(
+                "$venvDir = {}\n",
+                ps_quote(&venv_dir.to_string_lossy())
+            ));
+            s.push_str(&format!(
+                "$venvParent = {}\n",
+                ps_quote(&venv_parent.to_string_lossy())
+            ));
+            if let Some(py) = python_path {
+                s.push_str(&format!("$pyExe = {}\n", ps_quote(&py.to_string_lossy())));
+            } else {
+                s.push_str("$pyExe = $null\n");
+                s.push_str("$pyLauncher = Get-Command -Name 'py.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1\n");
+                s.push_str("if ($null -ne $pyLauncher) { $prevPref = $ErrorActionPreference; try { $ErrorActionPreference = 'Continue'; $out = & $pyLauncher.Source -3.12 -c \"import sys; print(sys.executable)\" 2>$null; if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($out)) { $pyExe = ($out | Select-Object -First 1).Trim() } } finally { $ErrorActionPreference = $prevPref } }\n");
+                s.push_str("if ($null -eq $pyExe -and -not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) { $c = Join-Path $env:LOCALAPPDATA 'Programs\\Python\\Python312\\python.exe'; if (Test-Path -LiteralPath $c -PathType Leaf) { $pyExe = $c } }\n");
+                s.push_str("if ($null -eq $pyExe) { foreach ($n in @('python.exe','python3.exe')) { foreach ($cmd in @(Get-Command -Name $n -CommandType Application -All -ErrorAction SilentlyContinue)) { if ($cmd.Source -and $cmd.Source -notlike '*\\Microsoft\\WindowsApps\\*') { $pyExe = $cmd.Source; break } } if ($null -ne $pyExe) { break } } }\n");
+                s.push_str("if ($null -eq $pyExe) { throw 'Python 3.12 executable was not found after install.' }\n");
+            }
+            s.push_str("if (-not (Test-Path -LiteralPath $venvParent -PathType Container)) { New-Item -ItemType Directory -Path $venvParent -Force | Out-Null }\n");
+            s.push_str("$venvPy = Join-Path $venvDir 'Scripts\\python.exe'\n");
+            s.push_str("$prevPref = $ErrorActionPreference\n");
+            s.push_str("try {\n");
+            s.push_str("  $ErrorActionPreference = 'Continue'\n");
+            s.push_str("  & $pyExe -m venv --clear $venvDir\n");
+            s.push_str("  if ($LASTEXITCODE -ne 0) { throw \"Failed to create onnxsim-venv (exit code $LASTEXITCODE).\" }\n");
+            s.push_str("  & $venvPy -m pip install --upgrade pip onnx onnxsim\n");
+            s.push_str("  if ($LASTEXITCODE -ne 0) { throw \"Failed to install onnx and onnxsim (exit code $LASTEXITCODE).\" }\n");
+            s.push_str("} finally { $ErrorActionPreference = $prevPref }\n");
+        }
+
+        s
     }
 }
 
@@ -1180,10 +1554,18 @@ mod tests {
     fn build_install_script_runs_macos_branch_without_elevation() {
         let report = mac_report();
         assert!(!report.needs_elevation());
-        let script = build_install_script(&report).expect("macOS recipe");
+        let script =
+            build_install_script_with_home(&report, Some(std::ffi::OsStr::new("/Users/test")))
+                .expect("macOS recipe");
         assert!(script.contains(macos_recipe::ORT_SHA256));
-        assert!(script.contains("/runtime/onnxruntime-1.32.0'"));
-        let preview = preview_install_command(&report).expect("preview");
+        assert!(script.contains(&format!(
+            "{}runtime{}onnxruntime-1.32.0'",
+            std::path::MAIN_SEPARATOR,
+            std::path::MAIN_SEPARATOR
+        )));
+        let preview =
+            preview_install_command_with_home(&report, Some(std::ffi::OsStr::new("/Users/test")))
+                .expect("preview");
         assert!(preview.contains("onnxsim-venv"));
 
         let ready = SystemDepsReport {
@@ -1418,5 +1800,223 @@ mod tests {
         .expect("HOME");
         let home = directories::BaseDirs::new().expect("HOME");
         assert_eq!(macos_recipe::app_data_dir(home.home_dir()), dirs.data_dir());
+    }
+
+    fn win_report() -> SystemDepsReport {
+        SystemDepsReport {
+            os_label: "Windows 11 (26300, x86_64)".to_owned(),
+            recipe_available: true,
+            package_manager_ready: true,
+            ..SystemDepsReport::empty(HostPlatform::Windows)
+        }
+    }
+
+    #[test]
+    fn parse_windows_progress_maps_markers_monotonically() {
+        use windows_recipe::*;
+        let cases = [
+            (format!("{MARK_DOWNLOAD_ORT} 1.32.0"), 0.10),
+            (format!("{MARK_VERIFY_ORT} SHA-256"), 0.28),
+            (format!("{MARK_DOWNLOAD_WEBGPU_EP} 0.6.0"), 0.36),
+            (format!("{MARK_VERIFY_WEBGPU_EP} SHA-256"), 0.48),
+            (MARK_EXTRACT_ORT.to_owned(), 0.55),
+            (MARK_EXTRACT_WEBGPU_EP.to_owned(), 0.62),
+            (format!("{MARK_DONE_ORT}: C:\\x"), 0.70),
+            (MARK_INSTALL_PYTHON.to_owned(), 0.78),
+            (MARK_DONE_PYTHON.to_owned(), 0.92),
+        ];
+        let mut last = 0.0;
+        for (line, want) in cases {
+            let (frac, stage) = parse_windows_progress(&line).expect(&line);
+            assert!((frac - want).abs() < f32::EPSILON, "{line}: {frac}");
+            assert!(frac > last, "fractions rise in recipe order");
+            assert!(!stage.is_empty());
+            last = frac;
+        }
+        assert_eq!(
+            parse_windows_progress(MARK_SKIP_PYTHON).map(|(f, _)| f),
+            Some(0.92)
+        );
+        assert_eq!(parse_windows_progress("plain noise line"), None);
+    }
+
+    #[test]
+    fn windows_recipe_emits_ps51_ort_webgpu_winget_and_venv() {
+        let app_data = Path::new(r"C:\Users\u\AppData\Local\greencam\GreenCam\data");
+        let py = Path::new(r"C:\Users\u\AppData\Local\Programs\Python\Python312\python.exe");
+        let script = windows_recipe::install_script(&win_report(), app_data, Some(py));
+        let steps = [
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+            "$ProgressPreference = 'SilentlyContinue'",
+            windows_recipe::ORT_URL,
+            windows_recipe::ORT_SHA256,
+            windows_recipe::WEBGPU_EP_URL,
+            windows_recipe::WEBGPU_EP_SHA256,
+            "ZipFile]::ExtractToDirectory($ortTmp, $ortExt)",
+            "ZipFile]::ExtractToDirectory($epTmp, $epExt)",
+            "Move-Item -LiteralPath $partial -Destination $ortHome",
+            "winget install --id Python.Python.3.12 -e --scope user --silent --accept-package-agreements --accept-source-agreements",
+            "Scripts\\python.exe",
+            "-m pip install --upgrade pip onnx onnxsim",
+        ];
+        let mut at = 0;
+        for step in steps {
+            let found = script[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("missing or out of order: {step}\n{script}"));
+            at += found + step.len();
+        }
+        assert!(!script.contains("Expand-Archive"));
+        assert!(!script.contains("pip.exe"));
+        assert!(!script.contains("XDG_CACHE_HOME"));
+    }
+
+    #[test]
+    fn windows_report_flags_and_package_manager_hint() {
+        let report = win_report();
+        assert!(!report.needs_elevation());
+        assert!(!report.all_ready());
+        assert_eq!(report.missing_package_manager_hint(), None);
+
+        let no_winget = SystemDepsReport {
+            package_manager_ready: false,
+            ..report.clone()
+        };
+        assert_eq!(
+            no_winget.missing_package_manager_hint(),
+            Some(PackageManagerHint::Winget)
+        );
+        assert!(!no_winget.homebrew_missing_for_python());
+        assert!(!no_winget.install_blocked());
+
+        let blocked = SystemDepsReport {
+            onnxruntime_ready: true,
+            ..no_winget.clone()
+        };
+        assert!(blocked.install_blocked());
+        assert_eq!(
+            windows_recipe::install_script(&blocked, Path::new("data"), None),
+            format!(
+                "$ErrorActionPreference = 'Stop'\n\
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n\
+$ProgressPreference = 'SilentlyContinue'\n\
+trap {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}\n\
+Write-Host '{}'\n",
+                windows_recipe::MARK_SKIP_PYTHON
+            )
+        );
+
+        let ready = SystemDepsReport {
+            onnxruntime_ready: true,
+            python_ready: true,
+            python_tools_ready: true,
+            v4l2loopback_ready: false,
+            ..report
+        };
+        assert!(ready.all_ready());
+        assert!(!ready.needs_elevation());
+        assert_eq!(ready.missing_package_manager_hint(), None);
+        assert_eq!(build_install_script(&ready), Err(SetupResult::AlreadyReady));
+    }
+
+    #[test]
+    fn windows_build_and_preview_use_powershell_recipe_without_posix_venv() {
+        let report = win_report();
+        let local = std::ffi::OsStr::new(r"C:\Users\u\AppData\Local");
+        let script = build_install_script_with_home(&report, Some(local)).expect("win recipe");
+        assert!(script.contains(windows_recipe::ORT_SHA256));
+        assert!(script.contains(windows_recipe::WEBGPU_EP_SHA256));
+        let preview = preview_install_command_with_home(&report, Some(local)).expect("win preview");
+        assert!(preview.contains("onnxsim-venv"));
+        assert!(!preview.contains("XDG_CACHE_HOME"));
+    }
+
+    #[test]
+    fn windows_lookup_order_label_and_stub_filter() {
+        use std::collections::HashSet;
+        let ort_home = Path::new("d/runtime/onnxruntime-1.32.0");
+        let env = Path::new("custom/onnxruntime.dll");
+        let own = ort_home.join("lib").join(windows_recipe::ORT_LIB_NAME);
+        let exe_dir = Path::new("app");
+        let exe_dll = exe_dir.join(windows_recipe::ORT_LIB_NAME);
+        let lookup = |files: &[&Path], env_p: Option<&Path>| {
+            let set: HashSet<PathBuf> = files.iter().map(|p| p.to_path_buf()).collect();
+            windows_recipe::onnxruntime_library_path(env_p, Some(ort_home), Some(exe_dir), |p| {
+                set.contains(p)
+            })
+        };
+        assert_eq!(
+            lookup(&[env, &own, &exe_dll], Some(env)),
+            Some(env.to_path_buf())
+        );
+        assert_eq!(lookup(&[&own, &exe_dll], Some(env)), Some(own.clone()));
+        assert_eq!(lookup(&[&exe_dll], None), Some(exe_dll.clone()));
+        assert_eq!(lookup(&[], Some(env)), None);
+
+        assert_eq!(
+            windows_recipe::os_label(26300, "x86_64"),
+            "Windows 11 (26300, x86_64)"
+        );
+        assert_eq!(
+            windows_recipe::os_label(19045, "x86_64"),
+            "Windows 10 (19045, x86_64)"
+        );
+        assert!(windows_recipe::recipe_available("x86_64"));
+        assert!(!windows_recipe::recipe_available("aarch64"));
+        assert!(windows_recipe::is_windows_apps_stub(Path::new(
+            r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\python.exe"
+        )));
+        assert!(!windows_recipe::is_windows_apps_stub(Path::new(
+            r"C:\Users\u\AppData\Local\Programs\Python\Python312\python.exe"
+        )));
+    }
+
+    /// Spec §8.1: `scripts/bootstrap/Windows.ps1` carries the same ORT and
+    /// WebGPU Plugin EP constants as [`windows_recipe`].
+    #[test]
+    fn bootstrap_script_matches_windows_ort_constants() {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/bootstrap/Windows.ps1");
+        let script = std::fs::read_to_string(&path).expect("read Windows.ps1");
+        for (name, value) in [
+            ("ORT_VERSION", windows_recipe::ORT_VERSION),
+            ("ORT_URL", windows_recipe::ORT_URL),
+            ("ORT_SHA256", windows_recipe::ORT_SHA256),
+            ("WEBGPU_EP_VERSION", windows_recipe::WEBGPU_EP_VERSION),
+            ("WEBGPU_EP_URL", windows_recipe::WEBGPU_EP_URL),
+            ("WEBGPU_EP_SHA256", windows_recipe::WEBGPU_EP_SHA256),
+        ] {
+            let line = format!("${name} = \"{value}\"");
+            assert!(
+                script.lines().any(|l| l.trim() == line),
+                "{} must contain `{line}`",
+                path.display()
+            );
+        }
+        assert!(script.contains(
+            r#"Join-Path $env:LOCALAPPDATA "greencam\GreenCam\data\runtime\onnxruntime-$ORT_VERSION""#
+        ));
+        assert!(script
+            .contains(r#"Join-Path $env:LOCALAPPDATA 'greencam\GreenCam\cache\onnxsim-venv'"#));
+        assert!(windows_recipe::ORT_URL.contains(windows_recipe::ORT_VERSION));
+        assert!(windows_recipe::WEBGPU_EP_URL.contains(windows_recipe::WEBGPU_EP_VERSION));
+    }
+
+    /// The hand-built Windows `data_local_dir` equals what `directories`
+    /// derives from `APP_DIRS_ID` (only checkable on Windows).
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_app_data_dir_matches_directories() {
+        let dirs = directories::ProjectDirs::from(
+            greencam_core::APP_DIRS_ID.0,
+            greencam_core::APP_DIRS_ID.1,
+            greencam_core::APP_DIRS_ID.2,
+        )
+        .expect("LOCALAPPDATA");
+        let local_app_data = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA");
+        assert_eq!(
+            windows_recipe::app_data_dir(Path::new(&local_app_data)),
+            dirs.data_local_dir()
+        );
     }
 }

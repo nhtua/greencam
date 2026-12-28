@@ -52,8 +52,13 @@ const SPEC_NEEDLES: [&str; 6] = [
 const CFG_ALLOWLIST: &[(&str, usize, &str)] = &[
     (
         "crates/greencam-ui/src/main.rs",
+        2,
+        "release windows_subsystem = \"windows\" attribute; test-only Unix symlink case in resolve_default_plugins_dirs test",
+    ),
+    (
+        "crates/greencam-plugin/src/manifest.rs",
         1,
-        "test-only: Unix symlink case in resolve_default_plugins_dirs test",
+        "test-only: symlink_escape_is_rejected uses std::os::unix::fs::symlink",
     ),
     (
         "crates/greencam-plugin/src/manager/lockfile.rs",

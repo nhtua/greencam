@@ -15,6 +15,7 @@ use zip::ZipArchive;
 use crate::catalog::{AllowedHost, PluginManagerError};
 use crate::host::{LoadedPlugin, PluginRegistry};
 use crate::manager::lockfile::{ensure_safe_dir, reject_if_symlink};
+use crate::manager::retry_transient_io;
 use crate::manifest::MAX_PLUGIN_ID_LEN;
 
 /// Maximum compressed archive size (`32 MiB`).
@@ -321,11 +322,11 @@ pub fn extract_and_discover_archive(
 
     let extract_dir = staging_dir.join(EXTRACT_DIR_NAME);
     if extract_dir.exists() {
-        let _ = fs::remove_dir_all(&extract_dir);
+        let _ = retry_transient_io(|| fs::remove_dir_all(&extract_dir));
     }
 
     let entries = extract_zip_safe(archive_path, &extract_dir, cancel).inspect_err(|_| {
-        let _ = fs::remove_dir_all(&extract_dir);
+        let _ = retry_transient_io(|| fs::remove_dir_all(&extract_dir));
     })?;
 
     let result = discover_packages(
@@ -337,7 +338,7 @@ pub fn extract_and_discover_archive(
         cancel,
     );
     if result.is_err() {
-        let _ = fs::remove_dir_all(&extract_dir);
+        let _ = retry_transient_io(|| fs::remove_dir_all(&extract_dir));
     }
     result
 }
@@ -399,7 +400,7 @@ fn extract_zip_safe(
                 PluginManagerError::ArchiveInvalid(format!("invalid zip entry {i} filename: {err}"))
             })?
             .into_owned();
-        // Finder metadata is never written, validated, or counted (M8 spec §8.4, PL-1).
+        // OS metadata is never written, validated, or counted (M8 spec §8.4, PL-1, PL-2).
         if is_os_metadata_entry(&raw_name) {
             skipped_metadata += 1;
             continue;
@@ -445,7 +446,7 @@ fn extract_zip_safe(
     if skipped_metadata > 0 {
         greencam_core::gc_debug!(
             greencam_core::LogChannel::Plugin,
-            "plugin archive: skipped {skipped_metadata} macOS metadata entries"
+            "plugin archive: skipped {skipped_metadata} OS metadata entries"
         );
     }
 
@@ -604,9 +605,9 @@ fn discover_packages(
         reject_overlong_namespaced_id(&namespaced, repo)?;
         let rerooted_dir = staging_dir.join(format!("{namespaced}.gcplug"));
         if rerooted_dir.exists() {
-            let _ = fs::remove_dir_all(&rerooted_dir);
+            let _ = retry_transient_io(|| fs::remove_dir_all(&rerooted_dir));
         }
-        fs::rename(extract_dir, &rerooted_dir).map_err(|err| {
+        retry_transient_io(|| fs::rename(extract_dir, &rerooted_dir)).map_err(|err| {
             PluginManagerError::Io(format!(
                 "failed to re-root standalone package to {}: {err}",
                 rerooted_dir.display()
@@ -760,9 +761,9 @@ fn rename_staged_dir(dir: &Path, namespaced: &str) -> Result<PathBuf, PluginMana
         return Ok(new_dir);
     }
     if new_dir.exists() {
-        let _ = fs::remove_dir_all(&new_dir);
+        let _ = retry_transient_io(|| fs::remove_dir_all(&new_dir));
     }
-    fs::rename(dir, &new_dir).map_err(|err| {
+    retry_transient_io(|| fs::rename(dir, &new_dir)).map_err(|err| {
         PluginManagerError::Io(format!(
             "failed to rename staged package to {}: {err}",
             new_dir.display()
@@ -795,13 +796,17 @@ fn is_safe_plugin_id(id: &str) -> bool {
         && !id.contains("..")
 }
 
-/// True for macOS archive metadata: any `__MACOSX/` subtree, AppleDouble `._*` files, and
-/// `.DS_Store`. OS-blind: such entries are skipped in archives from any OS.
-/// Skipped entries still count toward `MAX_ARCHIVE_ENTRIES`.
+/// True for macOS and Windows archive metadata: any `__MACOSX/` subtree, AppleDouble `._*`
+/// files, `.DS_Store`, and case-insensitive `Thumbs.db` / `desktop.ini`. OS-blind: such entries
+/// are skipped in archives from any OS. Skipped entries still count toward `MAX_ARCHIVE_ENTRIES`.
 fn is_os_metadata_entry(raw: &str) -> bool {
     let trimmed = raw.trim_end_matches('/');
     let last = trimmed.rsplit('/').next().unwrap_or("");
-    trimmed.split('/').any(|s| s == "__MACOSX") || last.starts_with("._") || last == ".DS_Store"
+    trimmed.split('/').any(|s| s == "__MACOSX")
+        || last.starts_with("._")
+        || last == ".DS_Store"
+        || last.eq_ignore_ascii_case("Thumbs.db")
+        || last.eq_ignore_ascii_case("desktop.ini")
 }
 
 fn detect_single_wrapper_dir(planned: &[PlannedEntry]) -> bool {
@@ -1772,6 +1777,63 @@ mod tests {
             !names.iter().any(|n| n == "__MACOSX" || n.starts_with("._")),
             "macOS metadata installed: {names:?}"
         );
+    }
+
+    #[test]
+    fn archive_skips_windows_metadata_case_insensitive() {
+        assert!(is_os_metadata_entry("Thumbs.db"));
+        assert!(is_os_metadata_entry("assets/THUMBS.DB"));
+        assert!(is_os_metadata_entry("sub/thumbs.db"));
+        assert!(is_os_metadata_entry("desktop.ini"));
+        assert!(is_os_metadata_entry("assets/Desktop.INI"));
+        assert!(is_os_metadata_entry("DESKTOP.ini"));
+        assert!(!is_os_metadata_entry("assets/my_desktop.ini"));
+        assert!(!is_os_metadata_entry("assets/thumbs.db.png"));
+
+        let tmp = TempDir::new("windows-meta");
+        let zip_path = tmp.0.join("explorer.zip");
+        let staging = tmp.0.join("staging-explorer");
+        let manifest = overlay_manifest("alpha");
+        write_zip(
+            &zip_path,
+            &[
+                ("manifest.toml", manifest.as_bytes(), None),
+                ("assets/dot.png", b"\x89PNG\r\n\x1a\n", None),
+                ("Thumbs.db", b"thumbcache", None),
+                ("assets/THUMBS.DB", b"thumbcache", None),
+                ("desktop.ini", b"[.ShellClassInfo]", None),
+                ("assets/Desktop.INI", b"[.ShellClassInfo]", None),
+                ("assets/my_desktop.ini", b"keep", None),
+                ("assets/thumbs.db.png", b"keep", None),
+            ],
+        );
+
+        let found = extract_and_discover_archive(
+            &zip_path,
+            &staging,
+            &HashSet::new(),
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "alpha");
+        assert!(found[0].loaded.is_ok());
+        let pkg = &found[0].package_dir;
+        assert!(pkg.join("manifest.toml").is_file());
+        assert!(pkg.join("assets/dot.png").is_file());
+        assert!(pkg.join("assets/my_desktop.ini").is_file());
+        assert!(pkg.join("assets/thumbs.db.png").is_file());
+
+        let mut names = Vec::new();
+        collect_names(&staging, &mut names);
+        for name in &names {
+            assert!(
+                !name.eq_ignore_ascii_case("Thumbs.db")
+                    && !name.eq_ignore_ascii_case("desktop.ini"),
+                "Windows metadata installed: {name} in {names:?}"
+            );
+        }
     }
 
     #[test]

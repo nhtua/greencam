@@ -139,7 +139,10 @@ fn format_to_fourcc(format: RawCaptureFormat) -> Option<u32> {
         RawCaptureFormat::Yuyv => Some(V4L2_PIX_FMT_YUYV),
         RawCaptureFormat::Nv12 => Some(V4L2_PIX_FMT_NV12),
         RawCaptureFormat::Mjpg => Some(V4L2_PIX_FMT_MJPEG),
-        RawCaptureFormat::Rgba8 | RawCaptureFormat::Fmt420v | RawCaptureFormat::Fmt420y => None,
+        RawCaptureFormat::Rgba8
+        | RawCaptureFormat::Rgb32
+        | RawCaptureFormat::Fmt420v
+        | RawCaptureFormat::Fmt420y => None,
     }
 }
 
@@ -735,7 +738,9 @@ impl<B: V4l2Backend> V4l2Capture<B> {
                 RawCaptureFormat::Fmt420v | RawCaptureFormat::Fmt420y => {
                     (None, IngestEncoding::Nv12, "raw-yuv-zero-copy")
                 }
-                RawCaptureFormat::Rgba8 => (None, IngestEncoding::Rgba8, "raw-rgba-zero-copy"),
+                RawCaptureFormat::Rgba8 | RawCaptureFormat::Rgb32 => {
+                    (None, IngestEncoding::Rgba8, "raw-rgba-zero-copy")
+                }
             };
 
             self.backend
@@ -874,6 +879,7 @@ impl<B: V4l2Backend> V4l2Capture<B> {
                 RawCaptureFormat::Yuyv
                 | RawCaptureFormat::Nv12
                 | RawCaptureFormat::Rgba8
+                | RawCaptureFormat::Rgb32
                 | RawCaptureFormat::Fmt420v
                 | RawCaptureFormat::Fmt420y => {
                     let needed = active.layout.byte_len();
@@ -1097,7 +1103,7 @@ mod tests {
                     (bpl, bpl * height + bpl * height.div_ceil(2))
                 }
                 RawCaptureFormat::Mjpg => (0, (width * height / 4).max(1024)),
-                RawCaptureFormat::Rgba8 => {
+                RawCaptureFormat::Rgba8 | RawCaptureFormat::Rgb32 => {
                     let bpl = self.bytesperline_override.unwrap_or(width * 4);
                     (bpl, bpl * height)
                 }

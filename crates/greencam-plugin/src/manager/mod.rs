@@ -5,11 +5,12 @@ pub mod lockfile;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::catalog::github_direct::GitHubDirectProvider;
 use crate::catalog::marketplace::MarketplaceProvider;
@@ -494,7 +495,7 @@ impl PluginManager {
         for path in &candidates {
             reject_if_symlink(path)?;
             if path.exists() {
-                fs::remove_dir_all(path).map_err(|err| {
+                retry_transient_io(|| fs::remove_dir_all(path)).map_err(|err| {
                     PluginManagerError::Io(format!("failed to remove {}: {err}", path.display()))
                 })?;
             }
@@ -1121,7 +1122,7 @@ fn commit_staged_package(
         if let Some(parent) = backup_dir.parent() {
             ensure_safe_dir(parent)?;
         }
-        fs::rename(&dest_dir, backup_dir).map_err(|err| {
+        retry_transient_io(|| fs::rename(&dest_dir, backup_dir)).map_err(|err| {
             PluginManagerError::Io(format!(
                 "failed to back up existing package {} to {}: {err}",
                 dest_dir.display(),
@@ -1130,9 +1131,9 @@ fn commit_staged_package(
         })?;
     }
 
-    if let Err(err) = fs::rename(&pkg.staged_dir, &dest_dir) {
+    if let Err(err) = retry_transient_io(|| fs::rename(&pkg.staged_dir, &dest_dir)) {
         if had_existing {
-            let _ = fs::rename(backup_dir, &dest_dir);
+            let _ = retry_transient_io(|| fs::rename(backup_dir, &dest_dir));
         }
         return Err(PluginManagerError::Io(format!(
             "failed to move staged package {} to {}: {err}",
@@ -1206,9 +1207,9 @@ fn commit_staged_package(
 }
 
 fn rollback_swap(dest_dir: &Path, backup_dir: &Path, had_existing: bool) {
-    let _ = fs::remove_dir_all(dest_dir);
+    let _ = retry_transient_io(|| fs::remove_dir_all(dest_dir));
     if had_existing {
-        let _ = fs::rename(backup_dir, dest_dir);
+        let _ = retry_transient_io(|| fs::rename(backup_dir, dest_dir));
     }
 }
 
@@ -1312,9 +1313,30 @@ fn send_event(tx: &mpsc::Sender<InternalMessage>, event: PluginManagerEvent) {
     let _ = tx.send(InternalMessage::Event(Box::new(event)));
 }
 
+const TRANSIENT_IO_BACKOFF_MS: [u64; 6] = [25, 25, 50, 50, 100, 100];
+
+/// Retries an I/O operation on transient `PermissionDenied` errors (e.g., Defender or search
+/// indexer locks) with bounded backoff, failing immediately on all other error kinds.
+pub(crate) fn retry_transient_io<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err)
+                if err.kind() == io::ErrorKind::PermissionDenied
+                    && attempt < TRANSIENT_IO_BACKOFF_MS.len() =>
+            {
+                thread::sleep(Duration::from_millis(TRANSIENT_IO_BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 fn cleanup_dir(path: &Path) {
     if path.exists() {
-        let _ = fs::remove_dir_all(path);
+        let _ = retry_transient_io(|| fs::remove_dir_all(path));
     }
 }
 
@@ -1346,4 +1368,49 @@ fn utc_today_ymd() -> String {
         y += 1;
     }
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retry_transient_io;
+    use std::io;
+
+    #[test]
+    fn retry_transient_io_recovers_from_permission_denied() {
+        let mut calls = 0;
+        let result = retry_transient_io(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn retry_transient_io_stops_after_six_retries() {
+        let mut calls = 0;
+        let err = retry_transient_io::<()>(|| {
+            calls += 1;
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(calls, 7);
+    }
+
+    #[test]
+    fn retry_transient_io_fails_fast_on_not_found() {
+        let mut calls = 0;
+        let err = retry_transient_io::<()>(|| {
+            calls += 1;
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(calls, 1);
+    }
 }

@@ -2,7 +2,7 @@
 type: process
 summary: Linux virtual-camera setup for non-expert users becomes a polkit-privileged helper behind a UI button, deferred until greencam-ui lands
 status: approved
-date: 2026-12-26
+date: 2026-12-27
 ---
 
 # Decision record: virtual-camera setup helper (Linux)
@@ -70,6 +70,33 @@ installs nothing, and a wrong SHA-256 deletes the download and exits 1.
 ```sh
 scripts/bootstrap/MacOS.sh
 export ORT_DYLIB_PATH="$HOME/Library/Application Support/com.greencam.GreenCam/runtime/onnxruntime-1.32.0/lib/libonnxruntime.dylib"
+```
+
+### Windows 11 — developer bootstrap (virtual camera registered by MSI)
+
+Amendment 2026-12-27 (M8+M9, finding DEV-1). `scripts/bootstrap/Windows.ps1` runs per user
+without Administrator privileges; the steps, pinned URLs, and SHA-256 digests are owned by
+[M8+M9 spec §8.1–§8.2](../modules/m8-m9-for-windows-11/spec.md). It installs:
+
+* **ONNX Runtime `1.32.0` + WebGPU Plugin EP `0.6.0`** (`onnxruntime-win-x64-1.32.0.zip` and
+  `Microsoft.ML.OnnxRuntime.EP.WebGpu` `0.6.0` `.nupkg`, extracted via
+  `[System.IO.Compression.ZipFile]::ExtractToDirectory` because PowerShell 5.1 `Expand-Archive`
+  rejects `.nupkg`) into
+  `%LOCALAPPDATA%\greencam\GreenCam\data\runtime\onnxruntime-1.32.0\lib\` (`onnxruntime.dll`,
+  `onnxruntime_providers_shared.dll`, `onnxruntime_providers_webgpu.dll`, `dxcompiler.dll`, and
+  `D3D12\`). `Microsoft.ML.OnnxRuntime.DirectML` is rejected because it freezes at `1.24.4`
+  (depends on `Microsoft.AI.DirectML 1.15.4`, API 24), which mismatches `ort 2.0.0-rc.15`'s
+  required `api-29`.
+* **`onnxsim-venv`** at `%LOCALAPPDATA%\greencam\GreenCam\cache\onnxsim-venv` using Python
+  `3.12` (`Scripts\python.exe -m pip install --upgrade pip onnx onnxsim`).
+
+Unsigned dev builds require Smart App Control (`VerifiedAndReputablePolicyState`) to be Off
+(`0`). The Windows virtual camera COM DLL (`greencam_media_source.dll`, 64-bit `HKLM` CLSID
+registration) is owned by the WiX v5 `.msi` installer, not this bootstrap script.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap\Windows.ps1
+$env:ORT_DYLIB_PATH = "$env:LOCALAPPDATA\greencam\GreenCam\data\runtime\onnxruntime-1.32.0\lib\onnxruntime.dll"
 ```
 
 ## Decision

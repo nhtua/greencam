@@ -8,9 +8,10 @@ members = [
     "crates/greencam-ai",
     "crates/greencam-ui",
 ]
+exclude = ["crates/greencam-io/windows-vcam"]
 
 [workspace.package]
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 rust-version = "1.92"
 license = "Apache-2.0"

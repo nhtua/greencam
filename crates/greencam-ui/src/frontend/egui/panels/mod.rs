@@ -369,6 +369,36 @@ pub(crate) mod testutil {
     }
 }
 
+/// Returns `true` when an error message indicates a missing ONNX Runtime,
+/// Python 3, venv, or `onnxsim` dependency that the Dependencies Installer fixes.
+#[must_use]
+pub(crate) fn is_dependency_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("onnx runtime")
+        || lower.contains("onnxruntime")
+        || lower.contains("python")
+        || lower.contains("venv")
+        || lower.contains("ensurepip")
+        || lower.contains("onnxsim")
+        || lower.contains("dependencies installer")
+        || lower.contains("system dependencies")
+}
+
+/// High-visibility light-orange `[Install System Dependencies…]` button with
+/// dark foreground text (WCAG AA+).
+pub(crate) fn install_deps_button(ui: &mut egui::Ui, strings: &StringTable) -> bool {
+    use crate::frontend::egui::theme;
+    ui.add(
+        egui::Button::new(
+            egui::RichText::new(strings.get(StrKey::ActionInstallSystemDeps))
+                .color(theme::STATE_WARN_ON),
+        )
+        .fill(theme::STATE_WARN_TEXT)
+        .small(),
+    )
+    .clicked()
+}
+
 // ---------------------------------------------------------------------------
 // StudioShell (M5 plan Task 11)
 // ---------------------------------------------------------------------------
@@ -1200,10 +1230,6 @@ impl StudioShell {
         if *close_requested {
             modals::quit_modal(ui, ctrl, strings, &mut pass.out);
         }
-        // --- Guided system dependencies setup modal ---
-        if self.setup_modal.open {
-            modals::system_setup_modal(ui, strings, &mut self.setup_modal, &mut pass.out);
-        }
         // --- Guided AI Model Manager modal ---
         if self.model_manager_modal.open {
             modals::model_manager_modal(
@@ -1228,6 +1254,11 @@ impl StudioShell {
                 &mut self.plugin_manager_modal,
                 &mut pass.out,
             );
+        }
+        // --- Guided system dependencies setup modal (drawn last so Doctor /
+        // Install Dependencies stays on top when opened from Model/Plugin Manager) ---
+        if self.setup_modal.open {
+            modals::system_setup_modal(ui, strings, &mut self.setup_modal, &mut pass.out);
         }
 
         // --- [6] Transient toast overlay (UX-10 / Task 11): bottom-right,
@@ -2415,11 +2446,16 @@ impl StudioShell {
             720 => OutputPreset::P720.dimensions(),
             _ => OutputPreset::P1080.dimensions(),
         };
+        let format = greencam_io::host::default_output_format();
+        let stride_bytes = match format {
+            FrameFormat::Nv12 => width,
+            _ => width.saturating_mul(2), // YUYV: 2 bytes/px
+        };
         FrameLayout {
             width,
             height: out_height,
-            stride_bytes: width.saturating_mul(2), // YUYV: 2 bytes/px
-            format: FrameFormat::Yuyv,
+            stride_bytes,
+            format,
         }
     }
 
@@ -3047,8 +3083,13 @@ mod shell_tests {
             })
             .expect("Start effect");
         assert_eq!((layout.width, layout.height), (1280, 720));
-        assert_eq!(layout.format, FrameFormat::Yuyv);
-        assert_eq!(layout.stride_bytes, 1280 * 2);
+        let expected_format = greencam_io::host::default_output_format();
+        let expected_stride = match expected_format {
+            FrameFormat::Nv12 => 1280,
+            _ => 1280 * 2,
+        };
+        assert_eq!(layout.format, expected_format);
+        assert_eq!(layout.stride_bytes, expected_stride);
     }
 
     /// Move/Duplicate/Rename/Measure Δ from the layer rail reach the

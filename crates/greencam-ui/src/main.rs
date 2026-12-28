@@ -5,7 +5,10 @@
 //! window). The windowed run delegates to [`EguiAppRunner::run`]; startup
 //! failures inside the event loop surface as a nonzero exit code.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::env;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -46,7 +49,62 @@ fn ensure_migraphx_cache_env() {
     }
 }
 
+const CRASH_LOG_FILE: &str = "crash.log";
+
+fn crash_log_path() -> Option<PathBuf> {
+    directories::ProjectDirs::from(
+        greencam_core::APP_DIRS_ID.0,
+        greencam_core::APP_DIRS_ID.1,
+        greencam_core::APP_DIRS_ID.2,
+    )
+    .map(|d| d.data_local_dir().join(CRASH_LOG_FILE))
+}
+
+/// Best-effort append to `<data_local_dir>/crash.log`; never panics.
+fn append_crash_log(kind: &str, message: &str) {
+    let _ = std::panic::catch_unwind(|| {
+        let Some(path) = crash_log_path() else {
+            return;
+        };
+        append_crash_log_to(&path, kind, message);
+    });
+}
+
+fn append_crash_log_to(path: &Path, kind: &str, message: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(file, "[{secs}] {kind}: {message}");
+    }
+}
+
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let msg = info.to_string();
+            append_crash_log("panic", &msg);
+        }));
+        prev(info);
+    }));
+}
+
+fn report_fatal_startup(message: &str) {
+    append_crash_log("startup", message);
+    greencam_io::shell::show_fatal_error("GreenCam — Startup Error", message);
+}
+
 fn main() -> ExitCode {
+    install_panic_hook();
     greencam_core::logging::init_from_env();
     ensure_migraphx_cache_env();
     // Before any ONNX Runtime use, including the precompile subprocess below.
@@ -59,7 +117,8 @@ fn main() -> ExitCode {
         Ok(Some(options)) => match EguiAppRunner::run(options) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
-                eprintln!("greencam: {err}");
+                let msg = format!("greencam: {err}");
+                report_fatal_startup(&msg);
                 ExitCode::FAILURE
             }
         },
@@ -68,7 +127,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(message) => {
-            eprintln!("greencam: {message}\n\n{USAGE}");
+            let msg = format!("greencam: {message}\n\n{USAGE}");
+            report_fatal_startup(&msg);
             ExitCode::FAILURE
         }
     }
@@ -380,5 +440,16 @@ mod tests {
                 vec![bundled]
             );
         }
+    }
+
+    #[test]
+    fn append_crash_log_to_creates_parent_and_appends() {
+        let tmp = TempDir::new("crash-log");
+        let log_path = tmp.0.join("nested").join(CRASH_LOG_FILE);
+        append_crash_log_to(&log_path, "panic", "first failure");
+        append_crash_log_to(&log_path, "startup", "second failure");
+        let text = fs::read_to_string(&log_path).expect("read crash log");
+        assert!(text.contains("panic: first failure"));
+        assert!(text.contains("startup: second failure"));
     }
 }

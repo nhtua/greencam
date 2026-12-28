@@ -638,6 +638,16 @@ pub enum StrKey {
     ActionResetAllLayers,
     /// One-click polkit system dependency installer: `"Install System Dependencies…"`.
     ActionInstallSystemDeps,
+    /// Top I/O bar dropdown trigger: `"Menu"`.
+    MenuTools,
+    /// Top I/O bar menu item: `"Models"`.
+    MenuModels,
+    /// Top I/O bar menu item: `"Plugins"`.
+    MenuPlugins,
+    /// Top I/O bar menu item: `"Doctor"`.
+    MenuDoctor,
+    /// Top I/O bar menu item: `"Help"`.
+    MenuHelp,
     /// Guided system setup modal title.
     SetupModalTitle,
     /// Guided system setup modal intro sentence.
@@ -933,4 +943,10 @@ pub enum StrKey {
     DiagLogsDisabledHint,
     /// Diagnostics log view placeholder when enabled with zero collected lines.
     DiagLogsEmptyHint,
+
+    // ---- M8 Windows Dependencies Installer (additive; never reorder) ----
+    /// Setup modal hint when Python 3.12 and `winget` are both missing (Windows).
+    SetupModalWingetMissing,
+    /// Manual Python 3.12 download URL shown with a Copy button; never opened automatically.
+    SetupModalWingetInstallCommand,
 }

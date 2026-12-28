@@ -1048,6 +1048,34 @@ fn ai_models_tab(
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<InspectorAction>,
 ) {
+    // Surface model-load errors (and the Install Dependencies CTA) at the top
+    // of the AI Models tab so users do not miss them below the model list.
+    let ctrl_err = ctrl.model_error();
+    let telem_err = vm.ai_telemetry.last_error.as_deref();
+    if ctrl_err.is_some() || telem_err.is_some() {
+        let mut needs_deps = false;
+        if let Some(err) = ctrl_err {
+            needs_deps |= super::is_dependency_error(err);
+            ui.add(
+                egui::Label::new(egui::RichText::new(err).color(theme::STATE_ERROR_TEXT))
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        }
+        if let Some(err) = telem_err {
+            needs_deps |= super::is_dependency_error(err);
+            if ctrl_err != Some(err) {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(err).color(theme::STATE_ERROR_TEXT))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            }
+        }
+        if needs_deps && super::install_deps_button(ui, strings) {
+            out.push(UiCommand::LaunchSystemSetup);
+        }
+        ui.add_space(theme::spacing::XS);
+    }
+
     // --- AI Engine status ---
     ui.strong(strings.get(StrKey::AiEngineSection));
     if vm.ai_telemetry.model_loading {
@@ -1296,34 +1324,6 @@ fn ai_models_tab(
                     actions,
                 );
             }
-        }
-    }
-
-    if let Some(err) = ctrl.model_error() {
-        ui.add(
-            egui::Label::new(egui::RichText::new(err).color(theme::STATE_ERROR_TEXT))
-                .wrap_mode(egui::TextWrapMode::Wrap),
-        );
-    }
-    if let Some(err) = vm.ai_telemetry.last_error.as_deref() {
-        if ctrl.model_error() != Some(err) {
-            ui.add(
-                egui::Label::new(egui::RichText::new(err).color(theme::STATE_ERROR_TEXT))
-                    .wrap_mode(egui::TextWrapMode::Wrap),
-            );
-        }
-        let lower = err.to_ascii_lowercase();
-        if (lower.contains("onnx runtime")
-            || lower.contains("onnxruntime")
-            || lower.contains("python")
-            || lower.contains("venv")
-            || lower.contains("ensurepip")
-            || lower.contains("onnxsim"))
-            && ui
-                .small_button(strings.get(StrKey::ActionInstallSystemDeps))
-                .clicked()
-        {
-            out.push(UiCommand::LaunchSystemSetup);
         }
     }
 

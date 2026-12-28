@@ -108,6 +108,8 @@ const TITLE_CLEAN: &str = "GreenCam Studio";
 const TITLE_DIRTY: &str = "GreenCam Studio *";
 /// AccessKit root label for a dirty draft (ui-ux §4.6, verbatim).
 const A11Y_TITLE_DIRTY: &str = "Studio, unsaved changes";
+/// Documentation URL opened by the compact Studio Help link (M8 spec §7.3).
+const HELP_DOCS_URL: &str = "https://github.com/nhtua/greencam#readme";
 
 /// Periodic output-sink / camera re-enumeration while the window is visible
 /// (spec §6.6: focus regain re-probes `NeedsSystemInstall` too).
@@ -816,6 +818,7 @@ impl UiFrontend for EguiFrontend {
                 &self.manifests,
                 &mut pass,
             );
+            render_help_link(ui.ctx());
         });
         let dirty = self.controller.is_dirty();
 
@@ -857,6 +860,23 @@ impl UiFrontend for EguiFrontend {
     }
 }
 
+/// Compact OS-blind `? Help` link anchored at bottom-left, clearing both the
+/// 48px top `io_bar` and the bottom-right transient toast overlay.
+fn render_help_link(ctx: &egui::Context) {
+    egui::Area::new(egui::Id::new("studio_help_link"))
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(10.0, -6.0))
+        .order(egui::Order::Foreground)
+        .interactable(true)
+        .show(ctx, |ui| {
+            let response = ui
+                .small_button("? Help")
+                .on_hover_text("Help & Documentation (GitHub)");
+            if response.clicked() {
+                ctx.open_url(egui::OpenUrl::new_tab(HELP_DOCS_URL));
+            }
+        });
+}
+
 /// The selectable capture-mode ladder (ui-ux §4.1: 1080p60 Raw YUYV vs
 /// 1080p30 MJPG family). These are [`PanelIntent::SetCaptureMode`]s the shell
 /// translates into device prefs + a capture reconfigure (no frozen `UiCommand`
@@ -888,7 +908,7 @@ fn cadence_pill(tick: &TickContext) -> CadencePill {
 /// [`Studio`], then delegates every loop event to it.
 pub struct EguiAppRunner {
     opts: Option<RunOptions>,
-    studio: Option<Studio>,
+    studio: Option<Box<Studio>>,
     startup_error: Option<String>,
     /// Created before `run_app` (winit 0.30 exposes `create_proxy` only on
     /// `EventLoop`, not `ActiveEventLoop`).
@@ -1065,6 +1085,18 @@ fn finish_exit_with_size_save(
     result
 }
 
+/// Decodes the embedded 128×128 app icon once at startup for the OS window
+/// titlebar / taskbar / Alt-Tab switcher.
+fn load_window_icon() -> Option<winit::window::Icon> {
+    const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-128x128.png");
+    let source =
+        greencam_gpu::texture::AssetSource::EncodedPngBytes(std::sync::Arc::from(ICON_PNG));
+    let decoded =
+        greencam_gpu::texture::decode_asset(&source, &greencam_gpu::limits::GpuLimits::default())
+            .ok()?;
+    winit::window::Icon::from_rgba(decoded.pixels, decoded.width, decoded.height).ok()
+}
+
 impl Studio {
     /// The full spec §6.6 startup sequence; `Err` aborts with a user-facing
     /// message (the handler surfaces it through [`EguiAppRunner::run`]).
@@ -1073,7 +1105,7 @@ impl Studio {
         opts: RunOptions,
         event_loop: &ActiveEventLoop,
         proxy: EventLoopProxy<AppEvent>,
-    ) -> Result<Self, String> {
+    ) -> Result<Box<Self>, String> {
         // Settings → initial capture request. Finding 26: the load issue is
         // NOT dropped here — `AppController::new` (below) retains it from the
         // same store and the shell surfaces the one-time notice.
@@ -1081,9 +1113,12 @@ impl Studio {
         let req = initial_capture_req(&prefs, opts.mock);
 
         // 1. Hidden window.
-        let attrs = WindowAttributes::default()
+        let mut attrs = WindowAttributes::default()
             .with_title(TITLE_CLEAN)
             .with_visible(false);
+        if let Some(icon) = load_window_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
         let monitor = event_loop
             .primary_monitor()
             .map(|m| m.size().to_logical::<f64>(m.scale_factor()));
@@ -1214,7 +1249,7 @@ impl Studio {
         );
         winit_state.init_accesskit(event_loop, &window, proxy.clone());
 
-        let mut studio = Self {
+        let mut studio = Box::new(Self {
             start: repaint_origin,
             window: Arc::clone(&window),
             proxy,
@@ -1255,7 +1290,7 @@ impl Studio {
             deps_check: DepsCheck::default(),
             last_plugin_revision: 0,
             repaint_deadline_ns,
-        };
+        });
 
         // Bind the preview slots up front (TDR/resize rebind them later),
         // enumerate devices/sinks, then show the window.

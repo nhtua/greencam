@@ -162,7 +162,7 @@ fn remediation_row(
                             .color(theme::TEXT_PRIMARY)
                             .font(theme::body_font()),
                     )
-                    .wrap_mode(egui::TextWrapMode::Extend),
+                    .wrap_mode(egui::TextWrapMode::Wrap),
                 );
             }
 
@@ -225,7 +225,7 @@ fn remediation_row(
                                 .color(theme::TEXT_SECONDARY)
                                 .font(theme::mono_font()),
                         )
-                        .wrap_mode(egui::TextWrapMode::Extend),
+                        .wrap_mode(egui::TextWrapMode::Wrap),
                     );
                 });
             });
@@ -291,7 +291,7 @@ fn gpu_banner(
                             egui::Label::new(
                                 egui::RichText::new(text).color(theme::TEXT_SECONDARY),
                             )
-                            .wrap_mode(egui::TextWrapMode::Extend),
+                            .wrap_mode(egui::TextWrapMode::Wrap),
                         );
                     }
                 }
@@ -513,5 +513,44 @@ mod tests {
             StrKey::ActionReEnableAll
         };
         assert_eq!(key, StrKey::ActionReEnableAll);
+    }
+
+    #[test]
+    fn windows_vcam_remediation_wraps_and_stays_compact() {
+        let strings = StringTable::new();
+        let vm = UiViewModel::default();
+        let (_dir, _linux_ctrl, shared) = testutil::controller(SinkState::Ready);
+        let dir2 = testutil::TempDir::new("ctrl-win");
+        let store = crate::app::persistence::SettingsStore::with_root(dir2.path().join("config"));
+        let controller = AppController::new(Box::new(shared), store, HostPlatform::Windows);
+        let install = needs_install();
+        let case = HostBannerCtx {
+            camera_state: None,
+            sink_state: Some(&install),
+            platform: HostPlatform::Windows,
+            vcam_helper_available: false,
+            browser_advisory: false,
+            undo_toast: None,
+            notice: None,
+            copied_feedback: false,
+            now_ms: 1_000,
+        };
+        let mut rect = egui::Rect::NOTHING;
+        let mut out = PanelOut::default();
+        testutil::headless(800.0, 600.0, 1.0, Vec::new(), |ui| {
+            let mut banner_ui = ui.new_child(egui::UiBuilder::new().max_rect(
+                egui::Rect::from_min_size(egui::pos2(0.0, 48.0), egui::vec2(800.0, 552.0)),
+            ));
+            host_banner(&mut banner_ui, &controller, &strings, &vm, &case, &mut out);
+            rect = banner_ui.min_rect();
+        });
+        assert!(
+            rect.width() <= 800.0,
+            "banner must not overflow window width: {rect:?}"
+        );
+        assert!(
+            rect.height() <= 140.0,
+            "banner must stay compact, not eat the window: {rect:?}"
+        );
     }
 }

@@ -1,0 +1,47 @@
+#include <winver.h>
+
+// Application icon (Explorer, taskbar, Alt-Tab, shortcuts).
+1 ICON "assets\\greencam.ico"
+
+#ifndef GREENCAM_VER_MAJOR
+#define GREENCAM_VER_MAJOR 0
+#endif
+#ifndef GREENCAM_VER_MINOR
+#define GREENCAM_VER_MINOR 0
+#endif
+#ifndef GREENCAM_VER_PATCH
+#define GREENCAM_VER_PATCH 0
+#endif
+#ifndef GREENCAM_VER_STR
+#define GREENCAM_VER_STR "0.0.0"
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION GREENCAM_VER_MAJOR,GREENCAM_VER_MINOR,GREENCAM_VER_PATCH,0
+ PRODUCTVERSION GREENCAM_VER_MAJOR,GREENCAM_VER_MINOR,GREENCAM_VER_PATCH,0
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "GreenCam Open-Source Project\0"
+            VALUE "FileDescription", "Virtual green backdrop, backgrounds, and live effects for OBS and calls\0"
+            VALUE "FileVersion", GREENCAM_VER_STR "\0"
+            VALUE "InternalName", "greencam\0"
+            VALUE "LegalCopyright", "Apache-2.0 - GreenCam Open-Source Project\0"
+            VALUE "OriginalFilename", "greencam.exe\0"
+            VALUE "ProductName", "GreenCam\0"
+            VALUE "ProductVersion", GREENCAM_VER_STR "\0"
+            VALUE "Comments", "Maintainer: Liam Nguyen <liam102ca+greencam@gmail.com> | https://github.com/nhtua/greencam\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

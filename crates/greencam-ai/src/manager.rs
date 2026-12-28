@@ -45,6 +45,36 @@ const PROGRESS_MIN_BYTES: u64 = 256 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Renames `from` to `to`, retrying up to 5 times (25 ms backoff) on transient
+/// `ErrorKind::PermissionDenied` (e.g. antivirus or sharing locks, AI-3).
+fn retry_transient_rename(from: &Path, to: &Path) -> io::Result<()> {
+    const MAX_RETRIES: usize = 5;
+    const BACKOFF: Duration = Duration::from_millis(25);
+    let mut attempt = 0;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied && attempt < MAX_RETRIES => {
+                attempt += 1;
+                thread::sleep(BACKOFF);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Strips Windows extended-length verbatim path prefixes (`\\?\UNC\` → `\\`,
+/// `\\?\` → `""`) returned by `fs::canonicalize` for local-import `file://` URLs (AI-3).
+pub fn strip_windows_verbatim_prefix(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        s.to_owned()
+    }
+}
+
 /// Persistent record of an installed direct-download model in `models/installed.toml`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InstalledModelRecord {
@@ -134,7 +164,7 @@ impl InstalledModelsLockfile {
         }
         drop(tmp_file);
 
-        fs::rename(&tmp_path, &lockfile_path).map_err(|err| {
+        retry_transient_rename(&tmp_path, &lockfile_path).map_err(|err| {
             let _ = fs::remove_file(&tmp_path);
             PipelineError::ModelLoadFailed(Cow::Owned(format!(
                 "failed to replace {}: {err}",
@@ -249,6 +279,8 @@ pub struct ModelManager {
     /// the worker thread when a job starts; `None` fails a conversion with an
     /// error that names the Dependencies Installer.
     python_resolver: PythonResolver,
+    /// Optional hook invoked on spawned Python subprocess commands (e.g. `CREATE_NO_WINDOW`, IO-6).
+    command_configurator: Option<CommandConfigurator>,
     active_cancels: HashMap<String, Arc<AtomicBool>>,
     event_tx: mpsc::Sender<DownloadEvent>,
     event_rx: mpsc::Receiver<DownloadEvent>,
@@ -264,6 +296,7 @@ impl ModelManager {
             allow_http_for_test: false,
             run_onnxsim: true,
             python_resolver: Arc::new(|| None),
+            command_configurator: None,
             active_cancels: HashMap::new(),
             event_tx,
             event_rx,
@@ -294,6 +327,13 @@ impl ModelManager {
     #[must_use]
     pub fn with_python_exe(self, python: PathBuf) -> Self {
         self.with_python_resolver(Arc::new(move || Some(python.clone())))
+    }
+
+    /// Sets a hook invoked on spawned Python subprocess commands (IO-6).
+    #[must_use]
+    pub fn with_command_configurator(mut self, f: CommandConfigurator) -> Self {
+        self.command_configurator = Some(f);
+        self
     }
 
     /// The interpreter a job started now would use.
@@ -336,6 +376,7 @@ impl ModelManager {
         let allow_http_for_test = self.allow_http_for_test;
         let run_onnxsim = self.run_onnxsim;
         let resolver = Arc::clone(&self.python_resolver);
+        let command_configurator = self.command_configurator.clone();
         let tx = self.event_tx.clone();
         let id_str = entry.id.to_owned();
 
@@ -364,6 +405,7 @@ impl ModelManager {
                     allow_http_for_test,
                     run_onnxsim,
                     &*resolver,
+                    command_configurator.as_deref(),
                     &tx,
                     &mut progress_cb,
                 );
@@ -438,6 +480,7 @@ impl ModelManager {
         let models_dir = self.models_dir.clone();
         let run_onnxsim = self.run_onnxsim;
         let resolver = Arc::clone(&self.python_resolver);
+        let command_configurator = self.command_configurator.clone();
         let tx = self.event_tx.clone();
         let id_str = id.to_owned();
         let license = if is_rvm { "GPL-3.0" } else { "Custom" };
@@ -478,6 +521,7 @@ impl ModelManager {
                     &cancel_worker,
                     run_onnxsim,
                     &*resolver,
+                    command_configurator.as_deref(),
                     &tx,
                 );
                 match outcome {
@@ -1053,6 +1097,7 @@ fn download_worker(
     allow_http_for_test: bool,
     run_onnxsim: bool,
     resolve_python: &(dyn Fn() -> Option<PathBuf> + Send + Sync),
+    command_configurator: Option<&(dyn Fn(&mut Command) + Send + Sync)>,
     tx: &mpsc::Sender<DownloadEvent>,
     on_progress: &mut impl FnMut(u64, u64),
 ) -> Result<DownloadOutcome, PipelineError> {
@@ -1113,6 +1158,7 @@ fn download_worker(
             &sim_path,
             entry,
             (0.05, 0.75),
+            command_configurator,
             cancel,
             tx,
         );
@@ -1319,7 +1365,7 @@ fn finalize_install(
     size_bytes: u64,
 ) -> Result<DownloadOutcome, PipelineError> {
     reject_if_symlink(final_path)?;
-    if let Err(err) = fs::rename(source_path, final_path) {
+    if let Err(err) = retry_transient_rename(source_path, final_path) {
         let _ = fs::remove_file(source_path);
         return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
             "failed to install model to {}: {err}",
@@ -1428,6 +1474,7 @@ fn import_and_convert_worker(
     cancel: &AtomicBool,
     run_onnxsim: bool,
     resolve_python: &(dyn Fn() -> Option<PathBuf> + Send + Sync),
+    command_configurator: Option<&(dyn Fn(&mut Command) + Send + Sync)>,
     tx: &mpsc::Sender<DownloadEvent>,
 ) -> Result<DownloadOutcome, PipelineError> {
     let python = if run_onnxsim { resolve_python() } else { None };
@@ -1471,6 +1518,7 @@ fn import_and_convert_worker(
                     &extra_args,
                     range,
                     Some(prefix),
+                    command_configurator,
                     cancel,
                     tx,
                 );
@@ -1483,7 +1531,7 @@ fn import_and_convert_worker(
                                 return Err(err);
                             }
                         };
-                        if let Err(err) = fs::rename(&sim_path, &final_path) {
+                        if let Err(err) = retry_transient_rename(&sim_path, &final_path) {
                             let _ = fs::remove_file(&sim_path);
                             return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
                                 "failed to install model to {}: {err}",
@@ -1516,7 +1564,7 @@ fn import_and_convert_worker(
                         imported.canonical_path.display()
                     )))
                 })?;
-                if let Err(err) = fs::rename(&sim_path, &final_path) {
+                if let Err(err) = retry_transient_rename(&sim_path, &final_path) {
                     let _ = fs::remove_file(&sim_path);
                     return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
                         "failed to install model to {}: {err}",
@@ -1553,7 +1601,10 @@ fn import_and_convert_worker(
         let record = InstalledModelRecord {
             id: id.to_owned(),
             pinned_rev: "local-import".to_owned(),
-            url: format!("file://{}", imported.canonical_path.display()),
+            url: format!(
+                "file://{}",
+                strip_windows_verbatim_prefix(&imported.canonical_path.to_string_lossy())
+            ),
             sha256: chosen_sha,
             license: license.to_owned(),
             size_bytes: chosen_size,
@@ -1604,6 +1655,7 @@ fn import_and_convert_worker(
                 &exported_path,
                 id,
                 (0.05, 0.45),
+                command_configurator,
                 cancel,
                 tx,
             );
@@ -1643,6 +1695,7 @@ fn import_and_convert_worker(
             &extra_args,
             sim_range,
             None,
+            command_configurator,
             cancel,
             tx,
         );
@@ -1679,7 +1732,7 @@ fn import_and_convert_worker(
         (sim_path, imported.sha256.clone(), imported.size_bytes)
     };
 
-    if let Err(err) = fs::rename(&install_src, &final_path) {
+    if let Err(err) = retry_transient_rename(&install_src, &final_path) {
         let _ = fs::remove_file(&install_src);
         return Err(PipelineError::ModelLoadFailed(Cow::Owned(format!(
             "failed to install model to {}: {err}",
@@ -1694,7 +1747,10 @@ fn import_and_convert_worker(
     let record = InstalledModelRecord {
         id: id.to_owned(),
         pinned_rev: "local-import".to_owned(),
-        url: format!("file://{}", imported.canonical_path.display()),
+        url: format!(
+            "file://{}",
+            strip_windows_verbatim_prefix(&imported.canonical_path.to_string_lossy())
+        ),
         sha256: install_sha256,
         license: license.to_owned(),
         size_bytes: install_size,
@@ -1708,6 +1764,10 @@ fn import_and_convert_worker(
         path: final_path,
     })
 }
+
+/// Optional hook applied to spawned Python subprocess commands (see
+/// [`ModelManager::with_command_configurator`], IO-6).
+pub type CommandConfigurator = Arc<dyn Fn(&mut Command) + Send + Sync>;
 
 /// Finds the Python interpreter for a conversion job (see
 /// [`ModelManager::with_python_resolver`]).
@@ -1735,6 +1795,7 @@ fn run_onnxsim_process(
     output_path: &Path,
     entry: &CatalogModelEntry,
     progress_range: (f32, f32),
+    command_configurator: Option<&(dyn Fn(&mut Command) + Send + Sync)>,
     cancel: &AtomicBool,
     tx: &mpsc::Sender<DownloadEvent>,
 ) -> Result<bool, PipelineError> {
@@ -1755,6 +1816,7 @@ fn run_onnxsim_process(
         &extra_args,
         progress_range,
         None,
+        command_configurator,
         cancel,
         tx,
     )
@@ -1771,6 +1833,7 @@ fn run_checkpoint_export_script(
     output_path: &Path,
     id: &str,
     progress_range: (f32, f32),
+    command_configurator: Option<&(dyn Fn(&mut Command) + Send + Sync)>,
     cancel: &AtomicBool,
     tx: &mpsc::Sender<DownloadEvent>,
 ) -> Result<bool, PipelineError> {
@@ -1793,6 +1856,7 @@ fn run_checkpoint_export_script(
         id,
         progress_range,
         Some(&prefix),
+        command_configurator,
         cancel,
         tx,
     )
@@ -1808,6 +1872,7 @@ fn run_onnxsim_script(
     extra_args: &[String],
     progress_range: (f32, f32),
     stage_prefix: Option<&str>,
+    command_configurator: Option<&(dyn Fn(&mut Command) + Send + Sync)>,
     cancel: &AtomicBool,
     tx: &mpsc::Sender<DownloadEvent>,
 ) -> Result<bool, PipelineError> {
@@ -1827,6 +1892,7 @@ fn run_onnxsim_script(
         id,
         progress_range,
         stage_prefix,
+        command_configurator,
         cancel,
         tx,
     )
@@ -1840,9 +1906,13 @@ fn run_streaming_python_script(
     id: &str,
     progress_range: (f32, f32),
     stage_prefix: Option<&str>,
+    command_configurator: Option<&(dyn Fn(&mut Command) + Send + Sync)>,
     cancel: &AtomicBool,
     tx: &mpsc::Sender<DownloadEvent>,
 ) -> Result<bool, PipelineError> {
+    if let Some(configure) = command_configurator {
+        configure(&mut cmd);
+    }
     let mut child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2137,6 +2207,37 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_windows_verbatim_prefix_handles_unc_and_drive_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\Users\me\model.onnx"),
+            r"C:\Users\me\model.onnx"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\model.onnx"),
+            r"\\server\share\model.onnx"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix("/home/user/model.onnx"),
+            "/home/user/model.onnx"
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"C:\plain\model.onnx"),
+            r"C:\plain\model.onnx"
+        );
+        assert_eq!(strip_windows_verbatim_prefix(""), "");
+    }
+
+    #[test]
+    fn with_command_configurator_stores_hook() {
+        let mgr = ModelManager::new(PathBuf::from("/tmp/greencam_unit_cmd"));
+        assert!(mgr.command_configurator.is_none());
+        let mgr = mgr.with_command_configurator(Arc::new(|cmd| {
+            cmd.env("GREENCAM_TEST_HOOK", "1");
+        }));
+        assert!(mgr.command_configurator.is_some());
+    }
 
     /// Spec §8.2 / §11 "bundle resource candidate": from
     /// `X.app/Contents/MacOS/greencam`, `Contents/Resources/<rel>` is checked
