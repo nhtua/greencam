@@ -480,6 +480,7 @@ mod linux_tests {
             RawCaptureFormat::Yuyv
             | RawCaptureFormat::Nv12
             | RawCaptureFormat::Rgba8
+            | RawCaptureFormat::Rgb32
             | RawCaptureFormat::Fmt420v
             | RawCaptureFormat::Fmt420y => 1.5_f64,
         };

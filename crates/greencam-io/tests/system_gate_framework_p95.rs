@@ -733,6 +733,7 @@ mod linux_system_gate {
             RawCaptureFormat::Yuyv
             | RawCaptureFormat::Nv12
             | RawCaptureFormat::Rgba8
+            | RawCaptureFormat::Rgb32
             | RawCaptureFormat::Fmt420v
             | RawCaptureFormat::Fmt420y => (SYSTEM_GATE_RAW_YUV_P95_NS, "raw-YUV"),
         };
