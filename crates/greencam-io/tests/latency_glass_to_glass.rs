@@ -24,7 +24,7 @@
 
 #![deny(unsafe_code)]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use greencam_core::budget::{FRAME_PERIOD_60HZ_NS, SINK_MAILBOX_SLOTS};
 use greencam_core::{FrameFormat, FrameLayout, FrameSeq, YuvColorSpace};
@@ -56,7 +56,9 @@ fn pump_one_echo(
     reader: &OutputReadbackReader,
     ctx: &GpuContext,
 ) -> Echo {
-    for attempt in 0..5_000u32 {
+    const READBACK_TIMEOUT: Duration = Duration::from_secs(10);
+    let deadline = Instant::now() + READBACK_TIMEOUT;
+    loop {
         ring.poll_and_publish(ctx.device());
         if let Some(echo) = reader.try_consume(|frame| {
             assert_eq!(frame.layout.width, W, "echo layout width");
@@ -72,11 +74,11 @@ fn pump_one_echo(
         }) {
             return echo;
         }
-        if attempt % 32 == 0 {
-            std::thread::sleep(Duration::from_millis(1));
+        if Instant::now() >= deadline {
+            panic!("readback never published within {READBACK_TIMEOUT:?} (headless stall)");
         }
+        std::thread::sleep(Duration::from_millis(1));
     }
-    panic!("readback never published (headless stall)");
 }
 
 /// The NON-ignored headless watermark echo test (AM-15 round trip): the

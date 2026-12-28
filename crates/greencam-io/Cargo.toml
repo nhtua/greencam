@@ -22,7 +22,10 @@ backend-linux = ["dep:nix", "dep:libc", "dep:turbojpeg", "sink-v4l2loopback"]
 # desktop capture/output stack and shell with zero OS-specific Cargo stanzas of
 # its own. Every platform dependency is target-gated, so a Linux build never
 # links `objc2-*` and a macOS build never links `nix`/`turbojpeg`.
-desktop = ["backend-linux", "backend-macos", "desktop-shell"]
+desktop = ["backend-linux", "backend-macos", "backend-windows", "sink-mf-vcam", "desktop-shell"]
+# M8/M9 (spec §4.2, §5, §6): Windows Media Foundation capture and virtual camera.
+backend-windows = ["dep:windows"]
+sink-mf-vcam = ["backend-windows"]
 # M8 (spec §5): AVFoundation capture (`src/macos/`).
 backend-macos = [
     "dep:objc2",
@@ -117,6 +120,27 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSMenuItem",
     "NSResponder",
 ], optional = true }
+
+# M8/M9 (spec §4.2): windows 0.62.2 is already locked in Cargo.lock.
+# Licenses: MIT OR Apache-2.0. MSRV <= 1.92.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_Media_MediaFoundation",
+    "Win32_Media_KernelStreaming",
+    "Win32_Devices_Properties",
+    "Win32_System_Variant",
+    "Win32_System_Registry",
+    "Win32_System_Memory",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Performance",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Dxgi",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 greencam-gpu = { path = "../greencam-gpu" }

@@ -475,24 +475,33 @@ pub fn system_setup_modal(
                     });
             }
 
-            if state
+            if let Some(hint) = state
                 .report
                 .as_ref()
-                .is_some_and(SystemDepsReport::homebrew_missing_for_python)
+                .and_then(SystemDepsReport::missing_package_manager_hint)
             {
+                let (msg_key, cmd_key) = match hint {
+                    greencam_io::setup_helper::PackageManagerHint::Homebrew => (
+                        StrKey::SetupModalHomebrewMissing,
+                        StrKey::SetupModalHomebrewInstallCommand,
+                    ),
+                    greencam_io::setup_helper::PackageManagerHint::Winget => (
+                        StrKey::SetupModalWingetMissing,
+                        StrKey::SetupModalWingetInstallCommand,
+                    ),
+                };
                 ui.add_space(theme::spacing::SM);
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(strings.get(StrKey::SetupModalHomebrewMissing))
-                            .color(theme::STATE_WARN_TEXT),
+                        egui::RichText::new(strings.get(msg_key)).color(theme::STATE_WARN_TEXT),
                     )
                     .wrap_mode(egui::TextWrapMode::Wrap),
                 );
-                let brew_cmd = strings.get(StrKey::SetupModalHomebrewInstallCommand);
+                let install_cmd = strings.get(cmd_key);
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(brew_cmd)
+                            egui::RichText::new(install_cmd)
                                 .font(theme::mono_font())
                                 .color(theme::TEXT_SECONDARY),
                         )
@@ -500,7 +509,7 @@ pub fn system_setup_modal(
                     );
                     if ui.small_button(strings.get(StrKey::ActionCopy)).clicked() {
                         out.intent(crate::frontend::egui::panels::PanelIntent::CopyCommand(
-                            brew_cmd.to_owned(),
+                            install_cmd.to_owned(),
                         ));
                     }
                 });
@@ -1084,6 +1093,9 @@ pub fn model_manager_modal(
                     egui::Label::new(egui::RichText::new(err).color(theme::STATE_ERROR_TEXT))
                         .wrap_mode(egui::TextWrapMode::Wrap),
                 );
+                if super::is_dependency_error(err) && super::install_deps_button(ui, strings) {
+                    out.intent(crate::frontend::egui::panels::PanelIntent::LaunchVcamSetupHelper);
+                }
             }
 
             if requires_onnxsim {
@@ -1225,6 +1237,9 @@ pub fn model_manager_modal(
                     egui::Label::new(egui::RichText::new(err).color(theme::STATE_ERROR_TEXT))
                         .wrap_mode(egui::TextWrapMode::Wrap),
                 );
+                if super::is_dependency_error(err) && super::install_deps_button(ui, strings) {
+                    out.intent(crate::frontend::egui::panels::PanelIntent::LaunchVcamSetupHelper);
+                }
             }
 
             ui.add_space(theme::spacing::MD);

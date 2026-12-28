@@ -21,6 +21,7 @@ env:
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: "1.100.0"
   APPIMAGETOOL_VERSION: "1.9.1"
+  WIX_VERSION: "5.0.2"
 
 jobs:
   build-linux:
@@ -108,9 +109,47 @@ jobs:
           path: dist/*.dmg
           if-no-files-found: error
 
+  build-windows:
+    name: Build Windows MSI (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag != '' && inputs.tag || github.ref }}
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install WiX v${{ env.WIX_VERSION }}
+        run: |
+          dotnet tool install --global wix --version ${{ env.WIX_VERSION }}
+          wix extension add --global WixToolset.UI.wixext/${{ env.WIX_VERSION }}
+          wix extension add --global WixToolset.Util.wixext/${{ env.WIX_VERSION }}
+
+      - name: Build and verify Windows MSI
+        env:
+          GREENCAM_VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
+        run: |
+          scripts/package-windows-msi.ps1 -OutDir dist
+          $msi = (Get-ChildItem dist -Filter '*.msi' | Select-Object -First 1).FullName
+          if (-not $msi) { throw 'No .msi artifact found in dist/' }
+          wix msi validate $msi
+          if ($LASTEXITCODE -ne 0) { throw "wix msi validate failed with exit code $LASTEXITCODE" }
+
+      - name: Upload Windows MSI workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: greencam-windows-x86_64
+          path: dist/*.msi
+          if-no-files-found: error
+
   publish:
     name: Attach artifacts to GitHub Release
-    needs: [build-linux, build-macos]
+    needs: [build-linux, build-macos, build-windows]
     if: github.event_name == 'release' || inputs.tag != ''
     runs-on: ubuntu-24.04
     permissions:
@@ -124,7 +163,7 @@ jobs:
 
       - name: Generate SHA-256 checksums
         run: |
-          (cd dist && sha256sum *.AppImage *.tar.gz *.dmg > SHA256SUMS.txt)
+          (cd dist && sha256sum *.AppImage *.tar.gz *.dmg *.msi > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
       - name: Upload assets to GitHub Release
@@ -142,10 +181,11 @@ jobs:
             dist/*.dmg
             dist/*.AppImage
             dist/*.tar.gz
+            dist/*.msi
           sha256: true
           update_release: false
 
-      - name: Prepend VirusTotal badges to release notes
+      - name: Prepend VirusTotal badges and unblock commands to release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -163,22 +203,55 @@ jobs:
           add_badge "macOS_DMG" "dist/*.dmg"
           add_badge "Linux_AppImage" "dist/*.AppImage"
           add_badge "Linux_Tarball" "dist/*.tar.gz"
-          [[ -n "$badges" ]] || exit 0
+          add_badge "Windows_MSI" "dist/*.msi"
 
-          block="$(printf '<!-- virustotal-badges:start -->\n%s\n<!-- virustotal-badges:end -->' "$badges")"
+          dmg_file="$(ls dist/*.dmg 2>/dev/null | head -n 1 || true)"
+          msi_file="$(ls dist/*.msi 2>/dev/null | head -n 1 || true)"
+          dmg_name="${dmg_file:+$(basename "$dmg_file")}"
+          msi_name="${msi_file:+$(basename "$msi_file")}"
+          dmg_name="${dmg_name:-GreenCam-${RELEASE_TAG#v}-macos-arm64.dmg}"
+          msi_name="${msi_name:-GreenCam-${RELEASE_TAG#v}-windows-x86_64.msi}"
+
+          vt_block=""
+          if [[ -n "$badges" ]]; then
+            vt_block="$(printf '<!-- virustotal-badges:start -->\n%s\n<!-- virustotal-badges:end -->' "$badges")"
+          fi
+
+          unblock_block="$(cat <<EOF
+          <!-- unblock-notice:start -->
+          > **Unsigned build notice (temporary):** Verify downloads against the VirusTotal links above and \`SHA256SUMS.txt\` before opening.
+          >
+          > **macOS (remove Gatekeeper quarantine):**
+          > \`\`\`sh
+          > xattr -d com.apple.quarantine ~/Downloads/${dmg_name}
+          > xattr -dr com.apple.quarantine /Applications/GreenCam.app
+          > \`\`\`
+          >
+          > **Windows (remove Mark-of-the-Web in PowerShell):**
+          > \`\`\`powershell
+          > Unblock-File "\$HOME\Downloads\\${msi_name}"
+          > \`\`\`
+          <!-- unblock-notice:end -->
+          EOF
+          )"
+
           body="$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json body -q .body)"
           notes_file="$(mktemp)"
           trap 'rm -f "$notes_file"' EXIT
-          VT_BLOCK="$block" VT_BODY="$body" python3 - <<'PY' > "$notes_file"
+          VT_BLOCK="$vt_block" UNBLOCK_BLOCK="$unblock_block" VT_BODY="$body" python3 - <<'PY' > "$notes_file"
           import os, re
-          block = os.environ["VT_BLOCK"]
+          vt_block = os.environ["VT_BLOCK"].strip()
+          unblock_block = os.environ["UNBLOCK_BLOCK"].strip()
           body = os.environ["VT_BODY"].rstrip("\n")
-          pat = re.compile(r"<!-- virustotal-badges:start -->.*?<!-- virustotal-badges:end -->", re.DOTALL)
-          if pat.search(body):
-              print(pat.sub(block, body, count=1))
-          elif body:
-              print(f"{block}\n\n{body}")
+          body = re.sub(r"<!-- virustotal-badges:start -->.*?<!-- virustotal-badges:end -->\s*", "", body, flags=re.DOTALL)
+          body = re.sub(r"<!-- unblock-notice:start -->.*?<!-- unblock-notice:end -->\s*", "", body, flags=re.DOTALL)
+          body = body.strip()
+          header = "\n\n".join(part for part in (vt_block, unblock_block) if part)
+          if header and body:
+              print(f"{header}\n\n{body}")
+          elif header:
+              print(header)
           else:
-              print(block)
+              print(body)
           PY
           gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --notes-file "$notes_file"

@@ -122,6 +122,16 @@ pub fn install_app_menu(app_name: &str) {
     let _ = app_name;
 }
 
+/// Displays a fatal startup error before the main window exists. On Windows
+/// this opens a Win32 error dialog (spec §7.3, Task 13); elsewhere it writes
+/// to stderr.
+pub fn show_fatal_error(title: &str, message: &str) {
+    #[cfg(all(target_os = "windows", feature = "backend-windows"))]
+    crate::windows::shell::show_fatal_error(title, message);
+    #[cfg(not(all(target_os = "windows", feature = "backend-windows")))]
+    eprintln!("{title}: {message}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

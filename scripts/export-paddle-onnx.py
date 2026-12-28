@@ -95,10 +95,21 @@ def log(message: str) -> None:
 
 
 def default_ben3_venv_dir() -> Path:
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            return Path(local_app_data) / "greencam" / "GreenCam" / "cache" / "ben3-export-venv"
+        return Path.home() / ".cache" / "greencam" / "ben3-export-venv"
     xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
     if xdg_cache:
         return Path(xdg_cache) / "greencam" / "ben3-export-venv"
     return Path.home() / ".cache" / "greencam" / "ben3-export-venv"
+
+
+def venv_python_path(venv_dir: Path) -> Path:
+    if os.name == "nt":
+        return venv_dir / "Scripts" / "python.exe"
+    return venv_dir / "bin" / "python"
 
 
 def ben3_required_modules(weights: Path) -> tuple[str, ...]:
@@ -124,15 +135,24 @@ def venv_has_ben3_packages(venv_python: Path, weights: Path) -> bool:
 
 
 def ensure_ben3_venv(venv_dir: Path, weights: Path) -> Path:
-    venv_python = venv_dir / "bin" / "python"
-    venv_pip = venv_dir / "bin" / "pip"
+    venv_python = venv_python_path(venv_dir)
 
     if venv_python.is_file() and venv_has_ben3_packages(venv_python, weights):
         log(f"Reusing existing BEN3 export venv: {venv_dir}")
         return venv_python
 
     venv_dir.parent.mkdir(parents=True, exist_ok=True)
-    if not venv_python.is_file() or not venv_pip.is_file():
+    has_pip = (
+        venv_python.is_file()
+        and subprocess.run(
+            [str(venv_python), "-c", "import pip"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode
+        == 0
+    )
+    if not has_pip:
         log(f"Creating BEN3 export virtual environment at {venv_dir}...")
         subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
 
@@ -141,7 +161,9 @@ def ensure_ben3_venv(venv_dir: Path, weights: Path) -> Path:
     log(f"Installing CPU PyTorch into {venv_dir}...")
     subprocess.run(
         [
-            str(venv_pip),
+            str(venv_python),
+            "-m",
+            "pip",
             "install",
             "--upgrade",
             "--index-url",
@@ -154,7 +176,9 @@ def ensure_ben3_venv(venv_dir: Path, weights: Path) -> Path:
     log(f"Installing BEN3 export dependencies into {venv_dir}...")
     subprocess.run(
         [
-            str(venv_pip),
+            str(venv_python),
+            "-m",
+            "pip",
             "install",
             "--upgrade",
             "transformers>=4.56.0",
@@ -181,6 +205,8 @@ def reexec_in_ben3_venv(venv_python: Path, orig_argv: list[str]) -> None:
     log(f"Re-executing under {venv_python}...")
     sys.stdout.flush()
     sys.stderr.flush()
+    if os.name == "nt":
+        raise SystemExit(subprocess.run(child_argv, env=env, check=False).returncode)
     os.execve(str(venv_python), child_argv, env)
 
 
@@ -436,14 +462,14 @@ def ensure_ben3_source(config: Path | None, venv_dir: Path) -> Path:
 def ensure_transformers_in_venv(venv_dir: Path) -> None:
     if importlib.util.find_spec("transformers") is not None:
         return
-    venv_pip = venv_dir / "bin" / "pip"
-    if not venv_pip.is_file():
-        raise RuntimeError(f"pip not found in {venv_dir} to install transformers")
+    venv_python = venv_python_path(venv_dir)
+    if not venv_python.is_file():
+        raise RuntimeError(f"python not found in {venv_dir} to install transformers")
     log("Installing transformers>=4.56.0 for BEN3 DINOv3 encoder...")
     install_env = os.environ.copy()
     install_env["PYTHONUNBUFFERED"] = "1"
     subprocess.run(
-        [str(venv_pip), "install", "--upgrade", "transformers>=4.56.0"],
+        [str(venv_python), "-m", "pip", "install", "--upgrade", "transformers>=4.56.0"],
         env=install_env,
         check=True,
     )

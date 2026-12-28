@@ -123,9 +123,42 @@ tar -xzf GreenCam-<version>-linux-x86_64.tar.gz
 >   2. Open **System Settings → Privacy & Security**, scroll down to **Security**, and click **Open Anyway** next to the blocked GreenCam `.dmg`.
 >   3. Repeat once for **GreenCam.app** on first launch after copying it to **Applications**.
 
-### Windows
+### Windows 11 — Installer (`.msi`, `x86_64`)
 
-Windows builds and virtual camera output are planned next and are not yet included in release downloads.
+1. Download `GreenCam-<version>-windows-x86_64.msi` from [GitHub Releases](https://github.com/nhtua/greencam/releases).
+2. Ensure the **Visual C++ 2015–2022 Redistributable (`x64`)** is installed (required by `onnxruntime.dll`; the installer checks for it before proceeding).
+3. Run the `.msi` installer to install GreenCam into `C:\Program Files\GreenCam\` and register the Media Foundation virtual camera COM source (`greencam_media_source.dll`) in 64-bit `HKLM`. Close any camera apps using GreenCam before upgrading or uninstalling.
+4. Launch **GreenCam** from the Start Menu.
+
+> [!IMPORTANT]
+> **Temporary Notice for Windows Users (Unsigned Installer Warnings)**
+>
+> Windows release builds are currently **unsigned** (no code-signing certificate yet).
+>
+> * **Verify before installing:** Check the **VirusTotal scan link** attached in the [GitHub Release notes](https://github.com/nhtua/greencam/releases), or upload the downloaded `.msi` yourself at **[virustotal.com](https://www.virustotal.com/)** and verify its hash against `SHA256SUMS.txt` (via `Get-FileHash -Algorithm SHA256`).
+> * **Unblock the downloaded `.msi` (PowerShell, fastest):**
+>   ```powershell
+>   Unblock-File "$HOME\Downloads\GreenCam-<version>-windows-x86_64.msi"
+>   ```
+>   This clears Windows' Mark-of-the-Web (`Zone.Identifier`) stream before running the installer. If Windows Installer reports it cannot open the package, move the `.msi` to a local folder (such as `C:\Temp\`) first.
+> * **Microsoft Defender SmartScreen:** Windows may show *"Windows protected your PC"*. Click **More info → Run anyway** to proceed.
+> * **Smart App Control (SAC):** Clean Windows 11 installs may default Smart App Control (`HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy\VerifiedAndReputablePolicyState`) to **Evaluation (`2`)** or **On/Enforce (`1`)**, which blocks unsigned `.msi` installers, `greencam.exe`, and unsigned `greencam_media_source.dll` loaded by Windows Camera Frame Server with **no "Run anyway" bypass**. Smart App Control must be **Off (`0`)** to run unsigned builds.
+
+### Windows 11 — Developer Bootstrap (`x86_64`)
+
+To set up a Windows 11 `x86_64` development environment without Administrator privileges:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\bootstrap\Windows.ps1
+$env:ORT_DYLIB_PATH = "$env:LOCALAPPDATA\greencam\GreenCam\data\runtime\onnxruntime-1.32.0\lib\onnxruntime.dll"
+```
+
+The script checks Windows 11 (`build >= 22000`), Smart App Control (must be Off / `0` for unsigned
+dev builds), MSVC Build Tools with the Windows 11 SDK, the VC++ 2015–2022 Redistributable, Rust
+`1.100.0` (adding `wasm32-unknown-unknown`), and Python `3.12`. It then downloads and SHA-256
+verifies ONNX Runtime `1.32.0` plus the WebGPU Plugin EP `0.6.0` into
+`%LOCALAPPDATA%\greencam\GreenCam\data\runtime\onnxruntime-1.32.0\lib\`, and creates
+`%LOCALAPPDATA%\greencam\GreenCam\cache\onnxsim-venv` with `onnx` and `onnxsim`.
 
 ---
 
@@ -137,6 +170,7 @@ Want to hack on GreenCam, build plugins, or read the technical architecture?
   ```sh
   scripts/bootstrap/ArchLinux.sh   # Arch / Manjaro (add --persist, --with-pipewire)
   scripts/bootstrap/MacOS.sh       # macOS Apple Silicon (ONNX Runtime, wasm target, Python venv)
+  scripts\bootstrap\Windows.ps1    # Windows 11 x64 (prereqs, ORT + WebGPU EP, wasm target, Python venv)
   ```
 * **Run checks:**
   ```sh

@@ -16,13 +16,12 @@
 //! * [`vcam_setup_helper_available`] is `false` in M5.
 
 use std::borrow::Cow;
-#[cfg(any(test, target_os = "linux"))]
 use std::path::Path;
 use std::path::PathBuf;
 
 use greencam_core::{
-    Capture, CaptureReq, FrameLayout, HostError, HostPlatform, Output, PermissionState, SinkKind,
-    SinkState,
+    Capture, CaptureReq, FrameFormat, FrameLayout, HostError, HostPlatform, Output,
+    PermissionState, SinkKind, SinkState,
 };
 
 #[cfg(any(test, all(target_os = "linux", feature = "backend-linux")))]
@@ -39,6 +38,8 @@ pub const PREVIEW_SINK_ID: &str = "preview";
 pub const V4L2LOOPBACK_SINK_ID: &str = "v4l2loopback";
 /// Sink id of the optional Linux PipeWire virtual-camera sink.
 pub const PIPEWIRE_SINK_ID: &str = "pipewire";
+/// Sink id of the Windows Media Foundation virtual-camera sink.
+pub const MF_VIRTUAL_CAMERA_SINK_ID: &str = "mf-virtual-camera";
 
 /// Kernel driver name reported by `v4l2loopback` capture-exposed nodes.
 #[cfg(any(test, all(target_os = "linux", feature = "backend-linux")))]
@@ -106,7 +107,8 @@ pub fn enumerate_capture_devices() -> Vec<CaptureDeviceInfo> {
     #[cfg_attr(
         not(any(
             all(target_os = "linux", feature = "backend-linux"),
-            all(target_os = "macos", feature = "backend-macos")
+            all(target_os = "macos", feature = "backend-macos"),
+            all(target_os = "windows", feature = "backend-windows")
         )),
         allow(unused_mut)
     )]
@@ -117,6 +119,9 @@ pub fn enumerate_capture_devices() -> Vec<CaptureDeviceInfo> {
     // here once GreenCam ships its own macOS virtual camera.
     #[cfg(all(target_os = "macos", feature = "backend-macos"))]
     devices.extend(crate::macos::capture::enumerate_devices());
+    // M8/M9 spec §6.5: Media Foundation devices (self-capture filter lands with M9).
+    #[cfg(all(target_os = "windows", feature = "backend-windows"))]
+    devices.extend(crate::windows::capture::enumerate_devices());
     devices
 }
 
@@ -233,9 +238,9 @@ fn pipewire_daemon_running_under(runtime_dir: &Path) -> bool {
 
 /// Lists selectable output sinks. `"preview"` (`SinkKind::Preview`,
 /// `SinkState::Ready`) is **always** index 0; platform sinks follow in
-/// [`V4L2LOOPBACK_SINK_ID`] → [`PIPEWIRE_SINK_ID`] order, each `Ready` when
-/// live or a named remediation state when it is not usable yet (spec §6.1B,
-/// plan Task 2).
+/// [`V4L2LOOPBACK_SINK_ID`] → [`PIPEWIRE_SINK_ID`] → [`MF_VIRTUAL_CAMERA_SINK_ID`]
+/// order, each `Ready` when live or a named remediation state when it is not
+/// usable yet (spec §6.1B, Windows M9 spec §6.5, plan Task 20).
 pub fn enumerate_output_sinks() -> Vec<OutputSinkDescriptor> {
     #[cfg(all(target_os = "linux", feature = "backend-linux"))]
     let v4l2loopback_state = Some(v4l2loopback_sink_state(
@@ -258,7 +263,12 @@ pub fn enumerate_output_sinks() -> Vec<OutputSinkDescriptor> {
     #[cfg(not(all(target_os = "linux", feature = "sink-pipewire")))]
     let pipewire_state: Option<SinkState> = None;
 
-    output_sink_descriptors(v4l2loopback_state, pipewire_state)
+    #[cfg(all(target_os = "windows", feature = "sink-mf-vcam"))]
+    let mf_vcam_state = Some(crate::windows::mf_output::probe_output_sink_state());
+    #[cfg(not(all(target_os = "windows", feature = "sink-mf-vcam")))]
+    let mf_vcam_state: Option<SinkState> = None;
+
+    output_sink_descriptors(v4l2loopback_state, pipewire_state, mf_vcam_state)
 }
 
 /// Pure ordering/availability core of [`enumerate_output_sinks`]: preview is
@@ -267,6 +277,7 @@ pub fn enumerate_output_sinks() -> Vec<OutputSinkDescriptor> {
 fn output_sink_descriptors(
     v4l2loopback_state: Option<SinkState>,
     pipewire_state: Option<SinkState>,
+    mf_vcam_state: Option<SinkState>,
 ) -> Vec<OutputSinkDescriptor> {
     let mut sinks = vec![OutputSinkDescriptor {
         sink_id: PREVIEW_SINK_ID,
@@ -283,6 +294,13 @@ fn output_sink_descriptors(
     if let Some(state) = pipewire_state {
         sinks.push(OutputSinkDescriptor {
             sink_id: PIPEWIRE_SINK_ID,
+            kind: SinkKind::VirtualCamera,
+            state,
+        });
+    }
+    if let Some(state) = mf_vcam_state {
+        sinks.push(OutputSinkDescriptor {
+            sink_id: MF_VIRTUAL_CAMERA_SINK_ID,
             kind: SinkKind::VirtualCamera,
             state,
         });
@@ -307,9 +325,15 @@ fn platform_probe_capture_permission() -> PermissionState {
     crate::macos::permission::probe()
 }
 
+#[cfg(all(target_os = "windows", feature = "backend-windows"))]
+fn platform_probe_capture_permission() -> PermissionState {
+    crate::windows::permission::probe()
+}
+
 #[cfg(not(any(
     all(target_os = "linux", feature = "backend-linux"),
-    all(target_os = "macos", feature = "backend-macos")
+    all(target_os = "macos", feature = "backend-macos"),
+    all(target_os = "windows", feature = "backend-windows")
 )))]
 fn platform_probe_capture_permission() -> PermissionState {
     PermissionState::Unknown
@@ -328,7 +352,15 @@ fn platform_capture_open_may_prompt() -> bool {
     crate::macos::permission::probe() == PermissionState::Unknown
 }
 
-#[cfg(not(all(target_os = "macos", feature = "backend-macos")))]
+#[cfg(all(target_os = "windows", feature = "backend-windows"))]
+fn platform_capture_open_may_prompt() -> bool {
+    crate::windows::permission::capture_open_may_prompt()
+}
+
+#[cfg(not(any(
+    all(target_os = "macos", feature = "backend-macos"),
+    all(target_os = "windows", feature = "backend-windows")
+)))]
 fn platform_capture_open_may_prompt() -> bool {
     false
 }
@@ -408,9 +440,15 @@ fn platform_open_capture(req: CaptureReq) -> Result<OpenedCapture, HostError> {
     crate::macos::capture::open(req)
 }
 
+#[cfg(all(target_os = "windows", feature = "backend-windows"))]
+fn platform_open_capture(req: CaptureReq) -> Result<OpenedCapture, HostError> {
+    crate::windows::capture::open(req)
+}
+
 #[cfg(not(any(
     all(target_os = "linux", feature = "backend-linux"),
-    all(target_os = "macos", feature = "backend-macos")
+    all(target_os = "macos", feature = "backend-macos"),
+    all(target_os = "windows", feature = "backend-windows")
 )))]
 fn platform_open_capture(_req: CaptureReq) -> Result<OpenedCapture, HostError> {
     Err(HostError::NeedsSystemInstall {
@@ -429,6 +467,7 @@ pub fn create_output_sink(sink_id: &str) -> Result<Box<dyn Output>, HostError> {
         PREVIEW_SINK_ID => Ok(Box::new(crate::preview::PreviewSink::new())),
         V4L2LOOPBACK_SINK_ID => create_v4l2loopback_sink(),
         PIPEWIRE_SINK_ID => create_pipewire_sink(),
+        MF_VIRTUAL_CAMERA_SINK_ID => create_mf_virtual_camera_sink(),
         // Stale enumeration: the sink vanished before the Output Thread
         // could rebuild it (05 §5 retry ladder).
         _ => Err(HostError::DeviceLost),
@@ -478,6 +517,22 @@ fn create_pipewire_sink() -> Result<Box<dyn Output>, HostError> {
     })
 }
 
+#[cfg(all(target_os = "windows", feature = "sink-mf-vcam"))]
+fn create_mf_virtual_camera_sink() -> Result<Box<dyn Output>, HostError> {
+    Ok(Box::new(
+        crate::windows::mf_output::MfVirtualCameraOutput::new(),
+    ))
+}
+
+#[cfg(not(all(target_os = "windows", feature = "sink-mf-vcam")))]
+fn create_mf_virtual_camera_sink() -> Result<Box<dyn Output>, HostError> {
+    Err(HostError::NeedsSystemInstall {
+        remediation: Cow::Borrowed(
+            "The Windows Media Foundation virtual-camera sink is not available in this build.",
+        ),
+    })
+}
+
 /// Whether the user-initiated system dependencies setup helper is available.
 /// Returns `true` on Linux when `sudo` or `pkexec` is installed.
 pub fn vcam_setup_helper_available() -> bool {
@@ -503,9 +558,14 @@ pub fn diagnose_system_deps() -> crate::setup_helper::SystemDepsReport {
     {
         crate::macos::setup_helper::diagnose_system_deps()
     }
+    #[cfg(all(target_os = "windows", feature = "backend-windows"))]
+    {
+        crate::windows::setup_helper::diagnose_system_deps()
+    }
     #[cfg(not(any(
         target_os = "linux",
-        all(target_os = "macos", feature = "backend-macos")
+        all(target_os = "macos", feature = "backend-macos"),
+        all(target_os = "windows", feature = "backend-windows")
     )))]
     {
         crate::setup_helper::SystemDepsReport::empty(current_platform())
@@ -518,7 +578,8 @@ pub fn run_system_deps_setup_streaming(
     #[cfg_attr(
         any(
             target_os = "linux",
-            all(target_os = "macos", feature = "backend-macos")
+            all(target_os = "macos", feature = "backend-macos"),
+            all(target_os = "windows", feature = "backend-windows")
         ),
         allow(unused_mut)
     )]
@@ -532,15 +593,21 @@ pub fn run_system_deps_setup_streaming(
     {
         crate::macos::setup_helper::run_system_deps_setup_streaming(password, on_event);
     }
+    #[cfg(all(target_os = "windows", feature = "backend-windows"))]
+    {
+        crate::windows::setup_helper::run_system_deps_setup_streaming(password, on_event);
+    }
     #[cfg(not(any(
         target_os = "linux",
-        all(target_os = "macos", feature = "backend-macos")
+        all(target_os = "macos", feature = "backend-macos"),
+        all(target_os = "windows", feature = "backend-windows")
     )))]
     {
         let _ = password;
         on_event(crate::setup_helper::SetupEvent::Finished(
             crate::setup_helper::SetupResult::Unsupported {
-                message: "Automated system dependency setup is currently Linux-only.".to_owned(),
+                message: "Automated system dependency setup is not available in this build."
+                    .to_owned(),
             },
         ));
     }
@@ -556,21 +623,27 @@ pub fn run_system_deps_setup() -> crate::setup_helper::SetupResult {
     {
         crate::macos::setup_helper::run_system_deps_setup()
     }
+    #[cfg(all(target_os = "windows", feature = "backend-windows"))]
+    {
+        crate::windows::setup_helper::run_system_deps_setup()
+    }
     #[cfg(not(any(
         target_os = "linux",
-        all(target_os = "macos", feature = "backend-macos")
+        all(target_os = "macos", feature = "backend-macos"),
+        all(target_os = "windows", feature = "backend-windows")
     )))]
     {
         crate::setup_helper::SetupResult::Unsupported {
-            message: "Automated system dependency setup is currently Linux-only.".to_owned(),
+            message: "Automated system dependency setup is not available in this build.".to_owned(),
         }
     }
 }
 
 /// ONNX Runtime shared library for `greencam_ai::ep::set_runtime_library_hint`
-/// (spec §7.4): `ORT_DYLIB_PATH` when it names a file, then the platform
-/// folders (Linux: the installer's `ORT_SEARCH_DIRS`; macOS: `$ORT_HOME/lib`,
-/// then the Homebrew prefixes). `None` when not found.
+/// (spec §7.4, Windows §8.4): `ORT_DYLIB_PATH` when it names a file, then the
+/// platform folders (Linux: the installer's `ORT_SEARCH_DIRS`; macOS:
+/// `$ORT_HOME/lib`, then the Homebrew prefixes; Windows: `%ORT_HOME%\lib`,
+/// then `<exe_dir>`). `None` when not found.
 pub fn onnxruntime_library_path() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
@@ -580,20 +653,28 @@ pub fn onnxruntime_library_path() -> Option<PathBuf> {
     {
         crate::macos::setup_helper::onnxruntime_library_path()
     }
+    #[cfg(all(target_os = "windows", feature = "backend-windows"))]
+    {
+        crate::windows::setup_helper::onnxruntime_library_path()
+    }
     #[cfg(not(any(
         target_os = "linux",
-        all(target_os = "macos", feature = "backend-macos")
+        all(target_os = "macos", feature = "backend-macos"),
+        all(target_os = "windows", feature = "backend-windows")
     )))]
     {
         None
     }
 }
 
-/// Python 3 interpreter for `ModelManager::with_python_exe` (spec §7.4):
-/// the onnxsim venv `bin/python` first, then platform interpreters. `None`
-/// makes the Model Manager error name the Dependencies Installer.
+/// Python 3 interpreter for `ModelManager::with_python_exe` (spec §7.4,
+/// Windows §8.4): the onnxsim venv interpreter first, then platform
+/// interpreters. `None` makes the Model Manager error name the Dependencies
+/// Installer.
 /// macOS: Homebrew, then `/usr/bin/python3` only with the Command Line Tools;
-/// Linux: `python3` resolved on `PATH` (no spawning).
+/// Linux: `python3` resolved on `PATH` (no spawning);
+/// Windows: D7 venv, `py.exe -3.12`/`-3`, `PATH` (excluding WindowsApps
+/// stubs), then `%LOCALAPPDATA%\Programs\Python\Python3*`.
 pub fn python3_path() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
@@ -614,12 +695,55 @@ pub fn python3_path() -> Option<PathBuf> {
     {
         crate::macos::setup_helper::python3_path()
     }
+    #[cfg(all(target_os = "windows", feature = "backend-windows"))]
+    {
+        crate::windows::setup_helper::python3_path()
+    }
     #[cfg(not(any(
         target_os = "linux",
-        all(target_os = "macos", feature = "backend-macos")
+        all(target_os = "macos", feature = "backend-macos"),
+        all(target_os = "windows", feature = "backend-windows")
     )))]
     {
         None
+    }
+}
+
+/// Configures a child command so it does not flash a console window when
+/// spawned from a GUI process on Windows (`CREATE_NO_WINDOW`, spec §7.2).
+/// No-op on other platforms.
+pub fn configure_background_command(cmd: &mut std::process::Command) {
+    #[cfg(all(target_os = "windows", feature = "backend-windows"))]
+    crate::windows::shell::configure_background_command(cmd);
+    #[cfg(not(all(target_os = "windows", feature = "backend-windows")))]
+    let _ = cmd;
+}
+
+/// Prepares the directory holding `lib_path` before dynamic loading
+/// (Windows: preloads companion DLLs by absolute path to bypass inbox
+/// `System32` copies, spec §8.4). No-op on other platforms.
+pub fn prepare_runtime_library_dir(lib_path: &Path) {
+    #[cfg(all(target_os = "windows", feature = "backend-windows"))]
+    crate::windows::setup_helper::prepare_runtime_library_dir(lib_path);
+    #[cfg(not(all(target_os = "windows", feature = "backend-windows")))]
+    let _ = lib_path;
+}
+
+/// Whether `greencam-ai` may fall back to loading ONNX Runtime by bare
+/// library name when no explicit path is found. `false` on Windows to
+/// avoid picking up the older inbox `System32\onnxruntime.dll` (spec §8.4).
+pub fn allow_bare_onnxruntime_fallback() -> bool {
+    !cfg!(target_os = "windows")
+}
+
+/// Default packed wire format for virtual-camera `Output::start` requests.
+/// Windows Media Foundation virtual camera accepts `Nv12` (`stride = width`);
+/// other desktop backends default to `Yuyv` (`stride = width * 2`).
+pub const fn default_output_format() -> FrameFormat {
+    if cfg!(target_os = "windows") {
+        FrameFormat::Nv12
+    } else {
+        FrameFormat::Yuyv
     }
 }
 
@@ -729,7 +853,10 @@ mod tests {
     }
 
     /// Task 16b: Linux and backend-less builds never show a camera prompt.
-    #[cfg(not(all(target_os = "macos", feature = "backend-macos")))]
+    #[cfg(not(any(
+        all(target_os = "macos", feature = "backend-macos"),
+        all(target_os = "windows", feature = "backend-windows")
+    )))]
     #[test]
     fn capture_open_never_prompts_without_the_macos_backend() {
         assert!(!capture_open_may_prompt());
@@ -754,7 +881,7 @@ mod tests {
 
     #[test]
     fn output_sink_descriptors_order_preview_first_then_platform_sinks() {
-        let sinks = output_sink_descriptors(Some(SinkState::Ready), Some(SinkState::Ready));
+        let sinks = output_sink_descriptors(Some(SinkState::Ready), Some(SinkState::Ready), None);
         let ids: Vec<&str> = sinks.iter().map(|sink| sink.sink_id).collect();
         assert_eq!(
             ids,
@@ -764,8 +891,16 @@ mod tests {
             .iter()
             .all(|sink| sink.kind == SinkKind::VirtualCamera));
 
+        // Windows exposes MF virtual camera at index 1 behind preview.
+        let win_sinks = output_sink_descriptors(None, None, Some(SinkState::Ready));
+        assert_eq!(win_sinks.len(), 2);
+        assert_eq!(win_sinks[0].sink_id, PREVIEW_SINK_ID);
+        assert_eq!(win_sinks[1].sink_id, MF_VIRTUAL_CAMERA_SINK_ID);
+        assert_eq!(win_sinks[1].kind, SinkKind::VirtualCamera);
+        assert_eq!(win_sinks[1].state, SinkState::Ready);
+
         // No platform sinks offered: only preview remains.
-        let sinks = output_sink_descriptors(None, None);
+        let sinks = output_sink_descriptors(None, None, None);
         assert_eq!(sinks.len(), 1);
         assert_eq!(sinks[0].sink_id, PREVIEW_SINK_ID);
 
@@ -776,6 +911,7 @@ mod tests {
                 Some(SinkState::NeedsSystemInstall {
                     remediation: Cow::Borrowed(crate::V4L2LOOPBACK_REMEDIATION),
                 }),
+                None,
                 None,
             );
             assert_eq!(sinks[1].sink_id, V4L2LOOPBACK_SINK_ID);
@@ -958,5 +1094,13 @@ mod tests {
     #[test]
     fn current_platform_is_windows_on_windows() {
         assert_eq!(current_platform(), HostPlatform::Windows);
+    }
+
+    #[test]
+    fn allow_bare_onnxruntime_fallback_matches_platform() {
+        #[cfg(target_os = "windows")]
+        assert!(!allow_bare_onnxruntime_fallback());
+        #[cfg(not(target_os = "windows"))]
+        assert!(allow_bare_onnxruntime_fallback());
     }
 }

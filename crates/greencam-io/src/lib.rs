@@ -6,19 +6,23 @@ use std::path::PathBuf;
 
 use greencam_core::{FrameFormat, FrameLayout, YuvColorSpace};
 
+pub mod frame_slot;
 pub mod host;
+pub mod mf_map;
 pub mod mock;
 pub mod negotiate;
-// Pure AVFoundation mapping tables and frame mailbox (M8 Task 13) and the
-// stride-aware plane copy `poll` uses. Called only by the macOS capture
-// backend; their unit tests run on every OS (spec §4.1).
+// Pure AVFoundation mapping tables (M8 Task 13). Called only by the macOS
+// capture backend; unit tests run on every OS (spec §4.1).
 #[cfg_attr(
     not(all(target_os = "macos", feature = "backend-macos")),
     allow(dead_code)
 )]
 mod avfoundation_map;
+// Pure stride-aware plane copies used by macOS (`copy_nv12`) and Windows
+// (`copy_nv12`, `copy_plane_lock`, `copy_plane_lock2d`). Only the Windows
+// backend exercises every helper; unit tests run on every OS (M8 spec §4.1).
 #[cfg_attr(
-    not(all(target_os = "macos", feature = "backend-macos")),
+    not(all(target_os = "windows", feature = "backend-windows")),
     allow(dead_code)
 )]
 mod plane_copy;
@@ -27,20 +31,25 @@ mod python_tools;
 pub mod setup_helper;
 #[cfg(feature = "desktop-shell")]
 pub mod shell;
+pub mod vcam_shm;
 
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(all(target_os = "macos", feature = "backend-macos"))]
 mod macos;
+#[cfg(all(target_os = "windows", feature = "backend-windows"))]
+mod windows;
 
 /// M5 Task 2 (spec §6.1B): the OS-blind host facade `greencam-ui` uses to
 /// enumerate/open devices and sinks without any `target_os` cfg of its own.
 pub use host::{
-    capture_open_may_prompt, create_output_sink, current_platform, diagnose_system_deps,
+    allow_bare_onnxruntime_fallback, capture_open_may_prompt, configure_background_command,
+    create_output_sink, current_platform, default_output_format, diagnose_system_deps,
     enumerate_capture_devices, enumerate_output_sinks, onnxruntime_library_path, open_capture,
-    probe_capture_permission, python3_path, run_system_deps_setup, run_system_deps_setup_streaming,
-    vcam_setup_helper_available, CaptureDeviceInfo, OutputSinkDescriptor, MOCK_DEVICE_ID,
-    PIPEWIRE_SINK_ID, PREVIEW_SINK_ID, V4L2LOOPBACK_SINK_ID,
+    prepare_runtime_library_dir, probe_capture_permission, python3_path, run_system_deps_setup,
+    run_system_deps_setup_streaming, vcam_setup_helper_available, CaptureDeviceInfo,
+    OutputSinkDescriptor, MF_VIRTUAL_CAMERA_SINK_ID, MOCK_DEVICE_ID, PIPEWIRE_SINK_ID,
+    PREVIEW_SINK_ID, V4L2LOOPBACK_SINK_ID,
 };
 pub use setup_helper::{
     linux_os_label, linux_recipe_available, preview_install_command, DistroFamily, GpuVendor,
@@ -63,6 +72,9 @@ pub enum RawCaptureFormat {
     Nv12,
     Mjpg,
     Rgba8,
+    /// Windows Media Foundation `RGB32` / `ARGB32` (BGRA byte order in
+    /// memory; 01 §4, M8/M9 Windows spec §5.3).
+    Rgb32,
     /// macOS `420v` (`kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`): NV12
     /// bytes, limited range (01 §4, M8 spec §5.3).
     Fmt420v,
@@ -78,11 +90,11 @@ impl RawCaptureFormat {
             FrameFormat::Yuyv => Some(Self::Yuyv),
             FrameFormat::Nv12 => Some(Self::Nv12),
             FrameFormat::Rgba8Unorm => Some(Self::Rgba8),
+            FrameFormat::Bgra8Unorm => Some(Self::Rgb32),
             // Planar YUV is produced by MJPG decode, never requested from the device.
-            FrameFormat::Bgra8Unorm
-            | FrameFormat::PlanarYuv420
-            | FrameFormat::PlanarYuv422
-            | FrameFormat::PlanarYuv444 => None,
+            FrameFormat::PlanarYuv420 | FrameFormat::PlanarYuv422 | FrameFormat::PlanarYuv444 => {
+                None
+            }
         }
     }
 
@@ -92,7 +104,7 @@ impl RawCaptureFormat {
         match self {
             Self::Yuyv => Some(IngestEncoding::Yuyv),
             Self::Nv12 | Self::Fmt420v | Self::Fmt420y => Some(IngestEncoding::Nv12),
-            Self::Rgba8 => Some(IngestEncoding::Rgba8),
+            Self::Rgba8 | Self::Rgb32 => Some(IngestEncoding::Rgba8),
             Self::Mjpg => None,
         }
     }
@@ -203,6 +215,10 @@ mod tests {
         );
         assert_eq!(
             RawCaptureFormat::from_frame_format(FrameFormat::Bgra8Unorm),
+            Some(RawCaptureFormat::Rgb32)
+        );
+        assert_eq!(
+            RawCaptureFormat::from_frame_format(FrameFormat::PlanarYuv420),
             None
         );
     }
@@ -227,6 +243,10 @@ mod tests {
         );
         assert_eq!(
             RawCaptureFormat::Rgba8.ingest_encoding(),
+            Some(IngestEncoding::Rgba8)
+        );
+        assert_eq!(
+            RawCaptureFormat::Rgb32.ingest_encoding(),
             Some(IngestEncoding::Rgba8)
         );
         assert_eq!(RawCaptureFormat::Mjpg.ingest_encoding(), None);

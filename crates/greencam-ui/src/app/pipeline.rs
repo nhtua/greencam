@@ -178,18 +178,27 @@ enum CaptureStatus {
 /// generic grant-and-restart path (06 §6: the UI prompts deliberately).
 const PERMISSION_REMEDIATION: &str = "Grant camera access to this application, then restart it.";
 
-/// Hands the host's ONNX Runtime library (`greencam_io::onnxruntime_library_path`)
-/// to `greencam-ai` (M8 spec §7.4). Call at startup before any ONNX Runtime
-/// use, and after a successful Dependencies Installer run. Has no effect once
-/// ONNX Runtime has loaded (one library per process).
+/// Hands the host's ONNX Runtime library
+/// (`greencam_io::host::onnxruntime_library_path`) and bare-name fallback
+/// policy (`greencam_io::host::allow_bare_onnxruntime_fallback`) to
+/// `greencam-ai` (M8 spec §7.4, Windows §8.4). Call at startup before any ONNX
+/// Runtime use, and after a successful Dependencies Installer run. Has no effect
+/// once ONNX Runtime has loaded (one library per process).
 pub fn apply_runtime_library_hint() {
-    refresh_runtime_library_hint(greencam_io::onnxruntime_library_path);
+    refresh_runtime_library_hint(greencam_io::host::onnxruntime_library_path);
 }
 
-/// Sets the ONNX Runtime hint from `lookup` and returns what it set
-/// (`lookup` is injected for tests).
+/// Applies the bare-name fallback policy, preloads companion runtime libraries
+/// when `lookup` returns `Some(path)`, sets the ONNX Runtime hint from
+/// `lookup`, and returns what it set (`lookup` is injected for tests).
 fn refresh_runtime_library_hint(lookup: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    greencam_ai::ep::set_allow_bare_runtime_name(
+        greencam_io::host::allow_bare_onnxruntime_fallback(),
+    );
     let path = lookup();
+    if let Some(ref lib_path) = path {
+        greencam_io::host::prepare_runtime_library_dir(lib_path);
+    }
     greencam_ai::ep::set_runtime_library_hint(path.clone());
     path
 }
@@ -889,7 +898,10 @@ impl PipelineSession {
             view: AiTelemetryView::default(),
             // Python is resolved per job on the worker thread (spec §7.4).
             manager: ModelManager::new(models_dir)
-                .with_python_resolver(Arc::new(greencam_io::python3_path)),
+                .with_python_resolver(Arc::new(greencam_io::python3_path))
+                .with_command_configurator(Arc::new(
+                    greencam_io::host::configure_background_command,
+                )),
             selected_model_id: String::new(),
             selected_user_path: None,
             pending_activate: None,
@@ -2912,6 +2924,10 @@ mod tests {
         let lookup = || Some(lib.clone()).filter(|p| p.is_file());
 
         assert_eq!(refresh_runtime_library_hint(lookup), None);
+        assert_eq!(
+            greencam_ai::ep::allow_bare_runtime_name(),
+            greencam_io::host::allow_bare_onnxruntime_fallback()
+        );
         assert_eq!(greencam_ai::ep::runtime_library_hint(), None);
 
         std::fs::write(&lib, b"").expect("install library");
@@ -4067,6 +4083,7 @@ mod tests {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 };
+                let _ = stream.set_nonblocking(false);
                 let mut buf = [0u8; 2048];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]);

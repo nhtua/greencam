@@ -138,14 +138,10 @@ fn stalled_sink_no_deadlock() {
         .expect("frame 1 must claim a free slot");
     queue.submit([encoder.finish()]);
     ring.mark_copy_submitted(first_slot);
-    for attempt in 0..5_000u32 {
+    let stall_wait_deadline = Instant::now() + Duration::from_secs(10);
+    while !stalled.load(Ordering::Acquire) && Instant::now() < stall_wait_deadline {
         ring.poll_and_publish(&device);
-        if stalled.load(Ordering::Acquire) {
-            break;
-        }
-        if attempt % 32 == 0 {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        std::thread::sleep(Duration::from_millis(1));
     }
     assert!(
         stalled.load(Ordering::Acquire),

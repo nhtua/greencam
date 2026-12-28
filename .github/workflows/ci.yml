@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -67,5 +67,26 @@ jobs:
         if: runner.os == 'macOS'
         run: cargo test --locked --workspace
 
+      - name: Run workspace unit and integration tests (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --locked --workspace
+
+      - name: Check formatting on windows-vcam
+        if: runner.os == 'Windows'
+        run: cargo fmt --manifest-path crates/greencam-io/windows-vcam/Cargo.toml -- --check
+
+      - name: Run clippy on windows-vcam
+        if: runner.os == 'Windows'
+        run: cargo clippy --locked --manifest-path crates/greencam-io/windows-vcam/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run tests on windows-vcam
+        if: runner.os == 'Windows'
+        run: cargo test --locked --manifest-path crates/greencam-io/windows-vcam/Cargo.toml
+
+      - name: Build windows-vcam (release)
+        if: runner.os == 'Windows'
+        run: cargo build --locked --manifest-path crates/greencam-io/windows-vcam/Cargo.toml --release
+
       - name: Check docs gate
+        if: runner.os == 'Linux'
         run: python3 scripts/check-docs.py --strict

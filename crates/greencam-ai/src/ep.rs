@@ -58,6 +58,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use greencam_core::{EpName, PipelineError};
@@ -795,7 +796,13 @@ pub fn ep_is_available(ep: EpName) -> ort::Result<bool> {
         EpName::CoreMl => ep::CoreML::is_available(),
         EpName::DirectMl => ep::DirectML::is_available(),
         EpName::OpenVino => ep::OpenVINO::is_available(),
-        EpName::WebGpu => ep::WebGPU::is_available(),
+        EpName::WebGpu => {
+            if WEBGPU_PLUGIN_GPU_AVAILABLE.load(Ordering::Acquire) {
+                Ok(true)
+            } else {
+                ep::WebGPU::is_available()
+            }
+        }
         EpName::Xnnpack => ep::XNNPACK::is_available(),
         EpName::Cpu => ep::CPU::is_available(),
     }
@@ -830,12 +837,12 @@ impl SessionAttempt {
     }
 }
 
-/// Plans session attempts for `order` (AI-6, AI-7).
+/// Plans session attempts for `order` (AI-2, AI-6, AI-7).
 ///
-/// A chain led by CoreML gets a retry with the NeuralNetwork format, then one attempt per later
-/// available EP down to the CPU EP. Any other chain has a single attempt. Attempts after the
-/// CoreML ones set `prefer_cpu`: `ort` only logs a failed EP registration, and the default
-/// `MaxEfficiency` policy would then re-insert CoreML under another EP's label.
+/// Any chain led by a non-CPU EP gets one attempt per later available EP down to the CPU EP.
+/// When CoreML leads, it also gets a retry with the NeuralNetwork format before falling back.
+/// Attempts after the first set `prefer_cpu`: `ort` only logs a failed EP registration, and the
+/// default `MaxEfficiency` policy would otherwise re-insert an earlier EP under another label.
 pub(crate) fn session_attempts(
     order: &[EpName],
     cpu_only: bool,
@@ -853,17 +860,17 @@ pub(crate) fn session_attempts(
         coreml_format: CoreMlFormat::MlProgram,
         prefer_cpu: cpu_only,
     };
-    if first.label != EpName::CoreMl {
+    if is_cpu_ep(first.label) {
         return vec![first];
     }
-    let mut attempts = vec![
-        first.clone(),
-        SessionAttempt {
+    let mut attempts = vec![first.clone()];
+    if first.label == EpName::CoreMl {
+        attempts.push(SessionAttempt {
             coreml_format: CoreMlFormat::NeuralNetwork,
             ..first
-        },
-    ];
-    let mut head = EpName::CoreMl;
+        });
+    }
+    let mut head = first.label;
     while let Some(at) = order.iter().position(|&ep| ep == head) {
         let rest = &order[at + 1..];
         let label = label_of(rest);
@@ -1030,24 +1037,61 @@ pub fn runtime_library_hint() -> Option<PathBuf> {
         .clone()
 }
 
-/// The library [`init_environment`] loads: `ORT_DYLIB_PATH` when it names a
-/// file (`is_file`), then `hint`, then the platform default name.
-fn runtime_library_path(
+/// Whether [`init_environment`] may fall back to the bare platform library name
+/// (e.g. `onnxruntime.dll`) when `ORT_DYLIB_PATH` and [`set_runtime_library_hint`]
+/// are unset or missing. Disabled on Windows (`IO-4`) to avoid loading the inbox
+/// `System32\onnxruntime.dll`.
+static ALLOW_BARE_RUNTIME_NAME: AtomicBool = AtomicBool::new(true);
+
+/// Enables or disables bare-name ONNX Runtime fallback in [`init_environment`].
+pub fn set_allow_bare_runtime_name(allow: bool) {
+    ALLOW_BARE_RUNTIME_NAME.store(allow, Ordering::Release);
+}
+
+/// Returns whether [`init_environment`] permits bare-name ONNX Runtime fallback.
+pub fn allow_bare_runtime_name() -> bool {
+    ALLOW_BARE_RUNTIME_NAME.load(Ordering::Acquire)
+}
+
+/// Set after [`init_environment_from`] registers the WebGPU plugin EP and detects
+/// a `WebGpuExecutionProvider` GPU device on the `ort::Environment`.
+static WEBGPU_PLUGIN_GPU_AVAILABLE: AtomicBool = AtomicBool::new(false);
+
+fn has_webgpu_plugin_gpu(env: &Environment) -> bool {
+    env.devices().any(|d| {
+        d.hardware_device().ty() == ort::memory::DeviceType::GPU
+            && d.ep().is_ok_and(|n| n == "WebGpuExecutionProvider")
+    })
+}
+
+/// Resolves the library [`init_environment`] loads: `ORT_DYLIB_PATH` when it names
+/// a file (`is_file`), then `hint` (verified with `is_file` when `allow_bare` is
+/// `false`), then the platform default name when `allow_bare` is `true`.
+fn resolve_runtime_library_path(
     env_path: Option<OsString>,
     hint: Option<PathBuf>,
+    allow_bare: bool,
     is_file: impl Fn(&Path) -> bool,
-) -> PathBuf {
-    env_path
+) -> Result<PathBuf, PipelineError> {
+    if let Some(path) = env_path
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty() && is_file(p))
-        .or(hint)
-        .unwrap_or_else(|| {
-            PathBuf::from(format!(
-                "{}onnxruntime{}",
-                std::env::consts::DLL_PREFIX,
-                std::env::consts::DLL_SUFFIX
-            ))
-        })
+    {
+        return Ok(path);
+    }
+    if let Some(path) = hint.filter(|p| allow_bare || is_file(p)) {
+        return Ok(path);
+    }
+    if !allow_bare {
+        return Err(PipelineError::ModelLoadFailed(Cow::Borrowed(
+            "ONNX Runtime library was not found — run the Dependencies Installer (Install System Dependencies…) to install onnxruntime, or set ORT_DYLIB_PATH",
+        )));
+    }
+    Ok(PathBuf::from(format!(
+        "{}onnxruntime{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    )))
 }
 
 /// Initializes the global ONNX Runtime environment without panicking when
@@ -1055,13 +1099,19 @@ fn runtime_library_path(
 ///
 /// Library order: `ORT_DYLIB_PATH` (if it names a file), the
 /// [`set_runtime_library_hint`] value, then the platform default library name
-/// (`libonnxruntime.so` / `.dylib` / `.dll`).
+/// (`libonnxruntime.so` / `.dylib` / `.dll`) unless disabled via
+/// [`set_allow_bare_runtime_name`].
 pub fn init_environment() -> Result<Environment, PipelineError> {
-    init_environment_from(&runtime_library_path(
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env.clone());
+    }
+    let path = resolve_runtime_library_path(
         std::env::var_os("ORT_DYLIB_PATH"),
         runtime_library_hint(),
+        allow_bare_runtime_name(),
         Path::is_file,
-    ))
+    )?;
+    init_environment_from(&path)
 }
 
 static ORT_ENV: OnceLock<Environment> = OnceLock::new();
@@ -1102,6 +1152,20 @@ pub fn init_environment_from(path: &Path) -> Result<Environment, PipelineError> 
     ));
     let env = builder.build().map_err(map_load_err)?;
     env.set_log_level(desired_ort_log_level());
+    if let Some(webgpu_dll) = path
+        .parent()
+        .map(|d| d.join("onnxruntime_providers_webgpu.dll"))
+        .filter(|p| p.is_file())
+    {
+        if let Err(err) = env.register_ep_library("WebGpu", &webgpu_dll) {
+            greencam_core::gc_info!(
+                greencam_core::LogChannel::Ai,
+                "Warning: failed to register WebGPU plugin EP ({}): {err}",
+                webgpu_dll.display()
+            );
+        }
+    }
+    WEBGPU_PLUGIN_GPU_AVAILABLE.store(has_webgpu_plugin_gpu(&env), Ordering::Release);
     Ok(ORT_ENV.get_or_init(|| env).clone())
 }
 
@@ -1165,7 +1229,9 @@ fn build_session_once(
     let attempts = session_attempts(&thread_cfg.provider_order, cfg.cpu_only, |ep| {
         ep_is_available(ep).unwrap_or(false)
     });
-    let coreml_cache_dir = (attempts[0].label == EpName::CoreMl)
+    let coreml_cache_dir = attempts
+        .iter()
+        .any(|a| a.label == EpName::CoreMl)
         .then(default_coreml_cache_dir)
         .flatten()
         .and_then(|base| coreml_cache_dir_for(&base, model_path));
@@ -1175,26 +1241,30 @@ fn build_session_once(
         _ => mode_label,
     };
     let (session, selected_ep) = commit_first_success(&attempts, |attempt| {
-        let dispatches: Vec<ExecutionProviderDispatch> = attempt
-            .providers
-            .iter()
-            .map(|&ep| {
-                dispatch_for_ep(
-                    ep,
-                    cfg,
-                    mgx_cache,
-                    attempt.coreml_format,
-                    coreml_cache_dir.as_deref(),
-                )
-            })
-            .collect();
+        let webgpu_gpu_devs: Vec<_> = if attempt.label == EpName::WebGpu {
+            env.devices()
+                .filter(|d| {
+                    d.hardware_device().ty() == ort::memory::DeviceType::GPU
+                        && d.ep().is_ok_and(|n| n == "WebGpuExecutionProvider")
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut builder = Session::builder(env).map_err(map_load_err)?;
-        if attempt.prefer_cpu {
+        if attempt.prefer_cpu && webgpu_gpu_devs.is_empty() {
             builder = builder
                 .with_auto_device(AutoDevicePolicy::PreferCPU)
                 .map_err(map_load_err)?;
         }
-        builder
+        if attempt.label == EpName::DirectMl {
+            builder = builder
+                .with_memory_pattern(false)
+                .map_err(map_load_err)?
+                .with_parallel_execution(false)
+                .map_err(map_load_err)?;
+        }
+        builder = builder
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(map_load_err)?
             .with_intra_threads(cfg.effective_intra_threads_for(xnnpack_available))
@@ -1203,11 +1273,30 @@ fn build_session_once(
                 "session.intra_op.allow_spinning",
                 cfg.effective_allow_spinning_for(xnnpack_available),
             )
-            .map_err(map_load_err)?
-            .with_execution_providers(dispatches)
-            .map_err(map_load_err)?
-            .commit_from_file(model_path)
-            .map_err(map_load_err)
+            .map_err(map_load_err)?;
+        builder = if !webgpu_gpu_devs.is_empty() {
+            builder
+                .with_devices(webgpu_gpu_devs, None)
+                .map_err(map_load_err)?
+        } else {
+            let dispatches: Vec<ExecutionProviderDispatch> = attempt
+                .providers
+                .iter()
+                .map(|&ep| {
+                    dispatch_for_ep(
+                        ep,
+                        cfg,
+                        mgx_cache,
+                        attempt.coreml_format,
+                        coreml_cache_dir.as_deref(),
+                    )
+                })
+                .collect();
+            builder
+                .with_execution_providers(dispatches)
+                .map_err(map_load_err)?
+        };
+        builder.commit_from_file(model_path).map_err(map_load_err)
     })?;
     greencam_core::gc_info!(
         greencam_core::LogChannel::Ai,
@@ -1518,6 +1607,15 @@ mod tests {
         assert!(is_cpu_ep(EpName::Cpu));
     }
 
+    fn runtime_library_path(
+        env_path: Option<OsString>,
+        hint: Option<PathBuf>,
+        is_file: impl Fn(&Path) -> bool,
+    ) -> PathBuf {
+        resolve_runtime_library_path(env_path, hint, true, is_file)
+            .expect("allow_bare=true always returns Ok")
+    }
+
     /// Spec §7.4: `ORT_DYLIB_PATH` naming a file beats the hint; a missing
     /// or empty one falls through; the hint beats the platform default name.
     #[test]
@@ -1553,6 +1651,28 @@ mod tests {
             hint
         );
         assert_eq!(runtime_library_path(None, None, |_| true), default_name);
+    }
+
+    #[test]
+    fn resolve_runtime_library_path_rejects_bare_fallback_when_disabled() {
+        assert!(allow_bare_runtime_name());
+        let err = resolve_runtime_library_path(None, None, false, |_| false)
+            .expect_err("bare fallback disabled must return Err");
+        assert!(matches!(err, PipelineError::ModelLoadFailed(_)));
+        assert!(err.to_string().contains("Dependencies Installer"));
+
+        let missing_hint = PathBuf::from("/missing/onnxruntime.dll");
+        let err_missing = resolve_runtime_library_path(None, Some(missing_hint), false, |_| false)
+            .expect_err("missing hint with bare fallback disabled must return Err");
+        assert!(err_missing.to_string().contains("Dependencies Installer"));
+
+        let valid_hint = PathBuf::from("/ort/lib/onnxruntime.dll");
+        assert_eq!(
+            resolve_runtime_library_path(None, Some(valid_hint.clone()), false, |p| p
+                == valid_hint)
+            .expect("existing hint succeeds"),
+            valid_hint
+        );
     }
 
     #[test]
@@ -1888,19 +2008,62 @@ mod tests {
     }
 
     #[test]
-    fn chains_without_coreml_keep_a_single_attempt() {
+    fn non_coreml_leaders_cascade_down_the_chain_to_cpu() {
         let order = EpChainConfig::default().provider_order();
-        let attempts = session_attempts(&order, false, |ep| {
+        let after = |ep| &order[order.iter().position(|&e| e == ep).unwrap() + 1..];
+
+        let cuda_attempts = session_attempts(&order, false, |ep| {
             matches!(ep, EpName::Cuda | EpName::Xnnpack | EpName::Cpu)
         });
         assert_eq!(
-            attempts,
-            vec![attempt(
-                &order,
-                EpName::Cuda,
-                CoreMlFormat::MlProgram,
-                false
-            )]
+            cuda_attempts,
+            vec![
+                attempt(&order, EpName::Cuda, CoreMlFormat::MlProgram, false),
+                attempt(
+                    after(EpName::Cuda),
+                    EpName::Xnnpack,
+                    CoreMlFormat::MlProgram,
+                    true
+                ),
+            ]
+        );
+
+        let dml_attempts = session_attempts(&order, false, |ep| {
+            matches!(ep, EpName::DirectMl | EpName::WebGpu | EpName::Cpu)
+        });
+        assert_eq!(
+            dml_attempts,
+            vec![
+                attempt(&order, EpName::DirectMl, CoreMlFormat::MlProgram, false),
+                attempt(
+                    after(EpName::DirectMl),
+                    EpName::WebGpu,
+                    CoreMlFormat::MlProgram,
+                    true
+                ),
+                attempt(
+                    after(EpName::WebGpu),
+                    EpName::Cpu,
+                    CoreMlFormat::MlProgram,
+                    true
+                ),
+            ]
+        );
+
+        let webgpu_attempts = session_attempts(&order, false, |ep| {
+            matches!(ep, EpName::WebGpu | EpName::Cpu)
+        });
+        assert_eq!(
+            webgpu_attempts,
+            vec![
+                attempt(&order, EpName::WebGpu, CoreMlFormat::MlProgram, false),
+                attempt(
+                    after(EpName::WebGpu),
+                    EpName::Cpu,
+                    CoreMlFormat::MlProgram,
+                    true
+                ),
+            ]
         );
     }
 

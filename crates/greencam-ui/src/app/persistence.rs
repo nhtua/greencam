@@ -719,6 +719,9 @@ fn write_atomic(path: &Path, contents: &str) -> Result<(), SettingsError> {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(contents.as_bytes())?;
         file.sync_all()?;
+        // Release the handle before rename so Windows does not fail with
+        // ERROR_SHARING_VIOLATION (UI-1).
+        drop(file);
         fs::rename(&tmp, path)
     })();
     if result.is_err() {
@@ -1126,6 +1129,54 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty(), "tmp files must be renamed away");
+    }
+
+    #[test]
+    fn repeated_atomic_overwrites_succeed_without_tmp_residue() {
+        let tmp = TempDir::new("atomic-overwrite");
+        let store = SettingsStore::with_root(tmp.path());
+
+        for (fps, ui_scale) in [(24u32, 1.0f32), (30, 1.25), (60, 1.5)] {
+            let prefs = DeviceViewPrefs {
+                capture_fps: fps,
+                ui_scale,
+                ..DeviceViewPrefs::default()
+            };
+            store.save_settings(&prefs).expect("overwrite settings");
+            let (loaded, issue) = store.load_settings();
+            assert_eq!(issue, None);
+            assert_eq!(loaded, prefs);
+        }
+        let settings_leftovers: Vec<_> = fs::read_dir(store.root())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            settings_leftovers.is_empty(),
+            "settings.toml overwrites must leave no tmp files"
+        );
+
+        let mut look = sample_look("Repeated");
+        for (feather, mirror_output) in [(1u32, false), (4, true), (8, true)] {
+            look.matte_edge.feather_px = feather;
+            look.mirror_output = mirror_output;
+            store.save_look(&look).expect("overwrite look");
+            let (loaded, issue) = store.load_look("Repeated").unwrap().expect("found");
+            assert_eq!(issue, None);
+            assert_eq!(loaded.name, "Repeated");
+            assert_eq!(loaded.matte_edge.feather_px, feather);
+            assert_eq!(loaded.mirror_output, mirror_output);
+        }
+        let preset_leftovers: Vec<_> = fs::read_dir(store.presets_dir())
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            preset_leftovers.is_empty(),
+            "Look overwrites must leave no tmp files"
+        );
     }
 
     #[test]

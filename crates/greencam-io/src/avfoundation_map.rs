@@ -4,8 +4,6 @@
 //! raw values in, and the unit tests run on every OS (spec §4.1).
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError, TryLockError};
 
 use greencam_core::{CaptureReq, DeniedBy, HostError, PermissionState};
 
@@ -57,7 +55,8 @@ pub(crate) const fn fourcc_for_raw_format(format: RawCaptureFormat) -> Option<u3
         RawCaptureFormat::Yuyv
         | RawCaptureFormat::Nv12
         | RawCaptureFormat::Mjpg
-        | RawCaptureFormat::Rgba8 => None,
+        | RawCaptureFormat::Rgba8
+        | RawCaptureFormat::Rgb32 => None,
     }
 }
 
@@ -207,61 +206,8 @@ pub(crate) fn pick_mode(req: &CaptureReq, choices: &[ModeChoice]) -> Option<Mode
         .find(|choice| choice.candidate == best)
 }
 
-/// One-slot newest-frame mailbox (spec §5.1). The producer (`store`)
-/// replaces the held frame and counts the replaced one as stale; the
-/// consumer (`try_take`) never blocks. No allocation after `new`.
-pub(crate) struct LatestFrameSlot<T> {
-    slot: Mutex<Option<(T, u64)>>,
-    dropped_stale_frames: AtomicU64,
-}
-
-impl<T> LatestFrameSlot<T> {
-    pub(crate) const fn new() -> Self {
-        Self {
-            slot: Mutex::new(None),
-            dropped_stale_frames: AtomicU64::new(0),
-        }
-    }
-
-    /// Stores the newest frame. The replaced frame is dropped after the
-    /// lock is released and counted in `dropped_stale_frames`.
-    pub(crate) fn store(&self, frame: T, pts_ns: u64) {
-        let replaced = {
-            let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-            slot.replace((frame, pts_ns))
-        };
-        if replaced.is_some() {
-            self.dropped_stale_frames.fetch_add(1, Ordering::Relaxed);
-        }
-        drop(replaced);
-    }
-
-    /// Takes the held frame; `None` when empty or the producer holds the
-    /// lock right now. Never blocks.
-    pub(crate) fn try_take(&self) -> Option<(T, u64)> {
-        match self.slot.try_lock() {
-            Ok(mut slot) => slot.take(),
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().take(),
-            Err(TryLockError::WouldBlock) => None,
-        }
-    }
-
-    /// Empties the slot (shutdown), waiting for the lock.
-    pub(crate) fn clear(&self) {
-        let held = self
-            .slot
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        drop(held);
-    }
-
-    /// Frames replaced before a consumer took them.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn dropped_stale_frames(&self) -> u64 {
-        self.dropped_stale_frames.load(Ordering::Relaxed)
-    }
-}
+#[cfg(all(target_os = "macos", feature = "backend-macos"))]
+pub use crate::frame_slot::LatestFrameSlot;
 
 #[cfg(test)]
 mod tests {
@@ -327,6 +273,7 @@ mod tests {
             RawCaptureFormat::Nv12,
             RawCaptureFormat::Mjpg,
             RawCaptureFormat::Rgba8,
+            RawCaptureFormat::Rgb32,
         ] {
             assert_eq!(fourcc_for_raw_format(raw), None);
         }
@@ -461,41 +408,5 @@ mod tests {
         assert_eq!(best.format_index, 2);
         assert_eq!(best.candidate.format, RawCaptureFormat::Fmt420v);
         assert_eq!(pick_mode(&req(1920, 1080, 30), &[]), None);
-    }
-
-    #[test]
-    fn latest_frame_slot_keeps_the_newest_and_counts_replaced() {
-        let slot = LatestFrameSlot::new();
-        assert_eq!(slot.try_take(), None);
-        slot.store("a", 1);
-        slot.store("b", 2);
-        slot.store("c", 3);
-        assert_eq!(slot.try_take(), Some(("c", 3)));
-        assert_eq!(slot.try_take(), None);
-        assert_eq!(slot.dropped_stale_frames(), 2);
-        slot.store("d", 4);
-        slot.clear();
-        assert_eq!(slot.try_take(), None);
-        assert_eq!(slot.dropped_stale_frames(), 2);
-    }
-
-    #[test]
-    fn latest_frame_slot_try_take_never_blocks() {
-        let slot = LatestFrameSlot::new();
-        slot.store(1_u8, 1);
-        let guard = slot.slot.lock().expect("lock");
-        assert_eq!(slot.try_take(), None, "producer holds the lock");
-        drop(guard);
-        assert_eq!(slot.try_take(), Some((1, 1)));
-    }
-
-    #[test]
-    fn latest_frame_slot_releases_replaced_frames() {
-        use std::sync::Arc;
-        let first = Arc::new(());
-        let slot = LatestFrameSlot::new();
-        slot.store(Arc::clone(&first), 1);
-        slot.store(Arc::new(()), 2);
-        assert_eq!(Arc::strong_count(&first), 1, "replaced frame released");
     }
 }

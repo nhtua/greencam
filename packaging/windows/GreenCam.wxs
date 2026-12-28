@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package
+    Name="GreenCam"
+    Manufacturer="GreenCam Open-Source Project"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="{B2C4E8A1-5F39-4D12-9E70-8A4C6B1D2F55}"
+    Scope="perMachine"
+    Language="1033"
+    Compressed="yes">
+
+    <SummaryInformation
+      Description="Virtual green backdrop, backgrounds, and live effects for OBS and calls"
+      Comments="Maintainer: Liam Nguyen &lt;liam102ca+greencam@gmail.com&gt; | https://github.com/nhtua/greencam" />
+
+    <!-- Default MSI Restart Manager handles Frame Server file-in-use prompts;
+         close camera consumer apps before upgrading or uninstalling. -->
+    <MajorUpgrade DowngradeErrorMessage="A newer version of GreenCam is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- App icon and Add/Remove Programs ("Installed apps") metadata. -->
+    <Icon Id="GreenCamIcon.ico" SourceFile="$(var.StageDir)\greencam.ico" />
+    <Property Id="ARPPRODUCTICON" Value="GreenCamIcon.ico" />
+    <Property Id="ARPCOMMENTS" Value="Virtual green backdrop, backgrounds, and live effects for OBS and calls" />
+    <Property Id="ARPCONTACT" Value="Liam Nguyen &lt;liam102ca+greencam@gmail.com&gt;" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/nhtua/greencam" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/nhtua/greencam" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/nhtua/greencam/releases" />
+
+    <!-- Installer UI with Apache-2.0 license and optional "Launch GreenCam" finish checkbox. -->
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.StageDir)\LICENSE.rtf" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch GreenCam" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#GreenCamExeFile]" />
+    <CustomAction
+      Id="LaunchApplication"
+      DllEntry="WixShellExec"
+      Impersonate="yes"
+      BinaryRef="Wix4UtilCA_X64" />
+    <ui:WixUI Id="WixUI_Minimal" />
+    <UI>
+      <Publish
+        Dialog="ExitDialog"
+        Control="Finish"
+        Event="DoAction"
+        Value="LaunchApplication"
+        Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
+    </UI>
+
+    <!-- Require Microsoft Visual C++ 2015-2022 Redistributable (x64) for onnxruntime.dll. -->
+    <Property Id="VCREDIST_X64_INSTALLED">
+      <RegistrySearch
+        Id="VCRedistX64Search"
+        Root="HKLM"
+        Key="SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64"
+        Name="Installed"
+        Type="raw"
+        Bitness="always64" />
+    </Property>
+    <Launch
+      Condition="Installed OR VCREDIST_X64_INSTALLED = &quot;#1&quot;"
+      Message="GreenCam requires the Microsoft Visual C++ 2015-2022 Redistributable (x64). Download and install it from https://aka.ms/vs/17/release/vc_redist.x64.exe, then run this installer again." />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="GreenCam">
+        <Directory Id="PluginsFolder" Name="plugins" />
+        <Directory Id="ScriptsFolder" Name="scripts" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="GreenCam" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductComponents">
+      <Component Id="GreenCamExe" Directory="INSTALLFOLDER" Bitness="always64">
+        <File Id="GreenCamExeFile" Source="$(var.StageDir)\greencam.exe" KeyPath="yes" />
+      </Component>
+
+      <Component Id="GreenCamMediaSourceDll" Directory="INSTALLFOLDER" Bitness="always64">
+        <File Id="GreenCamMediaSourceDllFile" Source="$(var.StageDir)\greencam_media_source.dll" KeyPath="yes">
+          <!-- Declarative 64-bit HKLM COM registration (never WOW6432Node). -->
+          <Class
+            Id="{7E3F6B4A-9C21-4D88-B5A2-3F1D6E9C4B20}"
+            Context="InprocServer32"
+            ThreadingModel="both"
+            Advertise="no"
+            Description="GreenCam Virtual Camera Media Source" />
+        </File>
+      </Component>
+
+      <Component Id="LicenseComponent" Directory="INSTALLFOLDER" Bitness="always64">
+        <File Id="LicenseFile" Source="$(var.StageDir)\LICENSE" KeyPath="yes" />
+      </Component>
+
+      <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Bitness="always64">
+        <Shortcut
+          Id="GreenCamStartMenuShortcut"
+          Name="GreenCam"
+          Description="Virtual green backdrop, backgrounds, and live effects for OBS and calls"
+          Target="[INSTALLFOLDER]greencam.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="GreenCamIcon.ico" />
+        <RemoveFolder Id="RemoveApplicationProgramsFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue
+          Root="HKCU"
+          Key="Software\GreenCam"
+          Name="StartMenuShortcut"
+          Type="integer"
+          Value="1"
+          KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="PluginsFiles" Directory="PluginsFolder">
+      <Files Include="$(var.StageDir)\plugins\**" />
+    </ComponentGroup>
+
+    <ComponentGroup Id="ScriptsFiles" Directory="ScriptsFolder">
+      <Files Include="$(var.StageDir)\scripts\*.py" />
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="GreenCam" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="PluginsFiles" />
+      <ComponentGroupRef Id="ScriptsFiles" />
+    </Feature>
+  </Package>
+</Wix>

@@ -1949,6 +1949,7 @@ path = "assets/big.png"
         assert!(resolve_package_path(pkg.path(), "shaders/tint.wgsl").is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn symlink_escape_is_rejected() {
         let pkg = TempPackage::new("p");
@@ -1959,7 +1960,11 @@ path = "assets/big.png"
         std::os::unix::fs::symlink(&outside, pkg.dir.join("shaders/evil.wgsl")).unwrap();
         let err = resolve_package_path(pkg.path(), "shaders/evil.wgsl").unwrap_err();
         assert!(matches!(err, RejectionReason::ManifestInvalid(_)), "{err}");
-        // Directory-as-file is rejected too.
+    }
+
+    #[test]
+    fn directory_as_file_is_rejected() {
+        let pkg = TempPackage::new("p");
         fs::create_dir_all(pkg.dir.join("shaders/dir.wgsl")).unwrap();
         let err = resolve_package_path(pkg.path(), "shaders/dir.wgsl").unwrap_err();
         assert!(matches!(err, RejectionReason::ManifestInvalid(_)), "{err}");

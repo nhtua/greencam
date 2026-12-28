@@ -387,6 +387,11 @@ impl StringTable {
             StrKey::DiagDecoupled30Hz => "30 Hz decoupled",
             StrKey::ActionResetAllLayers => "Reset All Layers to Defaults",
             StrKey::ActionInstallSystemDeps => "Install System Dependencies…",
+            StrKey::MenuTools => "Menu",
+            StrKey::MenuModels => "Models",
+            StrKey::MenuPlugins => "Plugins",
+            StrKey::MenuDoctor => "Doctor",
+            StrKey::MenuHelp => "Help",
             StrKey::SetupModalTitle => "System Dependencies Setup",
             StrKey::SetupModalIntro => {
                 "GreenCam checks your system and installs only the missing packages."
@@ -417,6 +422,10 @@ impl StringTable {
             StrKey::SetupModalHomebrewInstallCommand => {
                 r#"/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)""#
             }
+            StrKey::SetupModalWingetMissing => {
+                "Python 3.12 needs winget (App Installer), which was not found. Install Python 3.12 from python.org (check \"Add python.exe to PATH\"), then click Re-check:"
+            }
+            StrKey::SetupModalWingetInstallCommand => "https://www.python.org/downloads/windows/",
             StrKey::ModelModalTitle => "AI Model Manager",
             StrKey::ModelModalIntro => "Review model details, download weights, and run local ONNX optimization for GPU compatibility.",
             StrKey::ModelModalTierLabel => "Tier",
@@ -1244,6 +1253,11 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         DiagDecoupled30Hz,
         ActionResetAllLayers,
         ActionInstallSystemDeps,
+        MenuTools,
+        MenuModels,
+        MenuPlugins,
+        MenuDoctor,
+        MenuHelp,
         SetupModalTitle,
         SetupModalIntro,
         SetupModalOsLabel,
@@ -1375,6 +1389,8 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         DiagLogsChannelPluginGuest,
         DiagLogsDisabledHint,
         DiagLogsEmptyHint,
+        SetupModalWingetMissing,
+        SetupModalWingetInstallCommand,
     ]
 }
 

@@ -211,6 +211,10 @@ pub fn validate_negotiated_format(
             let layout = validate_raw_layout(width, height, bytesperline, FrameFormat::Rgba8Unorm)?;
             Ok((layout, YuvColorSpace::default()))
         }
+        RawCaptureFormat::Rgb32 => {
+            let layout = validate_raw_layout(width, height, bytesperline, FrameFormat::Bgra8Unorm)?;
+            Ok((layout, YuvColorSpace::default()))
+        }
         // macOS `420v` / `420f` (spec §5.3): NV12 bytes, limited / full range.
         RawCaptureFormat::Fmt420v => {
             let layout = validate_raw_layout(width, height, bytesperline, FrameFormat::Nv12)?;
@@ -341,10 +345,10 @@ mod tests {
             ]
         );
 
-        // Unmapped-only preferred_formats [Bgra8Unorm] also falls back to default [Nv12, Yuyv, Mjpg].
-        let req_bgra = base_req(1280, 720, 30, vec![FrameFormat::Bgra8Unorm]);
+        // Unmapped-only preferred_formats [PlanarYuv420] also falls back to default [Nv12, Yuyv, Mjpg].
+        let req_unmapped = base_req(1280, 720, 30, vec![FrameFormat::PlanarYuv420]);
         assert_eq!(
-            rank_candidates(&req_bgra, &input),
+            rank_candidates(&req_unmapped, &input),
             vec![
                 cand(RawCaptureFormat::Nv12, 1280, 720, 30),
                 cand(RawCaptureFormat::Yuyv, 1280, 720, 30),
@@ -462,6 +466,12 @@ mod tests {
             validate_negotiated_format(RawCaptureFormat::Rgba8, 1280, 720, 5120, 5120 * 720)
                 .expect("valid RGBA8 should pass");
         assert_eq!(layout_rgba.format, FrameFormat::Rgba8Unorm);
+
+        // Valid 720p RGB32 (BGRA byte order)
+        let (layout_rgb32, _) =
+            validate_negotiated_format(RawCaptureFormat::Rgb32, 1280, 720, 5120, 5120 * 720)
+                .expect("valid RGB32 should pass");
+        assert_eq!(layout_rgb32.format, FrameFormat::Bgra8Unorm);
 
         // Short stride or zero bytesperline must fail with DeviceLost
         assert_eq!(

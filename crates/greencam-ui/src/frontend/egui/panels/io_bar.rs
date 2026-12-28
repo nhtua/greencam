@@ -33,6 +33,8 @@ const LOGO_SLOT_SIZE: f32 = 32.0;
 
 /// Embedded 128×128 RGBA app icon for the leading I/O-bar logo slot.
 const LOGO_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icon-128x128.png");
+/// GitHub Issues URL opened by the top-bar Menu → Help item.
+const HELP_ISSUES_URL: &str = "https://github.com/nhtua/greencam/issues";
 
 /// One enumerated capture device for the Camera dropdown. The shell filters
 /// GreenCam's own `v4l2loopback` output node (self-capture loopback guard,
@@ -135,6 +137,7 @@ pub fn io_bar(
                 camera_selector(ui, controller, strings, ctx, out);
                 camera_output_popover(ui, controller, strings, ctx, out);
                 sink_selector(ui, controller, strings, ctx, out);
+                tools_menu(ui, strings, out);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     tally_pill(ui, controller, strings, ctx);
                     cta_button(ui, controller, strings, out);
@@ -434,6 +437,42 @@ fn sink_selector(
     if let Some(text) = tooltip {
         ir.response.on_hover_text(text);
     }
+}
+
+/// Top-bar dropdown menu exposing Models, Plugins, Doctor (Install Dependencies),
+/// and Help (GitHub Issues). Uses `ComboBox` so its triangle-down indicator and
+/// framing match the adjacent Camera and Output dropdowns.
+fn tools_menu(ui: &mut egui::Ui, strings: &StringTable, out: &mut PanelOut) {
+    egui::ComboBox::from_id_salt("greencam.tools_menu")
+        .selected_text(strings.get(StrKey::MenuTools))
+        .width(84.0)
+        .show_ui(ui, |ui| {
+            if ui.button(strings.get(StrKey::MenuModels)).clicked() {
+                out.intent(PanelIntent::OpenModelManager(None));
+                ui.close();
+            }
+            if ui.button(strings.get(StrKey::MenuPlugins)).clicked() {
+                out.intent(PanelIntent::OpenPluginManager(None));
+                ui.close();
+            }
+            if ui
+                .button(strings.get(StrKey::MenuDoctor))
+                .on_hover_text(strings.get(StrKey::ActionInstallSystemDeps))
+                .clicked()
+            {
+                out.intent(PanelIntent::LaunchVcamSetupHelper);
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .button(strings.get(StrKey::MenuHelp))
+                .on_hover_text(HELP_ISSUES_URL)
+                .clicked()
+            {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(HELP_ISSUES_URL));
+                ui.close();
+            }
+        });
 }
 
 /// The unified primary CTA (ui-ux §4.1): one button, four labels, state

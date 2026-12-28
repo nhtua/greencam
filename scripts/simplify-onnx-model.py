@@ -27,10 +27,21 @@ def err(message: str) -> None:
 
 
 def default_venv_dir() -> Path:
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            return Path(local_app_data) / "greencam" / "GreenCam" / "cache" / "onnxsim-venv"
+        return Path.home() / ".cache" / "greencam" / "onnxsim-venv"
     xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
     if xdg_cache:
         return Path(xdg_cache) / "greencam" / "onnxsim-venv"
     return Path.home() / ".cache" / "greencam" / "onnxsim-venv"
+
+
+def venv_python_path(venv_dir: Path) -> Path:
+    if os.name == "nt":
+        return venv_dir / "Scripts" / "python.exe"
+    return venv_dir / "bin" / "python"
 
 
 def parse_shape_specs(specs: list[str] | None) -> dict[str, list[int]] | None:
@@ -84,15 +95,24 @@ def venv_has_packages(venv_python: Path) -> bool:
 
 
 def ensure_venv_with_packages(venv_dir: Path) -> Path:
-    venv_python = venv_dir / "bin" / "python"
-    venv_pip = venv_dir / "bin" / "pip"
+    venv_python = venv_python_path(venv_dir)
 
     if venv_python.is_file() and venv_has_packages(venv_python):
         log(f"Reusing existing venv: {venv_dir}")
         return venv_python
 
     venv_dir.parent.mkdir(parents=True, exist_ok=True)
-    if not venv_python.is_file() or not venv_pip.is_file():
+    has_pip = (
+        venv_python.is_file()
+        and subprocess.run(
+            [str(venv_python), "-c", "import pip"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        ).returncode
+        == 0
+    )
+    if not has_pip:
         log(f"Creating virtual environment at {venv_dir}...")
         sys.stdout.flush()
         subprocess.run(
@@ -105,7 +125,7 @@ def ensure_venv_with_packages(venv_dir: Path) -> Path:
     install_env = os.environ.copy()
     install_env["PYTHONUNBUFFERED"] = "1"
     subprocess.run(
-        [str(venv_pip), "install", "--upgrade", "pip", "onnx", "onnxsim"],
+        [str(venv_python), "-m", "pip", "install", "--upgrade", "pip", "onnx", "onnxsim"],
         env=install_env,
         check=True,
     )
@@ -127,6 +147,8 @@ def reexec_in_venv(venv_python: Path, orig_argv: list[str]) -> None:
     log(f"Re-executing under {venv_python}...")
     sys.stdout.flush()
     sys.stderr.flush()
+    if os.name == "nt":
+        raise SystemExit(subprocess.run(child_argv, env=env, check=False).returncode)
     os.execve(str(venv_python), child_argv, env)
 
 
