@@ -12,7 +12,7 @@
   </p>
 </div>
 
-**Turn any ordinary webcam into a live studio camera — no physical green screen, no browser-tab hacks, no sluggish effects.** GreenCam replaces your background with AI, layers custom stickers, color grades, and interactive effects in real time, and feeds the result straight into **OBS, Zoom, Discord, Google Meet, Chrome**, and any other app that uses a webcam.
+Turn **any webcam** into a local-AI camera — no physical green screen required. GreenCam combines AI background removal, chroma-keying, drag-and-drop layer stacks, stickers, color grades, and saved Looks in real time, sleeping AI matting models (0 ms overhead) when unused and feeding OBS, Zoom, Discord, Google Meet, and Chrome.
 
 ---
 
@@ -151,12 +151,15 @@ verifies ONNX Runtime `1.32.0` plus the WebGPU Plugin EP `0.6.0` into
 Want to hack on GreenCam, build plugins, or read the technical architecture?
 
 * **Prerequisites:** Rust **1.92+** (CI uses **1.100.0**). OS bootstrap scripts install the native dependencies for you:
+
   ```sh
   scripts/bootstrap/ArchLinux.sh   # Arch / Manjaro (add --persist, --with-pipewire)
   scripts/bootstrap/MacOS.sh       # macOS Apple Silicon (ONNX Runtime, wasm target, Python venv)
   scripts\bootstrap\Windows.ps1    # Windows 11 x64 (prereqs, ORT + WebGPU EP, wasm target, Python venv)
   ```
+
 * **Run checks:**
+
   ```sh
   cargo fmt --all -- --check
   cargo clippy --locked --all-targets --all-features -- -D warnings
