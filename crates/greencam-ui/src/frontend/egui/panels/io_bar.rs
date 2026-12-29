@@ -128,22 +128,26 @@ pub fn io_bar(
         .inner_margin(egui::vec2(theme::spacing::MD, 0.0));
     let logo_rect = frame
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = theme::spacing::SM;
-                // UX-04: the reserved identity slot leads the bar — the
-                // camera selector is allocated strictly after it, so the
-                // selector can never fill it.
-                let logo = logo_slot(ui);
-                camera_selector(ui, controller, strings, ctx, out);
-                camera_output_popover(ui, controller, strings, ctx, out);
-                sink_selector(ui, controller, strings, ctx, out);
-                tools_menu(ui, strings, out);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    tally_pill(ui, controller, strings, ctx);
-                    cta_button(ui, controller, strings, out);
-                });
-                logo.rect
-            })
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), IO_BAR_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = theme::spacing::SM;
+                    // UX-04: the reserved identity slot leads the bar — the
+                    // camera selector is allocated strictly after it, so the
+                    // selector can never fill it.
+                    let logo = logo_slot(ui);
+                    camera_selector(ui, controller, strings, ctx, out);
+                    camera_output_popover(ui, controller, strings, ctx, out);
+                    sink_selector(ui, controller, strings, ctx, out);
+                    tools_menu(ui, strings, out);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        tally_pill(ui, controller, strings, ctx);
+                        cta_button(ui, controller, strings, out);
+                    });
+                    logo.rect
+                },
+            )
             .inner
         })
         .inner;

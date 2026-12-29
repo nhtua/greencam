@@ -949,4 +949,8 @@ pub enum StrKey {
     SetupModalWingetMissing,
     /// Manual Python 3.12 download URL shown with a Copy button; never opened automatically.
     SetupModalWingetInstallCommand,
+
+    // ---- Auto update check (additive; never reorder) ----
+    /// Prefix label shown in the inline update-available banner.
+    UpdateAvailableLabel,
 }

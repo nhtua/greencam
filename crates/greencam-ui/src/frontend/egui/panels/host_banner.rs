@@ -23,6 +23,7 @@ use greencam_core::{HostPlatform, SinkState};
 use crate::app::controller::{AppController, GpuBannerPhase};
 use crate::app::i18n::StringTable;
 use crate::app::keys::StrKey;
+use crate::app::update_check::AvailableUpdate;
 use crate::app::view_model::UiViewModel;
 use crate::frontend::egui::panels::{PanelIntent, PanelOut};
 use crate::frontend::egui::theme;
@@ -64,6 +65,8 @@ pub struct HostBannerCtx<'a> {
     /// `true` → the Copy button shows the 2 s `✓ Copied` feedback (the
     /// shell owns the timer and re-renders).
     pub copied_feedback: bool,
+    /// Available newer GitHub release to display inline below the Top I/O Bar.
+    pub available_update: Option<&'a AvailableUpdate>,
     /// Monotonic clock (reserved for future toast timers).
     pub now_ms: u64,
 }
@@ -95,6 +98,9 @@ pub fn host_banner(
         remediation_row(ui, controller, strings, subject, state, ctx, out);
     }
     gpu_banner(ui, controller, strings, vm, out);
+    if let Some(update) = ctx.available_update {
+        update_row(ui, strings, update, out);
+    }
 }
 
 /// Render the transient toast stack (browser advisory, undo, notice) into
@@ -134,9 +140,9 @@ fn remediation_row(
 ) {
     let frame = egui::Frame::default()
         .fill(theme::BG_CHROME)
-        .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
-        .inner_margin(theme::spacing::SM);
-    frame.show(ui, |ui| {
+        .inner_margin(egui::vec2(theme::spacing::MD, theme::spacing::XS));
+    let response = frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(theme::spacing::SM, theme::spacing::XS);
 
@@ -208,36 +214,39 @@ fn remediation_row(
                     }
                 }
             }
+
+            // Linux re-detection button stays inline when space permits.
+            if ctx.platform == HostPlatform::Linux
+                && matches!(state, SinkState::NeedsSystemInstall { .. })
+                && ui.button(strings.get(StrKey::ActionCheckAgain)).clicked()
+            {
+                out.intent(PanelIntent::CheckAgain);
+            }
+
+            // Reserved helper hook stays inline when space permits.
+            if ctx.vcam_helper_available
+                && ui
+                    .button(strings.get(StrKey::ActionSetUpVirtualCamera))
+                    .clicked()
+            {
+                out.intent(PanelIntent::LaunchVcamSetupHelper);
+            }
         });
 
-        // Linux re-detection + troubleshooting (ui-ux §4.2).
+        // Linux troubleshooting disclosure (expands vertically when clicked).
         if ctx.platform == HostPlatform::Linux
             && matches!(state, SinkState::NeedsSystemInstall { .. })
         {
-            ui.horizontal(|ui| {
-                if ui.button(strings.get(StrKey::ActionCheckAgain)).clicked() {
-                    out.intent(PanelIntent::CheckAgain);
-                }
-                ui.collapsing(strings.get(StrKey::CommandFailedHeader), |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(strings.get(StrKey::CommandFailedTroubleshooting))
-                                .color(theme::TEXT_SECONDARY)
-                                .font(theme::mono_font()),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                    );
-                });
+            ui.collapsing(strings.get(StrKey::CommandFailedHeader), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(strings.get(StrKey::CommandFailedTroubleshooting))
+                            .color(theme::TEXT_SECONDARY)
+                            .font(theme::mono_font()),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
             });
-        }
-
-        // Reserved helper hook (hidden in M5).
-        if ctx.vcam_helper_available
-            && ui
-                .button(strings.get(StrKey::ActionSetUpVirtualCamera))
-                .clicked()
-        {
-            out.intent(PanelIntent::LaunchVcamSetupHelper);
         }
 
         // Standing caption under every command-bearing row.
@@ -251,6 +260,12 @@ fn remediation_row(
             );
         }
     });
+
+    let rect = response.response.rect;
+    let stroke = egui::Stroke::new(1.0, theme::BORDER_SUBTLE);
+    let painter = ui.painter();
+    painter.line_segment([rect.left_top(), rect.right_top()], stroke);
+    painter.line_segment([rect.left_bottom(), rect.right_bottom()], stroke);
 }
 
 // ---------------------------------------------------------------------------
@@ -334,6 +349,174 @@ fn gpu_banner(
             }
         });
     });
+}
+
+// ---------------------------------------------------------------------------
+// Update-available row
+// ---------------------------------------------------------------------------
+
+fn update_row(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    update: &AvailableUpdate,
+    out: &mut PanelOut,
+) {
+    let icon_size = 18.0;
+    let dismiss_size = theme::MIN_HIT_TARGET * 0.5;
+    let spacing = theme::spacing::SM;
+    let heading_text = strings.update_available_heading(&update.version);
+    let current_text = strings.update_available_current(env!("CARGO_PKG_VERSION"));
+    let current_rich = egui::RichText::new(current_text.as_str())
+        .color(theme::STATE_INFO_TEXT)
+        .font(theme::body_font());
+    let url_rich = egui::RichText::new(update.url.as_str())
+        .color(theme::FOCUS_RING)
+        .font(theme::body_font());
+
+    let frame = egui::Frame::default()
+        .fill(theme::BG_SURFACE)
+        .inner_margin(egui::vec2(theme::spacing::MD, theme::spacing::XS));
+    let response = frame.show(ui, |ui| {
+        let full_w = ui.available_width();
+        ui.set_min_width(full_w);
+
+        let heading_galley = ui.fonts_mut(|f| {
+            f.layout_no_wrap(
+                heading_text.clone(),
+                theme::body_font(),
+                theme::STATE_INFO_TEXT,
+            )
+        });
+        let heading_w = heading_galley.size().x + 0.6;
+        let current_w = ui.fonts_mut(|f| {
+            f.layout_no_wrap(
+                current_text.clone(),
+                theme::body_font(),
+                theme::STATE_INFO_TEXT,
+            )
+            .size()
+            .x
+        });
+        let url_w = ui.fonts_mut(|f| {
+            f.layout_no_wrap(update.url.clone(), theme::body_font(), theme::FOCUS_RING)
+                .size()
+                .x
+        });
+        let row_w = icon_size
+            + spacing
+            + heading_w
+            + spacing
+            + current_w
+            + spacing
+            + url_w
+            + spacing
+            + dismiss_size;
+        let pad_left = ((full_w - row_w) * 0.5).max(0.0).floor();
+
+        let render_contents = |ui: &mut egui::Ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(spacing, theme::spacing::XS);
+
+            // Bouncing orange upward arrow (painted vector; fixed slot prevents text jitter).
+            let (slot_rect, _) =
+                ui.allocate_exact_size(egui::vec2(icon_size, icon_size), egui::Sense::hover());
+            let t = ui.input(|i| i.time) as f32;
+            let bounce_y = -((t * std::f32::consts::TAU * 1.5).sin().abs()) * 2.5;
+            let icon_rect = slot_rect.translate(egui::vec2(0.0, bounce_y));
+            theme::paint_icon(
+                &ui.painter_at(slot_rect.expand(4.0)),
+                icon_rect,
+                theme::Icon::ArrowUp,
+                theme::STATE_WARN,
+            );
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+
+            // Faux-bold heading: epaint 0.35 FontId has no bold weight axis, so
+            // overpaint at +0.6 px for crisp bold weight on the bundled font.
+            let (heading_rect, heading_resp) = ui.allocate_exact_size(
+                egui::vec2(heading_w, heading_galley.size().y),
+                egui::Sense::hover(),
+            );
+            let painter = ui.painter();
+            painter.galley(
+                heading_rect.min,
+                std::sync::Arc::clone(&heading_galley),
+                theme::STATE_INFO_TEXT,
+            );
+            painter.galley(
+                heading_rect.min + egui::vec2(0.6, 0.0),
+                std::sync::Arc::clone(&heading_galley),
+                theme::STATE_INFO_TEXT,
+            );
+            heading_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Label, true, heading_text.clone())
+            });
+
+            ui.add(egui::Label::new(current_rich).wrap_mode(egui::TextWrapMode::Wrap));
+            let link = ui.add(egui::Link::new(url_rich));
+            if link.clicked() {
+                out.intent(PanelIntent::OpenExternalUrl(update.url.clone()));
+            }
+
+            // Compact 14×14 px dismiss button (50% of MIN_HIT_TARGET).
+            let (dismiss_rect, dismiss) = ui
+                .allocate_exact_size(egui::vec2(dismiss_size, dismiss_size), egui::Sense::click());
+            let fill = if dismiss.is_pointer_button_down_on() {
+                theme::BG_SURFACE_ACTIVE
+            } else if dismiss.hovered() {
+                theme::BG_SURFACE_HOVER
+            } else {
+                theme::BG_CHROME
+            };
+            ui.painter().rect(
+                dismiss_rect,
+                egui::CornerRadius::same(3),
+                fill,
+                egui::Stroke::new(1.0, theme::BORDER_STRONG),
+                egui::StrokeKind::Inside,
+            );
+            theme::paint_icon(
+                &ui.painter_at(dismiss_rect),
+                dismiss_rect,
+                theme::Icon::Cross,
+                theme::TEXT_SECONDARY,
+            );
+            let dismiss = dismiss.on_hover_text(strings.get(StrKey::A11yClose));
+            let enabled = dismiss.enabled();
+            dismiss.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    enabled,
+                    strings.get(StrKey::A11yClose),
+                )
+            });
+            if dismiss.clicked() {
+                out.intent(PanelIntent::DismissUpdateBanner(update.tag.clone()));
+            }
+        };
+
+        if full_w > row_w {
+            ui.allocate_ui_with_layout(
+                egui::vec2(full_w, theme::MIN_HIT_TARGET),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    if pad_left > 0.0 {
+                        ui.add_space(pad_left);
+                    }
+                    render_contents(ui);
+                },
+            );
+        } else {
+            ui.horizontal_wrapped(render_contents);
+        }
+    });
+
+    // Subtle full-width top and bottom hairlines (no mid-window side box borders).
+    let rect = response.response.rect;
+    let stroke = egui::Stroke::new(1.0, theme::BORDER_SUBTLE);
+    let painter = ui.painter();
+    painter.line_segment([rect.left_top(), rect.right_top()], stroke);
+    painter.line_segment([rect.left_bottom(), rect.right_bottom()], stroke);
 }
 
 // ---------------------------------------------------------------------------
@@ -429,6 +612,7 @@ mod tests {
             undo_toast: None,
             notice: None,
             copied_feedback: false,
+            available_update: None,
             now_ms: 1_000,
         }
     }
@@ -533,6 +717,7 @@ mod tests {
             undo_toast: None,
             notice: None,
             copied_feedback: false,
+            available_update: None,
             now_ms: 1_000,
         };
         let mut rect = egui::Rect::NOTHING;
@@ -551,6 +736,38 @@ mod tests {
         assert!(
             rect.height() <= 140.0,
             "banner must stay compact, not eat the window: {rect:?}"
+        );
+    }
+
+    #[test]
+    fn update_row_wraps_and_stays_compact() {
+        let strings = StringTable::new();
+        let vm = UiViewModel::default();
+        let (_dir, controller, _shared) = testutil::controller(SinkState::Ready);
+        let update = AvailableUpdate {
+            version: "9.9.9".to_owned(),
+            tag: "v9.9.9".to_owned(),
+            url: "https://github.com/nhtua/greencam/releases/tag/v9.9.9".to_owned(),
+        };
+        let mut case = ctx(None, None);
+        case.available_update = Some(&update);
+        let mut rect = egui::Rect::NOTHING;
+        let mut out = PanelOut::default();
+        testutil::headless(800.0, 600.0, 1.0, Vec::new(), |ui| {
+            let mut banner_ui = ui.new_child(egui::UiBuilder::new().max_rect(
+                egui::Rect::from_min_size(egui::pos2(0.0, 48.0), egui::vec2(800.0, 552.0)),
+            ));
+            host_banner(&mut banner_ui, &controller, &strings, &vm, &case, &mut out);
+            rect = banner_ui.min_rect();
+        });
+        assert!(
+            rect.width() <= 800.0,
+            "update row overflowed width: {rect:?}"
+        );
+        assert!(rect.height() > 0.0, "update row must take visible height");
+        assert!(
+            rect.height() <= 96.0,
+            "update row must stay compact: {rect:?}"
         );
     }
 }

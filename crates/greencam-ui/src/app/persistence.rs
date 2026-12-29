@@ -159,6 +159,13 @@ pub struct DeviceViewPrefs {
     /// would open doubled; startup clamps it to the primary monitor's logical
     /// size, and the next exit stores points. No migration.
     pub window_size: Option<[u32; 2]>,
+    /// Whether to automatically check GitHub Releases for newer app versions.
+    pub check_for_updates: bool,
+    /// UNIX epoch seconds of the last successful release check (24 h throttle).
+    pub last_update_check_unix: Option<u64>,
+    /// Release tag dismissed by the user (e.g. `"v2.4.0"`), hiding the banner
+    /// until a newer tag is published.
+    pub dismissed_update_tag: Option<String>,
 }
 
 /// Default model: the small catalog model. Until it is installed, loading
@@ -186,6 +193,9 @@ impl Default for DeviceViewPrefs {
             browser_advisory_seen: false,
             compact_split_ratio: None,
             window_size: None,
+            check_for_updates: true,
+            last_update_check_unix: None,
+            dismissed_update_tag: None,
         }
     }
 }
@@ -232,6 +242,12 @@ impl<'de> Deserialize<'de> for DeviceViewPrefs {
             compact_split_ratio: Option<f32>,
             #[serde(default)]
             window_size: Option<[u32; 2]>,
+            #[serde(default = "d_true")]
+            check_for_updates: bool,
+            #[serde(default)]
+            last_update_check_unix: Option<u64>,
+            #[serde(default)]
+            dismissed_update_tag: Option<String>,
         }
         let wire = Wire::deserialize(deserializer)?;
         Ok(Self {
@@ -253,6 +269,9 @@ impl<'de> Deserialize<'de> for DeviceViewPrefs {
             browser_advisory_seen: wire.browser_advisory_seen,
             compact_split_ratio: wire.compact_split_ratio,
             window_size: wire.window_size,
+            check_for_updates: wire.check_for_updates,
+            last_update_check_unix: wire.last_update_check_unix,
+            dismissed_update_tag: wire.dismissed_update_tag,
         })
     }
 }

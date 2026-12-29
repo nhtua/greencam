@@ -365,6 +365,8 @@ pub enum Icon {
     OpenExternal,
     /// Chevron right (`▸`) — collapsed disclosure toggle.
     ChevronRight,
+    /// Upward arrow (`↑`) — update-available indicator.
+    ArrowUp,
 }
 
 /// Paint `icon` centered in `rect`, scaled to the rect's short edge. Pure
@@ -513,6 +515,12 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: 
             let tip = egui::pos2(c.x + g * 0.25, c.y);
             painter.line_segment([egui::pos2(c.x - g * 0.25, c.y - g * 0.35), tip], line);
             painter.line_segment([tip, egui::pos2(c.x - g * 0.25, c.y + g * 0.35)], line);
+        }
+        Icon::ArrowUp => {
+            let tip = egui::pos2(c.x, c.y - g * 0.42);
+            painter.line_segment([egui::pos2(c.x, c.y + g * 0.42), tip], line);
+            painter.line_segment([egui::pos2(c.x - g * 0.34, c.y - g * 0.06), tip], line);
+            painter.line_segment([egui::pos2(c.x + g * 0.34, c.y - g * 0.06), tip], line);
         }
     }
 }
@@ -914,6 +922,7 @@ mod tests {
             Icon::Check,
             Icon::OpenExternal,
             Icon::ChevronRight,
+            Icon::ArrowUp,
         ];
         let ctx = Context::default();
         apply(&ctx);

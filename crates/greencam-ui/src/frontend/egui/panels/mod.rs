@@ -80,6 +80,11 @@ pub enum PanelIntent {
     DismissBrowserAdvisory,
     /// Undo-toast `"Undo"` button (shell calls `AppController::undo`).
     UndoLastEdit,
+    /// Open an external HTTPS URL via `AppEffect::OpenExternalUrl`.
+    OpenExternalUrl(String),
+    /// Dismiss the inline update-available banner for `tag` (persists
+    /// `dismissed_update_tag`).
+    DismissUpdateBanner(String),
     /// Viewport toolbar `Guides` toggle (rule-of-thirds + title-safe).
     SetViewportGuides(bool),
     /// Viewport toolbar `Compare (\)` hold-to-compare (press = `true`,
@@ -788,6 +793,10 @@ pub struct StudioShell {
     /// Queued `(StartSystemSetup, ReprobeSystemSetup)` requests for the window shell.
     pending_setup_password: Option<String>,
     want_setup_reprobe: bool,
+    /// Available newer GitHub release shown in the inline banner under `io_bar`.
+    available_update: Option<crate::app::update_check::AvailableUpdate>,
+    /// Last release tag announced through the AccessKit live region.
+    update_announced_tag: Option<String>,
 }
 
 impl Default for StudioShell {
@@ -847,6 +856,8 @@ impl StudioShell {
             plugin_manager_modal: modals::PluginManagerModalState::default(),
             pending_setup_password: None,
             want_setup_reprobe: false,
+            available_update: None,
+            update_announced_tag: None,
         }
     }
 
@@ -914,6 +925,14 @@ impl StudioShell {
         self.setup_notice = Some(message);
         self.setup_notice_until =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
+    }
+
+    /// Show (or clear) the inline update-available banner beneath the Top I/O Bar.
+    pub fn set_available_update(
+        &mut self,
+        update: Option<crate::app::update_check::AvailableUpdate>,
+    ) {
+        self.available_update = update;
     }
 
     /// Open the guided System Dependencies Setup modal with a fresh diagnosis snapshot.
@@ -1141,6 +1160,7 @@ impl StudioShell {
             undo_toast: undo_text.as_deref(),
             notice: notice_text.as_deref(),
             copied_feedback: copied,
+            available_update: self.available_update.as_ref(),
             now_ms: data.now_ms,
         };
         let banner_height = {
@@ -1304,6 +1324,12 @@ impl StudioShell {
         }
         if let Some((text, _assertive)) = self.plugin_manager_modal.take_announcement() {
             self.status_text = Some(text);
+        }
+        if let Some(update) = &self.available_update {
+            if self.update_announced_tag.as_deref() != Some(update.tag.as_str()) {
+                self.update_announced_tag = Some(update.tag.clone());
+                self.status_text = Some(strings.update_available_announcement(&update.version));
+            }
         }
         ctx.accesskit_node_builder(status_node_id(), |node| {
             node.set_role(egui::accesskit::Role::Status);
@@ -2250,6 +2276,15 @@ impl StudioShell {
             PanelIntent::UndoLastEdit => {
                 ctrl.undo();
             }
+            PanelIntent::OpenExternalUrl(url) => {
+                effects.push(AppEffect::OpenExternalUrl(url));
+            }
+            PanelIntent::DismissUpdateBanner(tag) => {
+                self.available_update = None;
+                let mut prefs = ctrl.prefs().clone();
+                prefs.dismissed_update_tag = Some(tag);
+                let _ = ctrl.apply_device_prefs(prefs);
+            }
             PanelIntent::SetViewportGuides(guides) => {
                 self.viewport_guides = guides;
             }
@@ -2369,7 +2404,7 @@ impl StudioShell {
                 ctrl.set_matte_smooth(smooth);
             }
             inspector::InspectorAction::ApplyDevicePrefs(prefs) => {
-                let _ = ctrl.apply_device_prefs(prefs);
+                let _ = ctrl.apply_device_prefs(*prefs);
             }
             inspector::InspectorAction::ChooseRvmFolder => {
                 effects.push(AppEffect::OpenRvmDirPicker);
@@ -4332,6 +4367,50 @@ mod shell_tests {
             "persistent remediation renders inline below the I/O bar ({:.0} vs {IO_BAR_HEIGHT})",
             busy.min.y
         );
+    }
+
+    #[test]
+    fn update_banner_pushes_viewport_and_dismiss_persists_tag() {
+        let (_dir, mut ctrl, _shared) = testutil::controller(SinkState::Ready);
+        let vm = ctrl.build_view_model(0);
+        let data = shell_data();
+        let ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        let mut shell = StudioShell::new();
+        shell.set_available_update(Some(crate::app::update_check::AvailableUpdate {
+            version: "9.9.9".to_owned(),
+            tag: "v9.9.9".to_owned(),
+            url: "https://github.com/nhtua/greencam/releases/tag/v9.9.9".to_owned(),
+        }));
+
+        let mut pass = ShellPass::default();
+        let _ = testutil::headless_root(&ctx, 1440.0, 900.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
+        });
+        let shown = pass
+            .viewport_pane_rect
+            .expect("wide tier records the viewport pane");
+        assert!(
+            shown.min.y > IO_BAR_HEIGHT,
+            "update banner should sit inline below io_bar"
+        );
+
+        let mut dismiss_pass = ShellPass::default();
+        dismiss_pass
+            .out
+            .intent(PanelIntent::DismissUpdateBanner("v9.9.9".to_owned()));
+        let _ = shell.dispatch(&mut ctrl, &mut dismiss_pass);
+        assert_eq!(ctrl.prefs().dismissed_update_tag.as_deref(), Some("v9.9.9"));
+        assert!(shell.available_update.is_none());
+
+        let mut after_pass = ShellPass::default();
+        let _ = testutil::headless_root(&ctx, 1440.0, 900.0, 1.0, Vec::new(), |ui| {
+            shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut after_pass);
+        });
+        let hidden = after_pass
+            .viewport_pane_rect
+            .expect("wide tier records the viewport pane");
+        assert_eq!(hidden.min.y, IO_BAR_HEIGHT);
     }
 
     /// UX-10 acceptance (Review Focus #2): transient notices/advisories
