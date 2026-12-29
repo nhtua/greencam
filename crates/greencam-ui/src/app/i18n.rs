@@ -426,6 +426,7 @@ impl StringTable {
                 "Python 3.12 needs winget (App Installer), which was not found. Install Python 3.12 from python.org (check \"Add python.exe to PATH\"), then click Re-check:"
             }
             StrKey::SetupModalWingetInstallCommand => "https://www.python.org/downloads/windows/",
+            StrKey::UpdateAvailableLabel => "Update available",
             StrKey::ModelModalTitle => "AI Model Manager",
             StrKey::ModelModalIntro => "Review model details, download weights, and run local ONNX optimization for GPU compatibility.",
             StrKey::ModelModalTierLabel => "Tier",
@@ -934,6 +935,24 @@ impl StringTable {
         "All installed plugins are up to date"
     }
 
+    /// Bold prefix of the inline update banner: `"Update available: v2.4.0"`.
+    #[must_use]
+    pub fn update_available_heading(&self, new_version: &str) -> String {
+        format!("{}: v{new_version}", self.get(StrKey::UpdateAvailableLabel))
+    }
+
+    /// Regular suffix of the inline update banner: `"(current: v2.3.0) —"`.
+    #[must_use]
+    pub fn update_available_current(&self, current_version: &str) -> String {
+        format!("(current: v{current_version}) —")
+    }
+
+    /// AccessKit Polite announcement emitted once when a newer release is found.
+    #[must_use]
+    pub fn update_available_announcement(&self, new_version: &str) -> String {
+        format!("{}: v{new_version}", self.get(StrKey::UpdateAvailableLabel))
+    }
+
     /// Setup modal ONNX Runtime row: `"AI Runtime (libonnxruntime.dylib)"` on
     /// macOS, `.so` on Linux, `onnxruntime.dll` on Windows (M8 spec §7.3).
     #[must_use]
@@ -1391,6 +1410,7 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         DiagLogsEmptyHint,
         SetupModalWingetMissing,
         SetupModalWingetInstallCommand,
+        UpdateAvailableLabel,
     ]
 }
 

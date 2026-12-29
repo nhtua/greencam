@@ -35,7 +35,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use greencam_core::{
     layer::{
@@ -1301,8 +1301,9 @@ fn c_custom_file_sticker_alpha_regions_render_correctly() {
 // ---------------------------------------------------------------------------
 
 /// Pumps the ring until `target_seq` is consumed; asserts the frozen layout,
-/// exact byte length, sequence, and the 60 Hz pts stamp. Bounded: panics after
-/// ~5 s if the readback never lands.
+/// exact byte length, sequence, and the 60 Hz pts stamp. Uses a wall-clock
+/// deadline so software GPU CI runners (lavapipe on Linux, WARP on Windows)
+/// and Windows timer granularity (15.6 ms) share the same 15 s bound.
 fn pump_consume(
     engine: &mut RenderEngine,
     reader: &OutputReadbackReader,
@@ -1310,7 +1311,8 @@ fn pump_consume(
     target_seq: u64,
 ) -> Vec<u8> {
     let device = engine.ctx().device().clone();
-    for attempt in 0..5000u32 {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
         if let Some(ring) = engine.output_ring_mut() {
             ring.poll_and_publish(&device);
         }
@@ -1330,12 +1332,11 @@ fn pump_consume(
             );
             return bytes;
         }
-        if attempt % 32 == 0 {
-            let _ = device.poll(wgpu::PollType::Poll);
-            std::thread::sleep(Duration::from_millis(1));
+        if Instant::now() >= deadline {
+            panic!("readback for seq {target_seq} never published within 15s");
         }
+        std::thread::sleep(Duration::from_millis(2));
     }
-    panic!("readback for seq {target_seq} never published");
 }
 
 /// (d) The M3 `OutputReadbackRing` delivers valid YUYV readback frames while

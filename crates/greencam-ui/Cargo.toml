@@ -46,6 +46,9 @@ serde = { version = "1", features = ["derive"] }
 toml = "1"
 # Standard OS config/data directories (05 §7).
 directories = "6"
+# Background GitHub release check (already locked 3.6.0 via greencam-plugin /
+# greencam-ai; Apache-2.0 OR MIT, pure-Rust rustls, zero new transitive crates).
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 # Replaceable egui frontend (M5 spec §2 ruling: egui 0.35 + egui-winit 0.35 +
 # winit 0.30 + in-house EguiWgpu31Renderer on wgpu 31.0.1 — no egui-wgpu, so
 # zero wgpu duplication and no MSRV bump past 1.92). NOTE: egui 0.35 compiles

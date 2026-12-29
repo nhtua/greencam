@@ -108,8 +108,8 @@ const TITLE_CLEAN: &str = "GreenCam Studio";
 const TITLE_DIRTY: &str = "GreenCam Studio *";
 /// AccessKit root label for a dirty draft (ui-ux §4.6, verbatim).
 const A11Y_TITLE_DIRTY: &str = "Studio, unsaved changes";
-/// Documentation URL opened by the compact Studio Help link (M8 spec §7.3).
-const HELP_DOCS_URL: &str = "https://github.com/nhtua/greencam#readme";
+/// Issues URL opened by the compact Studio `? Help` link (matches `io_bar.rs`).
+const HELP_DOCS_URL: &str = "https://github.com/nhtua/greencam/issues";
 
 /// Periodic output-sink / camera re-enumeration while the window is visible
 /// (spec §6.6: focus regain re-probes `NeedsSystemInstall` too).
@@ -151,6 +151,8 @@ pub enum AppEvent {
         generation: u64,
         report: greencam_io::SystemDepsReport,
     },
+    /// Background GitHub release check completed.
+    UpdateCheckFinished(crate::app::update_check::UpdateCheckResult),
 }
 
 impl From<egui_winit::accesskit_winit::Event> for AppEvent {
@@ -543,6 +545,14 @@ impl EguiFrontend {
     /// Show a non-blocking toast reporting the system dependencies helper status.
     pub fn set_setup_notice(&mut self, message: String) {
         self.shell.set_setup_notice(message);
+    }
+
+    /// Show (or clear) the inline update-available banner beneath the Top I/O Bar.
+    pub fn set_available_update(
+        &mut self,
+        update: Option<crate::app::update_check::AvailableUpdate>,
+    ) {
+        self.shell.set_available_update(update);
     }
 
     /// Open the guided System Dependencies Setup modal with a fresh diagnosis snapshot.
@@ -1297,6 +1307,7 @@ impl Studio {
         studio.rebind_preview_slots();
         studio.reprobe();
         window.set_visible(true);
+        studio.maybe_spawn_update_check();
         Ok(studio)
     }
 
@@ -1486,6 +1497,25 @@ impl Studio {
         });
     }
 
+    /// Spawns a single non-blocking GitHub release check when enabled and past
+    /// the 24 h throttle interval.
+    fn maybe_spawn_update_check(&mut self) {
+        let (enabled, last_check) = self.frontend.with_controller(|ctrl| {
+            let prefs = ctrl.prefs();
+            (prefs.check_for_updates, prefs.last_update_check_unix)
+        });
+        let now = crate::app::update_check::now_unix_secs();
+        if !crate::app::update_check::should_check(enabled, last_check, now) {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let cfg = crate::app::update_check::UpdateCheckConfig::default();
+        thread::spawn(move || {
+            let result = crate::app::update_check::check_for_update(&cfg);
+            let _ = proxy.send_event(AppEvent::UpdateCheckFinished(result));
+        });
+    }
+
     /// Reconfigure the swapchain after a synchronous `request_inner_size`
     /// result. Returns `true` when the surface size actually changed so the
     /// current tick skips presenting a frame tessellated for the old size and
@@ -1590,6 +1620,40 @@ impl Studio {
                     // M8 Task 16: refresh the runtime lookup here once its
                     // pub fn lands (after a post-install report is applied).
                     self.ctx.request_repaint();
+                }
+            }
+            AppEvent::UpdateCheckFinished(result) => {
+                use crate::app::update_check::{now_unix_secs, UpdateCheckResult};
+                match result {
+                    UpdateCheckResult::UpToDate => {
+                        let now = now_unix_secs();
+                        let _ = self.frontend.with_controller(|ctrl| {
+                            let mut prefs = ctrl.prefs().clone();
+                            prefs.last_update_check_unix = Some(now);
+                            ctrl.apply_device_prefs(prefs)
+                        });
+                    }
+                    UpdateCheckResult::UpdateAvailable(update) => {
+                        let now = now_unix_secs();
+                        let dismissed = self.frontend.with_controller(|ctrl| {
+                            let mut prefs = ctrl.prefs().clone();
+                            prefs.last_update_check_unix = Some(now);
+                            let already_dismissed =
+                                prefs.dismissed_update_tag.as_deref() == Some(update.tag.as_str());
+                            let _ = ctrl.apply_device_prefs(prefs);
+                            already_dismissed
+                        });
+                        if !dismissed {
+                            self.frontend.set_available_update(Some(update));
+                            self.ctx.request_repaint();
+                        }
+                    }
+                    UpdateCheckResult::Failed(err) => {
+                        greencam_core::gc_debug!(
+                            greencam_core::LogChannel::Ui,
+                            "update check skipped: {err}"
+                        );
+                    }
                 }
             }
             AppEvent::PluginFilePicked {

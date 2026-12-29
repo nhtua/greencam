@@ -13,6 +13,7 @@ pub mod persistence;
 pub mod pipeline;
 pub mod port;
 pub mod retry;
+pub mod update_check;
 pub mod view_model;
 pub mod viewport_math;
 

@@ -32,6 +32,10 @@ use crate::frontend::egui::theme;
 
 /// Compact status-strip height (`ui-ux` §4.6).
 pub const BAR_HEIGHT: f32 = 28.0;
+/// Leading space on the collapsed bar so the floating `? Help` button
+/// (anchored at `LEFT_BOTTOM` `x = 10` in `window.rs`) never covers the
+/// capture summary text.
+const HELP_LINK_CLEARANCE: f32 = 62.0;
 /// Expanded drawer height (`ui-ux` §4.6 + 3 extra rows of text).
 pub const DRAWER_HEIGHT: f32 = 248.0;
 /// Scrollable monospace log area max height inside the expanded drawer when logs are enabled.
@@ -192,47 +196,56 @@ fn render_bar(
         // response rect without growing the strip.
         .inner_margin(Margin::symmetric(theme::spacing::SM as i8, 0))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                // Explicit truncation priority: capture summary → VRAM →
-                // UI Δ → gate pill always kept (`ui-ux` §4.6).
-                if let Some(summary) = &data.capture_summary {
-                    ui.add(Label::new(summary.as_str()).truncate());
-                }
-                if let (Some(used), Some(total)) = (data.vram_used_mib, data.vram_total_mib) {
-                    ui.weak(strings.vram_label(used, total));
-                }
-                if let Some(delta) = folded.ui_cpu_delta() {
-                    let ms = delta.median_ns as f32 / 1_000_000.0;
-                    ui.colored_label(theme::TEXT_SECONDARY, strings.ui_delta_label(ms));
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    // UX-03: painted chevron, ≥28×28 target, frozen name +
-                    // visible tooltip (A11yExpand / A11yCollapse).
-                    let chevron = theme::icon_button(
-                        ui,
-                        if drawer_open {
-                            theme::Icon::ChevronUp
-                        } else {
-                            theme::Icon::ChevronDown
-                        },
-                        theme::TEXT_SECONDARY,
-                        strings.get(if drawer_open {
-                            StrKey::A11yCollapse
-                        } else {
-                            StrKey::A11yExpand
-                        }),
-                        strings.get(if drawer_open {
-                            StrKey::A11yCollapse
-                        } else {
-                            StrKey::A11yExpand
-                        }),
-                    );
-                    if chevron.clicked() {
-                        actions.push(DiagnosticsAction::SetDrawerOpen { open: !drawer_open });
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), BAR_HEIGHT),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    // Keep capture summary text clear of the floating `? Help`
+                    // button anchored at `LEFT_BOTTOM` (`window.rs`).
+                    if !drawer_open {
+                        ui.add_space(HELP_LINK_CLEARANCE);
                     }
-                    gate_pill(ui, vm, strings, folded, state, out);
-                });
-            });
+                    // Explicit truncation priority: capture summary → VRAM →
+                    // UI Δ → gate pill always kept (`ui-ux` §4.6).
+                    if let Some(summary) = &data.capture_summary {
+                        ui.add(Label::new(summary.as_str()).truncate());
+                    }
+                    if let (Some(used), Some(total)) = (data.vram_used_mib, data.vram_total_mib) {
+                        ui.weak(strings.vram_label(used, total));
+                    }
+                    if let Some(delta) = folded.ui_cpu_delta() {
+                        let ms = delta.median_ns as f32 / 1_000_000.0;
+                        ui.colored_label(theme::TEXT_SECONDARY, strings.ui_delta_label(ms));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // UX-03: painted chevron, ≥28×28 target, frozen name +
+                        // visible tooltip (A11yExpand / A11yCollapse).
+                        let chevron = theme::icon_button(
+                            ui,
+                            if drawer_open {
+                                theme::Icon::ChevronUp
+                            } else {
+                                theme::Icon::ChevronDown
+                            },
+                            theme::TEXT_SECONDARY,
+                            strings.get(if drawer_open {
+                                StrKey::A11yCollapse
+                            } else {
+                                StrKey::A11yExpand
+                            }),
+                            strings.get(if drawer_open {
+                                StrKey::A11yCollapse
+                            } else {
+                                StrKey::A11yExpand
+                            }),
+                        );
+                        if chevron.clicked() {
+                            actions.push(DiagnosticsAction::SetDrawerOpen { open: !drawer_open });
+                        }
+                        gate_pill(ui, vm, strings, folded, state, out);
+                    });
+                },
+            );
         });
 
     // Heaviest-layer detail under the bar (revealed by clicking `Over`).

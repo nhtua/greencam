@@ -486,6 +486,37 @@ mod tests {
         tex
     }
 
+    /// Polls until a mapped slot completes or `timeout` elapses. Uses a
+    /// wall-clock deadline instead of a sleep-iteration count so software
+    /// Vulkan (lavapipe) and Windows timer granularity (15.6 ms) behave
+    /// consistently across OSes.
+    fn wait_for_drain(
+        pipe: &mut ModelInputPipeline,
+        device: &wgpu::Device,
+        producer: &mut TripleProducer<ModelInputFrame>,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let _ = device.poll(wgpu::PollType::Poll);
+            if pipe.drain_completed(producer) {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                let signals: Vec<u8> = pipe
+                    .map_signals
+                    .iter()
+                    .map(|s| s.load(Ordering::Acquire))
+                    .collect();
+                return Err(format!(
+                    "timed out after {timeout:?} (phases={:?}, map_signals={signals:?})",
+                    pipe.phases
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
     #[test]
     fn downscale_uniforms_layout_is_32_bytes_little_endian() {
         assert_eq!(std::mem::size_of::<DownscaleUniforms>(), 32);
@@ -545,16 +576,13 @@ mod tests {
             queue.submit([encoder.finish()]);
             pipe.arm_pending_maps();
 
-            let mut drained = false;
-            for _ in 0..500 {
-                let _ = device.poll(wgpu::PollType::Poll);
-                if pipe.drain_completed(&mut producer) {
-                    drained = true;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            assert!(drained, "{preset:?}: expected mapped slot to complete");
+            wait_for_drain(
+                &mut pipe,
+                device,
+                &mut producer,
+                std::time::Duration::from_secs(15),
+            )
+            .unwrap_or_else(|err| panic!("{preset:?}: expected mapped slot to complete: {err}"));
 
             let expected_uv = LetterboxUv::fit(src_w, src_h, side, side);
             consumer
@@ -608,16 +636,13 @@ mod tests {
             rgb8: vec![0u8; ModelInputPreset::M256.rgb8_byte_len()],
             ..Default::default()
         });
-        let mut drained = false;
-        for _ in 0..500 {
-            let _ = device.poll(wgpu::PollType::Poll);
-            if pipe.drain_completed(&mut producer) {
-                drained = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        assert!(drained);
+        wait_for_drain(
+            &mut pipe,
+            device,
+            &mut producer,
+            std::time::Duration::from_secs(15),
+        )
+        .expect("expected mapped slot to complete");
         consumer
             .try_read_with(|frame| assert_eq!(frame.seq, FrameSeq(2)))
             .expect("newest frame published");

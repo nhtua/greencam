@@ -57,7 +57,7 @@ pub enum InspectorAction {
     /// Set the shared matte contour smoothing strength (controller `set_matte_smooth`).
     SetMatteSmooth(f32),
     /// Persist changed device prefs (controller `apply_device_prefs`).
-    ApplyDevicePrefs(DeviceViewPrefs),
+    ApplyDevicePrefs(Box<DeviceViewPrefs>),
     /// Open the native RVM weights folder picker (shell `rfd` handler for
     /// `AppEffect::OpenRvmDirPicker`).
     ChooseRvmFolder,
