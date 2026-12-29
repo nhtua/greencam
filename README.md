@@ -12,7 +12,7 @@
   </p>
 </div>
 
-**Turn any ordinary webcam into a live studio camera — no physical green screen, no browser-tab hacks, no sluggish effects.** GreenCam replaces your background with AI, layers custom stickers, color grades, and interactive effects in real time, and feeds the result straight into **OBS, Zoom, Discord, Google Meet, Chrome**, and any other app that uses a webcam.
+Turn **any webcam** into a local-AI camera — no physical green screen required. GreenCam combines AI background removal, chroma-keying, drag-and-drop layer stacks, stickers, color grades, and saved Looks in real time, sleeping AI matting models (0 ms overhead) when unused and feeding OBS, Zoom, Discord, Google Meet, and Chrome.
 
 ---
 
@@ -111,13 +111,17 @@ tar -xzf GreenCam-<version>-linux-x86_64.tar.gz
 > **How to open the `.dmg` and app on macOS:**
 >
 > * **Option 1 — Terminal (fastest):**
+>
 >   ```sh
 >   xattr -d com.apple.quarantine ~/Downloads/GreenCam-<version>-macos-arm64.dmg
 >   ```
+>
 >   Open the `.dmg` and drag **GreenCam.app** into `/Applications`. If `GreenCam.app` shows the same warning on first launch, run:
+>
 >   ```sh
 >   xattr -dr com.apple.quarantine /Applications/GreenCam.app
 >   ```
+>
 > * **Option 2 — System Settings (macOS 15+):**
 >   1. Click **Done** on the warning dialog.
 >   2. Open **System Settings → Privacy & Security**, scroll down to **Security**, and click **Open Anyway** next to the blocked GreenCam `.dmg`.
@@ -137,9 +141,11 @@ tar -xzf GreenCam-<version>-linux-x86_64.tar.gz
 >
 > * **Verify before installing:** Check the **VirusTotal scan link** attached in the [GitHub Release notes](https://github.com/nhtua/greencam/releases), or upload the downloaded `.msi` yourself at **[virustotal.com](https://www.virustotal.com/)** and verify its hash against `SHA256SUMS.txt` (via `Get-FileHash -Algorithm SHA256`).
 > * **Unblock the downloaded `.msi` (PowerShell, fastest):**
+>
 >   ```powershell
 >   Unblock-File "$HOME\Downloads\GreenCam-<version>-windows-x86_64.msi"
 >   ```
+>
 >   This clears Windows' Mark-of-the-Web (`Zone.Identifier`) stream before running the installer. If Windows Installer reports it cannot open the package, move the `.msi` to a local folder (such as `C:\Temp\`) first.
 > * **Microsoft Defender SmartScreen:** Windows may show *"Windows protected your PC"*. Click **More info → Run anyway** to proceed.
 > * **Smart App Control (SAC):** Clean Windows 11 installs may default Smart App Control (`HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy\VerifiedAndReputablePolicyState`) to **Evaluation (`2`)** or **On/Enforce (`1`)**, which blocks unsigned `.msi` installers, `greencam.exe`, and unsigned `greencam_media_source.dll` loaded by Windows Camera Frame Server with **no "Run anyway" bypass**. Smart App Control must be **Off (`0`)** to run unsigned builds.
@@ -167,12 +173,15 @@ verifies ONNX Runtime `1.32.0` plus the WebGPU Plugin EP `0.6.0` into
 Want to hack on GreenCam, build plugins, or read the technical architecture?
 
 * **Prerequisites:** Rust **1.92+** (CI uses **1.100.0**). OS bootstrap scripts install the native dependencies for you:
+
   ```sh
   scripts/bootstrap/ArchLinux.sh   # Arch / Manjaro (add --persist, --with-pipewire)
   scripts/bootstrap/MacOS.sh       # macOS Apple Silicon (ONNX Runtime, wasm target, Python venv)
   scripts\bootstrap\Windows.ps1    # Windows 11 x64 (prereqs, ORT + WebGPU EP, wasm target, Python venv)
   ```
+
 * **Run checks:**
+
   ```sh
   cargo fmt --all -- --check
   cargo clippy --locked --all-targets --all-features -- -D warnings
