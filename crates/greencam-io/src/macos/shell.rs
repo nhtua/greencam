@@ -10,13 +10,16 @@
 //! Parity with `winit` 0.30.13's default menu (`platform_impl/macos/menu.rs`):
 //! kept About, Hide (Cmd+H), Hide Others (Cmd+Opt+H), Show All, Quit (Cmd+Q);
 //! dropped the empty Services submenu (spec §6.3 does not list it). `winit`
-//! installs no Edit or Window menu, so none is added: egui-winit handles
-//! Cmd+C/X/V/A from key events, not from menu actions.
+//! installs no Edit menu, so none is added: egui-winit handles Cmd+C/X/V/A
+//! from key events, not from menu actions. M10 adds a Window menu with an
+//! explicit Cmd+W Close item; its nil target closes the key window, and winit
+//! routes the resulting CloseRequested event by WindowId.
 //!
 //! About/Hide/Hide Others/Show All use a nil target, as `winit` does:
 //! `NSApplication` handles them through the responder chain. Quit is rebound
-//! to the main Studio window after startup; Cmd+W remains the native key-window
-//! close action and therefore closes only whichever window is focused.
+//! to the main Studio window after startup; the Window menu's Cmd+W Close item
+//! remains the native key-window close action and therefore closes only the
+//! focused popup or Studio window.
 
 use greencam_core::logging::LogChannel;
 use objc2::rc::Retained;
@@ -28,7 +31,7 @@ use winit::platform::macos::EventLoopBuilderExtMacOS;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
-use crate::shell::{app_menu_spec, MenuAction, MenuItemSpec};
+use crate::shell::{app_menu_spec, window_menu_spec, MenuAction, MenuItemSpec};
 
 /// Before `EventLoopBuilder::build`: no `winit` default menu.
 pub(crate) fn configure_event_loop<T: 'static>(
@@ -55,6 +58,15 @@ pub(crate) fn install_app_menu(app_name: &str) {
     app_menu_item.setSubmenu(Some(&app_menu));
     let menubar = NSMenu::new(mtm);
     menubar.addItem(&app_menu_item);
+
+    let window_menu = NSMenu::new(mtm);
+    for spec in window_menu_spec() {
+        window_menu.addItem(&menu_item(mtm, spec, app_name));
+    }
+    let window_menu_item = NSMenuItem::new(mtm);
+    window_menu_item.setTitle(&NSString::from_str("Window"));
+    window_menu_item.setSubmenu(Some(&window_menu));
+    menubar.addItem(&window_menu_item);
     NSApplication::sharedApplication(mtm).setMainMenu(Some(&menubar));
 }
 
@@ -146,7 +158,9 @@ fn appkit_action(spec: &MenuItemSpec) -> Option<(Sel, Option<char>, Option<NSEve
             Some(NSEventModifierFlags::Command | NSEventModifierFlags::Option),
         ),
         MenuAction::ShowAll => (sel!(unhideAllApplications:), spec.key, None),
-        MenuAction::CloseMainWindow => (sel!(performClose:), spec.key, None),
+        MenuAction::CloseMainWindow | MenuAction::CloseWindow => {
+            (sel!(performClose:), spec.key, None)
+        }
     })
 }
 
@@ -181,6 +195,15 @@ mod tests {
             crate::shell::install_app_menu("GreenCam");
         });
         assert!(handle.join().is_ok());
+    }
+
+    #[test]
+    fn window_close_maps_to_perform_close_with_cmd_w() {
+        let (selector, key, mask) = appkit_action(&window_menu_spec()[0]).unwrap();
+        assert_eq!(
+            (selector, key, mask),
+            (sel!(performClose:), Some('w'), None)
+        );
     }
 
     #[test]
