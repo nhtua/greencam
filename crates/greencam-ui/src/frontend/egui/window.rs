@@ -110,8 +110,6 @@ const TITLE_CLEAN: &str = "GreenCam Studio";
 const TITLE_DIRTY: &str = "GreenCam Studio *";
 /// AccessKit root label for a dirty draft (ui-ux §4.6, verbatim).
 const A11Y_TITLE_DIRTY: &str = "Studio, unsaved changes";
-/// Issues URL opened by the compact Studio `? Help` link (matches `io_bar.rs`).
-const HELP_DOCS_URL: &str = "https://github.com/nhtua/greencam/issues";
 
 /// Periodic output-sink / camera re-enumeration while the window is visible
 /// (spec §6.6: focus regain re-probes `NeedsSystemInstall` too).
@@ -830,7 +828,6 @@ impl UiFrontend for EguiFrontend {
                 &self.manifests,
                 &mut pass,
             );
-            render_help_link(ui.ctx());
         });
         let dirty = self.controller.is_dirty();
 
@@ -870,23 +867,6 @@ impl UiFrontend for EguiFrontend {
         // Commands were applied inside `dispatch`; nothing flows back.
         (Vec::new(), PaintOutput { painted: true })
     }
-}
-
-/// Compact OS-blind `? Help` link anchored at bottom-left, clearing both the
-/// 48px top `io_bar` and the bottom-right transient toast overlay.
-fn render_help_link(ctx: &egui::Context) {
-    egui::Area::new(egui::Id::new("studio_help_link"))
-        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(10.0, -6.0))
-        .order(egui::Order::Foreground)
-        .interactable(true)
-        .show(ctx, |ui| {
-            let response = ui
-                .small_button("? Help")
-                .on_hover_text("Help & Documentation (GitHub)");
-            if response.clicked() {
-                ctx.open_url(egui::OpenUrl::new_tab(HELP_DOCS_URL));
-            }
-        });
 }
 
 /// The selectable capture-mode ladder (ui-ux §4.1: 1080p60 Raw YUYV vs

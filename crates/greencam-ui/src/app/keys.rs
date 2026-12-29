@@ -959,4 +959,10 @@ pub enum StrKey {
     PreviewWindowTitle,
     /// Honest popup tally: `"Preview window on"` (not a virtual camera).
     TallyPreviewWindowOn,
+
+    // ---- Diagnostics bar Help button (additive; never reorder) ----
+    /// Compact Help button label in the diagnostics bar: `"? Help"`.
+    HelpButtonLabel,
+    /// Compact Help button tooltip in the diagnostics bar.
+    HelpButtonTooltip,
 }
