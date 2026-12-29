@@ -83,13 +83,14 @@ use crate::frontend::egui::panels::viewport::{CadencePill, ViewportPreview};
 use crate::frontend::egui::panels::{
     diagnostics, io_bar, viewport, ShellData, ShellLayout, ShellPass, StudioShell, WindowFitRequest,
 };
+use crate::frontend::egui::preview_window::PreviewWindow;
 use crate::frontend::egui::renderer::{preview_texture_id, EguiWgpu31Renderer, ScreenDescriptor};
 use crate::frontend::egui::theme;
 use crate::surface::{
-    FrameInput, PaintOutput, PortHandle, PresenterError, PresenterPort, PresenterSync,
-    PreviewCadence, PreviewCadenceGovernor, PreviewPresenter, PreviewSource, SurfaceApi,
-    SurfaceFactory, SurfaceFrameOutcome, UiFrontend, UiRendererBackend, WgpuSurfaceApi,
-    WindowAttention, PREVIEW_SLOTS,
+    CombinedPresenter, FrameInput, PaintOutput, PortHandle, PresenterError, PresenterPort,
+    PresenterSync, PreviewCadence, PreviewCadenceGovernor, PreviewPresenter, PreviewSource,
+    SurfaceApi, SurfaceFactory, SurfaceFrameOutcome, UiFrontend, UiRendererBackend, WgpuSurfaceApi,
+    WgpuUiSubmission, WindowAttention, PREVIEW_SLOTS,
 };
 use greencam_core::{CaptureReq, FrameFormat, HostPlatform, ParamValue, SinkKind, SinkState};
 use greencam_gpu::compositor::{PreviewSlot, TimingSource};
@@ -935,6 +936,7 @@ struct Studio {
     proxy: EventLoopProxy<AppEvent>,
     port: PortHandle<PipelineSession>,
     presenter: PreviewPresenter,
+    preview_window: Option<PreviewWindow>,
     backend: EguiBackend,
     frontend: EguiFrontend,
     governor: PreviewCadenceGovernor,
@@ -1265,6 +1267,7 @@ impl Studio {
             proxy,
             port,
             presenter,
+            preview_window: None,
             backend,
             frontend: EguiFrontend::new(
                 ctx.clone(),
@@ -1344,6 +1347,24 @@ impl Studio {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self
+            .preview_window
+            .as_ref()
+            .is_some_and(|popup| popup.window.id() == window_id)
+        {
+            match event {
+                WindowEvent::CloseRequested => self.close_preview_window(),
+                WindowEvent::Resized(size) => {
+                    if let Some(popup) = self.preview_window.as_mut() {
+                        popup
+                            .presenter
+                            .reconfigure_for_size((size.width, size.height));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.window.id() != window_id {
             return;
         }
@@ -1949,16 +1970,45 @@ impl Studio {
             }
         }
 
-        // 7. Present (tick 2 of the AM-29 submit model). Finding 41: only a
-        // successful present counts toward FPS — a failed acquisition
-        // (Dropped/Reconfigured/…) is presenter-side drop accounting, never a
-        // presented frame. Skip presenting a frame tessellated for the old
-        // size if step 6b synchronously resized the swapchain.
-        if paint.painted && !resized_in_tick {
-            let outcome = self.presenter.present(&mut self.backend);
-            if present_counts(outcome) {
-                self.note_present(now);
-            }
+        // 7. Present (tick 2 of the AM-29 submit model). The main Studio UI
+        // and a presentable popup share one UI encoder/submission/poll. The
+        // main governor and FPS accounting remain main-window-only.
+        let main_due = paint.painted && !resized_in_tick;
+        let popup_due = self
+            .preview_window
+            .as_ref()
+            .is_some_and(|popup| popup.window.is_minimized() != Some(true));
+        let main_outcome = if popup_due {
+            let (device, queue) = self.port.with(|p| {
+                let ctx = p.engine().ctx();
+                (ctx.device().clone(), ctx.queue().clone())
+            });
+            let popup = self
+                .preview_window
+                .as_mut()
+                .expect("popup_due requires a popup");
+            popup
+                .backend
+                .set_frame(self.preview_slot, mirror_preview, mirror_output);
+            let mut submission = WgpuUiSubmission::new(device, queue);
+            let mut coordinator = CombinedPresenter::new(&mut submission);
+            coordinator
+                .present_pair(
+                    &mut self.presenter,
+                    &mut self.backend,
+                    main_due,
+                    &mut popup.presenter,
+                    &mut popup.backend,
+                    true,
+                )
+                .0
+        } else if main_due {
+            self.presenter.present(&mut self.backend)
+        } else {
+            SurfaceFrameOutcome::NotPainted
+        };
+        if main_due && present_counts(main_outcome) {
+            self.note_present(now);
         }
         self.update_window_title();
         self.set_wait_until(event_loop, now);
@@ -2055,6 +2105,9 @@ impl Studio {
     /// Save the final inner size in logical points (UI-2), report a failure,
     /// then exit either way.
     fn exit_with_remembered_size(&mut self, event_loop: &ActiveEventLoop) {
+        if self.preview_window.is_some() {
+            self.close_preview_window();
+        }
         let size = logical_window_size(self.window.inner_size(), self.window.scale_factor());
         let result = finish_exit_with_size_save(
             self.window.is_minimized(),
@@ -2071,6 +2124,43 @@ impl Studio {
                 "failed to remember window size: {err}"
             );
         }
+    }
+
+    /// Open or focus the single M10 popup. Creation is attempted only after
+    /// the typed effect has passed the OS-blind activation predicate.
+    fn open_preview_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        if let Some(popup) = self.preview_window.as_ref() {
+            popup.window.focus_window();
+            self.frontend
+                .with_controller(|ctrl| ctrl.set_preview_window_live(true));
+            return Ok(());
+        }
+        let preset = self.frontend.with_controller(|ctrl| ctrl.output_preset());
+        let (instance, adapter, device, queue) = self.port.with(|p| {
+            let ctx = p.engine().ctx();
+            (
+                ctx.instance().clone(),
+                ctx.adapter().clone(),
+                ctx.device().clone(),
+                ctx.queue().clone(),
+            )
+        });
+        let popup =
+            PreviewWindow::create(event_loop, &instance, &adapter, &device, &queue, preset)?;
+        self.preview_window = Some(popup);
+        self.rebind_preview_slots();
+        self.frontend
+            .with_controller(|ctrl| ctrl.set_preview_window_live(true));
+        self.ctx.request_repaint();
+        Ok(())
+    }
+
+    /// Drop the popup without sending an output-sink command.
+    fn close_preview_window(&mut self) {
+        self.preview_window.take();
+        self.frontend
+            .with_controller(|ctrl| ctrl.set_preview_window_live(false));
+        self.ctx.request_repaint();
     }
 
     /// Execute effects outside the frame tick (mirrors
@@ -2090,10 +2180,14 @@ impl Studio {
                 AppEffect::SendOutputCmd(cmd) => {
                     self.port.with(|p| p.send_output_cmd(cmd));
                 }
-                AppEffect::OpenPreviewWindow | AppEffect::ClosePreviewWindow => {
-                    // Task 4 owns popup window creation/destruction. Task 3
-                    // transports the typed effect and its controller state.
+                AppEffect::OpenPreviewWindow => {
+                    if let Err(err) = self.open_preview_window(event_loop) {
+                        greencam_core::gc_error!(greencam_core::LogChannel::Ui, "{err}");
+                        self.frontend
+                            .with_controller(|ctrl| ctrl.set_preview_window_live(false));
+                    }
                 }
+                AppEffect::ClosePreviewWindow => self.close_preview_window(),
                 AppEffect::QuitNow => self.exit_with_remembered_size(event_loop),
                 AppEffect::CopyToClipboard(text) => self.ctx.copy_text(text),
                 AppEffect::OpenRvmDirPicker => self.spawn_rvm_picker(),
@@ -2247,6 +2341,9 @@ impl Studio {
         for slot in PREVIEW_SLOTS {
             if let Some(view) = self.port.with(|p| p.preview_view(slot)) {
                 self.backend.bind_external_texture(slot, &view);
+                if let Some(popup) = self.preview_window.as_mut() {
+                    popup.backend.bind_external_texture(slot, &view);
+                }
             }
         }
     }
@@ -2269,6 +2366,17 @@ impl Studio {
         );
         self.backend
             .rebuild_on_device_lost(&device, &queue, self.presenter.surface_format());
+        if let Some(popup) = self.preview_window.as_mut() {
+            popup.presenter.reconfigure_for_tdr(
+                device.clone(),
+                queue.clone(),
+                device_generation,
+                target_generation,
+            );
+            popup
+                .backend
+                .rebuild_on_device_lost(&device, &queue, popup.presenter.surface_format());
+        }
         self.rebind_preview_slots();
         // Finding 29: re-hand the fresh worker handles — the Capture Thread
         // still holds the old writer (dropped ring) and the Output Thread

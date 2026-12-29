@@ -79,4 +79,64 @@ impl<'a> CombinedPresenter<'a> {
         self.submission.poll();
         presenter.present_frame(frame)
     }
+
+    /// Present any due main and popup surfaces with one shared UI encoder,
+    /// submission, and poll. A false `*_due` flag skips that surface entirely;
+    /// its outcome is [`SurfaceFrameOutcome::NotPainted`]. Acquisition failures
+    /// are returned independently and never prevent the other surface from
+    /// being encoded and presented.
+    pub fn present_pair<P: PhasePresenter, Q: PhasePresenter>(
+        &mut self,
+        main: &mut P,
+        main_backend: &mut dyn UiRendererBackend,
+        main_due: bool,
+        popup: &mut Q,
+        popup_backend: &mut dyn UiRendererBackend,
+        popup_due: bool,
+    ) -> (SurfaceFrameOutcome, SurfaceFrameOutcome) {
+        let mut main_frame = None;
+        let mut main_outcome = SurfaceFrameOutcome::NotPainted;
+        if main_due {
+            match main.acquire_frame() {
+                Ok(frame) => main_frame = Some(frame),
+                Err(outcome) => main_outcome = outcome,
+            }
+        }
+
+        let mut popup_frame = None;
+        let mut popup_outcome = SurfaceFrameOutcome::NotPainted;
+        if popup_due {
+            match popup.acquire_frame() {
+                Ok(frame) => popup_frame = Some(frame),
+                Err(outcome) => popup_outcome = outcome,
+            }
+        }
+
+        if main_frame.is_none() && popup_frame.is_none() {
+            return (main_outcome, popup_outcome);
+        }
+
+        let mut encoder =
+            self.submission
+                .device()
+                .create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("greencam-combined-ui"),
+                });
+        if let Some(frame) = main_frame.as_mut() {
+            main.encode_frame(frame, &mut encoder, main_backend);
+        }
+        if let Some(frame) = popup_frame.as_mut() {
+            popup.encode_frame(frame, &mut encoder, popup_backend);
+        }
+        self.submission.submit(encoder.finish());
+        self.submission.poll();
+
+        if let Some(frame) = main_frame {
+            main_outcome = main.present_frame(frame);
+        }
+        if let Some(frame) = popup_frame {
+            popup_outcome = popup.present_frame(frame);
+        }
+        (main_outcome, popup_outcome)
+    }
 }

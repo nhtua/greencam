@@ -72,6 +72,7 @@ impl MockFrame {
 
 struct MockPresenter {
     next: Option<Result<MockFrame, SurfaceFrameOutcome>>,
+    acquires: usize,
     encodes: usize,
     presents: usize,
 }
@@ -80,6 +81,7 @@ impl MockPresenter {
     fn new(next: Result<MockFrame, SurfaceFrameOutcome>) -> Self {
         Self {
             next: Some(next),
+            acquires: 0,
             encodes: 0,
             presents: 0,
         }
@@ -90,6 +92,7 @@ impl PhasePresenter for MockPresenter {
     type Frame = MockFrame;
 
     fn acquire_frame(&mut self) -> Result<Self::Frame, SurfaceFrameOutcome> {
+        self.acquires += 1;
         self.next.take().expect("one acquisition per presenter")
     }
 
@@ -158,4 +161,184 @@ fn acquisition_failure_skips_ui_submit_and_poll() {
     assert_eq!(presenter.presents, 0);
     assert_eq!(submission.submits, 0);
     assert_eq!(submission.polls, 0);
+}
+
+#[test]
+fn main_and_popup_share_one_ui_submit_and_poll() {
+    let mut submission = MockSubmission::new(headless_handles());
+    let mut coordinator = CombinedPresenter::new(&mut submission);
+    let mut main = MockPresenter::new(Ok(MockFrame::new(SurfaceFrameOutcome::Presented)));
+    let mut popup = MockPresenter::new(Ok(MockFrame::new(SurfaceFrameOutcome::Presented)));
+    let mut main_backend = NoopBackend;
+    let mut popup_backend = NoopBackend;
+
+    let outcomes = coordinator.present_pair(
+        &mut main,
+        &mut main_backend,
+        true,
+        &mut popup,
+        &mut popup_backend,
+        true,
+    );
+
+    assert_eq!(
+        outcomes,
+        (
+            SurfaceFrameOutcome::Presented,
+            SurfaceFrameOutcome::Presented
+        )
+    );
+    assert_eq!((main.encodes, main.presents), (1, 1));
+    assert_eq!((popup.encodes, popup.presents), (1, 1));
+    assert_eq!(submission.submits, 1);
+    assert_eq!(submission.polls, 1);
+}
+
+#[test]
+fn popup_only_uses_one_ui_submit_and_poll() {
+    let mut submission = MockSubmission::new(headless_handles());
+    let mut coordinator = CombinedPresenter::new(&mut submission);
+    let mut main = MockPresenter::new(Ok(MockFrame::new(SurfaceFrameOutcome::Presented)));
+    let mut popup = MockPresenter::new(Ok(MockFrame::new(SurfaceFrameOutcome::Presented)));
+    let mut main_backend = NoopBackend;
+    let mut popup_backend = NoopBackend;
+
+    let outcomes = coordinator.present_pair(
+        &mut main,
+        &mut main_backend,
+        false,
+        &mut popup,
+        &mut popup_backend,
+        true,
+    );
+
+    assert_eq!(
+        outcomes,
+        (
+            SurfaceFrameOutcome::NotPainted,
+            SurfaceFrameOutcome::Presented
+        )
+    );
+    assert_eq!((main.acquires, main.encodes, main.presents), (0, 0, 0));
+    assert_eq!((popup.acquires, popup.encodes, popup.presents), (1, 1, 1));
+    assert_eq!(submission.submits, 1);
+    assert_eq!(submission.polls, 1);
+}
+
+#[test]
+fn main_only_pair_does_not_acquire_popup() {
+    let mut submission = MockSubmission::new(headless_handles());
+    let mut coordinator = CombinedPresenter::new(&mut submission);
+    let mut main = MockPresenter::new(Ok(MockFrame::new(SurfaceFrameOutcome::Presented)));
+    let mut popup = MockPresenter::new(Ok(MockFrame::new(SurfaceFrameOutcome::Presented)));
+    let mut main_backend = NoopBackend;
+    let mut popup_backend = NoopBackend;
+
+    let outcomes = coordinator.present_pair(
+        &mut main,
+        &mut main_backend,
+        true,
+        &mut popup,
+        &mut popup_backend,
+        false,
+    );
+
+    assert_eq!(
+        outcomes,
+        (
+            SurfaceFrameOutcome::Presented,
+            SurfaceFrameOutcome::NotPainted
+        )
+    );
+    assert_eq!((main.acquires, main.encodes, main.presents), (1, 1, 1));
+    assert_eq!((popup.acquires, popup.encodes, popup.presents), (0, 0, 0));
+    assert_eq!(submission.submits, 1);
+    assert_eq!(submission.polls, 1);
+}
+
+#[test]
+fn neither_due_skips_acquisition_submit_and_poll() {
+    let mut submission = MockSubmission::new(headless_handles());
+    let mut coordinator = CombinedPresenter::new(&mut submission);
+    let mut main = MockPresenter::new(Ok(MockFrame::new(SurfaceFrameOutcome::Presented)));
+    let mut popup = MockPresenter::new(Ok(MockFrame::new(SurfaceFrameOutcome::Presented)));
+    let mut main_backend = NoopBackend;
+    let mut popup_backend = NoopBackend;
+
+    let outcomes = coordinator.present_pair(
+        &mut main,
+        &mut main_backend,
+        false,
+        &mut popup,
+        &mut popup_backend,
+        false,
+    );
+
+    assert_eq!(
+        outcomes,
+        (
+            SurfaceFrameOutcome::NotPainted,
+            SurfaceFrameOutcome::NotPainted
+        )
+    );
+    assert_eq!((main.acquires, main.encodes, main.presents), (0, 0, 0));
+    assert_eq!((popup.acquires, popup.encodes, popup.presents), (0, 0, 0));
+    assert_eq!(submission.submits, 0);
+    assert_eq!(submission.polls, 0);
+}
+
+#[test]
+fn surface_failures_are_independent() {
+    let mut submission = MockSubmission::new(headless_handles());
+    let mut coordinator = CombinedPresenter::new(&mut submission);
+    let mut main = MockPresenter::new(Err(SurfaceFrameOutcome::Dropped));
+    let mut popup = MockPresenter::new(Ok(MockFrame::new(SurfaceFrameOutcome::Presented)));
+    let mut main_backend = NoopBackend;
+    let mut popup_backend = NoopBackend;
+
+    let outcomes = coordinator.present_pair(
+        &mut main,
+        &mut main_backend,
+        true,
+        &mut popup,
+        &mut popup_backend,
+        true,
+    );
+
+    assert_eq!(
+        outcomes,
+        (SurfaceFrameOutcome::Dropped, SurfaceFrameOutcome::Presented)
+    );
+    assert_eq!((main.encodes, main.presents), (0, 0));
+    assert_eq!((popup.encodes, popup.presents), (1, 1));
+    assert_eq!(submission.submits, 1);
+    assert_eq!(submission.polls, 1);
+}
+
+#[test]
+fn popup_failure_does_not_suppress_main() {
+    let mut submission = MockSubmission::new(headless_handles());
+    let mut coordinator = CombinedPresenter::new(&mut submission);
+    let mut main = MockPresenter::new(Ok(MockFrame::new(SurfaceFrameOutcome::Presented)));
+    let mut popup = MockPresenter::new(Err(SurfaceFrameOutcome::Dropped));
+    let mut main_backend = NoopBackend;
+    let mut popup_backend = NoopBackend;
+
+    let outcomes = coordinator.present_pair(
+        &mut main,
+        &mut main_backend,
+        true,
+        &mut popup,
+        &mut popup_backend,
+        true,
+    );
+
+    assert_eq!(
+        outcomes,
+        (SurfaceFrameOutcome::Presented, SurfaceFrameOutcome::Dropped)
+    );
+    assert_eq!((main.encodes, main.presents), (1, 1));
+    assert_eq!((popup.encodes, popup.presents), (0, 0));
+    assert_eq!(submission.submits, 1);
+    assert_eq!(submission.polls, 1);
 }

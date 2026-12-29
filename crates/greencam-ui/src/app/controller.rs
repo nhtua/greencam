@@ -669,6 +669,16 @@ impl AppController {
         &self.prefs
     }
 
+    /// The output preset used by the active pipeline configuration.
+    #[must_use]
+    pub fn output_preset(&self) -> OutputPreset {
+        match self.prefs.output_resolution {
+            360 => OutputPreset::P360,
+            720 => OutputPreset::P720,
+            _ => OutputPreset::P1080,
+        }
+    }
+
     /// Current `vm_revision` (advances only on state that changes the view).
     #[must_use]
     pub fn vm_revision(&self) -> u64 {
@@ -1919,11 +1929,7 @@ impl AppController {
 
     /// Build the immutable config snapshot from the Look draft + prefs.
     fn build_config(&self) -> PipelineConfig {
-        let output_preset = match self.prefs.output_resolution {
-            360 => OutputPreset::P360,
-            720 => OutputPreset::P720,
-            _ => OutputPreset::P1080,
-        };
+        let output_preset = self.output_preset();
         let model_input = if self.ai_telemetry.cpu_ep_clamped {
             ModelInputPreset::M256
         } else if self.prefs.model_input >= 512 {
