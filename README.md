@@ -101,54 +101,32 @@ tar -xzf GreenCam-<version>-linux-x86_64.tar.gz
 > **macOS preview note:** macOS builds currently provide the full in-app studio preview (camera capture, AI backgrounds, and plugins). System-wide virtual camera output (CMIO Camera Extension) requires Apple Developer ID signing and notarization and is scheduled for a future milestone.
 
 > [!IMPORTANT]
-> **Temporary Notice for macOS Users (Gatekeeper Warning)**
+> This open-source project does not have funding for an Apple Developer Program certificate yet, so macOS blocks the download by default.
 >
-> Pre-notarization macOS builds are currently **ad-hoc signed** (not yet signed with an Apple Developer ID certificate). Because of this, macOS will block the downloaded file with:
-> *"Apple could not verify 'GreenCam-…-macos-arm64.dmg' is free of malware that may harm your Mac or compromise your privacy."*
+> Check the VirusTotal link in the [GitHub Release notes](https://github.com/nhtua/greencam/releases) (or scan the file at [virustotal.com](https://www.virustotal.com/)) to confirm it is safe.
 >
-> **Verify before opening:** Check the **VirusTotal scan link** attached in the [GitHub Release notes](https://github.com/nhtua/greencam/releases), or upload and scan the downloaded `.dmg` (and `GreenCam.app`) yourself at **[virustotal.com](https://www.virustotal.com/)** and verify its hash against `SHA256SUMS.txt`.
->
-> **How to open the `.dmg` and app on macOS:**
->
-> * **Option 1 — Terminal (fastest):**
->
->   ```sh
->   xattr -d com.apple.quarantine ~/Downloads/GreenCam-<version>-macos-arm64.dmg
->   ```
->
->   Open the `.dmg` and drag **GreenCam.app** into `/Applications`. If `GreenCam.app` shows the same warning on first launch, run:
->
->   ```sh
->   xattr -dr com.apple.quarantine /Applications/GreenCam.app
->   ```
->
-> * **Option 2 — System Settings (macOS 15+):**
->   1. Click **Done** on the warning dialog.
->   2. Open **System Settings → Privacy & Security**, scroll down to **Security**, and click **Open Anyway** next to the blocked GreenCam `.dmg`.
->   3. Repeat once for **GreenCam.app** on first launch after copying it to **Applications**.
+> Run these commands in Terminal to unblock the `.dmg` and the installed app:
+> ```sh
+> xattr -d com.apple.quarantine ~/Downloads/GreenCam-<version>-macos-arm64.dmg
+> xattr -dr com.apple.quarantine /Applications/GreenCam.app
+> ```
 
 ### Windows 11 — Installer (`.msi`, `x86_64`)
 
 1. Download `GreenCam-<version>-windows-x86_64.msi` from [GitHub Releases](https://github.com/nhtua/greencam/releases).
-2. Ensure the **Visual C++ 2015–2022 Redistributable (`x64`)** is installed (required by `onnxruntime.dll`; the installer checks for it before proceeding).
-3. Run the `.msi` installer to install GreenCam into `C:\Program Files\GreenCam\` and register the Media Foundation virtual camera COM source (`greencam_media_source.dll`) in 64-bit `HKLM`. Close any camera apps using GreenCam before upgrading or uninstalling.
+2. Install the [Microsoft Visual C++ 2015–2022 Redistributable (`x64`)](https://aka.ms/vs/17/release/vc_redist.x64.exe) if it is not already installed (required by `greencam.exe`, `greencam_media_source.dll`, and `onnxruntime.dll`).
+3. Run the `.msi` installer (close any camera apps using GreenCam before upgrading or uninstalling).
 4. Launch **GreenCam** from the Start Menu.
 
 > [!IMPORTANT]
-> **Temporary Notice for Windows Users (Unsigned Installer Warnings)**
+> This open-source project does not have funding for a Windows code-signing certificate yet, so Windows blocks the installer by default.
 >
-> Windows release builds are currently **unsigned** (no code-signing certificate yet).
+> Check the VirusTotal link in the [GitHub Release notes](https://github.com/nhtua/greencam/releases) (or scan the file at [virustotal.com](https://www.virustotal.com/)) to confirm it is safe.
 >
-> * **Verify before installing:** Check the **VirusTotal scan link** attached in the [GitHub Release notes](https://github.com/nhtua/greencam/releases), or upload the downloaded `.msi` yourself at **[virustotal.com](https://www.virustotal.com/)** and verify its hash against `SHA256SUMS.txt` (via `Get-FileHash -Algorithm SHA256`).
-> * **Unblock the downloaded `.msi` (PowerShell, fastest):**
->
->   ```powershell
->   Unblock-File "$HOME\Downloads\GreenCam-<version>-windows-x86_64.msi"
->   ```
->
->   This clears Windows' Mark-of-the-Web (`Zone.Identifier`) stream before running the installer. If Windows Installer reports it cannot open the package, move the `.msi` to a local folder (such as `C:\Temp\`) first.
-> * **Microsoft Defender SmartScreen:** Windows may show *"Windows protected your PC"*. Click **More info → Run anyway** to proceed.
-> * **Smart App Control (SAC):** Clean Windows 11 installs may default Smart App Control (`HKLM\SYSTEM\CurrentControlSet\Control\CI\Policy\VerifiedAndReputablePolicyState`) to **Evaluation (`2`)** or **On/Enforce (`1`)**, which blocks unsigned `.msi` installers, `greencam.exe`, and unsigned `greencam_media_source.dll` loaded by Windows Camera Frame Server with **no "Run anyway" bypass**. Smart App Control must be **Off (`0`)** to run unsigned builds.
+> Run this command in PowerShell to unblock the `.msi` (if prompted, click **More info → Run anyway**):
+> ```powershell
+> Unblock-File "$HOME\Downloads\GreenCam-<version>-windows-x86_64.msi"
+> ```
 
 ### Windows 11 — Developer Bootstrap (`x86_64`)
 
