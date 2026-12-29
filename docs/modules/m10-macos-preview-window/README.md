@@ -2,7 +2,7 @@
 type: process
 summary: Index and agent handoff guide for M10 macOS preview-window output, approved decisions, scope, and reading order
 status: drafting
-date: 2026-12-28
+date: 2026-12-29
 ---
 
 # M10 — macOS Preview Window Output
@@ -51,7 +51,7 @@ items, not permission to weaken the design.
 | [`design.md`](design.md) | `spec` | Approved intent, approaches, combined-submit architecture, window/cadence contracts, and approval record |
 | [`spec.md`](spec.md) | `spec` | Current-code findings, target layout, detailed implementation contracts, and verification plan |
 | [`plan.md`](plan.md) | `plan` | Dependency-ordered tasks, file ownership, acceptance criteria, risks, and exit checklist |
-| `results.md` (Task 8) | `research` | Real-macOS QA outcomes and measured UI-delta/system-gate results, created after hardware verification |
+| [`results.md`](results.md) | `research` | Host details, headless gate results, real-macOS QA outcomes, measurements, and remaining verification gaps |
 
 ## Reading order for implementing agents
 
