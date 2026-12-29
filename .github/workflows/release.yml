@@ -177,6 +177,9 @@ jobs:
         uses: cssnr/virustotal-action@v2
         with:
           vt_api_key: ${{ secrets.VT_API_KEY }}
+          # Action throttles per file, not per HTTP call; files >= 32 MB use 2 calls.
+          # 1 file/min keeps any 60s window <= 4 calls under the free API limit.
+          rate_limit: 1
           file_globs: |
             dist/*.dmg
             dist/*.AppImage
