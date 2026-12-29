@@ -9,6 +9,8 @@
 //! backend turns it into `NSMenu`/`NSMenuItem`s. Quit maps to
 //! [`MenuAction::CloseMainWindow`], never to `terminate:`, so Cmd+Q reaches
 //! `WindowEvent::CloseRequested` and the unsaved-Look modal (spec §6.3).
+//! [`bind_quit_target`] binds that action to the main Studio window after it
+//! exists, so a focused popup cannot accidentally become the Quit target.
 
 /// Menu item label. Text is built by [`MenuTitle::text`] when the menu is
 /// installed (once, outside the frame loop), so the static spec carries no
@@ -120,6 +122,27 @@ pub fn install_app_menu(app_name: &str) {
     }
     #[cfg(not(all(target_os = "macos", feature = "backend-macos")))]
     let _ = app_name;
+}
+
+/// Bind the app menu's Quit item to `window` after the main Studio window
+/// exists. This prevents a focused preview popup from becoming the Cmd+Q
+/// target. The facade is a no-op on every other platform.
+pub fn bind_quit_target(window: &winit::window::Window) {
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::macos::shell::bind_quit_target(window);
+        }))
+        .is_err()
+        {
+            greencam_core::gc_error!(
+                greencam_core::logging::LogChannel::Io,
+                "app menu Quit target binding panicked"
+            );
+        }
+    }
+    #[cfg(not(all(target_os = "macos", feature = "backend-macos")))]
+    let _ = window;
 }
 
 /// Displays a fatal startup error before the main window exists. On Windows

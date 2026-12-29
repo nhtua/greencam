@@ -1311,6 +1311,8 @@ impl Studio {
         studio.reprobe();
         window.set_visible(true);
         studio.maybe_spawn_update_check();
+        // Bind Cmd+Q to Studio, not to whichever popup happens to be key.
+        greencam_io::shell::bind_quit_target(window.as_ref());
         Ok(studio)
     }
 
