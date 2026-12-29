@@ -2,13 +2,13 @@
 type: spec
 summary: Capture and sink adapters per OS, host states with remediation strings, ingest formats, spikes
 status: approved
-date: 2026-12-27
+date: 2026-12-28
 ---
 
 # Slice A — IO portability (`greencam-io`)
 
 Spec sheet for the OS-facing seam. Normative source: [architecture design document](../greencam_architecture_design_document.md)
-§9 (host boundary), §3 Stage 1 + Stage 5, §5 (budget), §8.2.1, §10 (AM-1 … AM-35), Appendix A; [AGENTS.md](../../AGENTS.md) (boundaries, gates).
+§9 (host boundary), §3 Stage 1 + Stage 5, §5 (budget), §8.2.1, §10 (AM-1 … AM-39), Appendix A; [AGENTS.md](../../AGENTS.md) (boundaries, gates).
 Contract **AM-1 / AM-29 / AM-33** are FROZEN — this sheet instantiates them and does not re-open them. Every research fact carries its §-citation;
 claims not groundable in those refs are marked `OPEN`.
 
@@ -18,7 +18,7 @@ claims not groundable in those refs are marked `OPEN`.
 | :--- | :--- |
 | Owner crate | `greencam-io` — the only OS-facing crate in the workspace (§9.1) |
 | Exposes | `Capture`/`Output` implementations, `RawCaptureFormat`, `HostError`, `SinkState`, `PermissionState`, `SinkKind` |
-| Consumes | `FrameFormat`, `FrameLayout`, `CapturedMeta`, `OutputFrame`, `YuvColorSpace` from `greencam-core`; optional `GpuFrame` from `greencam-gpu` **only** under Cargo feature `hal-interop` for M9/M10 DXGI/IOSurface spikes (AM-29, AM-34) |
+| Consumes | `FrameFormat`, `FrameLayout`, `CapturedMeta`, `OutputFrame`, `YuvColorSpace` from `greencam-core`; optional `GpuFrame` from `greencam-gpu` **only** under Cargo feature `hal-interop` for M9/M10b DXGI/IOSurface spikes (AM-29, AM-34) |
 | Edges | `io -> core` on the standard mapped-buffer path; optional `io -> gpu` behind `hal-interop` only (AM-29) |
 | Never owns or submits | the `wgpu::Device` or `wgpu::Queue`: the Render Thread is the **Single GPU Submitter** (AM-29); Capture writes into a Render-owned `MAP_WRITE \| COPY_SRC` staging slice and Output drains an acquired slice from the 4-slot readback mailbox |
 | Upstream is blind | `greencam-core` is OS-blind **and** GPU-blind: data and geometry only (AM-1) |
@@ -118,17 +118,20 @@ pixels agree. Output `pack_nv12` / `pack_yuyv` compute passes cut readback bandw
 | Sink | Wire format | Stride source | Measured |
 | :--- | :--- | :--- | :--- |
 | `v4l2loopback` (`sink-v4l2loopback`) | `YUYV` primary — **NV12 is kernel-header conditional** (AM-24): negotiate YUYV at spike 9.7-3, keep NV12 behind a build-time check | driver-negotiated `fmt.fmt.pix.bytesperline` from `VIDIOC_S_FMT` (never assume `min_row_bytes`, AM-33) | M3 |
-| CMIO sink stream (`sink-cmio`) | `NV12` carried by IOSurface (`CVMetalTextureCacheCreateTextureFromImage`) + monotonic `CMSampleTimingInfo` from `pts_ns` (AM-33) | the IOSurface bytes-per-row, reported by the extension and mirrored into `FrameLayout` | M10 |
+| CMIO sink stream (`sink-cmio`) | `NV12` carried by IOSurface (`CVMetalTextureCacheCreateTextureFromImage`) + monotonic `CMSampleTimingInfo` from `pts_ns` (AM-33) | the IOSurface bytes-per-row, reported by the extension and mirrored into `FrameLayout` | M10b |
 | MF virtual camera (`sink-mf`) | `NV12` via `MFCreateDXGISurfaceBuffer` (`bottom_up`) + `IMFSample::SetSampleTime` from `pts_ns` (AM-33) | the surface pitch from `IMF2DBuffer2`, mirrored into `FrameLayout` (Elgato Facecam 1920×1080 NV12 capture stride = width = `1920` measured on build 26300; sink `IMF2DBuffer2` stride pending elevated `.msi` verification) | M9 (spike 9.7-2) |
 | Preview (`SinkKind::Preview`) | `Rgba8Unorm`, zero-copy into `egui-wgpu` — no pack pass, no readback | row padding of the ping-pong target texture | M2 / M5 |
 | NDI bridge (`bridge-ndi`, feature flag) | SDK-side encoding of the packed frame | SDK-side, recorded per bridge | M11 |
 
-Gate note: every stride in this table is a number **measured at M3 (Linux) / M9–M10 (Windows/macOS)** on real hardware (AM-6, AM-34); the
+Gate note: every stride in this table is a number **measured at M3 (Linux) / M9 and M10b (Windows/macOS CMIO)** on real hardware (AM-6, AM-34); the
 measured values are recorded in the corresponding gate row of `06-roadmap.md`, not here (AM-11). Until that gate the
 table is **OPEN**. The M3 gate line also records the consumer-side queue depth (v4l2loopback `max_buffers`: **default 2**, cap 32, a module parameter — it is the consumer half of the latency floor) and the end-to-end capture→sink latency of design doc §5's latency block (AM-15).
 
 Fallback ladder on every OS: **virtual camera → preview → "no output" with a remediation string** (§9.3).
-Preview is never a special case in code (`SinkKind::Preview`, §2).
+Preview is never a special case in code (`SinkKind::Preview`, §2). On macOS M10, when no real
+virtual-camera sink is enumerated, Start opens a GPU-resident popup presentation of that preview for
+Window Capture or Screen Sharing. It does not register a camera, publish an `ActiveSink`, or use a
+CPU readback path; the CMIO producer and spike 9.7-1 remain owned by M10b.
 
 ## 6. Host states — `SinkState` × OS (AM-2, AM-9: one UI enum, 7 names, plus the `denied_by` detail)
 
@@ -165,7 +168,7 @@ crates/greencam-io/src/
   linux.rs        # v4l2 mmap capture + v4l2loopback sink + readback ring
   shell.rs        # desktop-shell facade (feature `desktop-shell`): OS-blind functions, cfg dispatch (AM-37)
   macos/          # mod.rs, capture.rs (AVFoundation), permission.rs, setup_helper.rs, shell.rs (AM-37);
-                  # CMIO sink-stream producer (IOSurface / CVPixelBuffer) lands at M10
+                  # CMIO sink-stream producer (IOSurface / CVPixelBuffer) lands at M10b
   windows/        # mod.rs, capture.rs (MF IMFSourceReader), permission.rs, setup_helper.rs, shell.rs (AM-38);
                   # mf_output.rs (MFCreateVirtualCamera) + windows-vcam/ COM media source DLL at M9
   mock.rs         # MockCapture + Preview sink: the headless backend, all OS
@@ -174,7 +177,7 @@ crates/greencam-io/src/
 | Feature | Pulls | Selected by | License (advisor research pass, Dec 2026) |
 | :--- | :--- | :--- | :--- |
 | `backend-linux` | v4l2 ioctls via `libc`/`nix`, `nokhwa` input-native | Linux target (`greencam-io` manifest only) | `libc` MIT OR Apache-2.0; `nix` MIT; `nokhwa` **Apache-2.0 from 0.5.1** (0.5.0 and every 0.4.x are **MPL-2.0** — crates.io version list; latest 0.10.11, AM-24 closes the "verify at M1" gap, pin `≥ 0.5.1`) |
-| `backend-macos` | `objc2`, `objc2-foundation`, `objc2-av-foundation`, `objc2-core-media`, `objc2-core-video`, `dispatch2`, `block2`; no `nokhwa` (AM-37). M10 adds `objc2-core-media-io` (or `apple-cf-rs`) for the CMIO sink | macOS target | `objc2-*`, `dispatch2` Zlib OR Apache-2.0 OR MIT; `block2` MIT (versions pinned after MSRV 1.92 + license check) |
+| `backend-macos` | `objc2`, `objc2-foundation`, `objc2-av-foundation`, `objc2-core-media`, `objc2-core-video`, `dispatch2`, `block2`; no `nokhwa` (AM-37). M10b adds `objc2-core-media-io` (or `apple-cf-rs`) for the CMIO sink | macOS target | `objc2-*`, `dispatch2` Zlib OR Apache-2.0 OR MIT; `block2` MIT (versions pinned after MSRV 1.92 + license check) |
 | `desktop-shell` | `winit = "0.30"`; macOS: `objc2-app-kit` | `desktop` feature, forwarded by `greencam-ui` (AM-37) | `winit` Apache-2.0; `objc2-app-kit` Zlib OR Apache-2.0 OR MIT |
 | `backend-windows` | `windows = "0.62"` Media Foundation capture (`IMFSourceReader`, ConsentStore probe) + `Win32::Media::MediaFoundation::{MFCreateVirtualCamera, IMFVirtualCamera, IMFCameraSyncObject, MFCreateDXGISurfaceBuffer}` + COM impls of `IMFMediaSource`/`IMFActivate` (`sink-mf-vcam`); no `nokhwa`, no `turbojpeg`/`nasm`/`cmake` (AM-38) | Windows target | `windows` MIT OR Apache-2.0 (MSRV 1.74) |
 | `backend-mock` | none | default for tests and headless CI-less runs | none — no third party pulled |
@@ -211,7 +214,7 @@ crates/greencam-io/src/
 | 9.7-2 | Windows | `MFCreateVirtualCamera` + registered COM media source, `CurrentUser` access, **1080p60** in the Camera app, OBS, Edge; **end-to-end capture→camera latency**, and whether the frame server accepts a `MFCreateDXGISurfaceBuffer` (GPU) buffer **or forces the 2D CPU path** |
 | 9.7-3 | Linux | v4l2loopback mmap write, **YUYV 1080p60**, consumed by **OBS *and* Chrome** (the `exclusive_caps=1` check) |
 
-Each spike ends as a written conclusion appended to §9 of the design doc; the zero-copy row in §5 stays `OPEN` until its spike reports.
+Each spike ends as a written conclusion appended to §9 of the design doc; the zero-copy row in §5 stays `OPEN` until its spike reports. Spike 9.7-1 is owned by **M10b**; the M10 preview window does not settle it.
 
 ## 10. Test plan
 
@@ -229,11 +232,11 @@ Each spike ends as a written conclusion appended to §9 of the design doc; the z
 CI here is exactly one workflow — `docs-status`, the document-status writer — and it runs no code
 gate: an unrun per-OS gate is a **reported gap**, never a pass (§9.6, AGENTS.md).
 
-## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-35)
+## 11. Open challenges — reconciled with design doc §10 (AM-1 … AM-39)
 
 | # | Challenge | Ground | Status |
 | :--- | :--- | :--- | :--- |
-| 1 | CMIO multi-client buffer-queue stalls when a third client attaches at a different cadence — the design must drop, not queue | §9.8, §3 latest-frame-wins | open, owned by M10 |
+| 1 | CMIO multi-client buffer-queue stalls when a third client attaches at a different cadence — the design must drop, not queue | §9.8, §3 latest-frame-wins | open, owned by M10b |
 | 2 | Frame-server acceptance of a `MFCreateDXGISurfaceBuffer` (GPU) buffer for a software camera source is unproven | §9.3, spike 9.7-2 | open, owned by M9 |
 | 3 | wgpu has no stable external-memory **export** API (import-only via `as_hal`/`create_texture_from_hal`; wgpu-native #621) — every OS handoff is hand-built interop | §9.8 | open, owned by M11 |
 | 4 | DMA-BUF export has no sound wgpu path; stays a spike behind a feature flag | §8.2.3, §3 Stage 5 | open, owned by M11 |
@@ -247,4 +250,4 @@ gate: an unrun per-OS gate is a **reported gap**, never a pass (§9.6, AGENTS.md
 | 9 | PipeWire secondary sink (`pw-v4l2` shim, `MEDIA_CLASS=Video/Source`) ownership is not assigned to a slice | §3 Stage 5, §8.2.2 | **resolved by AM-2**: a second Linux `Output` backend inside `greencam-io` `backend-linux` (`SinkKind::VirtualCamera`, named `pipewire`), not a new plane |
 | 10 | §9.1's four-state sink sketch vs the §9.5 seven named host states — needs a doc-owner ruling (§6) | §9.1, §9.5 | **resolved by AM-2/AM-9**: `SinkState` is exactly the seven §9.5 names + `denied_by` (`policy` \| `tcc` \| `consent` \| `portal`); policy denial is a detail, not an extra state; `HostError` is the seam-facing seven with `BackendMismatch` and no `Ready` |
 | 11 | DirectShow source filter as the Windows fallback is named but unspecified | §3 Stage 5 | open, owned by M9 — AM-2 keeps DirectShow unspecified until spike 9.7-2 reports numbers |
-| 12 | Preview-only dev builds on macOS leave the CMIO path untested in the common dev loop | §8.2.8, §9.3 | open, owned by M10 |
+| 12 | Preview-only dev builds on macOS leave the CMIO path untested in the common dev loop | §8.2.8, §9.3 | open, owned by M10b; M10 supplies the preview-window development path |
