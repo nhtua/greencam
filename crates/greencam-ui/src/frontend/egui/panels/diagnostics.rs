@@ -32,10 +32,8 @@ use crate::frontend::egui::theme;
 
 /// Compact status-strip height (`ui-ux` §4.6).
 pub const BAR_HEIGHT: f32 = 28.0;
-/// Leading space on the collapsed bar so the floating `? Help` button
-/// (anchored at `LEFT_BOTTOM` `x = 10` in `window.rs`) never covers the
-/// capture summary text.
-const HELP_LINK_CLEARANCE: f32 = 62.0;
+/// Issues URL opened by the diagnostics-bar `? Help` button (matches `io_bar.rs`).
+const HELP_DOCS_URL: &str = "https://github.com/nhtua/greencam/issues";
 /// Expanded drawer height (`ui-ux` §4.6 + 3 extra rows of text).
 pub const DRAWER_HEIGHT: f32 = 248.0;
 /// Scrollable monospace log area max height inside the expanded drawer when logs are enabled.
@@ -200,11 +198,13 @@ fn render_bar(
                 egui::vec2(ui.available_width(), BAR_HEIGHT),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    // Keep capture summary text clear of the floating `? Help`
-                    // button anchored at `LEFT_BOTTOM` (`window.rs`).
-                    if !drawer_open {
-                        ui.add_space(HELP_LINK_CLEARANCE);
+                    let help = ui
+                        .small_button(strings.get(StrKey::HelpButtonLabel))
+                        .on_hover_text(strings.get(StrKey::HelpButtonTooltip));
+                    if help.clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(HELP_DOCS_URL));
                     }
+                    ui.add_space(theme::spacing::SM);
                     // Explicit truncation priority: capture summary → VRAM →
                     // UI Δ → gate pill always kept (`ui-ux` §4.6).
                     if let Some(summary) = &data.capture_summary {

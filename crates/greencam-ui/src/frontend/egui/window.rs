@@ -74,6 +74,7 @@ use crate::app::keys::StrKey;
 use crate::app::persistence::{DeviceViewPrefs, SettingsError, SettingsStore};
 use crate::app::pipeline::PipelineSession;
 use crate::app::port::{ActiveSink, RenderError};
+use crate::app::preview_window::{popup_presents_coalesced_arrival, popup_presents_repaint};
 use crate::app::view_model::UiViewModel;
 use crate::app::AppEffect;
 use crate::app::PipelinePort;
@@ -83,13 +84,14 @@ use crate::frontend::egui::panels::viewport::{CadencePill, ViewportPreview};
 use crate::frontend::egui::panels::{
     diagnostics, io_bar, viewport, ShellData, ShellLayout, ShellPass, StudioShell, WindowFitRequest,
 };
+use crate::frontend::egui::preview_window::PreviewWindow;
 use crate::frontend::egui::renderer::{preview_texture_id, EguiWgpu31Renderer, ScreenDescriptor};
 use crate::frontend::egui::theme;
 use crate::surface::{
-    FrameInput, PaintOutput, PortHandle, PresenterError, PresenterPort, PresenterSync,
-    PreviewCadence, PreviewCadenceGovernor, PreviewPresenter, PreviewSource, SurfaceApi,
-    SurfaceFactory, SurfaceFrameOutcome, UiFrontend, UiRendererBackend, WgpuSurfaceApi,
-    WindowAttention, PREVIEW_SLOTS,
+    combine_presenter_sync, CombinedPresenter, FrameInput, PaintOutput, PortHandle, PresenterError,
+    PresenterPort, PresenterSync, PreviewCadence, PreviewCadenceGovernor, PreviewPresenter,
+    SurfaceApi, SurfaceFactory, SurfaceFrameOutcome, UiFrontend, UiRendererBackend, WgpuSurfaceApi,
+    WgpuUiSubmission, WindowAttention, PREVIEW_SLOTS,
 };
 use greencam_core::{CaptureReq, FrameFormat, HostPlatform, ParamValue, SinkKind, SinkState};
 use greencam_gpu::compositor::{PreviewSlot, TimingSource};
@@ -108,8 +110,6 @@ const TITLE_CLEAN: &str = "GreenCam Studio";
 const TITLE_DIRTY: &str = "GreenCam Studio *";
 /// AccessKit root label for a dirty draft (ui-ux §4.6, verbatim).
 const A11Y_TITLE_DIRTY: &str = "Studio, unsaved changes";
-/// Issues URL opened by the compact Studio `? Help` link (matches `io_bar.rs`).
-const HELP_DOCS_URL: &str = "https://github.com/nhtua/greencam/issues";
 
 /// Periodic output-sink / camera re-enumeration while the window is visible
 /// (spec §6.6: focus regain re-probes `NeedsSystemInstall` too).
@@ -828,7 +828,6 @@ impl UiFrontend for EguiFrontend {
                 &self.manifests,
                 &mut pass,
             );
-            render_help_link(ui.ctx());
         });
         let dirty = self.controller.is_dirty();
 
@@ -868,23 +867,6 @@ impl UiFrontend for EguiFrontend {
         // Commands were applied inside `dispatch`; nothing flows back.
         (Vec::new(), PaintOutput { painted: true })
     }
-}
-
-/// Compact OS-blind `? Help` link anchored at bottom-left, clearing both the
-/// 48px top `io_bar` and the bottom-right transient toast overlay.
-fn render_help_link(ctx: &egui::Context) {
-    egui::Area::new(egui::Id::new("studio_help_link"))
-        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(10.0, -6.0))
-        .order(egui::Order::Foreground)
-        .interactable(true)
-        .show(ctx, |ui| {
-            let response = ui
-                .small_button("? Help")
-                .on_hover_text("Help & Documentation (GitHub)");
-            if response.clicked() {
-                ctx.open_url(egui::OpenUrl::new_tab(HELP_DOCS_URL));
-            }
-        });
 }
 
 /// The selectable capture-mode ladder (ui-ux §4.1: 1080p60 Raw YUYV vs
@@ -935,6 +917,7 @@ struct Studio {
     proxy: EventLoopProxy<AppEvent>,
     port: PortHandle<PipelineSession>,
     presenter: PreviewPresenter,
+    preview_window: Option<PreviewWindow>,
     backend: EguiBackend,
     frontend: EguiFrontend,
     governor: PreviewCadenceGovernor,
@@ -942,6 +925,11 @@ struct Studio {
     // Tick bookkeeping.
     frame_ready: bool,
     needs_first_paint: bool,
+    popup_repaint: bool,
+    popup_retry_used: bool,
+    /// Engine recovery is pending until a fresh render installs all preview
+    /// views and both presenters have been rebound.
+    tdr_pending: bool,
     focused: bool,
     occluded: bool,
     next_probe: Instant,
@@ -1265,6 +1253,7 @@ impl Studio {
             proxy,
             port,
             presenter,
+            preview_window: None,
             backend,
             frontend: EguiFrontend::new(
                 ctx.clone(),
@@ -1280,6 +1269,9 @@ impl Studio {
             ctx,
             frame_ready: false,
             needs_first_paint: true,
+            popup_repaint: false,
+            popup_retry_used: false,
+            tdr_pending: false,
             focused: true,
             occluded: false,
             next_probe: Instant::now() + REPROBE_INTERVAL,
@@ -1304,10 +1296,12 @@ impl Studio {
 
         // Bind the preview slots up front (TDR/resize rebind them later),
         // enumerate devices/sinks, then show the window.
-        studio.rebind_preview_slots();
+        let _ = studio.rebind_preview_slots();
         studio.reprobe();
         window.set_visible(true);
         studio.maybe_spawn_update_check();
+        // Bind Cmd+Q to Studio, not to whichever popup happens to be key.
+        greencam_io::shell::bind_quit_target(window.as_ref());
         Ok(studio)
     }
 
@@ -1344,6 +1338,38 @@ impl Studio {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        let defer_surface_reconfigure = self.device_handover_required();
+        if self
+            .preview_window
+            .as_ref()
+            .is_some_and(|popup| popup.window.id() == window_id)
+        {
+            match event {
+                WindowEvent::CloseRequested | WindowEvent::Destroyed => self.close_preview_window(),
+                WindowEvent::Resized(size) => {
+                    if !defer_surface_reconfigure {
+                        if let Some(popup) = self.preview_window.as_mut() {
+                            popup
+                                .presenter
+                                .reconfigure_for_size((size.width, size.height));
+                        }
+                    }
+                    // Re-present the last composited slot after an expose or
+                    // resize; no new capture arrival is required for this redraw.
+                    self.request_popup_repaint();
+                }
+                WindowEvent::RedrawRequested
+                | WindowEvent::Focused(_)
+                | WindowEvent::Occluded(_)
+                | WindowEvent::ScaleFactorChanged { .. } => {
+                    // Popup attention never changes the main Studio governor.
+                    // Re-present the last slot when AppKit exposes the surface.
+                    self.request_popup_repaint();
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.window.id() != window_id {
             return;
         }
@@ -1408,7 +1434,9 @@ impl Studio {
                         }
                     }
                 }
-                self.presenter.reconfigure_for_size(target_surface);
+                if !defer_surface_reconfigure {
+                    self.presenter.reconfigure_for_size(target_surface);
+                }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 // F33/UI-4: no surface reconfigure here. winit 0.30.13 macOS
@@ -1710,6 +1738,7 @@ impl Studio {
             }
         }
         let arrival = std::mem::take(&mut self.frame_ready);
+        let popup_repaint = std::mem::take(&mut self.popup_repaint);
         let needs_first_paint = self.needs_first_paint;
         self.needs_first_paint = false;
         // Finding 11: honor egui's ACTUAL repaint state — a pending repaint
@@ -1717,21 +1746,21 @@ impl Studio {
         // requests record `now`; delayed ones record `now + delay`). Capture
         // wakeups never request a repaint, so a governor-shed arrival cannot
         // leave a pending repaint that the next UI-only tick would accept
-        // and present anyway.
+        // and present anyway. Popup repaints are independent of egui.
         let repaint_pending = self.ctx.has_requested_repaint();
         if !repaint_pending {
             self.repaint_deadline_ns.store(0, Ordering::Relaxed);
         }
-        if !wake_schedules_tick(
-            needs_first_paint,
-            arrival,
-            repaint_pending,
-            self.repaint_due(now),
-        ) {
+        let repaint_due = self.repaint_due(now);
+        let main_repaint = needs_first_paint || (repaint_pending && repaint_due);
+        if !wake_schedules_tick(needs_first_paint, arrival, repaint_pending, repaint_due)
+            && !popup_repaint
+            && !self.tdr_pending
+        {
             self.set_wait_until(event_loop, now);
             return;
         }
-        self.run_tick(event_loop, arrival);
+        self.run_tick(event_loop, arrival, main_repaint, popup_repaint);
     }
 
     /// The pending egui repaint's recorded deadline (finding 11), relative
@@ -1750,9 +1779,17 @@ impl Studio {
     }
 
     /// One frame tick, mirroring [`crate::surface::AppRuntime::tick`]'s exact
-    /// step order. `arrival` = a capture frame arrived since the last tick.
+    /// step order. `arrival` = a capture frame arrived since the last tick;
+    /// the two repaint flags are kept separate so a popup expose does not
+    /// force a Studio egui pass.
     #[allow(clippy::too_many_lines)]
-    fn run_tick(&mut self, event_loop: &ActiveEventLoop, arrival: bool) {
+    fn run_tick(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        arrival: bool,
+        main_repaint: bool,
+        popup_repaint: bool,
+    ) {
         let now = Instant::now();
         let now_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -1760,52 +1797,66 @@ impl Studio {
         self.frontend
             .with_controller(|ctrl| ctrl.flush_frame_boundary());
 
-        // 2 + 3. Render tick + generation sync (capture arrivals only).
+        // 2 + 3. Render tick + generation sync. A UI-only popup repaint must
+        // not bypass a pending rebuild, a missing view, or a generation change.
+        let sync_required = self.preview_sync_required();
+        let render_due = recovery_render_due(arrival, self.tdr_pending, sync_required);
         let mut skip_ui = false;
-        if arrival {
+        if render_due {
             let render_start = Instant::now();
+            let was_tdr_pending = self.tdr_pending;
             match self.port.with(|p| p.tick_render()) {
                 Err(RenderError::DeviceLost(msg)) => {
-                    // Finding 7: `render_frame` auto-recovers before returning
-                    // this error, so the engine is either already rebuilt
-                    // (sync's DeviceRebuild arm completes the handover) or
-                    // recovery is still failing. Retry it here; once healthy
-                    // again, complete the presenter/backend handover now.
+                    // render_frame retries recovery on the next forced render
+                    // tick. Do not infer success from recover_from_device_lost:
+                    // successful recovery also returns DeviceLost, and even
+                    // then sync_pipelines has not installed CameraBase yet.
                     self.report_device_lost(&msg);
+                    self.tdr_pending = true;
                     skip_ui = true;
-                    let recovered = self
-                        .port
-                        .with(|p| p.engine_mut().recover_from_device_lost())
-                        .is_ok();
-                    if recovered {
-                        let (device_gen, target_gen) = self.port.with(|p| {
-                            let engine = p.engine();
-                            (engine.ctx().generation(), engine.target_generation())
-                        });
-                        self.finish_tdr_recovery(device_gen, target_gen);
-                    }
                 }
                 Ok(outcome) => {
                     self.last_render_ms = render_start.elapsed().as_secs_f32() * 1000.0;
                     self.preview_slot = preview_slot_of(outcome.preview_slot);
                     self.capture_dims = (outcome.width.max(1), outcome.height.max(1));
                     self.first_frame = true;
-                    match self
+                    let main_sync = self
                         .presenter
-                        .sync_generations(outcome.device_generation, outcome.target_generation)
-                    {
-                        PresenterSync::UpToDate => {}
-                        PresenterSync::TargetRebind => self.rebind_preview_slots(),
-                        PresenterSync::DeviceRebuild => {
-                            // Finding 7: the engine rebuilt (new device, bumped
-                            // epoch); the presenter deliberately still holds the
-                            // OLD handles until `reconfigure_for_tdr` installs
-                            // them. Complete the handover, then resume ticking.
-                            self.finish_tdr_recovery(
-                                outcome.device_generation,
-                                outcome.target_generation,
-                            );
+                        .sync_generations(outcome.device_generation, outcome.target_generation);
+                    let popup_sync = self.preview_window.as_mut().map(|popup| {
+                        popup
+                            .presenter
+                            .sync_generations(outcome.device_generation, outcome.target_generation)
+                    });
+                    let sync = combine_presenter_sync(main_sync, popup_sync);
+                    if !self.preview_views_ready() {
+                        // A successful render normally installs every view. If
+                        // it does not, keep both surfaces paused rather than
+                        // submitting a partial or stale handover.
+                        self.tdr_pending = true;
+                        skip_ui = true;
+                    } else if was_tdr_pending || sync == PresenterSync::DeviceRebuild {
+                        // A pending recovery or DeviceRebuild requires the full
+                        // presenter/backend handover, even if sync_generations
+                        // already adopted the new epochs. Never hand over before
+                        // the fresh CameraBase and both ping-pong views exist.
+                        let handed_over = self.finish_tdr_recovery(
+                            outcome.device_generation,
+                            outcome.target_generation,
+                        );
+                        self.tdr_pending = !handed_over;
+                        skip_ui = true;
+                        if handed_over {
+                            // The current tick was a recovery render only. Repaint
+                            // both windows after the fresh handles and views are bound.
+                            self.ctx.request_repaint();
+                            if self.preview_window.is_some() {
+                                self.request_popup_repaint();
+                            }
                         }
+                    } else if sync == PresenterSync::TargetRebind && !self.rebind_preview_slots() {
+                        self.tdr_pending = true;
+                        skip_ui = true;
                     }
                 }
             }
@@ -1815,11 +1866,24 @@ impl Studio {
             return;
         }
 
-        // 4. Cadence governor (finding 11: every capture-driven present
-        //    passes the governor — capture wakeups never carry a repaint
-        //    request, so a shed arrival cannot resurface as a UI-only tick).
-        //    UI-only ticks stay ungated for UI responsiveness.
-        if !arrival_presents(arrival, &mut self.governor, now) {
+        // 4. Cadence governor (finding 11: every main capture-driven present
+        //    passes the governor). The popup has an independent arrival and
+        //    repaint gate: a main-window shed must not suppress a presentable
+        //    popup, and a popup expose must not run the Studio egui pass.
+        let mut popup_due = self.popup_due(arrival, popup_repaint);
+        let main_arrival_due = arrival_presents(arrival, &mut self.governor, now);
+        if !should_run_main_ui(arrival, main_repaint, main_arrival_due) {
+            if popup_due {
+                // The main UI is shed or this is only a popup redraw. Use one
+                // shared UI submit/poll without running main effects.
+                let (mirror_preview, mirror_output) = self
+                    .frontend
+                    .with_controller(|ctrl| (ctrl.prefs().mirror_preview, ctrl.mirror_output()));
+                let (_, popup_outcome) =
+                    self.present_with_popup(false, mirror_preview, mirror_output);
+                self.note_popup_outcome(popup_outcome);
+            }
+            self.update_window_title();
             self.set_wait_until(event_loop, now);
             return;
         }
@@ -1949,19 +2013,95 @@ impl Studio {
             }
         }
 
-        // 7. Present (tick 2 of the AM-29 submit model). Finding 41: only a
-        // successful present counts toward FPS — a failed acquisition
-        // (Dropped/Reconfigured/…) is presenter-side drop accounting, never a
-        // presented frame. Skip presenting a frame tessellated for the old
-        // size if step 6b synchronously resized the swapchain.
-        if paint.painted && !resized_in_tick {
-            let outcome = self.presenter.present(&mut self.backend);
-            if present_counts(outcome) {
-                self.note_present(now);
-            }
+        // 7. Present (tick 2 of the AM-29 submit model). The main Studio UI
+        // and a presentable popup share one UI encoder/submission/poll. The
+        // main governor and FPS accounting remain main-window-only.
+        let main_due = paint.painted && !resized_in_tick;
+        // Effects may have opened or closed the popup during the main pass;
+        // re-evaluate its lifecycle gate before acquiring either surface.
+        popup_due = self.popup_due(arrival, popup_repaint);
+        let (main_outcome, popup_outcome) = if popup_due {
+            self.present_with_popup(main_due, mirror_preview, mirror_output)
+        } else if main_due {
+            (
+                self.presenter.present(&mut self.backend),
+                SurfaceFrameOutcome::NotPainted,
+            )
+        } else {
+            (
+                SurfaceFrameOutcome::NotPainted,
+                SurfaceFrameOutcome::NotPainted,
+            )
+        };
+        self.note_popup_outcome(popup_outcome);
+        if main_due && present_counts(main_outcome) {
+            self.note_present(now);
         }
         self.update_window_title();
         self.set_wait_until(event_loop, now);
+    }
+
+    /// Whether the popup should acquire and blit for this tick. Both an
+    /// arrival and an expose/resize repaint use the same lifecycle gates;
+    /// focus and occlusion do not consult the main Studio governor.
+    fn popup_due(&mut self, arrival: bool, repaint: bool) -> bool {
+        let popup_live = self
+            .frontend
+            .with_controller(|ctrl| ctrl.preview_window_live());
+        self.preview_window.as_ref().is_some_and(|popup| {
+            let minimized = popup.window.is_minimized() == Some(true);
+            let presentable = popup.has_presentable_surface();
+            popup_presents_coalesced_arrival(arrival, popup_live, minimized, presentable)
+                || popup_presents_repaint(repaint, popup_live, minimized, presentable)
+        })
+    }
+
+    /// An explicit expose/resize/focus request starts a new popup recovery
+    /// cycle; automatic surface retries do not.
+    fn request_popup_repaint(&mut self) {
+        self.popup_retry_used = false;
+        self.popup_repaint = true;
+    }
+
+    /// A reconfigured or recreated popup surface gets one immediate retry;
+    /// other outcomes retain the existing surface recovery policy. A successful
+    /// present starts a fresh recovery cycle.
+    fn note_popup_outcome(&mut self, outcome: SurfaceFrameOutcome) {
+        if popup_retry_requested(outcome, &mut self.popup_retry_used) {
+            self.popup_repaint = true;
+        }
+    }
+
+    /// Encode the main UI when due and the popup blit into one UI submission.
+    /// The caller has already checked that the popup is a live, presentable
+    /// arrival; `main_due == false` is the popup-only recovery/cadence path.
+    fn present_with_popup(
+        &mut self,
+        main_due: bool,
+        mirror_preview: bool,
+        mirror_output: bool,
+    ) -> (SurfaceFrameOutcome, SurfaceFrameOutcome) {
+        let (device, queue) = self.port.with(|p| {
+            let ctx = p.engine().ctx();
+            (ctx.device().clone(), ctx.queue().clone())
+        });
+        let popup = self
+            .preview_window
+            .as_mut()
+            .expect("popup presentation requires a popup");
+        popup
+            .backend
+            .set_frame(self.preview_slot, mirror_preview, mirror_output);
+        let mut submission = WgpuUiSubmission::new(device, queue);
+        let mut coordinator = CombinedPresenter::new(&mut submission);
+        coordinator.present_pair(
+            &mut self.presenter,
+            &mut self.backend,
+            main_due,
+            &mut popup.presenter,
+            &mut popup.backend,
+            true,
+        )
     }
 
     /// Finding F14: refill `self.diag` from REAL engine state + this tick's
@@ -2055,6 +2195,9 @@ impl Studio {
     /// Save the final inner size in logical points (UI-2), report a failure,
     /// then exit either way.
     fn exit_with_remembered_size(&mut self, event_loop: &ActiveEventLoop) {
+        if self.preview_window.is_some() {
+            self.close_preview_window();
+        }
         let size = logical_window_size(self.window.inner_size(), self.window.scale_factor());
         let result = finish_exit_with_size_save(
             self.window.is_minimized(),
@@ -2071,6 +2214,52 @@ impl Studio {
                 "failed to remember window size: {err}"
             );
         }
+    }
+
+    /// Open or focus the single M10 popup. Creation is attempted only after
+    /// the typed effect has passed the OS-blind activation predicate.
+    fn open_preview_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        if let Some(popup) = self.preview_window.as_ref() {
+            popup.window.focus_window();
+            self.request_popup_repaint();
+            self.frontend
+                .with_controller(|ctrl| ctrl.set_preview_window_live(true));
+            return Ok(());
+        }
+        if self.device_handover_required() {
+            return Err(
+                "GPU recovery is in progress; try Start again after preview resumes".to_owned(),
+            );
+        }
+        let preset = self.frontend.with_controller(|ctrl| ctrl.output_preset());
+        let (instance, adapter, device, queue) = self.port.with(|p| {
+            let ctx = p.engine().ctx();
+            (
+                ctx.instance().clone(),
+                ctx.adapter().clone(),
+                ctx.device().clone(),
+                ctx.queue().clone(),
+            )
+        });
+        let popup =
+            PreviewWindow::create(event_loop, &instance, &adapter, &device, &queue, preset)?;
+        self.preview_window = Some(popup);
+        let _ = self.rebind_preview_slots();
+        self.request_popup_repaint();
+        self.frontend
+            .with_controller(|ctrl| ctrl.set_preview_window_live(true));
+        self.ctx.request_repaint();
+        Ok(())
+    }
+
+    /// Drop the popup without sending an output-sink command.
+    fn close_preview_window(&mut self) {
+        self.preview_window.take();
+        self.popup_retry_used = false;
+        self.popup_repaint = false;
+        self.frontend
+            .with_controller(|ctrl| ctrl.set_preview_window_live(false));
+        self.ctx.request_repaint();
     }
 
     /// Execute effects outside the frame tick (mirrors
@@ -2090,6 +2279,14 @@ impl Studio {
                 AppEffect::SendOutputCmd(cmd) => {
                     self.port.with(|p| p.send_output_cmd(cmd));
                 }
+                AppEffect::OpenPreviewWindow => {
+                    if let Err(err) = self.open_preview_window(event_loop) {
+                        greencam_core::gc_error!(greencam_core::LogChannel::Ui, "{err}");
+                        self.frontend
+                            .with_controller(|ctrl| ctrl.set_preview_window_live(false));
+                    }
+                }
+                AppEffect::ClosePreviewWindow => self.close_preview_window(),
                 AppEffect::QuitNow => self.exit_with_remembered_size(event_loop),
                 AppEffect::CopyToClipboard(text) => self.ctx.copy_text(text),
                 AppEffect::OpenRvmDirPicker => self.spawn_rvm_picker(),
@@ -2239,33 +2436,128 @@ impl Studio {
             .set_title(if dirty { TITLE_DIRTY } else { TITLE_CLEAN });
     }
 
-    fn rebind_preview_slots(&mut self) {
-        for slot in PREVIEW_SLOTS {
-            if let Some(view) = self.port.with(|p| p.preview_view(slot)) {
-                self.backend.bind_external_texture(slot, &view);
+    /// Whether a surface configure must wait for the device handover. The
+    /// zero generation is the startup case: there is no old device to protect.
+    fn device_handover_required(&self) -> bool {
+        if self.tdr_pending {
+            return true;
+        }
+        let main_generation = self.presenter.device_generation();
+        let popup_generation = self
+            .preview_window
+            .as_ref()
+            .map(|popup| popup.presenter.device_generation());
+        self.port.with(|p| {
+            let ctx = p.engine().ctx();
+            ctx.is_device_lost()
+                || (main_generation != 0 && ctx.generation() != main_generation)
+                || popup_generation
+                    .is_some_and(|generation| generation != 0 && ctx.generation() != generation)
+        })
+    }
+
+    /// Whether any render-side state can invalidate the current preview
+    /// bindings. This is checked on UI-only ticks too: device loss does not
+    /// require a capture arrival, and a popup expose must not bypass it.
+    fn preview_sync_required(&self) -> bool {
+        let main = (
+            self.presenter.device_generation(),
+            self.presenter.target_generation(),
+        );
+        let popup = self.preview_window.as_ref().map(|popup| {
+            (
+                popup.presenter.device_generation(),
+                popup.presenter.target_generation(),
+            )
+        });
+        self.port.with(|p| {
+            let engine = p.engine();
+            let device_generation = engine.ctx().generation();
+            let target_generation = engine.target_generation();
+            let views_ready =
+                complete_preview_views(PREVIEW_SLOTS.map(|slot| engine.preview_view(slot)))
+                    .is_some();
+            preview_sync_needed(
+                engine.ctx().is_device_lost(),
+                views_ready,
+                (device_generation, target_generation),
+                main,
+                popup,
+            )
+        })
+    }
+
+    fn preview_views_ready(&self) -> bool {
+        self.port.with(|p| {
+            let engine = p.engine();
+            complete_preview_views(PREVIEW_SLOTS.map(|slot| engine.preview_view(slot))).is_some()
+        })
+    }
+
+    /// Rebind all three slots as one transaction. If any view is absent, bind
+    /// nothing and report that the handover must be retried.
+    fn rebind_preview_slots(&mut self) -> bool {
+        let views = self.port.with(|p| {
+            let engine = p.engine();
+            PREVIEW_SLOTS.map(|slot| engine.preview_view(slot).cloned())
+        });
+        let Some(views) = complete_preview_views(views) else {
+            return false;
+        };
+        for (slot, view) in PREVIEW_SLOTS.into_iter().zip(views) {
+            self.backend.bind_external_texture(slot, &view);
+            if let Some(popup) = self.preview_window.as_mut() {
+                popup.backend.bind_external_texture(slot, &view);
             }
         }
+        true
     }
 
     /// Finding 7: complete the TDR handover once the engine recovered —
     /// presenter reconfigure on the NEW device → backend atlas rebuild → all
     /// preview slot rebinds (strictly ordered, mirroring
     /// [`crate::surface::AppRuntime::recover_tdr`]). No cross-device command
-    /// ever reaches the old handles.
-    fn finish_tdr_recovery(&mut self, device_generation: u64, target_generation: u64) {
+    /// ever reaches the old handles. Returns false without changing anything
+    /// when the fresh views are not ready.
+    fn finish_tdr_recovery(&mut self, device_generation: u64, target_generation: u64) -> bool {
+        if !self.preview_views_ready() {
+            return false;
+        }
         let (device, queue) = self.port.with(|p| {
             let ctx = p.engine().ctx();
             (ctx.device().clone(), ctx.queue().clone())
         });
+        let main_size = self.window.inner_size();
         self.presenter.reconfigure_for_tdr(
             device.clone(),
             queue.clone(),
             device_generation,
             target_generation,
         );
+        // A resize event during recovery deferred its configure. Apply the
+        // latest size only after the presenter has adopted the new device.
+        self.presenter
+            .reconfigure_for_size((main_size.width, main_size.height));
         self.backend
             .rebuild_on_device_lost(&device, &queue, self.presenter.surface_format());
-        self.rebind_preview_slots();
+        if let Some(popup) = self.preview_window.as_mut() {
+            let popup_size = popup.window.inner_size();
+            popup.presenter.reconfigure_for_tdr(
+                device.clone(),
+                queue.clone(),
+                device_generation,
+                target_generation,
+            );
+            popup
+                .presenter
+                .reconfigure_for_size((popup_size.width, popup_size.height));
+            popup
+                .backend
+                .rebuild_on_device_lost(&device, &queue, popup.presenter.surface_format());
+        }
+        if !self.rebind_preview_slots() {
+            return false;
+        }
         // Finding 29: re-hand the fresh worker handles — the Capture Thread
         // still holds the old writer (dropped ring) and the Output Thread
         // only re-hands on explicit Attach; without this both stall after an
@@ -2273,6 +2565,7 @@ impl Studio {
         self.port.with(|p| p.renew_worker_handles());
         // Re-arm the one-shot loss log for the next recovery cycle.
         self.tdr_reported = false;
+        true
     }
 
     fn note_present(&mut self, now: Instant) {
@@ -2301,8 +2594,16 @@ impl Studio {
         // deadline when it is sooner (an immediate request records `now`, so
         // it still wakes at once; a delayed one is honored).
         let mut deadline = now + self.governor.target_interval();
-        if let Some(d) = self.repaint_deadline() {
-            deadline = deadline.min(d);
+        if !self.tdr_pending {
+            if let Some(d) = self.repaint_deadline() {
+                deadline = deadline.min(d);
+            }
+            if self.popup_repaint {
+                // Popup expose/resize and surface retry are independent of the
+                // main governor's idle interval. While recovery is pending,
+                // however, immediate repaints must not become a busy loop.
+                deadline = now;
+            }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
     }
@@ -2427,6 +2728,64 @@ fn wake_schedules_tick(
 /// repaints); UI-only ticks skip the gate so menus/hover stay responsive.
 fn arrival_presents(arrival: bool, governor: &mut PreviewCadenceGovernor, now: Instant) -> bool {
     !arrival || governor.on_capture_frame(now)
+}
+
+/// Whether this tick needs the main Studio pass. An arrival is gated by the
+/// main governor; a UI-only tick needs an actual egui repaint. A popup-only
+/// arrival/repaint therefore never falls through to the Studio frontend.
+fn should_run_main_ui(arrival: bool, main_repaint: bool, main_arrival_due: bool) -> bool {
+    (arrival && main_arrival_due) || (!arrival && main_repaint)
+}
+
+/// A preview handover is complete only when every slot has a view. The `?`
+/// operators return `None` before any backend bind can happen.
+fn complete_preview_views<T>(views: [Option<T>; 3]) -> Option<[T; 3]> {
+    let [camera_base, target_a, target_b] = views;
+    Some([camera_base?, target_a?, target_b?])
+}
+
+/// Whether a UI-only tick must render to synchronize both presenters. Device
+/// loss and missing views are independent of capture arrival.
+fn preview_sync_needed(
+    device_lost: bool,
+    views_ready: bool,
+    engine: (u64, u64),
+    main: (u64, u64),
+    popup: Option<(u64, u64)>,
+) -> bool {
+    device_lost
+        || !views_ready
+        || engine != main
+        || popup.is_some_and(|generations| generations != engine)
+}
+
+/// Recovery and generation changes force a render even without a capture
+/// arrival; otherwise a popup-only repaint could present stale GPU handles.
+fn recovery_render_due(arrival: bool, recovery_pending: bool, sync_required: bool) -> bool {
+    arrival || recovery_pending || sync_required
+}
+
+/// Only a successfully reconfigured/recreated popup surface needs an
+/// immediate second acquisition; occlusion and dropped frames stay idle.
+fn popup_retry_needed(outcome: SurfaceFrameOutcome) -> bool {
+    matches!(
+        outcome,
+        SurfaceFrameOutcome::Reconfigured | SurfaceFrameOutcome::SurfaceRecreated
+    )
+}
+
+/// Request at most one immediate popup surface retry per recovery cycle.
+/// A successful present (or an explicit window repaint) resets the cycle.
+fn popup_retry_requested(outcome: SurfaceFrameOutcome, retry_used: &mut bool) -> bool {
+    if present_counts(outcome) {
+        *retry_used = false;
+        return false;
+    }
+    if popup_retry_needed(outcome) && !*retry_used {
+        *retry_used = true;
+        return true;
+    }
+    false
 }
 
 /// Finding 41: does a present outcome count toward presented FPS? Only the
@@ -2824,6 +3183,139 @@ mod tests {
         assert_eq!(
             counter.presents, 1,
             "only the first frame may present while idle (shed arrival must not resurface)"
+        );
+    }
+
+    #[test]
+    fn popup_only_repaint_does_not_run_the_main_ui() {
+        assert!(!should_run_main_ui(false, false, false));
+        assert!(should_run_main_ui(false, true, false));
+        assert!(should_run_main_ui(true, false, true));
+        assert!(!should_run_main_ui(true, false, false));
+    }
+
+    #[test]
+    fn popup_surface_retry_is_limited_to_recovered_surfaces() {
+        assert!(popup_retry_needed(SurfaceFrameOutcome::Reconfigured));
+        assert!(popup_retry_needed(SurfaceFrameOutcome::SurfaceRecreated));
+        for outcome in [
+            SurfaceFrameOutcome::Presented,
+            SurfaceFrameOutcome::Dropped,
+            SurfaceFrameOutcome::Occluded,
+            SurfaceFrameOutcome::DeviceLost,
+            SurfaceFrameOutcome::NotPainted,
+        ] {
+            assert!(!popup_retry_needed(outcome));
+        }
+    }
+
+    #[test]
+    fn preview_handover_requires_every_slot() {
+        assert!(complete_preview_views([Some(1), None, Some(3)]).is_none());
+        assert!(complete_preview_views([None, Some(2), Some(3)]).is_none());
+        assert_eq!(
+            complete_preview_views([Some(1), Some(2), Some(3)]),
+            Some([1, 2, 3])
+        );
+    }
+
+    #[test]
+    fn popup_only_device_loss_and_generation_changes_require_sync() {
+        assert!(preview_sync_needed(
+            true,
+            true,
+            (1, 1),
+            (1, 1),
+            Some((1, 1))
+        ));
+        assert!(preview_sync_needed(
+            false,
+            false,
+            (1, 1),
+            (1, 1),
+            Some((1, 1))
+        ));
+        assert!(preview_sync_needed(
+            false,
+            true,
+            (2, 3),
+            (1, 1),
+            Some((1, 1))
+        ));
+        assert!(!preview_sync_needed(
+            false,
+            true,
+            (1, 1),
+            (1, 1),
+            Some((1, 1))
+        ));
+    }
+
+    #[test]
+    fn popup_only_sync_and_pending_recovery_force_a_render() {
+        assert!(
+            recovery_render_due(false, false, true),
+            "a popup-only generation/device change must synchronize before presentation"
+        );
+        assert!(
+            recovery_render_due(false, true, false),
+            "pending recovery must retry without waiting for an arrival"
+        );
+        assert!(recovery_render_due(true, false, false));
+        assert!(!recovery_render_due(false, false, false));
+    }
+
+    #[test]
+    fn popup_surface_retry_is_one_shot() {
+        let mut retry_used = false;
+        assert!(popup_retry_requested(
+            SurfaceFrameOutcome::Reconfigured,
+            &mut retry_used
+        ));
+        assert!(!popup_retry_requested(
+            SurfaceFrameOutcome::Reconfigured,
+            &mut retry_used
+        ));
+        assert!(!popup_retry_requested(
+            SurfaceFrameOutcome::SurfaceRecreated,
+            &mut retry_used
+        ));
+        assert!(!popup_retry_requested(
+            SurfaceFrameOutcome::Presented,
+            &mut retry_used
+        ));
+        assert!(!retry_used);
+        assert!(popup_retry_requested(
+            SurfaceFrameOutcome::SurfaceRecreated,
+            &mut retry_used
+        ));
+    }
+
+    #[test]
+    fn main_shed_does_not_gate_a_presentable_popup_arrival() {
+        let mut governor = PreviewCadenceGovernor::new();
+        governor.set_attention(WindowAttention::Unfocused);
+        let base = Instant::now();
+        // The first arrival establishes the governor's last-present timestamp.
+        assert!(arrival_presents(true, &mut governor, base));
+        let next = base
+            .checked_add(Duration::from_millis(16))
+            .expect("instant");
+        assert!(
+            !arrival_presents(true, &mut governor, next),
+            "the main 1 Hz governor must shed this arrival"
+        );
+        assert!(
+            popup_presents_coalesced_arrival(true, true, false, true),
+            "the popup is independent of the main governor"
+        );
+        assert!(
+            !popup_presents_coalesced_arrival(true, true, true, true),
+            "minimization still suppresses the popup"
+        );
+        assert!(
+            !popup_presents_coalesced_arrival(true, true, false, false),
+            "an unavailable surface still suppresses the popup"
         );
     }
 

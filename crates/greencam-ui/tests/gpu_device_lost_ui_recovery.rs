@@ -53,7 +53,7 @@ use greencam_ui::app::persistence::SettingsStore;
 use greencam_ui::app::port::{MockPipeline, RenderTickOutcome};
 use greencam_ui::surface::{
     AppRuntime, PortHandle, PresenterPort, PresenterSync, PreviewPresenter, PreviewSource,
-    SurfaceApi, SurfaceFactory, SurfaceFrameOutcome, UiRendererBackend,
+    SurfaceApi, SurfaceFactory, SurfaceFrameOutcome, UiRendererBackend, PREVIEW_SLOTS,
 };
 use wgpu::{
     CurrentSurfaceTexture, SurfaceCapabilities, SurfaceConfiguration, TextureFormat, TextureUsages,
@@ -557,6 +557,104 @@ fn presenter_surface_reconfigured_on_new_device_after_generation_bump() {
         0,
         "reconfigure_for_tdr must not recreate the surface"
     );
+}
+
+#[test]
+fn tdr_handover_waits_for_post_recovery_render_and_camera_base() {
+    let (mut engine, _capture) = build_engine();
+    let cfg = PipelineConfig {
+        output_preset: OutputPreset::P360,
+        ..Default::default()
+    };
+    engine.render_frame(&cfg, &[]).expect("initial frame");
+
+    engine.ctx().simulate_device_lost();
+    let err = engine
+        .render_frame(&cfg, &[])
+        .expect_err("device loss must surface");
+    assert!(matches!(err, RenderError::DeviceLost(_)), "{err:?}");
+    assert_eq!(engine.ctx().generation(), 2);
+    assert!(
+        engine.preview_view(PreviewSlot::CameraBase).is_none(),
+        "auto-recovery rebuilds the compositor but does not sync CameraBase"
+    );
+
+    // This is the old shell's erroneous second recovery call: it returns Ok
+    // as a no-op even though CameraBase is still absent. Studio must not use
+    // that result as a handover signal.
+    assert!(engine.recover_from_device_lost().is_ok());
+    assert!(engine.preview_view(PreviewSlot::CameraBase).is_none());
+
+    // The next successful render runs sync_pipelines and installs every slot.
+    // Only this point is safe for presenter/backend handover and rebinding.
+    engine.render_frame(&cfg, &[]).expect("post-recovery frame");
+    for slot in PREVIEW_SLOTS {
+        assert!(
+            engine.preview_view(slot).is_some(),
+            "fresh view missing for {slot:?}"
+        );
+    }
+}
+
+#[test]
+fn dual_presenters_reconfigure_and_rebind_both_backends_on_tdr() {
+    let mut ctx = GpuContext::new_headless().expect("headless GPU context");
+    let main_surface = Arc::new(CountingSurface::default());
+    let popup_surface = Arc::new(CountingSurface::default());
+    let caps = SurfaceCapabilities {
+        formats: vec![TextureFormat::Bgra8Unorm],
+        format_capabilities: Vec::new(),
+        present_modes: Vec::new(),
+        alpha_modes: Vec::new(),
+        usages: TextureUsages::RENDER_ATTACHMENT,
+    };
+    let mut main = PreviewPresenter::new(ctx.device().clone(), ctx.queue().clone(), None);
+    let mut popup = PreviewPresenter::new(ctx.device().clone(), ctx.queue().clone(), None);
+    main.attach_surface(Box::new(Shim(Arc::clone(&main_surface))), &caps, (W, H))
+        .expect("main surface configure");
+    popup
+        .attach_surface(Box::new(Shim(Arc::clone(&popup_surface))), &caps, (W, H))
+        .expect("popup surface configure");
+    assert_eq!(main.sync_generations(1, 1), PresenterSync::UpToDate);
+    assert_eq!(popup.sync_generations(1, 1), PresenterSync::UpToDate);
+
+    ctx.simulate_device_lost();
+    ctx.rebuild_headless().expect("headless rebuild");
+    let device = ctx.device().clone();
+    let queue = ctx.queue().clone();
+    assert_eq!(main.sync_generations(2, 2), PresenterSync::DeviceRebuild);
+    assert_eq!(popup.sync_generations(2, 2), PresenterSync::DeviceRebuild);
+
+    main.reconfigure_for_tdr(device.clone(), queue.clone(), 2, 2);
+    popup.reconfigure_for_tdr(device.clone(), queue.clone(), 2, 2);
+    let main_binds = Arc::new(Mutex::new(Vec::new()));
+    let popup_binds = Arc::new(Mutex::new(Vec::new()));
+    let main_rebuilds = Arc::new(AtomicUsize::new(0));
+    let popup_rebuilds = Arc::new(AtomicUsize::new(0));
+    let mut main_backend = RecordingBackend {
+        binds: Arc::clone(&main_binds),
+        rebuilds: Arc::clone(&main_rebuilds),
+    };
+    let mut popup_backend = RecordingBackend {
+        binds: Arc::clone(&popup_binds),
+        rebuilds: Arc::clone(&popup_rebuilds),
+    };
+    main_backend.rebuild_on_device_lost(&device, &queue, main.surface_format());
+    popup_backend.rebuild_on_device_lost(&device, &queue, popup.surface_format());
+    for slot in PREVIEW_SLOTS {
+        let view = create_camera_base_texture(&device, 1, 1)
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        main_backend.bind_external_texture(slot, &view);
+        popup_backend.bind_external_texture(slot, &view);
+    }
+
+    let expected_binds = PREVIEW_SLOTS.to_vec();
+    assert_eq!(*main_binds.lock().expect("main binds"), expected_binds);
+    assert_eq!(*popup_binds.lock().expect("popup binds"), expected_binds);
+    assert_eq!(main_rebuilds.load(Ordering::Relaxed), 1);
+    assert_eq!(popup_rebuilds.load(Ordering::Relaxed), 1);
+    assert_eq!(main_surface.configures.lock().expect("main log").len(), 2);
+    assert_eq!(popup_surface.configures.lock().expect("popup log").len(), 2);
 }
 
 // ---------------------------------------------------------------------------

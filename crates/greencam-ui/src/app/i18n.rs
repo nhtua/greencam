@@ -82,6 +82,8 @@ impl StringTable {
             StrKey::CtaStopRetrying => "Stop retrying",
             StrKey::TallyPreviewOnly => "Preview only",
             StrKey::TallyVirtualCameraOn => "Virtual camera on",
+            StrKey::PreviewWindowTitle => crate::app::preview_window::PREVIEW_WINDOW_TITLE,
+            StrKey::TallyPreviewWindowOn => crate::app::preview_window::PREVIEW_WINDOW_TALLY,
             StrKey::TallyNeedsSystemInstall => "Needs System Install",
             StrKey::TallyPermissionDenied => "Permission Denied",
             StrKey::TallyCameraBusy => "Camera Busy",
@@ -427,6 +429,8 @@ impl StringTable {
             }
             StrKey::SetupModalWingetInstallCommand => "https://www.python.org/downloads/windows/",
             StrKey::UpdateAvailableLabel => "Update available",
+            StrKey::HelpButtonLabel => "? Help",
+            StrKey::HelpButtonTooltip => "Help & Documentation (GitHub)",
             StrKey::ModelModalTitle => "AI Model Manager",
             StrKey::ModelModalIntro => "Review model details, download weights, and run local ONNX optimization for GPU compatibility.",
             StrKey::ModelModalTierLabel => "Tier",
@@ -1411,6 +1415,10 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         SetupModalWingetMissing,
         SetupModalWingetInstallCommand,
         UpdateAvailableLabel,
+        PreviewWindowTitle,
+        TallyPreviewWindowOn,
+        HelpButtonLabel,
+        HelpButtonTooltip,
     ]
 }
 
@@ -1681,6 +1689,11 @@ mod tests {
         assert_eq!(table.get(StrKey::CtaStart), "Start");
         assert_eq!(table.get(StrKey::CtaStop), "Stop");
         assert_eq!(table.get(StrKey::CtaStopRetrying), "Stop retrying");
+        assert_eq!(
+            table.get(StrKey::PreviewWindowTitle),
+            "GreenCam Virtual Camera Preview"
+        );
+        assert_eq!(table.get(StrKey::TallyPreviewWindowOn), "Preview window on");
         assert_eq!(table.get(StrKey::ActionCheckAgain), "Check again");
         assert_eq!(table.get(StrKey::PillMissingPlugin), "Missing plugin");
         assert_eq!(
