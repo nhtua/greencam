@@ -618,7 +618,15 @@ pub fn tally_for(
 ) -> (StrKey, String, egui::Color32) {
     match ctx.sink_state {
         SinkState::Ready => {
-            if ctx.virtual_camera_live {
+            if controller.preview_window_live() {
+                // M10 presentation is not a virtual-camera sink. Keep the
+                // tally honest and independent of `ActiveSink`.
+                (
+                    StrKey::GlyphDot,
+                    strings.get(StrKey::TallyPreviewWindowOn).to_owned(),
+                    theme::ACCENT_SIGNAL_TEXT,
+                )
+            } else if ctx.virtual_camera_live {
                 // UX-01 / M5 UX remediation Task 2: the live tally names the
                 // sink through the frozen formatter (`"Virtual camera on —
                 // <sink>"`); the plain key is the fallback when no live
@@ -870,6 +878,27 @@ mod tests {
         assert!(cta_command(Cta::Starting).is_none());
         assert!(cta_command(Cta::None).is_none());
         assert_eq!(Cta::Starting.label_key(), Some(StrKey::CtaStarting));
+    }
+
+    #[test]
+    fn preview_window_tally_is_not_a_virtual_camera() {
+        let strings = StringTable::new();
+        let (cameras, modes, sinks) = options();
+        let (_dir, mut controller, _shared) = testutil::controller(SinkState::Ready);
+        let c = ctx(&cameras, &modes, &sinks, &SinkState::Ready);
+
+        controller.set_preview_window_live(true);
+        let (glyph, label, _color) = tally_for(&controller, &strings, &c);
+        assert_eq!(glyph, StrKey::GlyphDot);
+        assert_eq!(label, "Preview window on");
+        assert_ne!(label, strings.get(StrKey::TallyVirtualCameraOn));
+        assert_eq!(controller.cta(), Cta::Stop);
+        assert!(controller.active_sink().is_none());
+
+        controller.set_preview_window_live(false);
+        let (_glyph, label, _color) = tally_for(&controller, &strings, &c);
+        assert_eq!(label, strings.get(StrKey::TallyPreviewOnly));
+        assert_eq!(controller.cta(), Cta::Start);
     }
 
     /// UX-01 / M5 UX remediation Task 2: while a virtual camera is live, the

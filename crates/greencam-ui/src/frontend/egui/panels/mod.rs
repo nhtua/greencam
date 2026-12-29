@@ -210,6 +210,14 @@ pub(crate) mod testutil {
     /// An [`AppController`] over a status-drivable [`SharedMock`] with the
     /// given initial sink status, for the panel tests.
     pub fn controller(status: SinkState) -> (TempDir, AppController, SharedMock) {
+        controller_for_platform(status, HostPlatform::Linux)
+    }
+
+    /// Same fixture with an explicit OS-blind host platform for M10 tests.
+    pub fn controller_for_platform(
+        status: SinkState,
+        platform: HostPlatform,
+    ) -> (TempDir, AppController, SharedMock) {
         let dir = TempDir::new("ctrl");
         let store = SettingsStore::with_root(dir.path().join("config"));
         let pipeline = MockPipeline {
@@ -220,7 +228,7 @@ pub(crate) mod testutil {
             ..Default::default()
         };
         let shared = SharedMock(Arc::new(Mutex::new(pipeline)));
-        let controller = AppController::new(Box::new(shared.clone()), store, HostPlatform::Linux);
+        let controller = AppController::new(Box::new(shared.clone()), store, platform);
         (dir, controller, shared)
     }
 
@@ -424,6 +432,7 @@ use crate::app::i18n::StringTable;
 use crate::app::keys::StrKey;
 use crate::app::persistence::DEFAULT_LOOK;
 use crate::app::port::OutputCmd;
+use crate::app::preview_window::uses_preview_window_output;
 use crate::app::view_model::UiViewModel;
 use crate::app::AppEffect;
 use egui::{Rect, UiBuilder, Vec2};
@@ -2126,11 +2135,26 @@ impl StudioShell {
                 let mut prefs = ctrl.prefs().clone();
                 prefs.sink_id = id.clone();
                 let _ = ctrl.apply_device_prefs(prefs);
-                // Finding 17: a sink change while a virtual camera is live
-                // reconfigures the REAL output — never just the preference.
-                // Preview (or no sink) tears down; a virtual camera re-Starts
-                // on its OutputPreset geometry.
-                if self.output_live {
+                if ctrl.preview_window_live() {
+                    // Popup mode is not a real output sink. Close it before
+                    // starting a selected real virtual camera; selecting
+                    // Preview only closes the popup and sends no fake Stop.
+                    ctrl.set_preview_window_live(false);
+                    effects.push(AppEffect::ClosePreviewWindow);
+                    if let Some(sink_id) = id
+                        .as_deref()
+                        .filter(|id| *id != greencam_io::host::PREVIEW_SINK_ID)
+                    {
+                        effects.push(AppEffect::SendOutputCmd(OutputCmd::Start {
+                            sink_id: sink_id.to_owned(),
+                            layout: Self::output_preset_layout(ctrl.prefs().output_resolution),
+                        }));
+                    }
+                } else if self.output_live {
+                    // Finding 17: a sink change while a virtual camera is live
+                    // reconfigures the REAL output — never just the preference.
+                    // Preview (or no sink) tears down; a virtual camera re-Starts
+                    // on its OutputPreset geometry.
                     match id.as_deref() {
                         Some(sink_id) if sink_id != greencam_io::host::PREVIEW_SINK_ID => {
                             effects.push(AppEffect::SendOutputCmd(OutputCmd::Start {
@@ -2195,34 +2219,47 @@ impl StudioShell {
                 let _ = ctrl.apply_device_prefs(prefs);
             }
             PanelIntent::CtaStart => {
-                // Switch Preview-only selection to the first virtual-camera
-                // sink and start it (ui-ux §4.1).
-                let vcam = self
-                    .sink_ids
-                    .iter()
-                    .find(|id| id.as_str() != greencam_io::host::PREVIEW_SINK_ID)
-                    .cloned();
-                let sink_id = vcam.unwrap_or_else(|| greencam_io::host::PREVIEW_SINK_ID.to_owned());
-                let mut prefs = ctrl.prefs().clone();
-                prefs.sink_id = Some(sink_id.clone());
-                let resolution = prefs.output_resolution;
-                let _ = ctrl.apply_device_prefs(prefs);
-                // Final-review finding 3: the output Start carries the
-                // OutputPreset geometry in a packable format (V4L2 has no
-                // Bgra8Unorm FourCC; the packer only packs YUYV/NV12) — never
-                // capture-sized RGBA. Same geometry as the live
-                // sink/resolution reconfiguration (finding 17).
-                effects.push(AppEffect::SendOutputCmd(OutputCmd::Start {
-                    sink_id,
-                    layout: Self::output_preset_layout(resolution),
-                }));
-                // M5 UX remediation Task 2 (UX-01): note the activation request
-                // so the CTA shows the transient "Starting…" until the sink is
-                // confirmed live (cleared in the controller's status poll).
-                ctrl.note_activation_requested();
+                if self.preview_window_output(ctrl) {
+                    // M10 popup mode is presentation only: no output command,
+                    // no persisted sink switch, and no real activation pending.
+                    effects.push(AppEffect::OpenPreviewWindow);
+                    ctrl.set_preview_window_live(true);
+                } else {
+                    // Switch Preview-only selection to the first virtual-camera
+                    // sink and start it (ui-ux §4.1).
+                    let vcam = self
+                        .sink_ids
+                        .iter()
+                        .find(|id| id.as_str() != greencam_io::host::PREVIEW_SINK_ID)
+                        .cloned();
+                    let sink_id =
+                        vcam.unwrap_or_else(|| greencam_io::host::PREVIEW_SINK_ID.to_owned());
+                    let mut prefs = ctrl.prefs().clone();
+                    prefs.sink_id = Some(sink_id.clone());
+                    let resolution = prefs.output_resolution;
+                    let _ = ctrl.apply_device_prefs(prefs);
+                    // Final-review finding 3: the output Start carries the
+                    // OutputPreset geometry in a packable format (V4L2 has no
+                    // Bgra8Unorm FourCC; the packer only packs YUYV/NV12) — never
+                    // capture-sized RGBA. Same geometry as the live
+                    // sink/resolution reconfiguration (finding 17).
+                    effects.push(AppEffect::SendOutputCmd(OutputCmd::Start {
+                        sink_id,
+                        layout: Self::output_preset_layout(resolution),
+                    }));
+                    // M5 UX remediation Task 2 (UX-01): note the activation request
+                    // so the CTA shows the transient "Starting…" until the sink is
+                    // confirmed live (cleared in the controller's status poll).
+                    ctrl.note_activation_requested();
+                }
             }
             PanelIntent::CtaStop => {
-                effects.push(AppEffect::SendOutputCmd(OutputCmd::Stop));
+                if ctrl.preview_window_live() {
+                    ctrl.set_preview_window_live(false);
+                    effects.push(AppEffect::ClosePreviewWindow);
+                } else {
+                    effects.push(AppEffect::SendOutputCmd(OutputCmd::Stop));
+                }
             }
             PanelIntent::CopyCommand(command) => {
                 self.copied_until =
@@ -2494,6 +2531,16 @@ impl StudioShell {
         }
     }
 
+    /// The host enumerator currently lists Preview plus real virtual-camera
+    /// sinks, so a non-preview ID is the shell's `has_vcam_sink` signal.
+    fn preview_window_output(&self, ctrl: &AppController) -> bool {
+        let has_vcam_sink = self
+            .sink_ids
+            .iter()
+            .any(|id| id.as_str() != greencam_io::host::PREVIEW_SINK_ID);
+        uses_preview_window_output(ctrl.platform(), has_vcam_sink)
+    }
+
     /// Build the capture request for the current prefs + device.
     fn capture_req(&self, ctrl: &AppController, device_id: String) -> CaptureReq {
         let prefs = ctrl.prefs();
@@ -2517,6 +2564,7 @@ mod shell_tests {
 
     use super::testutil;
     use super::*;
+    use crate::app::controller::Cta;
 
     fn shell_data() -> ShellData {
         ShellData {
@@ -3093,6 +3141,115 @@ mod shell_tests {
         assert!(shell.notice_until.is_none());
         let cfg = ctrl.flush_frame_boundary().expect("add publishes");
         assert_eq!(cfg.layers.len(), 1);
+    }
+
+    #[test]
+    fn preview_window_start_stop_and_close_never_publish_a_sink() {
+        let (_dir, mut ctrl, _shared) =
+            testutil::controller_for_platform(SinkState::Ready, HostPlatform::MacOs);
+        let mut shell = StudioShell::new();
+        shell.sink_ids = vec![greencam_io::host::PREVIEW_SINK_ID.to_owned()];
+
+        let mut effects = Vec::new();
+        shell.dispatch_intent(&mut ctrl, PanelIntent::CtaStart, &mut effects);
+        assert!(matches!(effects.as_slice(), [AppEffect::OpenPreviewWindow]));
+        assert!(ctrl.preview_window_live());
+        assert_eq!(ctrl.cta(), Cta::Stop);
+        assert!(ctrl.active_sink().is_none());
+
+        effects.clear();
+        shell.dispatch_intent(&mut ctrl, PanelIntent::CtaStop, &mut effects);
+        assert!(matches!(
+            effects.as_slice(),
+            [AppEffect::ClosePreviewWindow]
+        ));
+        assert!(!ctrl.preview_window_live());
+        assert_eq!(ctrl.cta(), Cta::Start);
+        assert!(ctrl.active_sink().is_none());
+
+        // A popup Close follows the same state-only transition; Task 4 will
+        // connect the OS close event to this shell setter and effect.
+        ctrl.set_preview_window_live(true);
+        ctrl.set_preview_window_live(false);
+        assert_eq!(ctrl.cta(), Cta::Start);
+        assert!(ctrl.active_sink().is_none());
+    }
+
+    #[test]
+    fn preview_window_activation_yields_to_real_vcam_and_other_platforms() {
+        for platform in [HostPlatform::Linux, HostPlatform::Windows] {
+            let (_dir, mut ctrl, _shared) =
+                testutil::controller_for_platform(SinkState::Ready, platform);
+            let mut shell = StudioShell::new();
+            let mut effects = Vec::new();
+            shell.dispatch_intent(&mut ctrl, PanelIntent::CtaStart, &mut effects);
+            assert!(
+                matches!(
+                    effects.as_slice(),
+                    [AppEffect::SendOutputCmd(OutputCmd::Start { .. })]
+                ),
+                "{platform:?} must retain real output behavior: {effects:?}"
+            );
+            assert!(!ctrl.preview_window_live());
+            assert_eq!(ctrl.cta(), Cta::Starting);
+        }
+
+        let (_dir, mut ctrl, _shared) =
+            testutil::controller_for_platform(SinkState::Ready, HostPlatform::MacOs);
+        let mut shell = StudioShell::new();
+        shell.sink_ids = vec![
+            greencam_io::host::PREVIEW_SINK_ID.to_owned(),
+            "vcam-0".to_owned(),
+        ];
+        let mut effects = Vec::new();
+        shell.dispatch_intent(&mut ctrl, PanelIntent::CtaStart, &mut effects);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [AppEffect::SendOutputCmd(OutputCmd::Start { sink_id, .. })] if sink_id == "vcam-0"
+            ),
+            "a real vcam sink must disable popup mode: {effects:?}"
+        );
+        assert!(!ctrl.preview_window_live());
+        assert_eq!(ctrl.cta(), Cta::Starting);
+    }
+
+    #[test]
+    fn selecting_a_real_sink_closes_the_preview_window_first() {
+        let (_dir, mut ctrl, _shared) =
+            testutil::controller_for_platform(SinkState::Ready, HostPlatform::MacOs);
+        let mut shell = StudioShell::new();
+        shell.sink_ids = vec![greencam_io::host::PREVIEW_SINK_ID.to_owned()];
+        ctrl.set_preview_window_live(true);
+
+        let mut effects = Vec::new();
+        shell.dispatch_intent(
+            &mut ctrl,
+            PanelIntent::SelectSink(Some("vcam-0".to_owned())),
+            &mut effects,
+        );
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [AppEffect::ClosePreviewWindow, AppEffect::SendOutputCmd(OutputCmd::Start { sink_id, .. })]
+                    if sink_id == "vcam-0"
+            ),
+            "Close must precede the real Start: {effects:?}"
+        );
+        assert!(!ctrl.preview_window_live());
+
+        ctrl.set_preview_window_live(true);
+        effects.clear();
+        shell.dispatch_intent(
+            &mut ctrl,
+            PanelIntent::SelectSink(Some(greencam_io::host::PREVIEW_SINK_ID.to_owned())),
+            &mut effects,
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [AppEffect::ClosePreviewWindow]
+        ));
+        assert!(!ctrl.preview_window_live());
     }
 
     /// `CtaStart` carries OutputPreset geometry in a packable format

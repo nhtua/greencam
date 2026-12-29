@@ -12,6 +12,7 @@ pub mod keys;
 pub mod persistence;
 pub mod pipeline;
 pub mod port;
+pub mod preview_window;
 pub mod retry;
 pub mod update_check;
 pub mod view_model;

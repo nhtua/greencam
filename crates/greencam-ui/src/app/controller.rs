@@ -220,6 +220,9 @@ pub struct AppController {
     /// cleared on the next status poll once [`PipelinePort::active_sink`]
     /// reports the sink live or the sink state degrades (activation failed).
     activation_pending: bool,
+    /// M10 popup presentation is live independently of a real output sink.
+    /// This is UI state only; it never publishes an `ActiveSink`.
+    preview_window_live: bool,
     /// Finding 17: the wire codec the capture device ACTUALLY negotiated,
     /// cached from [`PipelinePort::negotiated_wire_format`] on every status
     /// poll — the negotiated-mode display source, never the requested codec.
@@ -325,6 +328,7 @@ impl AppController {
             last_sink: None,
             active_sink: None,
             activation_pending: false,
+            preview_window_live: false,
             negotiated_codec: None,
             last_warnings: None,
             permission: PermissionState::Unknown,
@@ -726,7 +730,7 @@ impl AppController {
         match self.last_sink {
             Some(SinkState::PermissionDenied { .. }) | Some(SinkState::GpuDeviceLost) => Cta::None,
             _ if self.retry.is_active() => Cta::StopRetrying,
-            _ if self.active_sink.is_some() => Cta::Stop,
+            _ if self.active_sink.is_some() || self.preview_window_live => Cta::Stop,
             _ if self.activation_pending => Cta::Starting,
             _ => Cta::Start,
         }
@@ -751,6 +755,29 @@ impl AppController {
     #[must_use]
     pub fn active_sink(&self) -> Option<&ActiveSink> {
         self.active_sink.as_ref()
+    }
+
+    /// Host platform supplied by the shell, without a `target_os` predicate.
+    #[must_use]
+    pub const fn platform(&self) -> HostPlatform {
+        self.platform
+    }
+
+    /// Whether the M10 preview-window presentation is live. This is separate
+    /// from [`Self::active_sink`] and never fabricates a sink identity.
+    #[must_use]
+    pub const fn preview_window_live(&self) -> bool {
+        self.preview_window_live
+    }
+
+    /// Update popup presentation state after the shell opens or closes it.
+    /// The revision bump keeps the CTA and tally from serving stale state.
+    pub fn set_preview_window_live(&mut self, live: bool) {
+        if self.preview_window_live == live {
+            return;
+        }
+        self.preview_window_live = live;
+        self.bump_revision();
     }
 
     /// The wire codec the capture device ACTUALLY negotiated (finding 17),

@@ -2090,6 +2090,10 @@ impl Studio {
                 AppEffect::SendOutputCmd(cmd) => {
                     self.port.with(|p| p.send_output_cmd(cmd));
                 }
+                AppEffect::OpenPreviewWindow | AppEffect::ClosePreviewWindow => {
+                    // Task 4 owns popup window creation/destruction. Task 3
+                    // transports the typed effect and its controller state.
+                }
                 AppEffect::QuitNow => self.exit_with_remembered_size(event_loop),
                 AppEffect::CopyToClipboard(text) => self.ctx.copy_text(text),
                 AppEffect::OpenRvmDirPicker => self.spawn_rvm_picker(),
