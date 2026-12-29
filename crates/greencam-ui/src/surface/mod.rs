@@ -61,6 +61,20 @@ pub enum PresenterSync {
     DeviceRebuild,
 }
 
+/// Combine the main and optional popup generation decisions. A device rebuild
+/// always wins: neither surface may encode until both have fresh handles.
+#[must_use]
+pub fn combine_presenter_sync(main: PresenterSync, popup: Option<PresenterSync>) -> PresenterSync {
+    let popup = popup.unwrap_or(PresenterSync::UpToDate);
+    if main == PresenterSync::DeviceRebuild || popup == PresenterSync::DeviceRebuild {
+        PresenterSync::DeviceRebuild
+    } else if main == PresenterSync::TargetRebind || popup == PresenterSync::TargetRebind {
+        PresenterSync::TargetRebind
+    } else {
+        PresenterSync::UpToDate
+    }
+}
+
 /// Per-tick input the frontend renders from (spec §6.6). The surface size is
 /// in **physical pixels** (OPEN-UI-5: the surface configures in physical
 /// pixels; the frontend multiplies by its own window `scale_factor` and the

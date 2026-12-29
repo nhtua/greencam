@@ -48,6 +48,20 @@ pub fn initial_window_size(preset: OutputPreset, monitor: (u32, u32)) -> Option<
     }
 }
 
+/// Initial popup size, using the preset unchanged when no monitor is usable.
+///
+/// A missing monitor means there is no clamp bound; it must not be replaced
+/// with the preset dimensions and then clamped to 80% of themselves.
+#[must_use]
+pub fn initial_window_size_or_preset(
+    preset: OutputPreset,
+    monitor: Option<(u32, u32)>,
+) -> (u32, u32) {
+    monitor
+        .and_then(|monitor| initial_window_size(preset, monitor))
+        .unwrap_or_else(|| preset.dimensions())
+}
+
 /// Additional horizontal flip required by the popup's output orientation.
 /// Compare is deliberately absent: it changes only the Studio viewport.
 #[must_use]
@@ -113,4 +127,16 @@ pub const fn popup_presents_coalesced_arrival(
     presentable: bool,
 ) -> bool {
     frame_ready && live && !minimized && presentable
+}
+
+/// Whether an expose/resize redraw should re-present the last composited slot.
+/// This is independent of capture arrival, but has the same lifecycle gates.
+#[must_use]
+pub const fn popup_presents_repaint(
+    repaint: bool,
+    live: bool,
+    minimized: bool,
+    presentable: bool,
+) -> bool {
+    repaint && live && !minimized && presentable
 }

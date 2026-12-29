@@ -14,7 +14,9 @@ use winit::dpi::LogicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
-use crate::app::preview_window::{initial_window_size, popup_fit_transform, PREVIEW_WINDOW_TITLE};
+use crate::app::preview_window::{
+    initial_window_size_or_preset, popup_fit_transform, PREVIEW_WINDOW_TITLE,
+};
 use crate::surface::{
     PresenterError, PresenterPort, PreviewPresenter, SurfaceApi, SurfaceFactory, UiRendererBackend,
     WgpuSurfaceApi,
@@ -28,6 +30,14 @@ pub struct PreviewWindow {
 }
 
 impl PreviewWindow {
+    /// Whether the window and its configured surface can accept a blit.
+    /// Minimization is handled separately by the arrival-cadence contract.
+    pub fn has_presentable_surface(&self) -> bool {
+        let window_size = self.window.inner_size();
+        let surface_size = self.presenter.surface_size();
+        window_size.width > 0 && window_size.height > 0 && surface_size.0 > 0 && surface_size.1 > 0
+    }
+
     /// Create a popup at the approved output-preset size, clamped to 80% of
     /// the primary monitor. The caller binds compositor slots after creation.
     pub fn create(
@@ -42,8 +52,7 @@ impl PreviewWindow {
             let size = monitor.size().to_logical::<u32>(monitor.scale_factor());
             (size.width, size.height)
         });
-        let size = initial_window_size(preset, monitor.unwrap_or_else(|| preset.dimensions()))
-            .unwrap_or_else(|| preset.dimensions());
+        let size = initial_window_size_or_preset(preset, monitor);
         let attrs = WindowAttributes::default()
             .with_title(PREVIEW_WINDOW_TITLE)
             .with_inner_size(LogicalSize::new(f64::from(size.0), f64::from(size.1)))

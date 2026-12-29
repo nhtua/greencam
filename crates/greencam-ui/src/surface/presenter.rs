@@ -582,6 +582,7 @@ impl PresenterPort for PreviewPresenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::surface::combine_presenter_sync;
     use greencam_gpu::GpuContext;
 
     /// Headless GPU handles (no window needed — greencam-gpu's own headless
@@ -981,6 +982,33 @@ mod tests {
         );
         assert_eq!(presenter.target_generation(), 2);
         assert_eq!(presenter.sync_generations(1, 2), PresenterSync::UpToDate);
+    }
+
+    #[test]
+    fn dual_presenter_sync_keeps_device_recovery_ahead_of_rebind() {
+        let (device, queue) = headless_gpu();
+        let mut main = PreviewPresenter::new(device.clone(), queue.clone(), None);
+        let mut popup = PreviewPresenter::new(device, queue, None);
+        assert_eq!(main.sync_generations(1, 1), PresenterSync::UpToDate);
+        assert_eq!(popup.sync_generations(1, 1), PresenterSync::UpToDate);
+
+        let main_target = main.sync_generations(1, 2);
+        let popup_target = popup.sync_generations(1, 2);
+        assert_eq!(main_target, PresenterSync::TargetRebind);
+        assert_eq!(popup_target, PresenterSync::TargetRebind);
+        assert_eq!(
+            combine_presenter_sync(main_target, Some(popup_target)),
+            PresenterSync::TargetRebind
+        );
+
+        let main_device = main.sync_generations(2, 2);
+        let popup_device = popup.sync_generations(2, 2);
+        assert_eq!(main_device, PresenterSync::DeviceRebuild);
+        assert_eq!(popup_device, PresenterSync::DeviceRebuild);
+        assert_eq!(
+            combine_presenter_sync(main_device, Some(popup_device)),
+            PresenterSync::DeviceRebuild
+        );
     }
 
     /// Finding 8: a first-sync baseline above generation 1 means the engine
