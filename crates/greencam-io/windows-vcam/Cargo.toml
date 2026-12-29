@@ -2,7 +2,7 @@
 
 [package]
 name = "greencam-media-source"
-version = "2.4.0"
+version = "2.5.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -16,17 +16,17 @@ unsafe_code = "deny"
 
 [dependencies]
 windows = { version = "0.62", features = [
-    "Win32_Foundation",
-    "Win32_System_Com",
-    "Win32_System_Com_StructuredStorage",
-    "Win32_Media_MediaFoundation",
-    "Win32_Media_KernelStreaming",
-    "Win32_Devices_Properties",
-    "Win32_System_Variant",
-    "Win32_System_Registry",
-    "Win32_System_Memory",
-    "Win32_Security",
-    "Win32_Security_Authorization",
-    "Win32_System_Performance",
-    "Win32_System_LibraryLoader",
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_Media_MediaFoundation",
+  "Win32_Media_KernelStreaming",
+  "Win32_Devices_Properties",
+  "Win32_System_Variant",
+  "Win32_System_Registry",
+  "Win32_System_Memory",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_Performance",
+  "Win32_System_LibraryLoader",
 ] }
