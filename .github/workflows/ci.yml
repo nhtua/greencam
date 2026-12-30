@@ -276,3 +276,22 @@ jobs:
 
       - name: Build windows-vcam (release)
         run: cargo build --locked --manifest-path crates/greencam-io/windows-vcam/Cargo.toml --release
+
+  ci-gate:
+    name: CI gate
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [changes, lint-and-docs, clippy, build-tests, test, windows-vcam]
+    steps:
+      - name: Require all non-skipped jobs to succeed
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          results = json.loads(os.environ["RESULTS"])
+          bad = [r for r in results if r not in ("success", "skipped")]
+          print("Upstream results:", results)
+          if bad:
+              sys.exit(1)
+          PY
