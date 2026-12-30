@@ -12,3 +12,5 @@ pub(crate) mod permission;
 pub(crate) mod setup_helper;
 #[cfg(feature = "desktop-shell")]
 pub(crate) mod shell;
+#[cfg(feature = "desktop-shell")]
+pub(crate) mod tray;

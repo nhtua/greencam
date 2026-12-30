@@ -9,6 +9,8 @@ pub mod mjpg;
 #[cfg(feature = "sink-pipewire")]
 pub mod pipewire_output;
 pub mod setup_helper;
+#[cfg(all(feature = "backend-linux", feature = "desktop-shell"))]
+pub(crate) mod tray;
 #[cfg(feature = "backend-linux")]
 pub mod v4l2_output;
 #[cfg(feature = "backend-linux")]

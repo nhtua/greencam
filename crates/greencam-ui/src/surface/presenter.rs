@@ -314,10 +314,10 @@ impl PreviewPresenter {
         }
     }
 
-    /// Attach a live surface (production startup): pick the non-sRGB format
-    /// and present mode from `capabilities`, then configure. Headless tests
-    /// skip this entirely; the pure selection helpers are unit-tested
-    /// directly.
+    /// Attach a live surface (production startup or Wayland tray restore):
+    /// pick the non-sRGB format and present mode from `capabilities`, then
+    /// configure. Headless tests skip this entirely; the pure selection helpers
+    /// are unit-tested directly.
     pub fn attach_surface(
         &mut self,
         surface: Box<dyn SurfaceApi>,
@@ -326,6 +326,22 @@ impl PreviewPresenter {
     ) -> Result<(), PresenterError> {
         self.surface = Some(surface);
         self.select_and_configure(capabilities, size)
+    }
+
+    /// Replace the surface-recreation factory (used when rebuilding the main
+    /// window after hiding to tray on display backends where `set_visible(false)`
+    /// is unsupported, such as Wayland).
+    pub fn set_surface_factory(&mut self, factory: Option<SurfaceFactory>) {
+        self.factory = factory;
+    }
+
+    /// Drop the attached surface and its recreation factory so the underlying
+    /// OS window handle can be destroyed cleanly (for example, hiding to tray
+    /// on Wayland where `winit::Window::set_visible(false)` is a no-op).
+    pub fn detach_surface(&mut self) {
+        self.surface = None;
+        self.factory = None;
+        self.needs_reconfigure = false;
     }
 
     /// Pick format + present mode from capabilities and (re)configure the

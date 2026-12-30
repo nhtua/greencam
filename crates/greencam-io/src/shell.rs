@@ -166,6 +166,175 @@ pub fn bind_quit_target(window: &winit::window::Window) {
     let _ = window;
 }
 
+/// User action triggered from the OS system tray / menu bar icon.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum TrayEvent {
+    /// Restore and focus the main Studio window.
+    Show,
+    /// Exit the application completely (triggers the unsaved-Look check if dirty).
+    Exit,
+}
+
+/// Platform-neutral icon payload passed to [`install_tray`].
+///
+/// Carries both decoded RGBA pixels (Linux StatusNotifierItem ARGB32 pixmap
+/// and Windows Win32 `HICON`) and the encoded PNG bytes (macOS `NSImage`).
+#[derive(Clone, Debug)]
+pub struct TrayIconData {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub png_bytes: &'static [u8],
+}
+
+/// One system-tray context-menu entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum TrayMenuEntry {
+    /// Restore the main Studio window ("Show <app>").
+    ShowApp,
+    /// Visual separator.
+    Separator,
+    /// Exit the application completely ("Quit <app>" on macOS, "Exit" elsewhere).
+    ExitApp,
+}
+
+impl TrayMenuEntry {
+    /// Visible menu label for `app_name` and `platform`.
+    #[must_use]
+    pub fn label(self, app_name: &str, platform: greencam_core::HostPlatform) -> String {
+        match self {
+            Self::ShowApp => format!("Show {app_name}"),
+            Self::Separator => String::new(),
+            Self::ExitApp => match platform {
+                greencam_core::HostPlatform::MacOs => format!("Quit {app_name}"),
+                _ => "Exit".to_owned(),
+            },
+        }
+    }
+
+    /// Event emitted when the user activates this entry (`None` for separators).
+    #[must_use]
+    pub const fn event(self) -> Option<TrayEvent> {
+        match self {
+            Self::ShowApp => Some(TrayEvent::Show),
+            Self::Separator => None,
+            Self::ExitApp => Some(TrayEvent::Exit),
+        }
+    }
+}
+
+const TRAY_MENU: [TrayMenuEntry; 3] = [
+    TrayMenuEntry::ShowApp,
+    TrayMenuEntry::Separator,
+    TrayMenuEntry::ExitApp,
+];
+
+/// Pure description of the system-tray context menu, top to bottom.
+#[must_use]
+pub fn tray_menu_spec() -> &'static [TrayMenuEntry] {
+    &TRAY_MENU
+}
+
+/// Opaque RAII handle for an active OS system tray / menu bar icon.
+///
+/// Dropping this handle removes the tray icon and stops any background tray
+/// event thread cleanly.
+pub struct TrayHandle {
+    #[cfg(all(target_os = "linux", feature = "backend-linux"))]
+    _inner: crate::linux::tray::LinuxTray,
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    _inner: crate::macos::tray::MacOsTray,
+    #[cfg(all(target_os = "windows", feature = "backend-windows"))]
+    _inner: crate::windows::tray::WindowsTray,
+    #[cfg(not(any(
+        all(target_os = "linux", feature = "backend-linux"),
+        all(target_os = "macos", feature = "backend-macos"),
+        all(target_os = "windows", feature = "backend-windows"),
+    )))]
+    _inner: (),
+}
+
+/// Install the OS system tray / menu bar icon.
+///
+/// Returns `None` when no tray host is available (for example headless CI or a
+/// Linux desktop without a `StatusNotifierWatcher`) or if initialization fails.
+/// Callers should only intercept window close-to-tray when this returns `Some`.
+pub fn install_tray(
+    app_name: &str,
+    icon: TrayIconData,
+    on_event: impl Fn(TrayEvent) + Send + Sync + 'static,
+) -> Option<TrayHandle> {
+    let cb: std::sync::Arc<dyn Fn(TrayEvent) + Send + Sync> = std::sync::Arc::new(on_event);
+    #[cfg(all(target_os = "linux", feature = "backend-linux"))]
+    {
+        return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::linux::tray::install(app_name, icon, cb)
+        })) {
+            Ok(Some(inner)) => Some(TrayHandle { _inner: inner }),
+            Ok(None) => None,
+            Err(_) => {
+                greencam_core::gc_error!(
+                    greencam_core::logging::LogChannel::Io,
+                    "Linux tray install panicked"
+                );
+                None
+            }
+        };
+    }
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    {
+        return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::macos::tray::install(app_name, icon, cb)
+        })) {
+            Ok(Some(inner)) => Some(TrayHandle { _inner: inner }),
+            Ok(None) => None,
+            Err(_) => {
+                greencam_core::gc_error!(
+                    greencam_core::logging::LogChannel::Io,
+                    "macOS menu bar tray install panicked"
+                );
+                None
+            }
+        };
+    }
+    #[cfg(all(target_os = "windows", feature = "backend-windows"))]
+    {
+        return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::windows::tray::install(app_name, icon, cb)
+        })) {
+            Ok(Some(inner)) => Some(TrayHandle { _inner: inner }),
+            Ok(None) => None,
+            Err(_) => {
+                greencam_core::gc_error!(
+                    greencam_core::logging::LogChannel::Io,
+                    "Windows tray install panicked"
+                );
+                None
+            }
+        };
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", feature = "backend-linux"),
+        all(target_os = "macos", feature = "backend-macos"),
+        all(target_os = "windows", feature = "backend-windows"),
+    )))]
+    {
+        let _ = (app_name, icon, cb);
+        None
+    }
+}
+
+/// Bring the application to the foreground after restoring from the tray.
+///
+/// On macOS this activates `NSApplication` so the restored window surfaces
+/// above other apps; elsewhere it is a no-op (winit's `focus_window` handles it).
+pub fn activate_app() {
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    {
+        let _ = std::panic::catch_unwind(crate::macos::shell::activate_app);
+    }
+}
+
 /// Displays a fatal startup error before the main window exists. On Windows
 /// this opens a Win32 error dialog (spec §7.3, Task 13); elsewhere it writes
 /// to stderr.
@@ -235,5 +404,37 @@ mod tests {
         assert_eq!(MenuTitle::AboutApp.text("GreenCam"), "About GreenCam");
         assert_eq!(MenuTitle::HideApp.text("GreenCam"), "Hide GreenCam");
         assert_eq!(MenuTitle::Separator.text("GreenCam"), "");
+    }
+
+    #[test]
+    fn tray_menu_spec_has_show_separator_and_platform_exit_labels() {
+        let spec = tray_menu_spec();
+        assert_eq!(
+            spec,
+            [
+                TrayMenuEntry::ShowApp,
+                TrayMenuEntry::Separator,
+                TrayMenuEntry::ExitApp,
+            ]
+        );
+        assert_eq!(TrayMenuEntry::ShowApp.event(), Some(TrayEvent::Show));
+        assert_eq!(TrayMenuEntry::Separator.event(), None);
+        assert_eq!(TrayMenuEntry::ExitApp.event(), Some(TrayEvent::Exit));
+        assert_eq!(
+            TrayMenuEntry::ShowApp.label("GreenCam", greencam_core::HostPlatform::Linux),
+            "Show GreenCam"
+        );
+        assert_eq!(
+            TrayMenuEntry::ExitApp.label("GreenCam", greencam_core::HostPlatform::Linux),
+            "Exit"
+        );
+        assert_eq!(
+            TrayMenuEntry::ExitApp.label("GreenCam", greencam_core::HostPlatform::Windows),
+            "Exit"
+        );
+        assert_eq!(
+            TrayMenuEntry::ExitApp.label("GreenCam", greencam_core::HostPlatform::MacOs),
+            "Quit GreenCam"
+        );
     }
 }
