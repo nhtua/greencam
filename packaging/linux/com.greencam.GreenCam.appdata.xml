@@ -27,6 +27,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="2.5.2" date="2026-12-30">
+      <description>
+        <p>Bundle libxkbcommon-x11 runtime libraries in the Linux AppImage for minimal hosts.</p>
+      </description>
+    </release>
     <release version="2.5.1" date="2026-12-30">
       <description>
         <p>Improve Linux AppImage compatibility (Ubuntu 22.04 glibc baseline), AppImage naming, and AppStream metadata.</p>
