@@ -12,7 +12,7 @@ fail-fast = false
 slow-timeout = { period = "30s", terminate-after = 4 }
 
 [[profile.default.overrides]]
-filter = 'package(greencam-gpu) | binary(gpu_device_lost_ui_recovery) | binary(preview_window) | binary(preview_window_blit) | binary(preview_demo) | binary(combined_presenter) | binary(fixture_declarative_proof_plugins) | binary(fixture_tier2_proof_plugins) | binary(matting_plugins_green_and_virtual_bg)'
+filter = 'package(greencam-gpu) | package(greencam-ui) | binary(fixture_declarative_proof_plugins) | binary(fixture_tier2_proof_plugins) | binary(matting_plugins_green_and_virtual_bg)'
 test-group = "gpu"
 
 [profile.ci]

@@ -58,6 +58,22 @@ Announce the skill you are using, and invoke it **before** exploring, planning, 
 Ponytail is the default on every coding task here. Its one exception is non-negotiable: **never
 make a change smaller by dropping measurement, the per-frame budget, or the plugin ABI.**
 
+## Developer onboarding
+
+1. Run your platform bootstrap script under `scripts/bootstrap/` (`ArchLinux.sh`, `Ubuntu.sh`,
+   `MacOS.sh`, or `Windows.ps1`).
+2. Install the git pre-commit hooks once per clone (activates `.pre-commit-config.yaml` for
+   `rayloc` secret scanning and parallel affected-file tests):
+
+```sh
+pip install pre-commit   # or: brew install pre-commit / cargo install prek
+pre-commit install       # once per clone (or: prek install)
+```
+
+3. *(Optional)* Install `cargo-nextest` (`cargo install cargo-nextest --locked`) for per-test
+   process parallelism matching CI (`.config/nextest.toml`). When absent, `scripts/test-launcher.py`
+   falls back to running matched test binaries concurrently.
+
 ## Git workflow
 
 * One worktree per feature. Prefer `tools.opencode.worktree_create` then `session.move` into it;
@@ -119,18 +135,29 @@ rayloc scan .                # whole directory
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --workspace
+python3 scripts/test-launcher.py   # parallel tests for changed files/crates only
 cargo bench   # compare against the recorded baseline
 python3 scripts/check-docs.py   # metadata block + tables + links + line citations on docs/**.md
 rayloc scan --staged
 ```
 
+* **Do not run the full test suite (`cargo test --workspace` or `scripts/test-launcher.py --all`)
+  in every working session after code changes.** Rely on the `pre-commit` git hook (or run
+  `python3 scripts/test-launcher.py` directly) to execute only the tests related to the changed
+  files/crates in parallel.
+* When only documentation files change (`docs/**`, `README.md`, `AGENTS.md`), both `pre-commit`
+  and `scripts/test-launcher.py` skip Rust tests so feedback stays instant — run
+  `python3 scripts/check-docs.py --strict` only.
+* Reserve full-workspace runs (`python3 scripts/test-launcher.py --all`) for workspace-wide edits
+  (`Cargo.toml`, `Cargo.lock`, `.config/nextest.toml`, `greencam-core`); GitHub Actions
+  (`.github/workflows/ci.yml`) runs the full sharded OS matrix via `cargo-nextest` on PRs and
+  `main`.
+
 Capture, v4l2loopback, PipeWire, and camera-extension tests need real hardware: keep them behind
 `#[ignore]`, put the exact setup command in the test's comment
 (e.g. `sudo modprobe v4l2loopback video_nr=10 exclusive_caps=1`), and unit-test logic against mock
-frames. CI in this repo is exactly one workflow — `docs-status`, the document status writer (see
-[`docs/README.md`](docs/README.md)). Every code gate is still local: a gate skipped locally ships
-unverified, and a green CI tab is not a code gate.
+frames. Local gates still apply before pushing; CI runs the sharded test/lint workflow (`ci.yml`)
+and the document status writer (`docs-status.yml`, see [`docs/README.md`](docs/README.md)).
 
 ## Boundaries
 

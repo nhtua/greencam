@@ -43,15 +43,12 @@ FALLBACK_DEPS: dict[str, set[str]] = {
     },
 }
 
-# Binaries that open wgpu/Vulkan devices; capped to 4 concurrent processes in
-# fallback mode (mirroring `.config/nextest.toml` `[test-groups].gpu`).
-GPU_HEAVY_CRATES = {"greencam-gpu"}
+# Crates/binaries that open wgpu/Vulkan devices; capped to 4 concurrent
+# processes in fallback mode (mirroring `.config/nextest.toml` `[test-groups].gpu`).
+# Running `greencam-ui` binaries with `--test-threads=1` in fallback mode also
+# prevents AMD RADV VRAM OOM and intra-process global-logger races.
+GPU_HEAVY_CRATES = {"greencam-gpu", "greencam-ui"}
 GPU_HEAVY_BINARIES = {
-    "gpu_device_lost_ui_recovery",
-    "preview_window",
-    "preview_window_blit",
-    "preview_demo",
-    "combined_presenter",
     "fixture_declarative_proof_plugins",
     "fixture_tier2_proof_plugins",
     "matting_plugins_green_and_virtual_bg",
