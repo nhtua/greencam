@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Package GreenCam as a self-contained Linux AppImage:
-#   <out_dir>/GreenCam-<version>-linux-<arch>.AppImage
+#   <out_dir>/GreenCam-<version>-<arch>.AppImage
 #
 # Layout inside AppDir:
 #   AppRun                                    execs usr/bin/greencam "$@"
 #   com.greencam.GreenCam.desktop             desktop entry (root + usr/share/applications)
+#   usr/share/metainfo/com.greencam.GreenCam.appdata.xml  AppStream metadata
 #   greencam.png / .DirIcon                   512x512 app icon (root + hicolor theme)
 #   usr/bin/greencam                          stripped release binary (statically linked turbojpeg)
 #   usr/share/greencam/plugins/*.gcplug       bundled first-party plugins (excludes wasm-src/)
@@ -105,6 +106,15 @@ if command -v readelf >/dev/null 2>&1; then
     printf '  - %s\n' "${unexpected_libs[@]}" >&2
     exit 1
   fi
+  if [[ -n "${GREENCAM_MAX_GLIBC:-}" ]]; then
+    max_glibc="$(readelf -W --version-info "$bin_path" \
+      | { grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' || true; } \
+      | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
+    if [[ -n "$max_glibc" ]] && [[ "$(printf '%s\n%s\n' "$GREENCAM_MAX_GLIBC" "$max_glibc" | sort -V | tail -n 1)" != "$GREENCAM_MAX_GLIBC" ]]; then
+      echo "error: $bin_path requires GLIBC_${max_glibc}, exceeding GREENCAM_MAX_GLIBC=${GREENCAM_MAX_GLIBC}" >&2
+      exit 1
+    fi
+  fi
 fi
 
 if [[ -n "$stage_only_dir" ]]; then
@@ -123,6 +133,7 @@ mkdir -p \
   "$appdir/usr/share/greencam/plugins" \
   "$appdir/usr/share/greencam/scripts" \
   "$appdir/usr/share/applications" \
+  "$appdir/usr/share/metainfo" \
   "$appdir/usr/share/icons/hicolor/512x512/apps" \
   "$appdir/usr/share/icons/hicolor/128x128/apps" \
   "$appdir/usr/share/licenses/greencam"
@@ -142,6 +153,8 @@ cp LICENSE "$appdir/usr/share/licenses/greencam/LICENSE"
 desktop_src="packaging/linux/com.greencam.GreenCam.desktop"
 cp "$desktop_src" "$appdir/usr/share/applications/com.greencam.GreenCam.desktop"
 cp "$desktop_src" "$appdir/com.greencam.GreenCam.desktop"
+cp packaging/linux/com.greencam.GreenCam.appdata.xml \
+  "$appdir/usr/share/metainfo/com.greencam.GreenCam.appdata.xml"
 
 cp crates/greencam-ui/assets/icon-512x512.png "$appdir/usr/share/icons/hicolor/512x512/apps/greencam.png"
 cp crates/greencam-ui/assets/icon-128x128.png "$appdir/usr/share/icons/hicolor/128x128/apps/greencam.png"
@@ -158,6 +171,9 @@ chmod 0755 "$appdir/AppRun"
 
 if command -v desktop-file-validate >/dev/null 2>&1; then
   desktop-file-validate "$appdir/com.greencam.GreenCam.desktop"
+fi
+if command -v appstreamcli >/dev/null 2>&1; then
+  appstreamcli validate-tree --no-net "$appdir"
 fi
 "$appdir/AppRun" --help >/dev/null
 
@@ -179,7 +195,7 @@ fi
 
 arch="$(uname -m)"
 mkdir -p "$out_dir"
-out_path="$out_dir/GreenCam-${version}-linux-${arch}.AppImage"
+out_path="$out_dir/GreenCam-${version}-${arch}.AppImage"
 rm -f "$out_path"
 
 # Containers and GitHub-hosted runners often lack FUSE; extract-and-run works everywhere.

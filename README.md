@@ -68,15 +68,15 @@ Download the latest release package for your platform from [**GitHub Releases**]
 
 Best for a single self-contained file that runs across most Linux distributions without installing system packages.
 
-1. Download `GreenCam-<version>-linux-x86_64.AppImage` from [GitHub Releases](https://github.com/nhtua/greencam/releases).
+1. Download `GreenCam-<version>-x86_64.AppImage` from [GitHub Releases](https://github.com/nhtua/greencam/releases).
 2. Make it executable and launch it:
 
 ```sh
-chmod +x GreenCam-<version>-linux-x86_64.AppImage
-./GreenCam-<version>-linux-x86_64.AppImage
+chmod +x GreenCam-<version>-x86_64.AppImage
+./GreenCam-<version>-x86_64.AppImage
 ```
 
-> If your system does not have FUSE installed, run it with `APPIMAGE_EXTRACT_AND_RUN=1 ./GreenCam-<version>-linux-x86_64.AppImage` (or use the portable tarball below).
+> If your system does not have FUSE installed, run it with `APPIMAGE_EXTRACT_AND_RUN=1 ./GreenCam-<version>-x86_64.AppImage` (or use the portable tarball below).
 
 ### Linux — Portable Tarball (`x86_64`)
 
