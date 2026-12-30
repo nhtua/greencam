@@ -143,6 +143,15 @@ pub(crate) fn bind_quit_target(window: &Window) {
     );
 }
 
+/// Bring the app to the foreground when restoring from the menu bar.
+pub(crate) fn activate_app() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+}
+
 /// AppKit selector, key equivalent, and extra modifier mask for one item;
 /// `None` for a separator. Hide Others shares `h` with Hide (Cmd+Opt+H, the
 /// macOS standard); the pure spec carries only Cmd-shortcut characters, so

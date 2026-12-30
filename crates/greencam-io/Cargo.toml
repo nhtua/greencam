@@ -38,8 +38,9 @@ backend-macos = [
     "dep:block2",
 ]
 # M8 (spec §6, decision D6): desktop-shell facade (`src/shell.rs`); macOS
-# AppKit menu in `src/macos/shell.rs`.
-desktop-shell = ["dep:winit", "dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit"]
+# AppKit menu/tray in `src/macos/`, Windows Win32 tray in `src/windows/`,
+# Linux StatusNotifierItem tray (`ksni`, pure Rust over zbus, no GTK3) in `src/linux/`.
+desktop-shell = ["dep:winit", "dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit", "dep:ksni"]
 sink-v4l2loopback = []
 sink-pipewire = ["dep:pipewire"]
 
@@ -55,6 +56,8 @@ libc = { version = "0.2", optional = true }
 nix = { version = "0.30", default-features = false, features = ["ioctl", "poll", "event", "mman", "fs"], optional = true }
 turbojpeg = { version = "1", default-features = false, features = ["pkg-config", "cmake"], optional = true }
 pipewire = { version = "0.10", optional = true }
+# Pure-Rust StatusNotifierItem + DBusMenu tray over zbus 5 (Unlicense, zero GTK3/C deps).
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"], optional = true }
 
 # M8 (spec §4.2): objc2 0.6 family, already locked via winit/wgpu except
 # av-foundation/core-media/core-video. Licenses: objc2, objc2-foundation,
@@ -68,9 +71,11 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
     "block2",
     "NSArray",
+    "NSData",
     "NSDictionary",
     "NSEnumerator",
     "NSError",
+    "NSGeometry",
     "NSNotification",
     "NSObject",
     "NSOperation",
@@ -115,10 +120,16 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSApplication",
+    "NSButton",
+    "NSControl",
     "NSEvent",
+    "NSImage",
     "NSMenu",
     "NSMenuItem",
     "NSResponder",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
     "NSView",
     "NSWindow",
 ], optional = true }
@@ -141,6 +152,8 @@ windows = { version = "0.62", optional = true, features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_LibraryLoader",
     "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

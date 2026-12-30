@@ -153,6 +153,8 @@ pub enum AppEvent {
     },
     /// Background GitHub release check completed.
     UpdateCheckFinished(crate::app::update_check::UpdateCheckResult),
+    /// User clicked an action on the OS system tray / menu bar icon.
+    Tray(greencam_io::shell::TrayEvent),
 }
 
 impl From<egui_winit::accesskit_winit::Event> for AppEvent {
@@ -405,9 +407,9 @@ struct DiagCells {
 /// inside [`UiFrontend::run`]).
 pub struct EguiFrontend {
     ctx: egui::Context,
-    winit: egui_winit::State,
+    winit: Option<egui_winit::State>,
     controller: AppController,
-    window: Arc<Window>,
+    window: Option<Arc<Window>>,
     shell: StudioShell,
     manifests: Vec<PluginManifest>,
     pass: Arc<Mutex<PassState>>,
@@ -442,9 +444,9 @@ impl EguiFrontend {
     ) -> Self {
         Self {
             ctx,
-            winit,
+            winit: Some(winit),
             controller,
-            window,
+            window: Some(window),
             shell: StudioShell::new(),
             manifests,
             pass,
@@ -475,7 +477,25 @@ impl EguiFrontend {
     /// Feed winit window events to egui-winit; returns `true` when egui wants
     /// a repaint (the studio then requests one).
     pub fn on_window_event(&mut self, window: &Window, event: &WindowEvent) -> bool {
-        self.winit.on_window_event(window, event).repaint
+        self.winit
+            .as_mut()
+            .is_some_and(|winit| winit.on_window_event(window, event).repaint)
+    }
+
+    /// Release the window and its `egui_winit::State` (including AccessKit
+    /// adapter) so the OS window can be destroyed while hidden to tray on
+    /// Wayland.
+    pub fn detach_window(&mut self) {
+        self.winit = None;
+        self.window = None;
+        self.pending_platform_output = None;
+    }
+
+    /// Bind a freshly created window and `egui_winit::State` when restoring
+    /// from the tray on Wayland.
+    pub fn attach_window(&mut self, window: Arc<Window>, winit: egui_winit::State) {
+        self.window = Some(window);
+        self.winit = Some(winit);
     }
 
     /// Borrow the owned [`AppController`] for off-pass studio operations
@@ -504,7 +524,9 @@ impl EguiFrontend {
 
     /// An AccessKit `ActionRequest` for this window.
     pub fn on_accesskit_action(&mut self, request: egui::accesskit::ActionRequest) {
-        self.winit.on_accesskit_action_request(request);
+        if let Some(winit) = self.winit.as_mut() {
+            winit.on_accesskit_action_request(request);
+        }
     }
 
     /// Raise the unsaved-Look quit modal (winit `CloseRequested` on dirty).
@@ -530,9 +552,10 @@ impl EguiFrontend {
         if let Some(req) = self.shell.current_window_fit(&self.controller) {
             return Some(req);
         }
+        let window = self.window.as_ref()?;
         let prefs = self.controller.prefs();
-        let logical_width = self.window.inner_size().width as f32
-            / (self.window.scale_factor() as f32 * prefs.ui_scale);
+        let logical_width =
+            window.inner_size().width as f32 / (window.scale_factor() as f32 * prefs.ui_scale);
         Some(initial_window_lock_geometry(prefs, logical_width))
     }
 
@@ -671,9 +694,10 @@ impl EguiFrontend {
     /// Apply the platform output (AccessKit tree, clipboard, cursor icon) —
     /// called by the studio after [`Self::run`] with the live event loop.
     pub fn finish_platform_output(&mut self, window: &Window, event_loop: &ActiveEventLoop) {
-        if let Some(output) = self.pending_platform_output.take() {
-            self.winit
-                .handle_platform_output_with_event_loop(window, event_loop, output);
+        if let (Some(winit), Some(output)) =
+            (self.winit.as_mut(), self.pending_platform_output.take())
+        {
+            winit.handle_platform_output_with_event_loop(window, event_loop, output);
         }
     }
 }
@@ -798,7 +822,10 @@ impl UiFrontend for EguiFrontend {
         strings: &StringTable,
         input: FrameInput,
     ) -> (Vec<UiCommand>, PaintOutput) {
-        let raw_input = self.winit.take_egui_input(&self.window);
+        let (Some(window), Some(winit)) = (self.window.as_ref(), self.winit.as_mut()) else {
+            return (Vec::new(), PaintOutput { painted: false });
+        };
+        let raw_input = winit.take_egui_input(window);
         // F38: refresh the persistent shell data in place (disjoint field
         // borrows); the enumeration fields are rewritten only on re-probe
         // invalidation, never cloned per pass.
@@ -852,7 +879,10 @@ impl UiFrontend for EguiFrontend {
 
         // Tessellate + hand off to the backend over the shared pass state.
         let paint_jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
-        let size = self.window.inner_size();
+        let size = self
+            .window
+            .as_ref()
+            .map_or(winit::dpi::PhysicalSize::new(0, 0), |w| w.inner_size());
         let screen = ScreenDescriptor {
             size_in_pixels: [size.width, size.height],
             pixels_per_point: output.pixels_per_point,
@@ -913,7 +943,12 @@ pub struct EguiAppRunner {
 #[allow(clippy::struct_excessive_bools)]
 struct Studio {
     start: Instant,
-    window: Arc<Window>,
+    /// Main Studio window (`None` while hidden to tray on backends where
+    /// `winit::Window::set_visible(false)` is a no-op, such as Wayland).
+    window: Option<Arc<Window>>,
+    /// Logical window size remembered before destroying the window on Wayland
+    /// hide-to-tray so `[Show]` reopens at the same size and `[Exit]` preserves it.
+    hidden_window_size: Option<[u32; 2]>,
     proxy: EventLoopProxy<AppEvent>,
     port: PortHandle<PipelineSession>,
     presenter: PreviewPresenter,
@@ -932,6 +967,11 @@ struct Studio {
     tdr_pending: bool,
     focused: bool,
     occluded: bool,
+    /// `true` while the main Studio window is hidden to the OS tray / menu bar
+    /// (the virtual-camera pipeline keeps running; main UI presents are skipped).
+    hidden_to_tray: bool,
+    /// Active OS tray / menu bar handle (`None` when the host has no tray).
+    tray: Option<greencam_io::shell::TrayHandle>,
     next_probe: Instant,
     last_sink_state: SinkState,
     preview_slot: PreviewSlot,
@@ -1083,16 +1123,70 @@ fn finish_exit_with_size_save(
     result
 }
 
-/// Decodes the embedded 128×128 app icon once at startup for the OS window
-/// titlebar / taskbar / Alt-Tab switcher.
-fn load_window_icon() -> Option<winit::window::Icon> {
+/// Decodes the embedded 128×128 app icon once at startup for both the OS window
+/// titlebar / taskbar and the system tray / menu bar icon.
+fn load_app_icon() -> Option<(winit::window::Icon, greencam_io::shell::TrayIconData)> {
     const ICON_PNG: &[u8] = include_bytes!("../../../assets/icon-128x128.png");
     let source =
         greencam_gpu::texture::AssetSource::EncodedPngBytes(std::sync::Arc::from(ICON_PNG));
     let decoded =
         greencam_gpu::texture::decode_asset(&source, &greencam_gpu::limits::GpuLimits::default())
             .ok()?;
-    winit::window::Icon::from_rgba(decoded.pixels, decoded.width, decoded.height).ok()
+    let tray_icon = greencam_io::shell::TrayIconData {
+        width: decoded.width,
+        height: decoded.height,
+        rgba: decoded.pixels.clone(),
+        png_bytes: ICON_PNG,
+    };
+    let window_icon =
+        winit::window::Icon::from_rgba(decoded.pixels, decoded.width, decoded.height).ok()?;
+    Some((window_icon, tray_icon))
+}
+
+/// Decision when the user clicks the main Studio window's close button `[x]`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CloseDecision {
+    HideToTray,
+    PromptUnsaved,
+    ExitNow,
+}
+
+fn decide_window_close(has_tray: bool, dirty: bool) -> CloseDecision {
+    if has_tray {
+        CloseDecision::HideToTray
+    } else if dirty {
+        CloseDecision::PromptUnsaved
+    } else {
+        CloseDecision::ExitNow
+    }
+}
+
+/// Whether hiding to tray must destroy and recreate the OS window.
+///
+/// `winit::Window::is_visible()` returns `Some(bool)` on X11, Windows, and
+/// macOS (where `set_visible(false)` hides the window in place), and `None` on
+/// Wayland (where `set_visible(false)` is a no-op because `xdg-shell` has no
+/// hide request).
+fn hide_mode_destroys_window(is_visible: Option<bool>) -> bool {
+    is_visible.is_none()
+}
+
+/// Decision when the user chooses Exit / Quit from the tray or macOS `Cmd+Q`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TrayExitDecision {
+    RestoreAndPromptUnsaved,
+    PromptUnsaved,
+    ExitNow,
+}
+
+fn decide_tray_exit(hidden_to_tray: bool, dirty: bool) -> TrayExitDecision {
+    if !dirty {
+        TrayExitDecision::ExitNow
+    } else if hidden_to_tray {
+        TrayExitDecision::RestoreAndPromptUnsaved
+    } else {
+        TrayExitDecision::PromptUnsaved
+    }
 }
 
 impl Studio {
@@ -1114,8 +1208,10 @@ impl Studio {
         let mut attrs = WindowAttributes::default()
             .with_title(TITLE_CLEAN)
             .with_visible(false);
-        if let Some(icon) = load_window_icon() {
+        let mut tray_icon_data = None;
+        if let Some((icon, tray_icon)) = load_app_icon() {
             attrs = attrs.with_window_icon(Some(icon));
+            tray_icon_data = Some(tray_icon);
         }
         let monitor = event_loop
             .primary_monitor()
@@ -1249,7 +1345,8 @@ impl Studio {
 
         let mut studio = Box::new(Self {
             start: repaint_origin,
-            window: Arc::clone(&window),
+            window: Some(Arc::clone(&window)),
+            hidden_window_size: None,
             proxy,
             port,
             presenter,
@@ -1274,6 +1371,8 @@ impl Studio {
             tdr_pending: false,
             focused: true,
             occluded: false,
+            hidden_to_tray: false,
+            tray: None,
             next_probe: Instant::now() + REPROBE_INTERVAL,
             last_sink_state: SinkState::Ready,
             preview_slot: PreviewSlot::TargetA,
@@ -1302,6 +1401,15 @@ impl Studio {
         studio.maybe_spawn_update_check();
         // Bind Cmd+Q to Studio, not to whichever popup happens to be key.
         greencam_io::shell::bind_quit_target(window.as_ref());
+        // Install the OS tray / menu bar icon after the window and app menu
+        // exist. On macOS this also upgrades Cmd+Q to emit `TrayEvent::Exit`
+        // while `[x]` / `Cmd+W` hides to the menu bar.
+        if let Some(icon_data) = tray_icon_data {
+            let tray_proxy = studio.proxy.clone();
+            studio.tray = greencam_io::shell::install_tray("GreenCam", icon_data, move |ev| {
+                let _ = tray_proxy.send_event(AppEvent::Tray(ev));
+            });
+        }
         Ok(studio)
     }
 
@@ -1370,18 +1478,20 @@ impl Studio {
             }
             return;
         }
-        if self.window.id() != window_id {
+        let Some(window) = self.window.as_ref().cloned() else {
+            return;
+        };
+        if window.id() != window_id {
             return;
         }
-        let repaint = self.frontend.on_window_event(&self.window, &event);
+        let repaint = self.frontend.on_window_event(&window, &event);
         match event {
             WindowEvent::CloseRequested => {
                 let dirty = self.frontend.with_controller(|ctrl| ctrl.is_dirty());
-                if dirty {
-                    // Unsaved-Look quit confirmation modal (the only M5 modal).
-                    self.frontend.request_close();
-                } else {
-                    self.exit_with_remembered_size(event_loop);
+                match decide_window_close(self.tray.is_some(), dirty) {
+                    CloseDecision::HideToTray => self.hide_to_tray(),
+                    CloseDecision::PromptUnsaved => self.frontend.request_close(),
+                    CloseDecision::ExitNow => self.exit_with_remembered_size(event_loop),
                 }
             }
             WindowEvent::Focused(focused) => {
@@ -1462,9 +1572,10 @@ impl Studio {
         req: &WindowFitRequest,
         event_loop: &ActiveEventLoop,
     ) -> Option<(u32, u32)> {
-        let inner = self.window.inner_size();
+        let window = self.window.as_ref()?;
+        let inner = window.inner_size();
         let current = (inner.width, inner.height);
-        let os_scale = self.window.scale_factor() as f32;
+        let os_scale = window.scale_factor() as f32;
         // winit 0.30 exposes the full primary-monitor size, not a work area;
         // Wayland may report no monitor, which means no clamp bound.
         let work_area = event_loop
@@ -1495,6 +1606,7 @@ impl Studio {
 
         let applied = self
             .window
+            .as_ref()?
             .request_inner_size(winit::dpi::PhysicalSize::new(width, height))
             .map(|size| (size.width, size.height));
         if lock_request_has_deferred_echo(applied) {
@@ -1575,7 +1687,7 @@ impl Studio {
                 self.frame_ready = true;
             }
             AppEvent::AccessKit(ev) => {
-                let ours = self.window.id() == ev.window_id;
+                let ours = self.window.as_ref().is_some_and(|w| w.id() == ev.window_id);
                 if ours {
                     match ev.window_event {
                         egui_winit::accesskit_winit::WindowEvent::InitialTreeRequested => {
@@ -1726,6 +1838,25 @@ impl Studio {
                 self.ctx.request_repaint();
             }
             AppEvent::PluginFilePicked { path: None, .. } => {}
+            AppEvent::Tray(greencam_io::shell::TrayEvent::Show) => {
+                self.show_from_tray(event_loop);
+            }
+            AppEvent::Tray(greencam_io::shell::TrayEvent::Exit) => {
+                let dirty = self.frontend.with_controller(|ctrl| ctrl.is_dirty());
+                match decide_tray_exit(self.hidden_to_tray, dirty) {
+                    TrayExitDecision::RestoreAndPromptUnsaved => {
+                        self.show_from_tray(event_loop);
+                        self.frontend.request_close();
+                    }
+                    TrayExitDecision::PromptUnsaved => {
+                        self.frontend.request_close();
+                        self.ctx.request_repaint();
+                    }
+                    TrayExitDecision::ExitNow => {
+                        self.exit_with_remembered_size(event_loop);
+                    }
+                }
+            }
         }
     }
 
@@ -1733,7 +1864,7 @@ impl Studio {
         let now = Instant::now();
         if now >= self.next_probe {
             self.next_probe = now + REPROBE_INTERVAL;
-            if !self.occluded {
+            if !self.occluded && !self.hidden_to_tray {
                 self.reprobe();
             }
         }
@@ -1872,7 +2003,7 @@ impl Studio {
         //    popup, and a popup expose must not run the Studio egui pass.
         let mut popup_due = self.popup_due(arrival, popup_repaint);
         let main_arrival_due = arrival_presents(arrival, &mut self.governor, now);
-        if !should_run_main_ui(arrival, main_repaint, main_arrival_due) {
+        if self.hidden_to_tray || !should_run_main_ui(arrival, main_repaint, main_arrival_due) {
             if popup_due {
                 // The main UI is shed or this is only a popup redraw. Use one
                 // shared UI submit/poll without running main effects.
@@ -1959,8 +2090,9 @@ impl Studio {
         let (_commands, paint) = self.frontend.run(&vm, &strings, input);
         self.diag.ui_cpu_delta_ns =
             Some(u32::try_from(ui_start.elapsed().as_nanos()).unwrap_or(u32::MAX));
-        self.frontend
-            .finish_platform_output(&self.window, event_loop);
+        if let Some(window) = self.window.as_ref() {
+            self.frontend.finish_platform_output(window, event_loop);
+        }
         // Finding F14: feed the folded gate to the cadence governor (arrival
         // ticks only — F11 keeps UI-only ticks ungated), so over-budget frames
         // shed 60→30 at the next arrival gate.
@@ -2192,15 +2324,165 @@ impl Studio {
         }
     }
 
+    /// Hide the main Studio window to the OS tray / menu bar while keeping
+    /// the capture + virtual-camera pipeline running in the background.
+    ///
+    /// On X11, Windows, and macOS (`window.is_visible().is_some()`), hiding is
+    /// an in-place `set_visible(false)`. On Wayland (`is_visible() == None`),
+    /// `winit::Window::set_visible(false)` is a no-op, so we detach the surface
+    /// and drop the window cleanly, recreating it on [`Self::show_from_tray`].
+    fn hide_to_tray(&mut self) {
+        if let Some(window) = self.window.as_ref() {
+            if hide_mode_destroys_window(window.is_visible()) {
+                let size = logical_window_size(window.inner_size(), window.scale_factor());
+                if size[0] > 0 && size[1] > 0 {
+                    self.hidden_window_size = Some(size);
+                }
+                // Drop order matters: release the wgpu::Surface and its
+                // SurfaceFactory closure BEFORE dropping the Arc<Window>.
+                self.presenter.detach_surface();
+                self.frontend.detach_window();
+                self.window = None;
+            } else {
+                window.set_visible(false);
+            }
+        }
+        self.hidden_to_tray = true;
+        self.focused = false;
+        self.update_attention();
+    }
+
+    /// Restore and focus the main Studio window from the OS tray / menu bar.
+    fn show_from_tray(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none() {
+            if let Err(err) = self.recreate_main_window(event_loop) {
+                greencam_core::gc_error!(
+                    greencam_core::LogChannel::Ui,
+                    "failed to recreate Studio window from tray: {err}"
+                );
+                return;
+            }
+        }
+        self.hidden_to_tray = false;
+        if let Some(window) = self.window.as_ref() {
+            window.set_visible(true);
+            window.set_minimized(false);
+            window.focus_window();
+        }
+        greencam_io::shell::activate_app();
+        self.update_attention();
+        self.ctx.request_repaint();
+    }
+
+    /// Rebuild the main Studio window, `wgpu::Surface`, and `egui_winit::State`
+    /// after hiding to tray on Wayland (keeping the running pipeline, GPU
+    /// device/queue, controller, and `egui::Context` intact).
+    fn recreate_main_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let dirty = self.frontend.with_controller(|ctrl| ctrl.is_dirty());
+        let saved_size = self
+            .hidden_window_size
+            .filter(|s| s[0] > 0 && s[1] > 0)
+            .map(|[w, h]| winit::dpi::LogicalSize::new(f64::from(w), f64::from(h)))
+            .or_else(|| {
+                self.frontend
+                    .with_controller(|ctrl| saved_initial_size(ctrl.prefs()))
+            });
+        let monitor = event_loop
+            .primary_monitor()
+            .map(|m| m.size().to_logical::<f64>(m.scale_factor()));
+        let mut attrs = WindowAttributes::default()
+            .with_title(if dirty { TITLE_DIRTY } else { TITLE_CLEAN })
+            .with_visible(false)
+            .with_inner_size(initial_window_size(saved_size, monitor));
+        if let Some((icon, _)) = load_app_icon() {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
+        let window: Arc<Window> = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .map_err(|err| format!("window creation failed: {err}"))?,
+        );
+
+        let (instance, adapter, device, queue) = self.port.with(|p| {
+            let ctx = p.engine().ctx();
+            (
+                ctx.instance().clone(),
+                ctx.adapter().clone(),
+                ctx.device().clone(),
+                ctx.queue().clone(),
+            )
+        });
+        let surface = instance
+            .create_surface(Arc::clone(&window))
+            .map_err(|err| format!("surface creation failed: {err}"))?;
+        let caps = surface.get_capabilities(&adapter);
+        let size = window.inner_size();
+
+        let prev_format = self.presenter.surface_format();
+        let window_for_factory = Arc::clone(&window);
+        let factory: SurfaceFactory = Box::new(move || {
+            instance
+                .create_surface(Arc::clone(&window_for_factory))
+                .map(|s| Box::new(WgpuSurfaceApi::new(s)) as Box<dyn SurfaceApi>)
+                .map_err(|err| PresenterError::SurfaceCreation(err.to_string()))
+        });
+        self.presenter.set_surface_factory(Some(factory));
+        self.presenter
+            .attach_surface(
+                Box::new(WgpuSurfaceApi::new(surface)),
+                &caps,
+                (size.width, size.height),
+            )
+            .map_err(|err| format!("surface configure failed: {err}"))?;
+        if self.presenter.surface_format() != prev_format {
+            self.backend
+                .rebuild_on_device_lost(&device, &queue, self.presenter.surface_format());
+        }
+
+        let mut winit_state = egui_winit::State::new(
+            self.ctx.clone(),
+            ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            Some(device.limits().max_texture_dimension_2d as usize),
+        );
+        winit_state.init_accesskit(event_loop, &window, self.proxy.clone());
+        self.frontend
+            .attach_window(Arc::clone(&window), winit_state);
+        self.window = Some(window);
+        self.needs_first_paint = true;
+        self.focused = true;
+        self.occluded = false;
+        let _ = self.rebind_preview_slots();
+        Ok(())
+    }
+
     /// Save the final inner size in logical points (UI-2), report a failure,
     /// then exit either way.
     fn exit_with_remembered_size(&mut self, event_loop: &ActiveEventLoop) {
+        // Remove the tray icon immediately before exiting the event loop.
+        self.tray.take();
         if self.preview_window.is_some() {
             self.close_preview_window();
         }
-        let size = logical_window_size(self.window.inner_size(), self.window.scale_factor());
+        let (skip_size_save, size) = match self.window.as_ref() {
+            Some(window) => {
+                let size = logical_window_size(window.inner_size(), window.scale_factor());
+                let skip = if self.hidden_to_tray {
+                    Some(true)
+                } else {
+                    window.is_minimized()
+                };
+                (skip, size)
+            }
+            None => match self.hidden_window_size {
+                Some(size) => (Some(false), size),
+                None => (Some(true), [0, 0]),
+            },
+        };
         let result = finish_exit_with_size_save(
-            self.window.is_minimized(),
+            skip_size_save,
             size,
             |size| {
                 self.frontend
@@ -2421,7 +2703,7 @@ impl Studio {
     }
 
     fn attention(&self) -> WindowAttention {
-        if self.occluded {
+        if self.occluded || self.hidden_to_tray {
             WindowAttention::Occluded
         } else if self.focused {
             WindowAttention::Focused
@@ -2431,9 +2713,11 @@ impl Studio {
     }
 
     fn update_window_title(&mut self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
         let dirty = self.frontend.with_controller(|ctrl| ctrl.is_dirty());
-        self.window
-            .set_title(if dirty { TITLE_DIRTY } else { TITLE_CLEAN });
+        window.set_title(if dirty { TITLE_DIRTY } else { TITLE_CLEAN });
     }
 
     /// Whether a surface configure must wait for the device handover. The
@@ -2527,7 +2811,6 @@ impl Studio {
             let ctx = p.engine().ctx();
             (ctx.device().clone(), ctx.queue().clone())
         });
-        let main_size = self.window.inner_size();
         self.presenter.reconfigure_for_tdr(
             device.clone(),
             queue.clone(),
@@ -2536,8 +2819,11 @@ impl Studio {
         );
         // A resize event during recovery deferred its configure. Apply the
         // latest size only after the presenter has adopted the new device.
-        self.presenter
-            .reconfigure_for_size((main_size.width, main_size.height));
+        if let Some(window) = self.window.as_ref() {
+            let main_size = window.inner_size();
+            self.presenter
+                .reconfigure_for_size((main_size.width, main_size.height));
+        }
         self.backend
             .rebuild_on_device_lost(&device, &queue, self.presenter.surface_format());
         if let Some(popup) = self.preview_window.as_mut() {
@@ -3106,6 +3392,38 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(exited, "a save failure must not block quit");
+    }
+
+    #[test]
+    fn window_close_hides_to_tray_when_available_and_falls_back_when_absent() {
+        assert_eq!(decide_window_close(true, false), CloseDecision::HideToTray);
+        assert_eq!(decide_window_close(true, true), CloseDecision::HideToTray);
+        assert_eq!(decide_window_close(false, false), CloseDecision::ExitNow);
+        assert_eq!(
+            decide_window_close(false, true),
+            CloseDecision::PromptUnsaved
+        );
+    }
+
+    #[test]
+    fn tray_exit_restores_hidden_window_before_prompting_unsaved_look() {
+        assert_eq!(decide_tray_exit(true, false), TrayExitDecision::ExitNow);
+        assert_eq!(decide_tray_exit(false, false), TrayExitDecision::ExitNow);
+        assert_eq!(
+            decide_tray_exit(false, true),
+            TrayExitDecision::PromptUnsaved
+        );
+        assert_eq!(
+            decide_tray_exit(true, true),
+            TrayExitDecision::RestoreAndPromptUnsaved
+        );
+    }
+
+    #[test]
+    fn wayland_unknown_visibility_destroys_window_on_hide_while_other_backends_hide_in_place() {
+        assert!(hide_mode_destroys_window(None));
+        assert!(!hide_mode_destroys_window(Some(true)));
+        assert!(!hide_mode_destroys_window(Some(false)));
     }
 
     /// Finding 11: counts presents through the window's real wake decision
