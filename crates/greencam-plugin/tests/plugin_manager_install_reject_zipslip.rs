@@ -127,42 +127,84 @@ fn assert_staging_empty_and_plugins_untouched(plugins_dir: &Path) {
     );
 }
 
+struct MockArchiveServer {
+    base: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for MockArchiveServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(addr) = self
+            .base
+            .strip_prefix("http://")
+            .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+        {
+            let _ = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(50));
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn spawn_single_archive_server(
     zip_bytes: Vec<u8>,
     extra_headers: Vec<(String, String)>,
-) -> (String, thread::JoinHandle<()>) {
+) -> MockArchiveServer {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let base = format!("http://{addr}");
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_bg = std::sync::Arc::clone(&stop);
     let handle = thread::spawn(move || {
-        if let Ok((mut stream, _)) = listener.accept() {
+        let mut served_archive = false;
+        while let Ok((mut stream, _)) = listener.accept() {
+            if stop_bg.load(Ordering::Acquire) {
+                break;
+            }
             let mut req_buf = [0u8; 4096];
             let _ = stream.read(&mut req_buf);
-            let mut head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n",
-                zip_bytes.len()
-            );
-            for (k, v) in extra_headers {
-                head.push_str(&format!("{k}: {v}\r\n"));
+            // Serve the archive on the first request and immediately return 404 for
+            // follow-up requests (e.g. best-effort `info/refs`) so Windows never waits
+            // ~2s on TCP connect retries against a closed loopback port.
+            if !served_archive {
+                served_archive = true;
+                let mut head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    zip_bytes.len()
+                );
+                for (k, v) in &extra_headers {
+                    head.push_str(&format!("{k}: {v}\r\n"));
+                }
+                head.push_str("\r\n");
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&zip_bytes);
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
             }
-            head.push_str("\r\n");
-            let _ = stream.write_all(head.as_bytes());
-            let _ = stream.write_all(&zip_bytes);
             let _ = stream.flush();
         }
     });
-    (base, handle)
+    MockArchiveServer {
+        base,
+        stop,
+        handle: Some(handle),
+    }
 }
 
 fn install_expect_failure(zip_bytes: Vec<u8>, bundled_ids: Vec<String>, label: &str) -> String {
     let tmp = TempDir::new(label);
     let plugins_dir = tmp.0.join("plugins");
     fs::create_dir_all(&plugins_dir).unwrap();
-    let (base, server) = spawn_single_archive_server(zip_bytes, Vec::new());
+    let server = spawn_single_archive_server(zip_bytes, Vec::new());
 
-    let mut mgr = PluginManager::new_for_test(plugins_dir.clone(), bundled_ids, &base);
+    let mut mgr = PluginManager::new_for_test(plugins_dir.clone(), bundled_ids, &server.base);
     let job_id = mgr
-        .start_install_from_url(format!("{base}/acme/bad/tree/main"), None)
+        .start_install_from_url(format!("{}/acme/bad/tree/main", server.base), None)
         .unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -186,7 +228,7 @@ fn install_expect_failure(zip_bytes: Vec<u8>, bundled_ids: Vec<String>, label: &
     }
 
     drop(mgr);
-    let _ = server.join();
+    drop(server);
 
     let err = failure.unwrap_or_else(|| panic!("case {label} did not emit Failed"));
     assert_staging_empty_and_plugins_untouched(&plugins_dir);

@@ -228,6 +228,11 @@ impl GpuContext {
         self.adapter.get_info()
     }
 
+    /// Returns `true` when the selected adapter is a CPU software rasterizer (e.g. WARP, lavapipe).
+    pub fn is_software_adapter(&self) -> bool {
+        self.adapter.get_info().device_type == wgpu::DeviceType::Cpu
+    }
+
     /// Whether the render thread observed a device loss — a real callback with a non-`Destroyed`
     /// reason, or [`Self::simulate_device_lost`] in headless CI.
     pub fn is_device_lost(&self) -> bool {

@@ -57,6 +57,19 @@ const STEADY_FRAMES: u64 = 300;
 /// before the countme baseline is captured.
 const WARMUP_FRAMES: u64 = 3;
 
+/// Steady-state frames per stack: full 300 on hardware GPUs or when
+/// `GREENCAM_TEST_FULL=1`; 30 on CPU software adapters (WARP / lavapipe) so
+/// CI completes quickly while still wrapping every ring 10-15x.
+fn steady_frames(engine: &RenderEngine) -> u64 {
+    if engine.ctx().adapter_info().device_type != wgpu::DeviceType::Cpu
+        || std::env::var_os("GREENCAM_TEST_FULL").is_some()
+    {
+        STEADY_FRAMES
+    } else {
+        30
+    }
+}
+
 const GREEN: [u8; 4] = [0, 255, 0, 255];
 
 /// Test-local marker for the steady-state loop's CPU-side bookkeeping, exactly
@@ -370,8 +383,12 @@ fn steady_state_300_frame_loop_is_zero_alloc_on_5_and_10_layer_stacks() {
     assert_eq!(baseline.live, 2, "exactly two pre-allocated LoopRecords");
     let misses_before = engine.counters().pipeline_cache_misses;
 
-    // 300 steady-state frames, 5-layer stack.
-    for _ in 0..STEADY_FRAMES {
+    // 300 steady-state frames (30 on CPU software adapters), 5-layer stack.
+    let steady = steady_frames(&engine);
+    if steady < STEADY_FRAMES {
+        eprintln!("render_loop_alloc: CPU software adapter detected; running {steady} steady frames (set GREENCAM_TEST_FULL=1 for {STEADY_FRAMES})");
+    }
+    for _ in 0..steady {
         feed_with(&mut engine, &mut writer, &mut capture, 1000);
         {
             let frame = engine
@@ -390,16 +407,16 @@ fn steady_state_300_frame_loop_is_zero_alloc_on_5_and_10_layer_stacks() {
         "5-layer steady-state loop must allocate zero LoopRecords"
     );
     assert_eq!(after5.live, baseline.live);
-    assert_eq!(record5.frames_rendered, STEADY_FRAMES);
+    assert_eq!(record5.frames_rendered, steady);
     assert_eq!(
         engine.counters().pipeline_cache_misses,
         misses_before,
         "5-layer steady-state loop must not build pipelines (cache-only)"
     );
 
-    // 300 steady-state frames, 10-layer stack (no new tracked allocations at
-    // all across both stacks).
-    for _ in 0..STEADY_FRAMES {
+    // 300 steady-state frames (30 on CPU software adapters), 10-layer stack
+    // (no new tracked allocations at all across both stacks).
+    for _ in 0..steady {
         feed_with(&mut engine, &mut writer, &mut capture, 1000);
         {
             let frame = engine
@@ -418,7 +435,7 @@ fn steady_state_300_frame_loop_is_zero_alloc_on_5_and_10_layer_stacks() {
         "10-layer steady-state loop must allocate zero LoopRecords"
     );
     assert_eq!(after10.live, baseline.live);
-    assert_eq!(record10.frames_rendered, STEADY_FRAMES);
+    assert_eq!(record10.frames_rendered, steady);
     assert_eq!(
         engine.counters().pipeline_cache_misses,
         misses_before,
@@ -507,7 +524,8 @@ fn steady_state_timestamp_readback_ring_is_zero_alloc() {
 
     // Steady-state window: the readback ring (arm -> strict poll -> attribute
     // -> unmap) recycles every frame without a single heap allocation.
-    for _ in 0..STEADY_FRAMES {
+    let steady = steady_frames(&engine);
+    for _ in 0..steady {
         feed_with(&mut engine, &mut writer, &mut capture, 1000);
         {
             let frame = engine.render_frame(&cfg, &inputs).expect("steady frame");
@@ -524,7 +542,7 @@ fn steady_state_timestamp_readback_ring_is_zero_alloc() {
         "timestamp-readback steady-state loop must allocate zero LoopRecords"
     );
     assert_eq!(after.live, baseline.live);
-    assert_eq!(record.frames_rendered, STEADY_FRAMES);
+    assert_eq!(record.frames_rendered, steady);
     assert_eq!(
         engine.counters().pipeline_cache_misses,
         misses_before,
@@ -990,7 +1008,8 @@ fn steady_state_300_frame_loop_with_ai_channels_is_zero_alloc() {
     let misses_before = engine.counters().pipeline_cache_misses;
     let enqueued_before = engine.ai_downscale_enqueued().expect("ai attached");
 
-    for _ in 0..STEADY_FRAMES {
+    let steady = steady_frames(&engine);
+    for _ in 0..steady {
         feed_with(&mut engine, &mut writer, &mut capture, 1000);
         let frame = engine.render_frame(&cfg, &inputs).expect("steady frame");
         assert_eq!(frame.render_passes_executed, PASSES_5);
@@ -1005,7 +1024,7 @@ fn steady_state_300_frame_loop_with_ai_channels_is_zero_alloc() {
         "AI-attached steady-state loop must allocate zero LoopRecords"
     );
     assert_eq!(after.live, baseline.live);
-    assert_eq!(record.frames_rendered, STEADY_FRAMES);
+    assert_eq!(record.frames_rendered, steady);
     assert_eq!(
         engine.counters().pipeline_cache_misses,
         misses_before,

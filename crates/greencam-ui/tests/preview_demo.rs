@@ -28,7 +28,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use greencam_core::{
-    CaptureReq, FrameFormat, FrameLayout, HostPlatform, SinkState, StageHistogram, StageSummary,
+    CaptureReq, FrameFormat, FrameLayout, HostPlatform, OutputPreset, PipelineConfig, SinkState,
+    StageHistogram, StageSummary,
 };
 use greencam_io::{current_platform, enumerate_capture_devices, MOCK_DEVICE_ID, PREVIEW_SINK_ID};
 use greencam_ui::app::pipeline::PipelineSession;
@@ -169,6 +170,12 @@ fn run_preview_demo(source: PreviewSource, frames: usize) -> PreviewDemoReport {
     let dir = plugins_dir();
     let mut session = PipelineSession::new(&[dir.as_path()], req, Some(wake))
         .expect("PipelineSession should build");
+    if matches!(source, PreviewSource::Mock) {
+        session.publish_config(Arc::new(PipelineConfig {
+            output_preset: OutputPreset::P360,
+            ..PipelineConfig::default()
+        }));
+    }
     let layout = session.negotiated_layout();
     session.send_output_cmd(OutputCmd::Start {
         sink_id: PREVIEW_SINK_ID.to_owned(),

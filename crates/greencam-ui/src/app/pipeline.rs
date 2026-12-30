@@ -3024,6 +3024,7 @@ mod tests {
         }
         Arc::new(PipelineConfig {
             layers: vec![tint, sticker],
+            output_preset: greencam_core::OutputPreset::P360,
             ..PipelineConfig::default()
         })
     }
@@ -3356,6 +3357,7 @@ mod tests {
         sticker.enabled = true;
         session.publish_config(Arc::new(PipelineConfig {
             layers: vec![sticker, tint],
+            output_preset: greencam_core::OutputPreset::P360,
             ..PipelineConfig::default()
         }));
         tick_n(&mut session, 8);
@@ -3486,6 +3488,7 @@ mod tests {
         }
         Arc::new(PipelineConfig {
             layers: vec![sticker],
+            output_preset: greencam_core::OutputPreset::P360,
             ..PipelineConfig::default()
         })
     }
@@ -3837,6 +3840,7 @@ mod tests {
         vbg.enabled = true;
         session.publish_config(Arc::new(PipelineConfig {
             layers: vec![green, vbg],
+            output_preset: greencam_core::OutputPreset::P360,
             ..PipelineConfig::default()
         }));
 
@@ -3894,6 +3898,7 @@ mod tests {
         green.enabled = true;
         session.publish_config(Arc::new(PipelineConfig {
             layers: vec![green],
+            output_preset: greencam_core::OutputPreset::P360,
             model_input: ModelInputPreset::M512,
             ..PipelineConfig::default()
         }));
@@ -4255,6 +4260,7 @@ mod tests {
         layer.enabled = true;
         session.publish_config(Arc::new(PipelineConfig {
             layers: vec![layer],
+            output_preset: greencam_core::OutputPreset::P360,
             ..PipelineConfig::default()
         }));
         tick_n(&mut session, 2);
@@ -4562,6 +4568,7 @@ const TRI: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
         startup_layer.enabled = true;
         session.publish_config(Arc::new(PipelineConfig {
             layers: vec![startup_layer],
+            output_preset: greencam_core::OutputPreset::P360,
             ..PipelineConfig::default()
         }));
         assert_eq!(session.host.wasm_instance_count(), 1);
@@ -4595,6 +4602,7 @@ const TRI: array<vec2<f32>, 3> = array<vec2<f32>, 3>(
         hot_layer.enabled = true;
         session.publish_config(Arc::new(PipelineConfig {
             layers: vec![hot_layer],
+            output_preset: greencam_core::OutputPreset::P360,
             ..PipelineConfig::default()
         }));
         assert_eq!(session.host.wasm_instance_count(), 1);

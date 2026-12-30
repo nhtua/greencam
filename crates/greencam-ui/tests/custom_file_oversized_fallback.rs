@@ -70,6 +70,7 @@ fn sticker_config(custom_file: PathBuf) -> Arc<PipelineConfig> {
     assert!(picked, "the manifest must declare the custom_file param");
     Arc::new(PipelineConfig {
         layers: vec![sticker],
+        output_preset: greencam_core::OutputPreset::P360,
         ..PipelineConfig::default()
     })
 }

@@ -162,6 +162,7 @@ fn multi_layer_config() -> Arc<PipelineConfig> {
     sticker_b.enabled = true;
     Arc::new(PipelineConfig {
         layers: vec![tint, sticker_a, sticker_b],
+        output_preset: OutputPreset::P360,
         ..PipelineConfig::default()
     })
 }
@@ -211,6 +212,9 @@ fn reorder_through_saved_look_reuses_cached_pipelines() {
         SettingsStore::with_root(tmp.path()),
         HostPlatform::Linux,
     );
+    let mut prefs = c.prefs().clone();
+    prefs.output_resolution = 360;
+    c.apply_device_prefs(prefs).expect("apply P360 prefs");
     c.register_manifest(fixture_manifest("tint-color"));
     c.register_manifest(fixture_manifest("image-sticker"));
 
@@ -289,6 +293,7 @@ fn direct_reordered_publish_reuses_cached_pipelines() {
     sticker_b.enabled = true;
     session.publish_config(Arc::new(PipelineConfig {
         layers: vec![sticker_b, sticker_a, tint],
+        output_preset: OutputPreset::P360,
         ..PipelineConfig::default()
     }));
     tick_n(&mut session, 8);

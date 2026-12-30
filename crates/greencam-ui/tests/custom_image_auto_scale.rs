@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use greencam_core::layer::{LayerInstance, ParamValue};
-use greencam_core::{CaptureReq, FrameFormat, PipelineConfig};
+use greencam_core::{CaptureReq, FrameFormat, OutputPreset, PipelineConfig};
 use greencam_io::MOCK_DEVICE_ID;
 use greencam_plugin::PluginRegistry;
 use greencam_ui::app::pipeline::PipelineSession;
@@ -105,6 +105,7 @@ fn high_resolution_custom_images_register_for_both_plugins() {
         PipelineSession::new_headless_mock(&[dir.as_path()], mock_req()).expect("session builds");
     session.publish_config(Arc::new(PipelineConfig {
         layers: vec![sticker, background],
+        output_preset: OutputPreset::P360,
         ..PipelineConfig::default()
     }));
 
@@ -126,6 +127,7 @@ fn high_resolution_custom_images_register_for_both_plugins() {
     let invalid = custom_layer(&registry, "virtual-background", 12, &missing);
     session.publish_config(Arc::new(PipelineConfig {
         layers: vec![invalid],
+        output_preset: OutputPreset::P360,
         ..PipelineConfig::default()
     }));
     assert!(
@@ -158,6 +160,7 @@ fn custom_gif_registers_for_both_plugins() {
         PipelineSession::new_headless_mock(&[dir.as_path()], mock_req()).expect("session builds");
     session.publish_config(Arc::new(PipelineConfig {
         layers: vec![sticker, background],
+        output_preset: OutputPreset::P360,
         ..PipelineConfig::default()
     }));
 

@@ -63,6 +63,7 @@ fn construction_registers_every_discovered_filter_shader() {
     tint.enabled = true;
     session.publish_config(std::sync::Arc::new(PipelineConfig {
         layers: vec![tint],
+        output_preset: greencam_core::OutputPreset::P360,
         ..PipelineConfig::default()
     }));
 

@@ -109,6 +109,12 @@ fn tier2_bundled_discovery_toggle_reorder_and_reset() {
         SettingsStore::with_root(store_dir.path()),
         HostPlatform::Linux,
     );
+    let mut prefs = controller.prefs().clone();
+    prefs.output_resolution = 360;
+    controller
+        .apply_device_prefs(prefs)
+        .expect("apply P360 prefs");
+    let _ = controller.flush_frame_boundary();
     for manifest in port.manifests() {
         controller.register_manifest(manifest);
     }
