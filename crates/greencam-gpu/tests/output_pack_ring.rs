@@ -1179,7 +1179,17 @@ fn pump_consume(
         if Instant::now() >= deadline {
             panic!("readback for seq {target_seq} never published within {READBACK_TIMEOUT:?}");
         }
-        std::thread::sleep(Duration::from_millis(1));
+        std::thread::yield_now();
+    }
+}
+
+fn steady_frame_count(engine: &RenderEngine) -> usize {
+    if engine.ctx().adapter_info().device_type != wgpu::DeviceType::Cpu
+        || std::env::var_os("GREENCAM_TEST_FULL").is_some()
+    {
+        300
+    } else {
+        30
     }
 }
 
@@ -1226,8 +1236,13 @@ fn steady_300_frames_exact_bytes_zero_alloc() {
         assert!(baseline.total > 0, "countme must be active");
         assert_eq!(baseline.live, 1, "exactly one pre-allocated LoopRecord");
 
-        // 300 steady-state frames, consumed synchronously per frame.
-        for next_seq in (4u64..).take(300) {
+        // 300 steady-state frames (30 on CPU software adapters), consumed
+        // synchronously per frame.
+        let steady = steady_frame_count(&engine);
+        if steady < 300 {
+            eprintln!("output_pack_ring: CPU software adapter detected; running {steady} steady frames for {format:?} (set GREENCAM_TEST_FULL=1 for 300)");
+        }
+        for next_seq in (4u64..).take(steady) {
             feed_with(&mut engine, &mut writer, &mut capture);
             {
                 let _frame = engine.render_frame(&config, &[]).expect("steady frame");

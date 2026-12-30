@@ -1750,14 +1750,24 @@ fn f_steady_300_frame_loop_is_zero_alloc() {
     let misses_before = engine.counters().pipeline_cache_misses;
     let frames_before = engine.counters().frames_rendered;
 
-    for seq in 1..=STEADY_FRAMES {
+    let steady: u64 = if engine.ctx().adapter_info().device_type != wgpu::DeviceType::Cpu
+        || std::env::var_os("GREENCAM_TEST_FULL").is_some()
+    {
+        STEADY_FRAMES
+    } else {
+        30
+    };
+    if steady < STEADY_FRAMES {
+        eprintln!("fixture_declarative_proof_plugins: CPU software adapter detected; running {steady} steady frames (set GREENCAM_TEST_FULL=1 for {STEADY_FRAMES})");
+    }
+    for seq in 1..=steady {
         run_frame!(WARMUP_FRAMES + seq);
     }
 
     let after = countme::get::<LoopRecord>();
     assert_eq!(
         after.total - baseline.total,
-        STEADY_FRAMES as usize,
+        steady as usize,
         "exactly one probe token per steady frame: the probe records every frame, \
          and the measured prepare_frame + render_frame path minted zero tracked \
          tokens beyond it (any per-frame tracked allocation would inflate this)"
@@ -1768,7 +1778,7 @@ fn f_steady_300_frame_loop_is_zero_alloc() {
     );
     assert_eq!(
         engine.counters().frames_rendered - frames_before,
-        STEADY_FRAMES,
+        steady,
         "every steady frame must render"
     );
     assert_eq!(

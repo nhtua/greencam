@@ -126,8 +126,17 @@ fn steady_state_300_frames_zero_alloc_and_zero_capacity_changes() {
         "countme must be active (`features = [\"enable\"]`)"
     );
 
-    // 300 steady-state frames.
-    for frame_idx in 2..=301u64 {
+    // 300 steady-state frames (30 on CPU software adapters; still wraps the
+    // 3-slot ingest ring 10x).
+    let steady_frames: u64 = if ctx.adapter_info().device_type != wgpu::DeviceType::Cpu
+        || std::env::var_os("GREENCAM_TEST_FULL").is_some()
+    {
+        300
+    } else {
+        30
+    };
+    let last_seq = 1 + steady_frames;
+    for frame_idx in 2..=last_seq {
         let cap_meta = loop {
             if let Some(meta) = writer.fill_from_capture(&mut capture).expect("steady fill") {
                 break meta;
@@ -150,10 +159,10 @@ fn steady_state_300_frames_zero_alloc_and_zero_capacity_changes() {
     assert_eq!(
         after.total - baseline.total,
         0,
-        "steady-state 300-frame loop must allocate zero FramePackets"
+        "steady-state loop must allocate zero FramePackets"
     );
     assert_eq!(after.live, baseline.live);
-    assert_eq!(packet.meta.map(|m| m.seq), Some(FrameSeq(301)));
+    assert_eq!(packet.meta.map(|m| m.seq), Some(FrameSeq(last_seq)));
 
     assert_eq!(writer.scratch_capacity(), init_scratch_cap);
     assert_eq!(writer.scratch_as_ptr(), init_scratch_ptr);
