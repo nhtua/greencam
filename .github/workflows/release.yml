@@ -113,6 +113,8 @@ jobs:
   build-windows:
     name: Build Windows MSI (x86_64)
     runs-on: windows-latest
+    outputs:
+      unsigned-artifact-id: ${{ steps.upload-unsigned-msi.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -141,26 +143,65 @@ jobs:
           wix msi validate $msi
           if ($LASTEXITCODE -ne 0) { throw "wix msi validate failed with exit code $LASTEXITCODE" }
 
-      - name: Upload Windows MSI workflow artifact
+      - name: Upload unsigned Windows MSI for SignPath
+        id: upload-unsigned-msi
+        uses: actions/upload-artifact@v4
+        with:
+          name: greencam-windows-x86_64-unsigned
+          path: dist/*.msi
+          if-no-files-found: error
+
+  sign-windows:
+    name: Sign Windows MSI with SignPath
+    needs: [build-windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Submit Windows MSI signing request to SignPath
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          github-artifact-id: ${{ needs.build-windows.outputs.unsigned-artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist-signed
+
+      - name: Upload signed Windows MSI workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: greencam-windows-x86_64
-          path: dist/*.msi
+          path: dist-signed/*.msi
           if-no-files-found: error
 
   publish:
     name: Attach artifacts to GitHub Release
-    needs: [build-linux, build-macos, build-windows]
+    needs: [build-linux, build-macos, sign-windows]
     if: github.event_name == 'release' || inputs.tag != ''
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - name: Download built release artifacts
+      - name: Download Linux workflow artifact
         uses: actions/download-artifact@v4
         with:
+          name: greencam-linux-x86_64
           path: dist
-          merge-multiple: true
+
+      - name: Download macOS workflow artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: greencam-macos-arm64
+          path: dist
+
+      - name: Download signed Windows workflow artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: greencam-windows-x86_64
+          path: dist
 
       - name: Generate SHA-256 checksums
         run: |
