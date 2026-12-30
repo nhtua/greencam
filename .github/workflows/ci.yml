@@ -145,8 +145,8 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-  build-tests:
-    name: Build test archive (${{ matrix.os }})
+  parallel-test:
+    name: Parallel tests (${{ matrix.os }})
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
     strategy:
@@ -167,54 +167,13 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 
-      - name: Install Linux build dependencies
+      - name: Install Linux build and headless Vulkan dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake nasm pkg-config
+          sudo apt-get install -y --no-install-recommends cmake nasm pkg-config libvulkan1 mesa-vulkan-drivers
 
-      - name: Build and archive workspace tests
-        run: >
-          cargo nextest archive --locked --workspace
-          --archive-file nextest-archive-${{ matrix.os }}.tar.zst
-
-      - name: Upload nextest archive
-        uses: actions/upload-artifact@v4
-        with:
-          name: nextest-archive-${{ matrix.os }}
-          path: nextest-archive-${{ matrix.os }}.tar.zst
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
-
-  test:
-    name: Tests (${{ matrix.os }}, shard ${{ matrix.shard }}/4)
-    needs: [changes, build-tests]
-    if: needs.changes.outputs.rust == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        shard: [1, 2, 3, 4]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
-
-      - name: Install Linux headless Vulkan runtime
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
-
-      - name: Download nextest archive
-        uses: actions/download-artifact@v4
-        with:
-          name: nextest-archive-${{ matrix.os }}
-
-      - name: Run test shard ${{ matrix.shard }}/4 (Linux)
+      - name: Run workspace tests in parallel (Linux)
         if: runner.os == 'Linux'
         # Pin the Vulkan loader to Mesa's software driver (the only adapter a GPU-less
         # runner has). With several ICDs installed and no GPU, loader 1.4.341 dlclose()s
@@ -230,22 +189,11 @@ jobs:
                        /usr/share/vulkan/icd.d/lvp_icd.json 2>/dev/null | head -1)
           test -n "$lvp_icd" || { echo "::error::lavapipe ICD not found; is mesa-vulkan-drivers installed?" >&2; exit 1; }
           echo "VK_DRIVER_FILES=$lvp_icd"
-          VK_DRIVER_FILES="$lvp_icd" cargo-nextest nextest run \
-            --profile ci \
-            --archive-file nextest-archive-${{ matrix.os }}.tar.zst \
-            --workspace-remap . \
-            --partition hash:${{ matrix.shard }}/4 \
-            --no-tests=pass
+          VK_DRIVER_FILES="$lvp_icd" cargo nextest run --profile ci --locked --workspace
 
-      - name: Run test shard ${{ matrix.shard }}/4 (macOS / Windows)
+      - name: Run workspace tests in parallel (macOS / Windows)
         if: runner.os != 'Linux'
-        run: >
-          cargo-nextest nextest run
-          --profile ci
-          --archive-file nextest-archive-${{ matrix.os }}.tar.zst
-          --workspace-remap .
-          --partition hash:${{ matrix.shard }}/4
-          --no-tests=pass
+        run: cargo nextest run --profile ci --locked --workspace
 
   windows-vcam:
     name: windows-vcam (windows-latest)
@@ -281,7 +229,7 @@ jobs:
     name: CI gate
     runs-on: ubuntu-latest
     if: always()
-    needs: [changes, lint-and-docs, clippy, build-tests, test, windows-vcam]
+    needs: [changes, lint-and-docs, clippy, parallel-test, windows-vcam]
     steps:
       - name: Require all non-skipped jobs to succeed
         env:
