@@ -145,7 +145,7 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-  parallel-test:
+  per-os-tests:
     name: Parallel tests (${{ matrix.os }})
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
@@ -229,7 +229,7 @@ jobs:
     name: CI gate
     runs-on: ubuntu-latest
     if: always()
-    needs: [changes, lint-and-docs, clippy, parallel-test, windows-vcam]
+    needs: [changes, lint-and-docs, clippy, per-os-tests, windows-vcam]
     steps:
       - name: Require all non-skipped jobs to succeed
         env:
