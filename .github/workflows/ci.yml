@@ -12,10 +12,113 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.100.0"
 
 jobs:
-  test:
-    name: Rust 1.100.0 (${{ matrix.os }})
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      windows_vcam: ${{ steps.filter.outputs.windows_vcam }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Classify changed files
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess, sys
+
+          def write_out(rust: bool, windows_vcam: bool) -> None:
+              out_path = os.environ["GITHUB_OUTPUT"]
+              with open(out_path, "a", encoding="utf-8") as f:
+                  f.write(f"rust={'true' if rust else 'false'}\n")
+                  f.write(f"windows_vcam={'true' if windows_vcam else 'false'}\n")
+              print(f"rust={rust} windows_vcam={windows_vcam}")
+
+          def git_diff(base: str, head: str) -> list[str] | None:
+              chk = subprocess.run(["git", "cat-file", "-e", f"{base}^{{commit}}"])
+              if chk.returncode != 0:
+                  return None
+              res = subprocess.run(
+                  ["git", "diff", "--name-only", base, head],
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              return [l.strip() for l in res.stdout.splitlines() if l.strip()]
+
+          event = os.environ.get("EVENT_NAME", "")
+          if event == "pull_request":
+              files = git_diff("HEAD^1", "HEAD")
+          else:
+              before = os.environ.get("BEFORE_SHA", "")
+              head = os.environ.get("HEAD_SHA", "HEAD")
+              if not before or set(before) == {"0"}:
+                  files = None
+              else:
+                  files = git_diff(before, head)
+
+          # Fail-safe: run everything if the diff base cannot be determined.
+          if files is None:
+              print("Diff base unavailable; running full CI.")
+              write_out(True, True)
+              sys.exit(0)
+
+          print("Changed files:")
+          for f in files:
+              print(f"  - {f}")
+
+          rust_triggers = {"Cargo.toml", "Cargo.lock", ".config/nextest.toml", ".github/workflows/ci.yml"}
+          rust = False
+          windows_vcam = False
+          for f in files:
+              if f == ".github/workflows/ci.yml":
+                  rust = True
+                  windows_vcam = True
+              elif f.startswith("crates/greencam-io/windows-vcam/"):
+                  windows_vcam = True
+              elif f in rust_triggers or f.startswith("crates/") or f.startswith("plugins/"):
+                  rust = True
+
+          write_out(rust, windows_vcam)
+          PY
+
+  lint-and-docs:
+    name: Format, docs gate, and launcher self-test
+    needs: [changes]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        if: needs.changes.outputs.rust == 'true'
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+
+      - name: Check formatting
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo fmt --all -- --check
+
+      - name: Check docs gate
+        run: python3 scripts/check-docs.py --strict
+
+      - name: Self-test local test launcher
+        run: python3 scripts/test-launcher.py --self-test
+
+  clippy:
+    name: Clippy (${{ matrix.os }})
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -24,28 +127,94 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust 1.100.0
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100.0"
-          components: rustfmt, clippy
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install Linux build and headless Vulkan dependencies
+      - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake nasm pkg-config libvulkan1 mesa-vulkan-drivers \
+          sudo apt-get install -y --no-install-recommends cmake nasm pkg-config \
             libpipewire-0.3-dev libclang-dev
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
 
       - name: Run clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-      - name: Run workspace unit and integration tests (Linux)
+  build-tests:
+    name: Build test archive (${{ matrix.os }})
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake nasm pkg-config
+
+      - name: Build and archive workspace tests
+        run: >
+          cargo nextest archive --locked --workspace
+          --archive-file nextest-archive-${{ matrix.os }}.tar.zst
+
+      - name: Upload nextest archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextest-archive-${{ matrix.os }}
+          path: nextest-archive-${{ matrix.os }}.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  test:
+    name: Tests (${{ matrix.os }}, shard ${{ matrix.shard }}/4)
+    needs: [changes, build-tests]
+    if: needs.changes.outputs.rust == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        shard: [1, 2, 3, 4]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Install Linux headless Vulkan runtime
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+
+      - name: Download nextest archive
+        uses: actions/download-artifact@v4
+        with:
+          name: nextest-archive-${{ matrix.os }}
+
+      - name: Run test shard ${{ matrix.shard }}/4 (Linux)
         if: runner.os == 'Linux'
         # Pin the Vulkan loader to Mesa's software driver (the only adapter a GPU-less
         # runner has). With several ICDs installed and no GPU, loader 1.4.341 dlclose()s
@@ -61,32 +230,49 @@ jobs:
                        /usr/share/vulkan/icd.d/lvp_icd.json 2>/dev/null | head -1)
           test -n "$lvp_icd" || { echo "::error::lavapipe ICD not found; is mesa-vulkan-drivers installed?" >&2; exit 1; }
           echo "VK_DRIVER_FILES=$lvp_icd"
-          VK_DRIVER_FILES="$lvp_icd" cargo test --locked --workspace
+          VK_DRIVER_FILES="$lvp_icd" cargo-nextest nextest run \
+            --profile ci \
+            --archive-file nextest-archive-${{ matrix.os }}.tar.zst \
+            --workspace-remap . \
+            --partition hash:${{ matrix.shard }}/4 \
+            --no-tests=pass
 
-      - name: Run workspace unit and integration tests (macOS)
-        if: runner.os == 'macOS'
-        run: cargo test --locked --workspace
+      - name: Run test shard ${{ matrix.shard }}/4 (macOS / Windows)
+        if: runner.os != 'Linux'
+        run: >
+          cargo-nextest nextest run
+          --profile ci
+          --archive-file nextest-archive-${{ matrix.os }}.tar.zst
+          --workspace-remap .
+          --partition hash:${{ matrix.shard }}/4
+          --no-tests=pass
 
-      - name: Run workspace unit and integration tests (Windows)
-        if: runner.os == 'Windows'
-        run: cargo test --locked --workspace
+  windows-vcam:
+    name: windows-vcam (windows-latest)
+    needs: [changes]
+    if: needs.changes.outputs.windows_vcam == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "crates/greencam-io/windows-vcam -> target"
 
       - name: Check formatting on windows-vcam
-        if: runner.os == 'Windows'
         run: cargo fmt --manifest-path crates/greencam-io/windows-vcam/Cargo.toml -- --check
 
       - name: Run clippy on windows-vcam
-        if: runner.os == 'Windows'
         run: cargo clippy --locked --manifest-path crates/greencam-io/windows-vcam/Cargo.toml --all-targets -- -D warnings
 
       - name: Run tests on windows-vcam
-        if: runner.os == 'Windows'
         run: cargo test --locked --manifest-path crates/greencam-io/windows-vcam/Cargo.toml
 
       - name: Build windows-vcam (release)
-        if: runner.os == 'Windows'
         run: cargo build --locked --manifest-path crates/greencam-io/windows-vcam/Cargo.toml --release
-
-      - name: Check docs gate
-        if: runner.os == 'Linux'
-        run: python3 scripts/check-docs.py --strict

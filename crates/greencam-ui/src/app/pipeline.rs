@@ -817,6 +817,7 @@ impl PipelineSession {
                 (!pkg_dir.starts_with(&canonical_user_dir)).then(|| diag.plugin_id.clone())
             })
             .collect();
+        let offline_test = base_url_override.is_some();
         let plugin_manager = match base_url_override {
             Some(base_url) => PluginManager::new_for_test(
                 user_plugins_dir.clone(),
@@ -859,8 +860,15 @@ impl PipelineSession {
 
         // M6: spawn dedicated background AI InferenceEngine (0 ms when idle)
         // and attach its mailbox channels to the single-submitter RenderEngine.
-        let models_dir = ModelManager::default_models_dir()
-            .unwrap_or_else(|_| std::env::temp_dir().join("greencam-models"));
+        // Offline test sessions (`base_url_override.is_some()`) isolate `models_dir`
+        // under their temp `user_plugins_dir` so they never load real host models
+        // from the OS user data directory during parallel test runs.
+        let models_dir = if offline_test {
+            plugin_view.user_plugins_dir.join(".models")
+        } else {
+            ModelManager::default_models_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("greencam-models"))
+        };
         let (input_tx, input_rx) = triple_mailbox_with(|_| ModelInputFrame {
             rgb8: Vec::with_capacity(ModelInputPreset::M512.rgb8_byte_len()),
             ..ModelInputFrame::default()

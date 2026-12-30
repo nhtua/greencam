@@ -403,12 +403,19 @@ fn handle_conn(
     routes: &Mutex<HashMap<String, Vec<u8>>>,
     commits: &Mutex<HashMap<String, String>>,
 ) {
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    if n == 0 {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut req_bytes = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    while !req_bytes.windows(4).any(|w| w == b"\r\n\r\n") && req_bytes.len() < 8192 {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => req_bytes.extend_from_slice(&chunk[..n]),
+        }
+    }
+    if req_bytes.is_empty() {
         return;
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
+    let req = String::from_utf8_lossy(&req_bytes);
     let path = req
         .lines()
         .next()
@@ -432,6 +439,8 @@ fn handle_conn(
         );
         let _ = stream.write_all(head.as_bytes());
         let _ = stream.write_all(&body);
+        let _ = stream.flush();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
         return;
     }
 
@@ -446,6 +455,8 @@ fn handle_conn(
         let _ = stream
             .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
+    let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 fn dispatch_plugin_effects(effects: Vec<AppEffect>, port: &PortHandle<PipelineSession>) {

@@ -1,0 +1,24 @@
+[store]
+dir = "target/nextest"
+
+[test-groups]
+# Cap concurrent wgpu/Vulkan test processes so AMD RADV VRAM does not OOM on
+# high-core workstations while CPU-only tests run at full num-cpus parallelism.
+gpu = { max-threads = 4 }
+
+[profile.default]
+test-threads = "num-cpus"
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[[profile.default.overrides]]
+filter = 'package(greencam-gpu) | package(greencam-ui) | binary(fixture_declarative_proof_plugins) | binary(fixture_tier2_proof_plugins) | binary(matting_plugins_green_and_virtual_bg)'
+test-group = "gpu"
+
+[profile.ci]
+test-threads = "num-cpus"
+retries = 0
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 4 }
+status-level = "pass"
+final-status-level = "flaky"

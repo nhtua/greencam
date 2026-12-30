@@ -1,0 +1,28 @@
+# Git hook configuration for pre-commit (https://pre-commit.com) — also
+# compatible with prek (https://github.com/j178/prek).
+#
+# Install once per clone:
+#   pre-commit install
+# Run manually on staged files:
+#   pre-commit run
+repos:
+  - repo: local
+    hooks:
+      - id: rayloc-scan
+        name: Secret scan staged diff (rayloc)
+        entry: >-
+          python3 -c "import shutil, subprocess, sys;
+          sys.exit(subprocess.run(['rayloc', 'scan', '--staged']).returncode if shutil.which('rayloc') else 0)"
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: affected-rust-tests
+        name: Run affected Rust tests in parallel
+        entry: python3 scripts/test-launcher.py --files
+        language: system
+        pass_filenames: true
+        require_serial: true
+        stages: [pre-commit]
+        files: >-
+          ^(Cargo\.(toml|lock)|\.config/nextest\.toml|crates/|plugins/|scripts/(bootstrap/(MacOS\.sh|Windows\.ps1)|simplify-onnx-model\.py|export-paddle-onnx\.py))
