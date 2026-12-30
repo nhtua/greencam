@@ -12,7 +12,7 @@
   "license": "Apache-2.0",
   "dependencies": {
     "@tensorflow-models/body-pix": "^2.0.0",
-    "@tensorflow/tfjs": "^1.2.0",
+    "@tensorflow/tfjs": "^4.22.0",
     "bluebird": "^3.7.2",
     "milligram": "^1.4.1",
     "normalize.css": "^8.0.1",
