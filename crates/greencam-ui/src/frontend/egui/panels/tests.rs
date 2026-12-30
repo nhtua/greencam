@@ -2713,3 +2713,74 @@ fn diagnostics_log_view_enable_filter_collect_clear_and_disable() {
     assert!(state.cached_log_text.is_empty());
     assert!(greencam_core::logging::snapshot_entries().1.is_empty());
 }
+
+#[test]
+fn diagnostics_bar_places_help_button_before_capture_summary() {
+    let strings = StringTable::new();
+    let folded = folded(5_000_000, &[]);
+    let data = DiagnosticsBarData {
+        capture_summary: Some("1080p60 MJPG".to_owned()),
+        ..Default::default()
+    };
+
+    for drawer_open in [false, true] {
+        let tag = if drawer_open {
+            "diag-help-open"
+        } else {
+            "diag-help-closed"
+        };
+        let (mut ctrl, _tmp) = controller(tag);
+        let mut prefs = ctrl.prefs().clone();
+        prefs.diagnostics_open = drawer_open;
+        ctrl.apply_device_prefs(prefs).expect("persist prefs");
+        let vm = ctrl.build_view_model(1);
+        let ctx = Context::default();
+        crate::frontend::egui::theme::apply(&ctx);
+        ctx.enable_accesskit();
+        let mut state = DiagnosticsPanelState::default();
+        let mut out = Vec::new();
+        let mut actions = Vec::new();
+
+        let frame = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 900.0))),
+                ..Default::default()
+            },
+            |ui| {
+                super::diagnostics::render(
+                    ui,
+                    &vm,
+                    &strings,
+                    &ctrl,
+                    &[],
+                    &folded,
+                    &data,
+                    &mut state,
+                    &mut out,
+                    &mut actions,
+                );
+            },
+        );
+
+        let help_label = strings.get(StrKey::HelpButtonLabel);
+        let labels = accesskit_labels(&frame);
+        assert!(
+            labels.iter().any(|l| l == help_label),
+            "drawer_open={drawer_open}: missing {help_label:?}; saw {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l == "1080p60 MJPG"),
+            "drawer_open={drawer_open}: missing capture summary; saw {labels:?}"
+        );
+        let help_pos = node_center(&frame, |n| n.label().or(n.value()) == Some(help_label));
+        let summary_pos = node_center(&frame, |n| n.label().or(n.value()) == Some("1080p60 MJPG"));
+        assert!(
+            help_pos.x < summary_pos.x,
+            "drawer_open={drawer_open}: expected ? Help ({help_pos:?}) left of capture summary ({summary_pos:?})"
+        );
+        assert!(
+            (help_pos.y - summary_pos.y).abs() <= BAR_HEIGHT * 0.5,
+            "drawer_open={drawer_open}: expected ? Help ({help_pos:?}) on the same row as capture summary ({summary_pos:?})"
+        );
+    }
+}

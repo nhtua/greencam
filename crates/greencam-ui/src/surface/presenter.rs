@@ -22,9 +22,9 @@
 use std::fmt;
 
 use wgpu::{
-    CommandEncoderDescriptor, CompositeAlphaMode, CurrentSurfaceTexture, Device, PollType,
-    PresentMode, Queue, SurfaceCapabilities, SurfaceColorSpace, SurfaceConfiguration,
-    TextureFormat, TextureUsages, TextureViewDescriptor,
+    CommandEncoder, CommandEncoderDescriptor, CompositeAlphaMode, CurrentSurfaceTexture, Device,
+    PollType, PresentMode, Queue, SurfaceCapabilities, SurfaceColorSpace, SurfaceConfiguration,
+    SurfaceTexture, TextureFormat, TextureUsages, TextureViewDescriptor,
 };
 
 use crate::surface::{PresenterPort, PresenterSync, SurfaceFrameOutcome, UiRendererBackend};
@@ -83,6 +83,50 @@ pub enum SurfaceTickAction {
     RecreateSurface,
     /// Skip the UI pass; count the frame as dropped.
     DropFrame,
+}
+
+/// An acquired surface texture waiting for a shared UI encoder and submission.
+/// The original wgpu payload is moved through this type and is presented exactly
+/// once; it is never cloned. wgpu 31's `SurfaceTexture::clone` copies
+/// `presented: false`, so presenting a clone would discard the original.
+pub struct PendingSurfaceFrame {
+    texture: SurfaceTexture,
+    suboptimal: bool,
+}
+
+/// Phase-separated presentation used by the combined-submit coordinator.
+/// Acquisition handles all non-payload surface outcomes immediately; successful
+/// acquisitions remain owned by the caller until encoding and presentation.
+pub trait PhasePresenter {
+    type Frame;
+
+    fn acquire_frame(&mut self) -> Result<Self::Frame, SurfaceFrameOutcome>;
+    fn encode_frame(
+        &mut self,
+        frame: &mut Self::Frame,
+        encoder: &mut CommandEncoder,
+        backend: &mut dyn UiRendererBackend,
+    );
+    fn present_frame(&mut self, frame: Self::Frame) -> SurfaceFrameOutcome;
+}
+
+fn pending_from_texture(
+    tex: CurrentSurfaceTexture,
+    suboptimal: bool,
+) -> Result<PendingSurfaceFrame, SurfaceFrameOutcome> {
+    match tex {
+        CurrentSurfaceTexture::Success(texture) | CurrentSurfaceTexture::Suboptimal(texture) => {
+            Ok(PendingSurfaceFrame {
+                texture,
+                suboptimal,
+            })
+        }
+        CurrentSurfaceTexture::Outdated
+        | CurrentSurfaceTexture::Timeout
+        | CurrentSurfaceTexture::Occluded
+        | CurrentSurfaceTexture::Lost
+        | CurrentSurfaceTexture::Validation => Err(SurfaceFrameOutcome::Dropped),
+    }
 }
 
 /// The pure case → action mapping — the headless-testable half of the
@@ -347,49 +391,96 @@ impl PreviewPresenter {
         Ok(())
     }
 
-    /// Acquire → classify → act (spec §6.6 table). The payload is MOVED in by
-    /// value and consumed by `Queue::present` — never cloned: wgpu 31.0.1's
-    /// `SurfaceTexture::clone` copies `presented: false`, so presenting the
-    /// clone and dropping the original calls `texture_discard()` on an
-    /// acquisition that was already taken (`NothingToPresent` under the
-    /// default fatal error handler). The payload branches need a live surface:
-    /// the headless suite covers the payload-free variants, and
-    /// `tests/presenter_payload_hardware.rs` drives real `Success`/`Suboptimal`
-    /// acquisitions.
-    fn present_payload(
+    /// Acquire and classify one surface texture. Payload-free outcomes are
+    /// applied immediately; successful payloads are returned for a shared
+    /// encoder/submission phase.
+    pub fn acquire_frame(&mut self) -> Result<PendingSurfaceFrame, SurfaceFrameOutcome> {
+        if self.surface.is_none() {
+            return Err(SurfaceFrameOutcome::NoSurface);
+        }
+        if self.needs_reconfigure {
+            self.configure_surface();
+            self.needs_reconfigure = false;
+        }
+        let tex = self
+            .surface
+            .as_ref()
+            .expect("surface checked above")
+            .get_current_texture();
+        let action = classify(SurfaceTextureCase::from_current_texture(&tex));
+        match action {
+            SurfaceTickAction::Present => pending_from_texture(tex, false),
+            SurfaceTickAction::PresentThenReconfigure => {
+                let frame = pending_from_texture(tex, true)?;
+                self.needs_reconfigure = true;
+                Ok(frame)
+            }
+            SurfaceTickAction::ReconfigureSurface => {
+                self.configure_surface();
+                Err(SurfaceFrameOutcome::Reconfigured)
+            }
+            SurfaceTickAction::Idle1Hz => Err(SurfaceFrameOutcome::Occluded),
+            SurfaceTickAction::RecreateSurface => match self.recreate_surface() {
+                Ok(()) => Err(SurfaceFrameOutcome::SurfaceRecreated),
+                Err(_) => {
+                    self.frames_dropped = self.frames_dropped.saturating_add(1);
+                    Err(SurfaceFrameOutcome::DeviceLost)
+                }
+            },
+            SurfaceTickAction::DropFrame => {
+                self.frames_dropped = self.frames_dropped.saturating_add(1);
+                Err(SurfaceFrameOutcome::Dropped)
+            }
+        }
+    }
+
+    /// Encode this acquired frame into the caller's shared UI encoder.
+    pub fn encode_frame(
         &mut self,
+        frame: &mut PendingSurfaceFrame,
+        encoder: &mut CommandEncoder,
         backend: &mut dyn UiRendererBackend,
-        tex: CurrentSurfaceTexture,
-    ) -> SurfaceFrameOutcome {
-        let surface_texture = match tex {
-            CurrentSurfaceTexture::Success(st) | CurrentSurfaceTexture::Suboptimal(st) => st,
-            // classify() routes only payload variants here; a payload-free
-            // variant reaching this arm is a contract violation — drop it.
-            CurrentSurfaceTexture::Outdated
-            | CurrentSurfaceTexture::Timeout
-            | CurrentSurfaceTexture::Occluded
-            | CurrentSurfaceTexture::Lost
-            | CurrentSurfaceTexture::Validation => return SurfaceFrameOutcome::Dropped,
-        };
+    ) {
         // Swapchain textures rotate every tick; the view is per-pass (wgpu 31
         // has no cached-view path for SurfaceTexture). These are wgpu-side
         // handles, not Rust heap allocations in the frame loop.
-        let view = surface_texture
+        let view = frame
+            .texture
             .texture
             .create_view(&TextureViewDescriptor::default());
-        let mut encoder = self
-            .device
-            .create_command_encoder(&CommandEncoderDescriptor {
-                label: Some("greencam-preview-ui"),
-            });
-        backend.prepare_and_encode(&mut encoder, &view);
-        self.queue.submit(std::iter::once(encoder.finish()));
-        // Drive completed map_async callbacks — the egui renderer's staging
-        // ring (F13) recycles its mapped slots here. Non-blocking: fires
-        // callbacks whose GPU work has finished, costs nothing when none has.
-        let _ = self.device.poll(PollType::Poll);
-        self.queue.present(surface_texture);
-        SurfaceFrameOutcome::Presented
+        backend.prepare_and_encode(encoder, &view);
+    }
+
+    /// Present an acquired frame exactly once and report its acquisition class.
+    pub fn present_frame(&mut self, frame: PendingSurfaceFrame) -> SurfaceFrameOutcome {
+        let suboptimal = frame.suboptimal;
+        self.queue.present(frame.texture);
+        if suboptimal {
+            SurfaceFrameOutcome::PresentedSuboptimal
+        } else {
+            SurfaceFrameOutcome::Presented
+        }
+    }
+}
+
+impl PhasePresenter for PreviewPresenter {
+    type Frame = PendingSurfaceFrame;
+
+    fn acquire_frame(&mut self) -> Result<Self::Frame, SurfaceFrameOutcome> {
+        PreviewPresenter::acquire_frame(self)
+    }
+
+    fn encode_frame(
+        &mut self,
+        frame: &mut Self::Frame,
+        encoder: &mut CommandEncoder,
+        backend: &mut dyn UiRendererBackend,
+    ) {
+        PreviewPresenter::encode_frame(self, frame, encoder, backend);
+    }
+
+    fn present_frame(&mut self, frame: Self::Frame) -> SurfaceFrameOutcome {
+        PreviewPresenter::present_frame(self, frame)
     }
 }
 
@@ -464,52 +555,23 @@ impl PresenterPort for PreviewPresenter {
     }
 
     fn present(&mut self, backend: &mut dyn UiRendererBackend) -> SurfaceFrameOutcome {
-        if self.surface.is_none() {
-            return SurfaceFrameOutcome::NoSurface;
-        }
-        // Suboptimal from the previous tick: reconfigure before acquiring.
-        if self.needs_reconfigure {
-            self.configure_surface();
-            self.needs_reconfigure = false;
-        }
-        let tex = self
-            .surface
-            .as_ref()
-            .expect("surface checked above")
-            .get_current_texture();
-        // Classify by borrow first, then MOVE `tex` into the payload arms —
-        // the original acquisition must be the one presented (finding 1).
-        let action = classify(SurfaceTextureCase::from_current_texture(&tex));
-        match action {
-            SurfaceTickAction::Present => self.present_payload(backend, tex),
-            SurfaceTickAction::PresentThenReconfigure => {
-                let outcome = self.present_payload(backend, tex);
-                self.needs_reconfigure = true;
-                // The swapchain reported Suboptimal and we presented anyway
-                // (finding 41): surface the degraded outcome so accounting and
-                // diagnostics see it instead of a plain `Presented`.
-                match outcome {
-                    SurfaceFrameOutcome::Presented => SurfaceFrameOutcome::PresentedSuboptimal,
-                    other => other,
-                }
-            }
-            SurfaceTickAction::ReconfigureSurface => {
-                self.configure_surface();
-                SurfaceFrameOutcome::Reconfigured
-            }
-            SurfaceTickAction::Idle1Hz => SurfaceFrameOutcome::Occluded,
-            SurfaceTickAction::RecreateSurface => match self.recreate_surface() {
-                Ok(()) => SurfaceFrameOutcome::SurfaceRecreated,
-                Err(_) => {
-                    self.frames_dropped = self.frames_dropped.saturating_add(1);
-                    SurfaceFrameOutcome::DeviceLost
-                }
-            },
-            SurfaceTickAction::DropFrame => {
-                self.frames_dropped = self.frames_dropped.saturating_add(1);
-                SurfaceFrameOutcome::Dropped
-            }
-        }
+        let mut frame = match self.acquire_frame() {
+            Ok(frame) => frame,
+            Err(outcome) => return outcome,
+        };
+        // Preserve the legacy main-window path's single UI submit/poll while
+        // sharing acquisition, encoding, and presentation with the coordinator.
+        let mut encoder = self
+            .device
+            .create_command_encoder(&CommandEncoderDescriptor {
+                label: Some("greencam-preview-ui"),
+            });
+        self.encode_frame(&mut frame, &mut encoder, backend);
+        self.queue.submit(std::iter::once(encoder.finish()));
+        // Drive completed map_async callbacks — the egui renderer's staging
+        // ring (F13) recycles its mapped slots here. Non-blocking.
+        let _ = self.device.poll(PollType::Poll);
+        self.present_frame(frame)
     }
 
     fn frames_dropped(&self) -> u64 {
@@ -520,6 +582,7 @@ impl PresenterPort for PreviewPresenter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::surface::combine_presenter_sync;
     use greencam_gpu::GpuContext;
 
     /// Headless GPU handles (no window needed — greencam-gpu's own headless
@@ -919,6 +982,33 @@ mod tests {
         );
         assert_eq!(presenter.target_generation(), 2);
         assert_eq!(presenter.sync_generations(1, 2), PresenterSync::UpToDate);
+    }
+
+    #[test]
+    fn dual_presenter_sync_keeps_device_recovery_ahead_of_rebind() {
+        let (device, queue) = headless_gpu();
+        let mut main = PreviewPresenter::new(device.clone(), queue.clone(), None);
+        let mut popup = PreviewPresenter::new(device, queue, None);
+        assert_eq!(main.sync_generations(1, 1), PresenterSync::UpToDate);
+        assert_eq!(popup.sync_generations(1, 1), PresenterSync::UpToDate);
+
+        let main_target = main.sync_generations(1, 2);
+        let popup_target = popup.sync_generations(1, 2);
+        assert_eq!(main_target, PresenterSync::TargetRebind);
+        assert_eq!(popup_target, PresenterSync::TargetRebind);
+        assert_eq!(
+            combine_presenter_sync(main_target, Some(popup_target)),
+            PresenterSync::TargetRebind
+        );
+
+        let main_device = main.sync_generations(2, 2);
+        let popup_device = popup.sync_generations(2, 2);
+        assert_eq!(main_device, PresenterSync::DeviceRebuild);
+        assert_eq!(popup_device, PresenterSync::DeviceRebuild);
+        assert_eq!(
+            combine_presenter_sync(main_device, Some(popup_device)),
+            PresenterSync::DeviceRebuild
+        );
     }
 
     /// Finding 8: a first-sync baseline above generation 1 means the engine

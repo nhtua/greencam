@@ -9,6 +9,8 @@
 //! backend turns it into `NSMenu`/`NSMenuItem`s. Quit maps to
 //! [`MenuAction::CloseMainWindow`], never to `terminate:`, so Cmd+Q reaches
 //! `WindowEvent::CloseRequested` and the unsaved-Look modal (spec §6.3).
+//! [`bind_quit_target`] binds that action to the main Studio window after it
+//! exists, so a focused popup cannot accidentally become the Quit target.
 
 /// Menu item label. Text is built by [`MenuTitle::text`] when the menu is
 /// installed (once, outside the frame loop), so the static spec carries no
@@ -25,6 +27,8 @@ pub enum MenuTitle {
     ShowAll,
     /// "Quit <app>".
     QuitApp,
+    /// "Close" in the Window menu.
+    CloseWindow,
     /// Separator line; empty text.
     Separator,
 }
@@ -39,6 +43,7 @@ impl MenuTitle {
             Self::HideOthers => "Hide Others".to_owned(),
             Self::ShowAll => "Show All".to_owned(),
             Self::QuitApp => format!("Quit {app_name}"),
+            Self::CloseWindow => "Close".to_owned(),
             Self::Separator => String::new(),
         }
     }
@@ -60,6 +65,10 @@ pub enum MenuAction {
     /// Close the main window (`performClose:` on macOS), which `winit`
     /// reports as `WindowEvent::CloseRequested`.
     CloseMainWindow,
+    /// Close the key window through the Window menu. With no explicit target,
+    /// AppKit sends `performClose:` to whichever window is key; winit routes
+    /// the resulting event by its `WindowId`.
+    CloseWindow,
 }
 
 /// One app-menu item. `key` is the Cmd-shortcut character, lowercase.
@@ -86,6 +95,12 @@ const APP_MENU: [MenuItemSpec; 7] = [
     item(MenuTitle::QuitApp, MenuAction::CloseMainWindow, Some('q')),
 ];
 
+const WINDOW_MENU: [MenuItemSpec; 1] = [item(
+    MenuTitle::CloseWindow,
+    MenuAction::CloseWindow,
+    Some('w'),
+)];
+
 /// Pure description of the app menu, top to bottom; the same on every OS.
 /// `app_name` is applied by [`MenuTitle::text`] at install time.
 /// `key` is the Cmd-shortcut character only: the macOS backend adds Option to
@@ -94,6 +109,14 @@ const APP_MENU: [MenuItemSpec; 7] = [
 pub fn app_menu_spec(app_name: &str) -> &'static [MenuItemSpec] {
     let _ = app_name;
     &APP_MENU
+}
+
+/// The macOS Window menu. Close deliberately has no explicit target: AppKit
+/// performs it on the key window, and winit delivers `CloseRequested` for that
+/// window's ID. Other platforms do not install this menu.
+#[must_use]
+pub fn window_menu_spec() -> &'static [MenuItemSpec] {
+    &WINDOW_MENU
 }
 
 /// Call before `EventLoopBuilder::build`. macOS: disables `winit`'s default
@@ -120,6 +143,27 @@ pub fn install_app_menu(app_name: &str) {
     }
     #[cfg(not(all(target_os = "macos", feature = "backend-macos")))]
     let _ = app_name;
+}
+
+/// Bind the app menu's Quit item to `window` after the main Studio window
+/// exists. This prevents a focused preview popup from becoming the Cmd+Q
+/// target. The facade is a no-op on every other platform.
+pub fn bind_quit_target(window: &winit::window::Window) {
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::macos::shell::bind_quit_target(window);
+        }))
+        .is_err()
+        {
+            greencam_core::gc_error!(
+                greencam_core::logging::LogChannel::Io,
+                "app menu Quit target binding panicked"
+            );
+        }
+    }
+    #[cfg(not(all(target_os = "macos", feature = "backend-macos")))]
+    let _ = window;
 }
 
 /// Displays a fatal startup error before the main window exists. On Windows
@@ -160,6 +204,16 @@ mod tests {
         configure_event_loop(&mut builder);
         install_app_menu("GreenCam");
         install_app_menu("");
+    }
+
+    #[test]
+    fn window_menu_spec_has_explicit_cmd_w_close() {
+        let spec = window_menu_spec();
+        assert_eq!(spec.len(), 1);
+        assert_eq!(spec[0].title, MenuTitle::CloseWindow);
+        assert_eq!(spec[0].action, MenuAction::CloseWindow);
+        assert_eq!(spec[0].key, Some('w'));
+        assert_eq!(spec[0].title.text("GreenCam"), "Close");
     }
 
     #[test]

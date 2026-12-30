@@ -2,12 +2,12 @@
 type: ui-ux
 summary: Control surfaces, per-layer cost UX, diagnostics, host-state UX, per-OS onboarding for the virtual camera
 status: approved
-date: 2026-12-23
+date: 2026-12-28
 ---
 
 # 05 — UI and virtual camera (`greencam-ui`)
 
-Slice E. Owner: [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md) §1, §4 (UI), §8.1 (egui/wgpu), §9.3 (outputs), §9.5 (host states), §10 (AM-1…AM-36). Contracts consumed: [`01-io-portability.md`](01-io-portability.md) §5–§6, [`03-control-plane.md`](03-control-plane.md) §2–§6, [`00-component-map.md`](00-component-map.md). Gates: [`../../AGENTS.md`](../../AGENTS.md).
+Slice E. Owner: [`../greencam_architecture_design_document.md`](../greencam_architecture_design_document.md) §1, §4 (UI), §8.1 (egui/wgpu), §9.3 (outputs), §9.5 (host states), §10 (AM-1…AM-39). Contracts consumed: [`01-io-portability.md`](01-io-portability.md) §5–§6, [`03-control-plane.md`](03-control-plane.md) §2–§6, [`00-component-map.md`](00-component-map.md). Gates: [`../../AGENTS.md`](../../AGENTS.md).
 
 ## 1. Scope, owner crate, boundaries
 
@@ -28,6 +28,8 @@ Slice E. Owner: [`../greencam_architecture_design_document.md`](../greencam_arch
 | Zero copies | The preview widget never reads back pixels, never converts pixel formats, never scales on CPU; self-view horizontal mirror is a UV flip in preview only (virtual camera mirror is an independent toggle, AM-33) |
 | Handle churn & TDR recovery | On `GpuDeviceLost`, the engine drops `egui_wgpu::Renderer`, rebuilds `Device`/`Surface`/`Renderer`, quarantines active third-party plugin shaders (AM-29), and re-registers `TextureId::User` — the window stays live |
 | Frame-rate policy (AM-19, AM-33) | **Preview targets capture arrival, capped at 60 fps, and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds** (AM-6, AM-19). Reconciles earlier 30 Hz/monitor-refresh contradictions across docs; shedding is reported in diagnostics |
+| Combined popup presentation (AM-39, M10) | The main Studio UI and the macOS popup blit share one UI encoder, submit, and poll after the engine submit. A rendered frame uses at most one engine submit plus one UI submit; a second independent popup presenter is forbidden. |
+| Popup cadence (AM-39, M10) | A presentable popup bypasses the main Studio governor, including unfocused/occluded idle policy. The main window is unchanged. Capture wakeups may coalesce; the contract is every rendered/coalesced arrival, not every camera frame. |
 | Main-loop rule | No blocking I/O or file writes on the frame tick; settings saves run off-cadence |
 
 ## 3. Control surface — Composable Layer Stack & Plugin Manager (AM-28, AM-30, AM-32, AM-33, AM-35)
@@ -97,12 +99,13 @@ is a different vocabulary (AM-9). The UI's I/O bar is the only place these are s
 | Privilege | the app **never** asks the user to run as root/admin; `MFVirtualCameraAccess_CurrentUser` by default; the app never loads kernel modules (§9.5, §7) |
 | Windows build check | at startup: build < 22000 → `NeedsSystemInstall`, MF sink greyed out in the picker with the Windows string, Preview selected (design §7, §9.3) |
 | macOS cadence | the extension is out-of-process: `ProducerNotConnected` is a **normal** start state, preview-first, with the 2 s retry line visible (§9.5, §9.3) |
+| Preview-window state (AM-39, M10) | With no real virtual-camera sink, Start opens one popup and the transient CTA/tally state is `preview_window_live`; the tally says **Preview window on**. It never publishes an `ActiveSink` or claims **Virtual camera on**. Stop, Close, or Cmd+W closes only the popup. |
 
 ## 6. First-run flows
 
 **Linux** — 1 preview starts on MockCapture/real camera. 2 loopback is a system prerequisite: absent → `NeedsSystemInstall` with the modprobe string + Copy. 3 after the module loads, sink picker lists `v4l2loopback (/dev/video10)`. 4 Start → `Ready`; pick "GreenCam" in OBS (V4L2 capture source); if a V4L2 app sees no camera, diagnostics shows the `pw-v4l2` note (01 §5).
 
-**macOS** — 1 preview-first: the app is fully usable on `SinkKind::Preview` while the extension is unapproved (dev builds never require it). 2 Start → `ProducerNotConnected` + the 2 s retry line. 3 user approves: the **Allow** prompt inside System Settings › Privacy & Security (admin approval, codesign + notarize, app in `/Applications`), then the enable toggle under General › Login Items & Extensions › Camera Extensions (§9.3, §9.5). 4 `Ready`; consumers see the CMIO device (Zoom, Teams, OBS, Chrome, Safari, FaceTime). 5 denied camera → `PermissionDenied { denied_by: "tcc" }` (Privacy & Security › Camera).
+**macOS** — 1 preview-first: the app is fully usable on `SinkKind::Preview` while the extension is unapproved (dev builds never require it). 2 With no real virtual-camera sink, M10 Start opens the clean GPU-resident popup for Window Capture or Screen Sharing; it is not a system camera and may require the consumer's Screen Recording permission. 3 The deferred CMIO flow (M10b) starts with `ProducerNotConnected` + the 2 s retry line. 4 User approves: the **Allow** prompt inside System Settings › Privacy & Security (admin approval, codesign + notarize, app in `/Applications`), then the enable toggle under General › Login Items & Extensions › Camera Extensions (§9.3, §9.5). 5 `Ready`; consumers see the CMIO device (Zoom, Teams, OBS, Chrome, Safari, FaceTime). 6 denied camera → `PermissionDenied { denied_by: "tcc" }` (Privacy & Security › Camera).
 
 **Windows** — 1 preview starts. 2 installer registers the media source machine-wide (HKLM); app itself runs as `CurrentUser` (01 §5). 3 state "media source registered" / "not registered" shown in the picker; unregistered → `NeedsSystemInstall`. 4 first `Start` raises the OS consent prompt; denied → `PermissionDenied { denied_by: "consent" }`. 5 `Ready`; friendly name shows with the pipeline-appended "Windows Virtual Camera" suffix (§9.3). 6 any failure path → preview fallback, pipeline keeps running.
 
@@ -133,11 +136,11 @@ is a different vocabulary (AM-9). The UI's I/O bar is the only place these are s
 
 | Item | Target | Method |
 | :--- | :--- | :--- |
-| UI-thread delta | **measured at M5** — this doc invents no threshold; the only system gate is the §5 `total active p95` row, whose gate number is recorded in `06-roadmap.md` (AM-11) | render-thread median/p95 with the UI loop running at the preview cadence (targets 60 fps, sheds to 30 only while the gate is exceeded), minus the same measurement with the UI loop suspended; plus UI-thread busy time per second from a monotonic clock inside the egui update, sampled without allocation; `cargo bench` (`benches/`, criterion) + per-stage histograms; median **and** p95 (AGENTS.md) |
+| UI-thread delta | **measured at M5; M10 popup delta measured separately** — this doc invents no threshold; the only system gate is the §5 `total active p95` row, whose gate number is recorded in `06-roadmap.md` (AM-11) | render-thread median/p95 with the UI loop running at the preview cadence (targets 60 fps, sheds to 30 only while the gate is exceeded), minus the same measurement with the UI loop suspended; plus UI-thread busy time per second from a monotonic clock inside the egui update, sampled without allocation; `cargo bench` (`benches/`, criterion) + per-stage histograms; median **and** p95 (AGENTS.md). Report the M10 popup's combined-submit UI delta before/after without adding it to the system gate |
 | Gate relationship | UI delta is reported on its own line; it is **not** part of the system-gate total (the row in `06-roadmap.md`, AM-11) and never added to it; CPU-path frame gates are rows in `06-roadmap.md`, and the CPU-fallback **control share** is ≤ 2 ms (AM-4) | as reported in the PR: before/after numbers, both medians and p95s (AGENTS.md) |
-| Preview drop policy | preview **targets 60 fps and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds** (AM-6); latest-frame-wins, drops counted in the diagnostics ring, never queued; preview cadence has no back-pressure on the pipeline (§2) | drop counter **and** shed counter in the diagnostics panel |
+| Preview drop policy | main preview **targets 60 fps and sheds to 30 fps only while the system gate is exceeded; the pipeline never sheds** (AM-6); latest-frame-wins, drops counted in the diagnostics ring, never queued; preview cadence has no back-pressure on the pipeline (§2). The M10 popup alone bypasses this governor while presentable (AM-39) | drop counter **and** shed counter in the diagnostics panel |
 | Allocation discipline (AM-33) | **Zero per-frame GPU resource creation and zero frame-buffer copies on the video render path** (AGENTS.md). Because `egui` is an immediate-mode GUI that internally allocates tessellation/layout buffers each frame, UI text/label formatting is throttled to ≤4 Hz and zero-allocation global assertions apply strictly to the video render hot path (`04` §9), not to `egui`'s UI pass | clippy + render-loop `countme` check (`04` §9) |
-| Idle | with the window unfocused, preview cadence drops to 1 Hz; the virtual-camera pipeline is unaffected | cadence constant |
+| Idle | with the main Studio window unfocused, its preview cadence drops to 1 Hz; the virtual-camera pipeline is unaffected. A presentable M10 popup is the explicit exception (AM-39) | cadence constant |
 
 ## 10. Test plan
 

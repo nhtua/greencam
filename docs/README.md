@@ -2,7 +2,7 @@
 type: process
 summary: How documents live in this repo — the metadata block, the status vocabulary, the layout, and the doc gate
 status: approved
-date: 2026-12-27
+date: 2026-12-28
 ---
 
 # GreenCam docs — process
@@ -71,6 +71,7 @@ do not build label-timestamp matching for it.
 | [`modules/m7-tier2-interactive/README.md`](modules/m7-tier2-interactive/README.md) | `process` / `ui-ux` / `spec` / `plan` — M7 (Tier-2 interactive `.gcplug` `wasmi` runtime, zero-alloc `64×36` matting `SilhouetteFrame` channel, zero-swap `Additive`/`SrcOver` interactive GPU passes, `golden-aura` & `soap-bubble-play` proof plugins, and Studio Diagnostics/recovery UX) |
 | [`modules/m8-for-macos/README.md`](modules/m8-for-macos/README.md) | `process` / `spec` / `plan` — M8 on macOS (macOS preview & seam honesty: AVFoundation capture in `greencam-io`, OS-blind `preview_demo_*` and system-gate tests, `cfg_scan_only_greencam_io`, macOS part of spike 9.7-4, `scripts/bootstrap/MacOS.sh`, macOS Dependencies Installer path, macOS adapters for `greencam-ai`/Model Manager and `greencam-plugin`/Plugin Manager, macOS runtime fixes in `greencam-ui`, `greencam-io` desktop-shell facade; Windows reviewed separately) module specification and implementation plan |
 | [`modules/m8-m9-for-windows-11/README.md`](modules/m8-m9-for-windows-11/README.md) | `process` / `spec` / `plan` — M8 + M9 on Windows 11 (Windows 11 preview, seam honesty & virtual camera output: Media Foundation `IMFSourceReader` capture and ConsentStore probe, M9 `MFCreateVirtualCamera` + `greencam_media_source.dll` COM media source + Session 0 IPC + spike 9.7-2, `greencam-plugin` compile and file-locking fixes, cross-platform Python venv and script re-exec fixes, Windows ONNX Runtime AMD/DirectML spike and Dependencies Installer path, `scripts/bootstrap/Windows.ps1`, generalized EP fallback chain, `write_atomic` handle fix, pure GUI release build, UI runtime checks, and WiX `.msi` packaging) module specification and implementation plan |
+| [`modules/m10-macos-preview-window/README.md`](modules/m10-macos-preview-window/README.md) | `process` / `spec` / `plan` — M10 on macOS (GPU-resident preview-window output with a combined-submit coordinator; CMIO deferred to M10b) |
 | [`plugin-developer-guide.md`](plugin-developer-guide.md) | `spec` — first GreenCam plugin developer guide & repository specification: standalone and multi-plugin GitHub repo layouts, `manifest.toml` reference, Tier-1 WGSL shader & asset contracts, copy-paste templates, local testing, and publishing checklist |
 | [`plugin-framework-sdk.md`](plugin-framework-sdk.md) | `spec` — technical reference for the GreenCam Plugin Framework SDK: pipeline architecture, data channels, Tier-1 & Tier-2 capabilities, ABI memory layouts, host limits, and fault lifecycle |
 | `research/`, `decisions/` | reserved for `type: research` notes and `type: process` decision records when they land; same block, same gate |

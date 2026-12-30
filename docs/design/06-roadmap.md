@@ -2,7 +2,7 @@
 type: plan
 summary: Framework-first milestones M0–M11 (incl. M5b) and M-C1 with exit tests, measured gates, and spikes
 status: approved
-date: 2026-12-23
+date: 2026-12-28
 ---
 
 # 06 — Roadmap: milestones, gates, spikes
@@ -26,7 +26,7 @@ numbers.
     MJPG 1080p60 is ruled a **30 Hz output path** with gate **p95 ≤ 22 ms of a 33.3 ms period**.
 * **Gate cadence:** first verified at **M3** (Linux framework baseline without AI/plugins), re-run
   at **M4/M5** (Tier-1 proof plugins + UI), **M6/M7** (live AI + Tier-2 interactive proof plugins),
-  and **M8–M10** (cross-OS).
+  and **M8–M10/M10b** (cross-OS).
 * **Per-stage reporting:** median target = §5 row median; p95 gate = row ceiling (inference
   p95 ≤ 8 ms; `> 8 ms` decouples to 30 Hz). Every measured gate reports **median and p95**, never a
   single run (AGENTS.md).
@@ -47,8 +47,8 @@ Refs: [design doc](../greencam_architecture_design_document.md) §5, §8.2.10, �
   plugins**) and desktop UI (`M5`), then land `greencam-ai` + Model Manager (`M6` + `M-C1`, plus
   bundled matting plugins `green-backdrop` and `virtual-background`), followed by Plugin Manager
   (`M5b`, label kept while scheduled after M6) and Tier-2 interactive `wasmi` + `hands` (`M7`, v2.1,
-  **1–2 minimal proof plugins**), then cross-OS preview (`M8`), Windows (`M9`), macOS (`M10`), and
-  deferred spikes (`M11`).
+  **1–2 minimal proof plugins**), then cross-OS preview (`M8`), Windows (`M9`), macOS preview-window
+  output (`M10`), deferred macOS CMIO output (`M10b`), and deferred spikes (`M11`).
 * **§5 GPU-EP stage rows & latency (AM-14, AM-15, AM-25, AM-28, AM-31, AM-32):**
   * Capture + ingest: `1.5 ms` (raw YUV); MJPG 1080p60 planar-YUV decode (`tjDecompressToYUV2`) +
     upload: `≤ 5.0 ms` (proposed, measured at M1, AM-29).
@@ -97,7 +97,8 @@ mock data alone**.
 | M7 *(v2.1)* | **Tier-2 interactive `.gcplug` (`wasmi`) + demand-driven `hands` ROI tracking (AM-31, AM-32, AM-34):** fuel-metered `wasmi` runtime + `active == 0` GPU pass skip + `hands.mediapipe.v1` (`TrackingFrame` + `GestureFlags` + `pts_ns`) — **implement only 1–2 minimal interactive proof plugins** (e.g., Energy Orb `PalmHold → PalmOpen` throw) to prove zero-refactor extensibility | `greencam-plugin` (Tier 2 `wasmi`) + `greencam-ai` (`hands.mediapipe.v1`) | `fixture_energy_orb_proof_plugin` (`PalmHold → PalmOpen` → throw physics; asserts `active == 0` skips GPU pass and disabled plugin = 0 ms AI/Wasm); `wasmi_fuel_exhaustion`; criterion `plugin_update_8_wasmi` | control · median ≤ 0.5 ms across 8 active `wasmi` plugins · p95 ≤ 0.5 ms; **0.0 ms GPU** when `active == 0`; **0.0 ms AI** when plugin disabled; system gate re-verified | settles OPEN-3 | multi-model cadence balancing (matting + hands ROI) on low-tier hardware |
 | M8 | **Cross-OS seam honesty:** same single-submitter pipeline drives preview on Linux, macOS, Windows with zero `#[cfg(target_os)]` outside `greencam-io` | cross-crate tests only | `preview_demo_linux` / `preview_demo_macos` / `preview_demo_windows` — `#[ignore]`; `cfg_scan_only_greencam_io` | preview delivery reported per OS (median + p95); system gate re-run per capture class (AM-25) on all three OS | **9.7-4** | macOS unsigned dev builds use preview sink (§8.2.8) |
 | M9 | **Windows virtual camera output:** `MFCreateVirtualCamera` + registered COM media source (`CurrentUser`), `pts_ns`→`SetSampleTime`, optional `hal-interop` DXGI spike | `greencam-io` (backend-windows) | `mf_virtual_camera_1080p60` — `#[ignore]` (Camera app, OBS, Edge; build ≥ 22000, COM DLL registered) | output · median ≤ 1.0 ms · p95 ≤ 1.0 ms; glass-to-glass latency + stride recorded (`01` §5); system gate p95 ≤ 11.5 ms | **9.7-2** + `01` #2, #8, #11 | frame-server `MFCreateDXGISurfaceBuffer` acceptance unproven (§9.3) |
-| M10 | **macOS virtual camera output:** CMIO camera extension, `pts_ns`→`CMSampleTimingInfo`, optional `hal-interop` Metal→IOSurface spike | `greencam-io` (backend-macos) + Swift/ObjC extension target | `cmio_sink_1080p60` — `#[ignore]` (Zoom + OBS; signed+notarized in `/Applications`; instruments: no `CVPixelBufferLockBaseAddress`) | sustained 1080p60, per-frame p95 reported against §5 rows; proof of no pixel copy; stride recorded (`01` §5); system gate p95 ≤ 11.5 ms | **9.7-1** + C7, `01` #1, #12 | multi-client CMIO queue stalls (§9.8) |
+| M10 | **macOS preview-window output:** GPU-resident clean compositor → popup surface with a combined UI submit; Start/Stop/Close, dual-window recovery, and Window Capture QA; no system virtual camera or CPU readback | `greencam-ui` + `greencam-io` shell only | `preview_window_hardware` — `#[ignore]` (real macOS Window Capture/Share Window); `combined_presenter` and `cfg_scan_only_greencam_io` | popup UI delta reported separately with median and p95; existing system gate p95 ≤ 11.5 ms raw / ≤ 22 ms MJPG; no new §5 budget | preview-window scope; CMIO and **9.7-1** deferred to M10b | combined-submit regression, dual-window TDR, consumer permission/support |
+| M10b | **macOS virtual camera output:** signed+notarized CMIO camera extension, `pts_ns`→`CMSampleTimingInfo`, optional `hal-interop` Metal→IOSurface spike | `greencam-io` (backend-macos) + Swift/ObjC extension target | `cmio_sink_1080p60` — `#[ignore]` (Zoom + OBS; signed+notarized in `/Applications`; instruments: no `CVPixelBufferLockBaseAddress`) | sustained 1080p60, per-frame p95 reported against §5 rows; proof of no pixel copy; stride recorded (`01` §5); system gate p95 ≤ 11.5 ms | **9.7-1** + C7, `01` #1, #12 | multi-client CMIO queue stalls (§9.8) |
 | M11 | **Deferred spikes behind feature flags:** DMA-BUF export, NDI/Syphon bridge UX | spike branches only | spike branch deliverable = written conclusion appended to design doc | n/a — spike gate is measurement write-up | **9.7-5** + `01` #3, #4, CH-7, OPEN-UI-8 | wgpu DMA-BUF export unsound (§8.2.3); NDI runtime install (§9.8) |
 
 ### M-C1 — CPU-EP inference fallback (GPU render plane stays active, AM-28)
@@ -158,7 +159,7 @@ median and p95 of the shares above and the measured FPS.
 
 | Spike | Acceptance, quoted from §9.7 | Settled at | Notes |
 | :--- | :--- | :--- | :--- |
-| 9.7-1 macOS | wgpu Metal texture → IOSurface → `CMSampleBuffer` → sink stream → frames visible in Zoom and OBS; 1080p60 sustained, per-frame p95, proof of no pixel copy (no per-frame `CVPixelBufferLockBaseAddress`) | M10 | numbers land in the M10 gate line |
+| 9.7-1 macOS | wgpu Metal texture → IOSurface → `CMSampleBuffer` → sink stream → frames visible in Zoom and OBS; 1080p60 sustained, per-frame p95, proof of no pixel copy (no per-frame `CVPixelBufferLockBaseAddress`) | M10b | deferred from M10; numbers land in the M10b gate line |
 | 9.7-2 Windows | `MFCreateVirtualCamera` + registered COM media source, `CurrentUser`, 1080p60 in the Camera app, OBS, Edge; end-to-end capture→camera latency; whether the frame server accepts a `MFCreateDXGISurfaceBuffer` (GPU) buffer or forces the 2D CPU path | M9 | DirectShow fallback stays unspecified until these numbers exist (AM-2) |
 | 9.7-3 Linux | v4l2loopback mmap write, YUYV 1080p60, consumed by OBS **and** Chrome (the `exclusive_caps=1` check) | M3 | second Linux output backend `pipewire` reports the same test shape; enables early visual QA before plugins/UI/AI (AM-34) |
 | 9.7-4 Seam honesty | the same render thread and the same pipeline code drive preview on all three OS with no `#[cfg]` outside `greencam-io` | M8 | enforced by `cfg_scan_only_greencam_io` |
@@ -188,6 +189,7 @@ to the design doc, not a merged branch**. Spike branches are never merged into `
   * `M7` *(v2.1)*: 8-plugin `wasmi` `update()` cost (`03` OPEN-3)
   * `M8`: cross-OS preview delivery & seam honesty (`9.7-4`)
   * `M9`: Windows MF virtual camera & DXGI buffer spike (`9.7-2`, `01` #2), HKLM COM installer split (`01` #8), DirectShow fallback decision (`01` #11)
-  * `M10`: macOS CMIO extension & IOSurface spike (`9.7-1`, `00` C7), multi-client queue stalls (`01` #1), dev-build loop (`01` #12)
+  * `M10`: macOS GPU-resident preview-window output, combined-submit presentation, dual-window recovery, and Window Capture QA
+  * `M10b`: macOS CMIO extension & IOSurface spike (`9.7-1`, `00` C7), multi-client queue stalls (`01` #1), dev-build loop (`01` #12)
   * `M11`: DMA-BUF export (`9.7-5`, `01` #4, `04` CH-7), `wgpu` external-memory export (`01` #3), NDI/Syphon bridge picker UX (`05` OPEN-UI-8)
   * `post-1.0`: `.gcplug` cryptographic signature format & trust root (`03` OPEN-7)

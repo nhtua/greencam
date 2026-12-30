@@ -953,4 +953,16 @@ pub enum StrKey {
     // ---- Auto update check (additive; never reorder) ----
     /// Prefix label shown in the inline update-available banner.
     UpdateAvailableLabel,
+
+    // ---- M10 macOS Preview Window (additive; never reorder) ----
+    /// Popup OS window title: `"GreenCam Virtual Camera Preview"`.
+    PreviewWindowTitle,
+    /// Honest popup tally: `"Preview window on"` (not a virtual camera).
+    TallyPreviewWindowOn,
+
+    // ---- Diagnostics bar Help button (additive; never reorder) ----
+    /// Compact Help button label in the diagnostics bar: `"? Help"`.
+    HelpButtonLabel,
+    /// Compact Help button tooltip in the diagnostics bar.
+    HelpButtonTooltip,
 }

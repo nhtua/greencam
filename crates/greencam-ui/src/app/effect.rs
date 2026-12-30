@@ -38,6 +38,10 @@ pub enum AppEffect {
     ReconfigureCapture(CaptureReq),
     /// Forward an output-sink command to the Output Thread (spec §6.5).
     SendOutputCmd(OutputCmd),
+    /// Open or focus the M10 macOS preview window (executed by Task 4).
+    OpenPreviewWindow,
+    /// Close the M10 preview window without stopping a real output sink.
+    ClosePreviewWindow,
     /// Restore a shader quarantined after a TDR trap (spec §6.6).
     UnquarantineShader(String),
     // ---- M6 Model Manager side effects (additive) ----

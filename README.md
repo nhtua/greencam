@@ -98,7 +98,7 @@ tar -xzf GreenCam-<version>-linux-x86_64.tar.gz
 2. Open the `.dmg` and drag **GreenCam.app** into your **Applications** folder.
 3. Launch **GreenCam** from Applications and allow camera access when prompted.
 
-> **macOS preview note:** macOS builds currently provide the full in-app studio preview (camera capture, AI backgrounds, and plugins). System-wide virtual camera output (CMIO Camera Extension) requires Apple Developer ID signing and notarization and is scheduled for a future milestone.
+> **macOS preview note:** macOS builds currently provide the in-app studio preview, but **no CMIO system virtual camera** yet. You can capture the GreenCam preview window in OBS or another app using **Window Capture** or **Screen Sharing**. CMIO virtual-camera output requires Apple Developer Program signing and notarization and remains a future milestone.
 
 > [!IMPORTANT]
 > This open-source project does not have funding for an Apple Developer Program certificate yet, so macOS blocks the download by default.

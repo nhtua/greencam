@@ -5,7 +5,9 @@
 //!
 //! * [`cadence`] — Task 5 `PreviewCadenceGovernor` (consumed, not modified).
 //! * [`presenter`] — Task 8a [`PreviewPresenter`]: the non-sRGB window surface,
-//!   the exact 7-variant `CurrentSurfaceTexture` table, and TDR/resize sync.
+//!   the exact 7-variant `CurrentSurfaceTexture` table, phase-separated frame
+//!   handling, and TDR/resize sync.
+//! * [`coordinator`] — Task 2 combined UI submit/poll foundation.
 //! * [`runtime`] — Task 8a [`AppRuntime`]: the headless-testable tick order.
 //!
 //! This file owns the frontend-facing contracts Task 8b implements
@@ -13,6 +15,7 @@
 //! ([`PresenterPort`], [`FrameInput`], [`PaintOutput`], [`SurfaceFrameOutcome`]).
 
 pub mod cadence;
+pub mod coordinator;
 pub mod presenter;
 pub mod runtime;
 
@@ -23,10 +26,11 @@ use crate::app::{UiCommand, UiViewModel};
 use greencam_gpu::compositor::PreviewSlot;
 
 pub use cadence::{PreviewCadence, PreviewCadenceGovernor, WindowAttention};
+pub use coordinator::{CombinedPresenter, UiSubmission, WgpuUiSubmission};
 pub use presenter::{
-    classify, is_srgb_surface_format, pick_present_mode, pick_surface_format, PresenterError,
-    PreviewPresenter, SurfaceApi, SurfaceFactory, SurfaceTextureCase, SurfaceTickAction,
-    WgpuSurfaceApi,
+    classify, is_srgb_surface_format, pick_present_mode, pick_surface_format, PendingSurfaceFrame,
+    PhasePresenter, PresenterError, PreviewPresenter, SurfaceApi, SurfaceFactory,
+    SurfaceTextureCase, SurfaceTickAction, WgpuSurfaceApi,
 };
 pub use runtime::{build_runtime, AppRuntime, PortHandle, PreviewSource, TickReport};
 
@@ -55,6 +59,20 @@ pub enum PresenterSync {
     /// [`crate::app::port::RenderError::DeviceLost`]): skip the UI pass for
     /// this dropped frame and recover via [`AppRuntime::recover_tdr`].
     DeviceRebuild,
+}
+
+/// Combine the main and optional popup generation decisions. A device rebuild
+/// always wins: neither surface may encode until both have fresh handles.
+#[must_use]
+pub fn combine_presenter_sync(main: PresenterSync, popup: Option<PresenterSync>) -> PresenterSync {
+    let popup = popup.unwrap_or(PresenterSync::UpToDate);
+    if main == PresenterSync::DeviceRebuild || popup == PresenterSync::DeviceRebuild {
+        PresenterSync::DeviceRebuild
+    } else if main == PresenterSync::TargetRebind || popup == PresenterSync::TargetRebind {
+        PresenterSync::TargetRebind
+    } else {
+        PresenterSync::UpToDate
+    }
 }
 
 /// Per-tick input the frontend renders from (spec §6.6). The surface size is
