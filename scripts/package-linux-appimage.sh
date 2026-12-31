@@ -8,6 +8,7 @@
 #   usr/share/metainfo/com.greencam.GreenCam.appdata.xml  AppStream metadata
 #   greencam.png / .DirIcon                   512x512 app icon (root + hicolor theme)
 #   usr/bin/greencam                          stripped release binary (statically linked turbojpeg)
+#   usr/lib/{libxkbcommon*,libxcb-xkb}.so.*   X11/Wayland keyboard runtime libs dlopened by winit
 #   usr/share/greencam/plugins/*.gcplug       bundled first-party plugins (excludes wasm-src/)
 #   usr/share/greencam/scripts/*.py           Model Manager helper scripts
 #   usr/share/licenses/greencam/LICENSE       Apache-2.0 license
@@ -87,6 +88,19 @@ else
 fi
 [[ -x "$bin_path" ]] || { echo "missing release binary: $bin_path" >&2; exit 1; }
 
+check_max_glibc() {
+  local elf_path="$1"
+  [[ -n "${GREENCAM_MAX_GLIBC:-}" ]] || return 0
+  local max_glibc
+  max_glibc="$(readelf -W --version-info "$elf_path" \
+    | { grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' || true; } \
+    | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
+  if [[ -n "$max_glibc" ]] && [[ "$(printf '%s\n%s\n' "$GREENCAM_MAX_GLIBC" "$max_glibc" | sort -V | tail -n 1)" != "$GREENCAM_MAX_GLIBC" ]]; then
+    echo "error: $elf_path requires GLIBC_${max_glibc}, exceeding GREENCAM_MAX_GLIBC=${GREENCAM_MAX_GLIBC}" >&2
+    exit 1
+  fi
+}
+
 # Verify only core host C/GCC runtime libraries are dynamically linked so the
 # AppImage stays portable without bundling fragile host graphics/media libraries.
 if command -v readelf >/dev/null 2>&1; then
@@ -106,15 +120,7 @@ if command -v readelf >/dev/null 2>&1; then
     printf '  - %s\n' "${unexpected_libs[@]}" >&2
     exit 1
   fi
-  if [[ -n "${GREENCAM_MAX_GLIBC:-}" ]]; then
-    max_glibc="$(readelf -W --version-info "$bin_path" \
-      | { grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' || true; } \
-      | sed 's/^GLIBC_//' | sort -uV | tail -n 1)"
-    if [[ -n "$max_glibc" ]] && [[ "$(printf '%s\n%s\n' "$GREENCAM_MAX_GLIBC" "$max_glibc" | sort -V | tail -n 1)" != "$GREENCAM_MAX_GLIBC" ]]; then
-      echo "error: $bin_path requires GLIBC_${max_glibc}, exceeding GREENCAM_MAX_GLIBC=${GREENCAM_MAX_GLIBC}" >&2
-      exit 1
-    fi
-  fi
+  check_max_glibc "$bin_path"
 fi
 
 if [[ -n "$stage_only_dir" ]]; then
@@ -130,6 +136,7 @@ fi
 
 mkdir -p \
   "$appdir/usr/bin" \
+  "$appdir/usr/lib" \
   "$appdir/usr/share/greencam/plugins" \
   "$appdir/usr/share/greencam/scripts" \
   "$appdir/usr/share/applications" \
@@ -143,6 +150,35 @@ chmod 0755 "$appdir/usr/bin/greencam"
 if [[ "${GREENCAM_NO_STRIP:-0}" != "1" ]] && command -v strip >/dev/null 2>&1; then
   strip --strip-unneeded "$appdir/usr/bin/greencam"
 fi
+
+# Bundle runtime-dlopened XKB libraries required by winit on minimal hosts
+# (none are on the AppImage excludelist). Only activated by AppRun when missing
+# from the host so newer host libxkbcommon versions are never shadowed.
+arch="$(uname -m)"
+case "$arch" in
+  x86_64) ldconfig_arch="libc6,x86-64" ;;
+  aarch64) ldconfig_arch="libc6,AArch64" ;;
+  *) ldconfig_arch="libc6" ;;
+esac
+ldconfig_bin=""
+if command -v ldconfig >/dev/null 2>&1; then
+  ldconfig_bin="$(command -v ldconfig)"
+elif [[ -x /sbin/ldconfig ]]; then
+  ldconfig_bin="/sbin/ldconfig"
+fi
+[[ -n "$ldconfig_bin" ]] || { echo "error: ldconfig not found; cannot locate runtime libraries to bundle" >&2; exit 1; }
+for lib in libxkbcommon-x11.so.0 libxkbcommon.so.0 libxcb-xkb.so.1; do
+  lib_src="$("$ldconfig_bin" -p | awk -v name="$lib" -v arch="($ldconfig_arch)" '!found && $1 == name && $2 == arch { print $4; found = 1 }')"
+  if [[ -z "$lib_src" || ! -r "$lib_src" ]]; then
+    echo "error: required runtime library not found: $lib ($ldconfig_arch); install libxkbcommon-x11-0 libxkbcommon0 libxcb-xkb1" >&2
+    exit 1
+  fi
+  cp -L "$lib_src" "$appdir/usr/lib/$lib"
+  chmod 0755 "$appdir/usr/lib/$lib"
+  if command -v readelf >/dev/null 2>&1; then
+    check_max_glibc "$appdir/usr/lib/$lib"
+  fi
+done
 
 for plug in plugins/*.gcplug; do
   cp -R "$plug" "$appdir/usr/share/greencam/plugins/"
@@ -161,11 +197,23 @@ cp crates/greencam-ui/assets/icon-128x128.png "$appdir/usr/share/icons/hicolor/1
 cp crates/greencam-ui/assets/icon-512x512.png "$appdir/greencam.png"
 ln -s greencam.png "$appdir/.DirIcon"
 
-cat >"$appdir/AppRun" <<'EOF'
+cat >"$appdir/AppRun" <<EOF
 #!/usr/bin/env sh
 set -eu
-HERE="$(dirname "$(readlink -f "$0")")"
-exec "$HERE/usr/bin/greencam" "$@"
+HERE="\$(dirname "\$(readlink -f "\$0")")"
+ldconfig_bin=""
+if command -v ldconfig >/dev/null 2>&1; then
+  ldconfig_bin="\$(command -v ldconfig)"
+elif [ -x /sbin/ldconfig ]; then
+  ldconfig_bin="/sbin/ldconfig"
+fi
+has_lib() {
+  [ -n "\$ldconfig_bin" ] && "\$ldconfig_bin" -p 2>/dev/null | grep -qE "^[[:space:]]*\$1 \\(${ldconfig_arch}\\) => "
+}
+if ! has_lib 'libxkbcommon-x11\\.so\\.0' || ! has_lib 'libxkbcommon\\.so\\.0' || ! has_lib 'libxcb-xkb\\.so\\.1'; then
+  export LD_LIBRARY_PATH="\$HERE/usr/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+fi
+exec "\$HERE/usr/bin/greencam" "\$@"
 EOF
 chmod 0755 "$appdir/AppRun"
 
@@ -193,7 +241,6 @@ if [[ -z "$appimagetool_bin" ]]; then
 fi
 [[ -x "$appimagetool_bin" ]] || { echo "appimagetool is not executable: $appimagetool_bin" >&2; exit 1; }
 
-arch="$(uname -m)"
 mkdir -p "$out_dir"
 out_path="$out_dir/GreenCam-${version}-${arch}.AppImage"
 rm -f "$out_path"

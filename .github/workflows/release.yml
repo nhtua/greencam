@@ -42,7 +42,8 @@ jobs:
       - name: Install Linux build and AppImage packaging dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake nasm pkg-config desktop-file-utils appstream
+          sudo apt-get install -y --no-install-recommends cmake nasm pkg-config desktop-file-utils appstream \
+            libxkbcommon-x11-0 libxkbcommon0 libxcb-xkb1
 
       - name: Download appimagetool ${{ env.APPIMAGETOOL_VERSION }}
         run: |
