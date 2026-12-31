@@ -379,6 +379,10 @@ pub struct OpenedCapture {
     /// The wire codec the device negotiated (`Mjpg` survives decoding only
     /// here; the layout always reports the decoded format).
     pub wire_format: Option<RawCaptureFormat>,
+    /// Resolved stable identifier of the opened device (`bus_info` on Linux,
+    /// `uniqueID` on macOS, symbolic link on Windows, [`MOCK_DEVICE_ID`] for
+    /// mock) so reopens of the same exclusive device release it first.
+    pub device_id: Option<String>,
 }
 
 /// Opens a capture device and returns it already open with the negotiated
@@ -402,6 +406,7 @@ fn open_mock_capture(req: CaptureReq) -> Result<OpenedCapture, HostError> {
         capture: Box::new(capture),
         layout,
         wire_format: None,
+        device_id: Some(MOCK_DEVICE_ID.to_owned()),
     })
 }
 
@@ -422,6 +427,7 @@ fn platform_open_capture(req: CaptureReq) -> Result<OpenedCapture, HostError> {
         &own_output_nodes,
     )?;
     let mut req = req;
+    let device_id = selected.bus_info.clone();
     req.device_id = Some(selected.bus_info);
     let mut capture = crate::linux::V4l2Capture::new();
     let layout = capture.open(req)?;
@@ -432,6 +438,7 @@ fn platform_open_capture(req: CaptureReq) -> Result<OpenedCapture, HostError> {
         capture: Box::new(capture),
         layout,
         wire_format,
+        device_id: Some(device_id),
     })
 }
 

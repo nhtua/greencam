@@ -160,7 +160,6 @@ enum CaptureStatus {
     /// `wire_format` the codec the device actually negotiated (finding 17 —
     /// the negotiated-mode display source; `None` = backend reports none).
     Reopened {
-        epoch: u64,
         layout: FrameLayout,
         wire_format: Option<RawCaptureFormat>,
     },
@@ -931,6 +930,7 @@ impl PipelineSession {
             capture_status_tx,
             writer,
             opened.capture,
+            opened.device_id,
             wake,
             Arc::clone(&capture_alive),
         )?;
@@ -1006,6 +1006,33 @@ impl PipelineSession {
     }
 }
 
+/// Reopens capture for `req`, releasing the active device first only when
+/// `req` targets that same resolved device (so exclusive backends like V4L2,
+/// AVFoundation, and Media Foundation do not fail with `DeviceBusy`).
+fn reopen_capture_device(
+    capture: &mut Option<Box<dyn Capture>>,
+    active_device_id: &mut Option<String>,
+    req: CaptureReq,
+    open: impl FnOnce(CaptureReq) -> Result<OpenedCapture, HostError>,
+) -> Result<(FrameLayout, Option<RawCaptureFormat>), HostError> {
+    let same_device = matches!(
+        (active_device_id.as_deref(), req.device_id.as_deref()),
+        (Some(active), Some(requested)) if active == requested
+    );
+    if same_device {
+        *capture = None;
+        *active_device_id = None;
+    }
+    match open(req) {
+        Ok(fresh) => {
+            *capture = Some(fresh.capture);
+            *active_device_id = fresh.device_id;
+            Ok((fresh.layout, fresh.wire_format))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Spawns the Capture Thread: polls `capture` into the writer's cached-RAM
 /// scratch, fires `wake` on every arriving frame, and swaps in fresh writers on
 /// `reconfigure_capture`.
@@ -1013,13 +1040,16 @@ fn spawn_capture(
     cmd_rx: Receiver<CaptureThreadCmd>,
     status_tx: Sender<CaptureStatus>,
     mut writer: CaptureIngestWriter,
-    mut capture: Box<dyn Capture>,
+    capture: Box<dyn Capture>,
+    initial_device_id: Option<String>,
     wake: Option<Box<dyn Fn() + Send + Sync>>,
     alive: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>, SessionError> {
     thread::Builder::new()
         .name("greencam-capture".to_owned())
         .spawn(move || {
+            let mut capture = Some(capture);
+            let mut active_device_id = initial_device_id;
             // Finding 9: between a successful device reopen and the UI handing
             // back a writer sized for the freshly negotiated layout, writing is
             // paused (the old writer's geometry no longer matches the device).
@@ -1029,31 +1059,36 @@ fn spawn_capture(
             let mut polling = true;
             loop {
                 if polling && !reopen_pending {
-                    match writer.fill_from_capture(&mut *capture) {
-                        Ok(Some(_)) => {
-                            if let Some(wake) = &wake {
-                                wake();
+                    if let Some(active) = capture.as_deref_mut() {
+                        match writer.fill_from_capture(active) {
+                            Ok(Some(_)) => {
+                                if let Some(wake) = &wake {
+                                    wake();
+                                }
                             }
+                            // `Ok(None)`: no writable slot or no frame ready —
+                            // latest-frame-wins.
+                            Ok(None) => {}
+                            // Finding 18: the device is gone (disconnected). Report
+                            // the named error once, stop polling, and stay alive —
+                            // a later Reopen swaps in a fresh device.
+                            Err(err)
+                                if matches!(
+                                    err,
+                                    HostError::DeviceLost | HostError::ProducerNotConnected
+                                ) =>
+                            {
+                                polling = false;
+                                let _ = status_tx.send(CaptureStatus::DeviceDisconnected { err });
+                                if let Some(wake) = &wake {
+                                    wake();
+                                }
+                            }
+                            // Any other error (stale writer mid-rebuild, transient
+                            // capture error): keep polling — shutdown is still
+                            // observed within one interval.
+                            Err(_) => {}
                         }
-                        // `Ok(None)`: no writable slot or no frame ready —
-                        // latest-frame-wins.
-                        Ok(None) => {}
-                        // Finding 18: the device is gone (disconnected). Report
-                        // the named error once, stop polling, and stay alive —
-                        // a later Reopen swaps in a fresh device.
-                        Err(err)
-                            if matches!(
-                                err,
-                                HostError::DeviceLost | HostError::ProducerNotConnected
-                            ) =>
-                        {
-                            polling = false;
-                            let _ = status_tx.send(CaptureStatus::DeviceDisconnected { err });
-                        }
-                        // Any other error (stale writer mid-rebuild, transient
-                        // capture error): keep polling — shutdown is still
-                        // observed within one interval.
-                        Err(_) => {}
                     }
                 }
                 match cmd_rx.recv_timeout(THREAD_POLL_INTERVAL) {
@@ -1062,26 +1097,35 @@ fn spawn_capture(
                         reopen_pending = false;
                     }
                     Ok(CaptureThreadCmd::Reopen { epoch, req }) => {
-                        // Worker-owned open: the blocking device I/O stays off
-                        // the UI thread. Success swaps the device and reports the
-                        // negotiated layout; failure keeps the old device and
-                        // reports the named error for the UI's backoff ladder.
+                        // Worker-owned open: blocking device I/O stays off the
+                        // UI thread. Reopening the same device drops the active
+                        // handle first to avoid DeviceBusy; switching to a
+                        // different device keeps the old one alive on failure.
                         reopen_pending = true;
-                        match open_capture(req) {
-                            Ok(fresh) => {
-                                capture = fresh.capture;
+                        match reopen_capture_device(
+                            &mut capture,
+                            &mut active_device_id,
+                            req,
+                            open_capture,
+                        ) {
+                            Ok((layout, wire_format)) => {
                                 // A fresh device resumes polling (finding 18).
                                 polling = true;
                                 let _ = status_tx.send(CaptureStatus::Reopened {
-                                    epoch,
-                                    layout: fresh.layout,
-                                    wire_format: fresh.wire_format,
+                                    layout,
+                                    wire_format,
                                 });
                             }
                             Err(err) => {
+                                polling = capture.is_some();
                                 let _ = status_tx.send(CaptureStatus::OpenFailed { epoch, err });
                                 reopen_pending = false;
                             }
+                        }
+                        // Wake the UI thread so `tick_render` drains the report
+                        // and hands back `NewWriter` even while frame polling is paused.
+                        if let Some(wake) = &wake {
+                            wake();
                         }
                     }
                     Ok(CaptureThreadCmd::Shutdown) => break,
@@ -1930,50 +1974,17 @@ impl PipelinePort for PipelineSession {
         // 1b — apply Capture Thread reopen reports at the tick boundary
         // (finding 9): adopt the freshly negotiated layout, rebuild ingest +
         // writer for it, or surface the open failure as a named state.
+        // Coalesce `Reopened` across the FIFO drain without discarding older
+        // epochs: the Capture Thread already swapped `capture`, so a newer
+        // `OpenFailed` still leaves that reopened device live.
+        let mut latest_reopened = None;
         while let Ok(status) = self.capture_status_rx.try_recv() {
             match status {
                 CaptureStatus::Reopened {
-                    epoch,
                     layout,
                     wire_format,
                 } => {
-                    if epoch != self.reopen_epoch {
-                        // Superseded by a newer reopen request — discard.
-                        continue;
-                    }
-                    self.negotiated_layout = layout;
-                    // Finding 17: the negotiated-mode display follows the
-                    // fresh codec, not the requested one.
-                    self.negotiated_wire_format = wire_format;
-                    self.capture_dims = (layout.width, layout.height);
-                    greencam_core::gc_info!(
-                        greencam_core::LogChannel::Io,
-                        "capture reopened: {}x{} {:?} (wire={wire_format:?})",
-                        layout.width,
-                        layout.height,
-                        layout.format
-                    );
-                    // RGBA worst case (4 B/px) bounds any YUYV/NV12 frame at the
-                    // negotiated geometry.
-                    let max_frame_bytes = usize::try_from(layout.width)
-                        .ok()
-                        .and_then(|width| {
-                            usize::try_from(layout.height)
-                                .ok()
-                                .and_then(|height| width.checked_mul(height))
-                        })
-                        .and_then(|pixels| pixels.checked_mul(4));
-                    if let Some(max_frame_bytes) = max_frame_bytes {
-                        if let Ok(writer) = self.engine.reconfigure_capture(
-                            layout.width,
-                            layout.height,
-                            max_frame_bytes,
-                        ) {
-                            let _ = self
-                                .capture_cmd_tx
-                                .send(CaptureThreadCmd::NewWriter(writer));
-                        }
-                    }
+                    latest_reopened = Some((layout, wire_format));
                 }
                 CaptureStatus::OpenFailed { epoch, err } => {
                     if epoch != self.reopen_epoch {
@@ -1998,6 +2009,40 @@ impl PipelinePort for PipelineSession {
                         "capture device disconnected ({err}); frames paused until reopen"
                     );
                     self.sink_state = SinkState::from(err);
+                }
+            }
+        }
+        if let Some((layout, wire_format)) = latest_reopened {
+            self.negotiated_layout = layout;
+            // Finding 17: the negotiated-mode display follows the fresh codec,
+            // not the requested one.
+            self.negotiated_wire_format = wire_format;
+            self.capture_dims = (layout.width, layout.height);
+            greencam_core::gc_info!(
+                greencam_core::LogChannel::Io,
+                "capture reopened: {}x{} {:?} (wire={wire_format:?})",
+                layout.width,
+                layout.height,
+                layout.format
+            );
+            // RGBA worst case (4 B/px) bounds any YUYV/NV12 frame at the
+            // negotiated geometry.
+            let max_frame_bytes = usize::try_from(layout.width)
+                .ok()
+                .and_then(|width| {
+                    usize::try_from(layout.height)
+                        .ok()
+                        .and_then(|height| width.checked_mul(height))
+                })
+                .and_then(|pixels| pixels.checked_mul(4));
+            if let Some(max_frame_bytes) = max_frame_bytes {
+                if let Ok(writer) =
+                    self.engine
+                        .reconfigure_capture(layout.width, layout.height, max_frame_bytes)
+                {
+                    let _ = self
+                        .capture_cmd_tx
+                        .send(CaptureThreadCmd::NewWriter(writer));
                 }
             }
         }
@@ -3255,6 +3300,7 @@ mod tests {
             status_tx,
             writer,
             Box::new(capture),
+            Some(MOCK_DEVICE_ID.to_owned()),
             None,
             Arc::clone(&alive),
         )
@@ -3295,6 +3341,184 @@ mod tests {
         cmd_tx.send(CaptureThreadCmd::Shutdown).expect("shutdown");
         handle.join().expect("join");
         assert!(!alive.load(Ordering::Relaxed));
+    }
+
+    /// Reopen pauses frame polling until the UI sends `NewWriter`. Without a
+    /// wake after `CaptureStatus::Reopened`, a windowed UI never runs
+    /// `tick_render` to drain the report and send `NewWriter`, freezing forever.
+    #[test]
+    fn capture_reopen_wakes_ui_while_polling_is_paused() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let ingest = IngestPipeline::new(&ctx, 160, 120, 160 * 120 * 4).expect("ingest pipeline");
+        let writer = ingest.writer();
+
+        let mut capture = greencam_core::MockCapture::queued();
+        capture.open(mock_req(160, 120, 60)).expect("mock open");
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (status_tx, status_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let wake: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+            let _ = wake_tx.send(());
+        });
+        let alive = Arc::new(AtomicBool::new(true));
+        let handle = spawn_capture(
+            cmd_rx,
+            status_tx,
+            writer,
+            Box::new(capture),
+            Some(MOCK_DEVICE_ID.to_owned()),
+            Some(wake),
+            Arc::clone(&alive),
+        )
+        .expect("spawn capture thread");
+
+        // No frames pushed, so no wake fires before Reopen.
+        assert!(wake_rx.recv_timeout(Duration::from_millis(30)).is_err());
+
+        cmd_tx
+            .send(CaptureThreadCmd::Reopen {
+                epoch: 1,
+                req: mock_req(320, 240, 30),
+            })
+            .expect("send reopen");
+        let status = status_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reopen report");
+        assert!(
+            matches!(status, CaptureStatus::Reopened { .. }),
+            "expected Reopened, got {status:?}"
+        );
+        assert!(
+            wake_rx.recv_timeout(Duration::from_millis(200)).is_ok(),
+            "spawn_capture must wake the UI after sending Reopened while polling is paused"
+        );
+
+        cmd_tx.send(CaptureThreadCmd::Shutdown).expect("shutdown");
+        handle.join().expect("join");
+    }
+
+    /// If epoch 1 succeeds (swapping the live capture device) and epoch 2 fails
+    /// before `tick_render` drains the channel, discarding epoch 1's `Reopened`
+    /// desyncs the writer geometry from the live capture device.
+    #[test]
+    fn tick_render_adopts_reopened_before_newer_open_failed() {
+        let mut session = mock_session(); // 160x120
+        session.publish_config(layered_config(None));
+        tick_n(&mut session, 2);
+
+        // Stop the live 160x120 capture thread so it does not push a 160x120
+        // frame into the synthetic 320x240 writer created during this test.
+        let _ = session.capture_cmd_tx.send(CaptureThreadCmd::Shutdown);
+        if let Some(handle) = session.capture_thread.take() {
+            handle.join().expect("join capture thread");
+        }
+
+        let (status_tx, status_rx) = mpsc::channel();
+        session.capture_status_rx = status_rx;
+        session.reopen_epoch = 2;
+        let layout_320 = FrameLayout {
+            width: 320,
+            height: 240,
+            stride_bytes: 320 * 4,
+            format: greencam_core::FrameFormat::Rgba8Unorm,
+        };
+        status_tx
+            .send(CaptureStatus::Reopened {
+                layout: layout_320,
+                wire_format: None,
+            })
+            .expect("send reopened");
+        status_tx
+            .send(CaptureStatus::OpenFailed {
+                epoch: 2,
+                err: HostError::DeviceBusy,
+            })
+            .expect("send open failed");
+
+        session.tick_render().expect("tick_render");
+        assert_eq!(session.negotiated_layout(), layout_320);
+        assert_eq!(session.capture_dims, (320, 240));
+        assert_eq!(session.sink_state, SinkState::DeviceBusy);
+    }
+
+    #[test]
+    fn reopen_drops_same_device_before_open_and_keeps_other_device() {
+        struct DropTracker(Arc<AtomicBool>);
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        impl Capture for DropTracker {
+            fn open(&mut self, _req: CaptureReq) -> Result<FrameLayout, HostError> {
+                unreachable!()
+            }
+            fn poll(
+                &mut self,
+                _dst: &mut [u8],
+            ) -> Result<Option<greencam_core::CapturedMeta>, HostError> {
+                Ok(None)
+            }
+            fn permission(&self) -> PermissionState {
+                PermissionState::NotRequired
+            }
+        }
+
+        // Switching to a different device keeps the old handle open if the new
+        // open fails.
+        let other_dropped = Arc::new(AtomicBool::new(false));
+        let mut capture: Option<Box<dyn Capture>> =
+            Some(Box::new(DropTracker(Arc::clone(&other_dropped))));
+        let mut active_id = Some("cam-a".to_owned());
+        let mut saw_dropped_on_other = None;
+        let err = reopen_capture_device(
+            &mut capture,
+            &mut active_id,
+            CaptureReq {
+                device_id: Some("cam-b".to_owned()),
+                ..mock_req(160, 120, 30)
+            },
+            |_req| {
+                saw_dropped_on_other = Some(other_dropped.load(Ordering::SeqCst));
+                Err(HostError::DeviceBusy)
+            },
+        );
+        assert_eq!(err, Err(HostError::DeviceBusy));
+        assert_eq!(saw_dropped_on_other, Some(false));
+        assert!(capture.is_some());
+        assert_eq!(active_id.as_deref(), Some("cam-a"));
+
+        // Reopening the same device drops the active handle BEFORE calling open
+        // so exclusive backends do not return DeviceBusy.
+        let same_dropped = Arc::new(AtomicBool::new(false));
+        let mut capture: Option<Box<dyn Capture>> =
+            Some(Box::new(DropTracker(Arc::clone(&same_dropped))));
+        let mut active_id = Some("cam-a".to_owned());
+        let mut saw_dropped_on_same = None;
+        let res = reopen_capture_device(
+            &mut capture,
+            &mut active_id,
+            CaptureReq {
+                device_id: Some("cam-a".to_owned()),
+                ..mock_req(320, 240, 30)
+            },
+            |req| {
+                saw_dropped_on_same = Some(same_dropped.load(Ordering::SeqCst));
+                let mut next = greencam_core::MockCapture::fixed();
+                let layout = next.open(req)?;
+                Ok(OpenedCapture {
+                    capture: Box::new(next),
+                    layout,
+                    wire_format: None,
+                    device_id: Some("cam-a".to_owned()),
+                })
+            },
+        );
+        assert!(res.is_ok());
+        assert_eq!(saw_dropped_on_same, Some(true));
+        assert!(capture.is_some());
+        assert_eq!(active_id.as_deref(), Some("cam-a"));
     }
 
     #[test]
