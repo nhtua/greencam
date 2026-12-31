@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use greencam_core::logging::LogChannel;
@@ -16,6 +17,7 @@ use crate::shell::{tray_menu_spec, TrayEvent, TrayIconData, TrayMenuEntry};
 struct GreenCamTray {
     app_name: String,
     icon: Option<Icon>,
+    camera_enabled: Arc<AtomicBool>,
     on_event: Arc<dyn Fn(TrayEvent) + Send + Sync>,
 }
 
@@ -44,14 +46,19 @@ impl Tray for GreenCamTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
+        let camera_enabled = self.camera_enabled.load(Ordering::Relaxed);
         tray_menu_spec()
             .iter()
             .map(|&entry| match entry {
                 TrayMenuEntry::Separator => MenuItem::Separator,
-                TrayMenuEntry::ShowApp | TrayMenuEntry::ExitApp => {
+                TrayMenuEntry::ShowApp | TrayMenuEntry::ToggleCamera | TrayMenuEntry::ExitApp => {
                     let event = entry.event().expect("non-separator tray entry has event");
                     StandardItem {
-                        label: entry.label(&self.app_name, HostPlatform::Linux),
+                        label: entry.label_with_state(
+                            &self.app_name,
+                            HostPlatform::Linux,
+                            camera_enabled,
+                        ),
                         activate: Box::new(move |this: &mut Self| {
                             (this.on_event)(event);
                         }),
@@ -68,6 +75,16 @@ impl Tray for GreenCamTray {
 /// D-Bus service cleanly.
 pub(crate) struct LinuxTray {
     handle: Option<Handle<GreenCamTray>>,
+    camera_enabled: Arc<AtomicBool>,
+}
+
+impl LinuxTray {
+    pub(crate) fn set_camera_enabled(&self, enabled: bool) {
+        self.camera_enabled.store(enabled, Ordering::Relaxed);
+        if let Some(handle) = self.handle.as_ref() {
+            handle.update(|_| {});
+        }
+    }
 }
 
 impl Drop for LinuxTray {
@@ -105,9 +122,11 @@ pub(crate) fn install(
     icon: TrayIconData,
     on_event: Arc<dyn Fn(TrayEvent) + Send + Sync>,
 ) -> Option<LinuxTray> {
+    let camera_enabled = Arc::new(AtomicBool::new(true));
     let tray = GreenCamTray {
         app_name: app_name.to_owned(),
         icon: rgba_to_sni_icon(&icon),
+        camera_enabled: Arc::clone(&camera_enabled),
         on_event,
     };
     // `assume_sni_available` is `false` by default in `ksni`, so desktops
@@ -117,6 +136,7 @@ pub(crate) fn install(
     match tray.spawn() {
         Ok(handle) => Some(LinuxTray {
             handle: Some(handle),
+            camera_enabled,
         }),
         Err(err) => {
             greencam_core::gc_info!(

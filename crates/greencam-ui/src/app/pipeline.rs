@@ -147,6 +147,9 @@ enum CaptureThreadCmd {
     /// the failure back over [`CaptureStatus`]. `epoch` tags the request so a
     /// stale report (superseded by a newer reopen) is discarded by the UI.
     Reopen { epoch: u64, req: CaptureReq },
+    /// User toggled camera off from the tray: drop the active capture handle
+    /// and stop polling for power saving until a subsequent `Reopen`.
+    Disconnect,
     /// Session drop: exit and join.
     Shutdown,
 }
@@ -170,6 +173,8 @@ enum CaptureStatus {
     /// for [`CaptureThreadCmd::Reopen`]. The UI surfaces the named state for
     /// the backoff ladder.
     DeviceDisconnected { err: HostError },
+    /// Capture was intentionally disconnected for power saving (tray toggle).
+    Disconnected,
 }
 
 /// Finding 18: house remediation for a PROBED (pre-open) camera permission
@@ -590,6 +595,11 @@ pub struct PipelineSession {
     /// Finding 9: latest requested reopen epoch. A report whose `epoch` is
     /// older was superseded by a newer reopen and is discarded.
     reopen_epoch: u64,
+    /// `true` while capture was intentionally disconnected (power save):
+    /// `tick_render` skips AI, plugin evaluation, and GPU submission.
+    capture_paused: bool,
+    /// Latest reopen outcome for the windowed shell (tray Turn-on feedback).
+    last_capture_open_event: Option<Result<(), HostError>>,
 
     // --- Output Thread ---
     output_cmd_tx: Sender<OutputThreadCmd>,
@@ -983,6 +993,8 @@ impl PipelineSession {
             capture_alive,
             capture_status_rx,
             reopen_epoch: 0,
+            capture_paused: false,
+            last_capture_open_event: None,
             output_cmd_tx,
             output_thread: Some(output_thread),
             output_alive,
@@ -1124,6 +1136,16 @@ fn spawn_capture(
                         }
                         // Wake the UI thread so `tick_render` drains the report
                         // and hands back `NewWriter` even while frame polling is paused.
+                        if let Some(wake) = &wake {
+                            wake();
+                        }
+                    }
+                    Ok(CaptureThreadCmd::Disconnect) => {
+                        capture = None;
+                        active_device_id = None;
+                        polling = false;
+                        reopen_pending = false;
+                        let _ = status_tx.send(CaptureStatus::Disconnected);
                         if let Some(wake) = &wake {
                             wake();
                         }
@@ -1997,7 +2019,11 @@ impl PipelinePort for PipelineSession {
                         greencam_core::LogChannel::Io,
                         "capture reopen failed ({err}); keeping previous device"
                     );
-                    self.sink_state = SinkState::from(err);
+                    self.sink_state = SinkState::from(err.clone());
+                    self.last_capture_open_event = Some(Err(err));
+                }
+                CaptureStatus::Disconnected => {
+                    self.capture_paused = true;
                 }
                 CaptureStatus::DeviceDisconnected { err } => {
                     // Finding 18: the capture device is gone — surface the named
@@ -2013,6 +2039,8 @@ impl PipelinePort for PipelineSession {
             }
         }
         if let Some((layout, wire_format)) = latest_reopened {
+            self.capture_paused = false;
+            self.last_capture_open_event = Some(Ok(()));
             self.negotiated_layout = layout;
             // Finding 17: the negotiated-mode display follows the fresh codec,
             // not the requested one.
@@ -2045,6 +2073,18 @@ impl PipelinePort for PipelineSession {
                         .send(CaptureThreadCmd::NewWriter(writer));
                 }
             }
+        }
+        if self.capture_paused {
+            return Ok(RenderTickOutcome {
+                preview_slot: 0,
+                width: self.capture_dims.0,
+                height: self.capture_dims.1,
+                passthrough: true,
+                render_passes_executed: 0,
+                ping_pong_swaps: 0,
+                device_generation: self.engine.ctx().generation(),
+                target_generation: self.engine.target_generation(),
+            });
         }
         // 2 — promote decoded assets into the cache (off the steady-state path).
         self.refresh_assets();
@@ -2184,6 +2224,26 @@ impl PipelinePort for PipelineSession {
 }
 
 impl PipelineSession {
+    /// Disconnect the active camera and pause pipeline processing (power save)
+    /// until the next [`PipelinePort::reconfigure_capture`].
+    pub fn disconnect_capture(&mut self) {
+        self.capture_paused = true;
+        self.last_capture_open_event = None;
+        self.reopen_epoch = self.reopen_epoch.wrapping_add(1);
+        let _ = self.capture_cmd_tx.send(CaptureThreadCmd::Disconnect);
+    }
+
+    /// Take the latest reopen outcome emitted at the `tick_render` boundary.
+    pub fn take_capture_open_event(&mut self) -> Option<Result<(), HostError>> {
+        self.last_capture_open_event.take()
+    }
+
+    /// `true` while capture is intentionally disconnected for power saving.
+    #[must_use]
+    pub fn capture_paused(&self) -> bool {
+        self.capture_paused
+    }
+
     /// Re-resolves the ONNX Runtime hint (M8 spec §7.3, §7.4) so a library
     /// installed while the app runs is used by the next model load. Called by
     /// `retry_ai_model`, the post-install path. Python needs no refresh: the
@@ -3519,6 +3579,34 @@ mod tests {
         assert_eq!(saw_dropped_on_same, Some(true));
         assert!(capture.is_some());
         assert_eq!(active_id.as_deref(), Some("cam-a"));
+    }
+
+    #[test]
+    fn disconnect_capture_pauses_pipeline_and_reopen_resumes_it() {
+        let mut session = mock_session();
+        session.publish_config(layered_config(None));
+        tick_n(&mut session, 2);
+        assert!(!session.capture_paused());
+
+        session.disconnect_capture();
+        assert!(session.capture_paused());
+        let paused_outcome = session.tick_render().expect("paused tick");
+        assert!(paused_outcome.passthrough);
+        assert_eq!(paused_outcome.render_passes_executed, 0);
+
+        session.reconfigure_capture(mock_req(320, 240, 30));
+        let mut resumed = None;
+        for _ in 0..200 {
+            session.tick_render().expect("tick_render");
+            if let Some(ev) = session.take_capture_open_event() {
+                resumed = Some(ev);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(resumed, Some(Ok(())));
+        assert!(!session.capture_paused());
+        assert_eq!(session.negotiated_layout().width, 320);
     }
 
     #[test]

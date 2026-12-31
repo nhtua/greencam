@@ -6,6 +6,7 @@
 //! menu bar.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use greencam_core::logging::LogChannel;
@@ -39,6 +40,12 @@ define_class!(
             let _ = catch_unwind(AssertUnwindSafe(|| cb(TrayEvent::Show)));
         }
 
+        #[unsafe(method(toggleCamera:))]
+        fn toggle_camera(&self, _sender: Option<&NSObject>) {
+            let cb = self.ivars();
+            let _ = catch_unwind(AssertUnwindSafe(|| cb(TrayEvent::ToggleCamera)));
+        }
+
         #[unsafe(method(quitApp:))]
         fn quit_app(&self, _sender: Option<&NSObject>) {
             let cb = self.ivars();
@@ -59,9 +66,28 @@ impl TrayMenuTarget {
 /// Active macOS menu bar item. Dropping it removes the item from the system
 /// status bar.
 pub(crate) struct MacOsTray {
+    app_name: String,
+    camera_enabled: Arc<AtomicBool>,
+    toggle_item: Option<Retained<NSMenuItem>>,
     status_item: Retained<NSStatusItem>,
     _menu: Retained<NSMenu>,
     _target: Retained<TrayMenuTarget>,
+}
+
+impl MacOsTray {
+    pub(crate) fn set_camera_enabled(&self, enabled: bool) {
+        self.camera_enabled.store(enabled, Ordering::Relaxed);
+        if MainThreadMarker::new().is_some() {
+            if let Some(item) = &self.toggle_item {
+                let label = TrayMenuEntry::ToggleCamera.label_with_state(
+                    &self.app_name,
+                    HostPlatform::MacOs,
+                    enabled,
+                );
+                item.setTitle(&NSString::from_str(&label));
+            }
+        }
+    }
 }
 
 impl Drop for MacOsTray {
@@ -103,15 +129,22 @@ pub(crate) fn install(
     let menu = NSMenu::new(mtm);
     let empty_key = NSString::from_str("");
 
+    let camera_enabled = Arc::new(AtomicBool::new(true));
+    let mut toggle_item = None;
     for &entry in tray_menu_spec() {
         match entry {
             TrayMenuEntry::Separator => {
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
             }
-            TrayMenuEntry::ShowApp | TrayMenuEntry::ExitApp => {
-                let title = NSString::from_str(&entry.label(app_name, HostPlatform::MacOs));
+            TrayMenuEntry::ShowApp | TrayMenuEntry::ToggleCamera | TrayMenuEntry::ExitApp => {
+                let title = NSString::from_str(&entry.label_with_state(
+                    app_name,
+                    HostPlatform::MacOs,
+                    camera_enabled.load(Ordering::Relaxed),
+                ));
                 let selector = match entry {
                     TrayMenuEntry::ShowApp => sel!(showApp:),
+                    TrayMenuEntry::ToggleCamera => sel!(toggleCamera:),
                     TrayMenuEntry::ExitApp => sel!(quitApp:),
                     TrayMenuEntry::Separator => unreachable!(),
                 };
@@ -128,6 +161,9 @@ pub(crate) fn install(
                 // SAFETY: `target` is a valid retained `NSObject` subclass on the
                 // main thread and outlives `menu`.
                 unsafe { item.setTarget(Some(&target)) };
+                if entry == TrayMenuEntry::ToggleCamera {
+                    toggle_item = Some(item.clone());
+                }
                 menu.addItem(&item);
             }
         }
@@ -137,6 +173,9 @@ pub(crate) fn install(
     rebind_app_menu_quit(mtm, &target);
 
     Some(MacOsTray {
+        app_name: app_name.to_owned(),
+        camera_enabled,
+        toggle_item,
         status_item,
         _menu: menu,
         _target: target,

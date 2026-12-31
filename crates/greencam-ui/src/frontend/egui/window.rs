@@ -63,7 +63,7 @@ use winit::{
     error::EventLoopError,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
-    window::{Window, WindowAttributes, WindowId},
+    window::{Window, WindowAttributes, WindowId, WindowLevel},
 };
 
 use crate::app::command::{ModelPickerTarget, UiCommand};
@@ -73,7 +73,7 @@ use crate::app::i18n::StringTable;
 use crate::app::keys::StrKey;
 use crate::app::persistence::{DeviceViewPrefs, SettingsError, SettingsStore};
 use crate::app::pipeline::PipelineSession;
-use crate::app::port::{ActiveSink, RenderError};
+use crate::app::port::{ActiveSink, OutputCmd, RenderError};
 use crate::app::preview_window::{popup_presents_coalesced_arrival, popup_presents_repaint};
 use crate::app::view_model::UiViewModel;
 use crate::app::AppEffect;
@@ -93,7 +93,9 @@ use crate::surface::{
     SurfaceApi, SurfaceFactory, SurfaceFrameOutcome, UiFrontend, UiRendererBackend, WgpuSurfaceApi,
     WgpuUiSubmission, WindowAttention, PREVIEW_SLOTS,
 };
-use greencam_core::{CaptureReq, FrameFormat, HostPlatform, ParamValue, SinkKind, SinkState};
+use greencam_core::{
+    CaptureReq, FrameFormat, HostError, HostPlatform, ParamValue, SinkKind, SinkState,
+};
 use greencam_gpu::compositor::{PreviewSlot, TimingSource};
 use greencam_gpu::ingest::GpuContext;
 use greencam_gpu::limits::GpuLimits;
@@ -114,6 +116,11 @@ const A11Y_TITLE_DIRTY: &str = "Studio, unsaved changes";
 /// Periodic output-sink / camera re-enumeration while the window is visible
 /// (spec §6.6: focus regain re-probes `NeedsSystemInstall` too).
 const REPROBE_INTERVAL: Duration = Duration::from_secs(2);
+/// Floating notice shown when hiding the main window to the system tray.
+const TRAY_TOAST_MESSAGE: &str = "GreenCam keeps running in the system tray";
+const TRAY_TOAST_DURATION: Duration = Duration::from_millis(2300);
+const TRAY_TOAST_FONT_SIZE: f32 = 12.0;
+const TRAY_TOAST_SIZE: (f64, f64) = (360.0, 48.0);
 
 // ---------------------------------------------------------------------------
 // User events
@@ -972,6 +979,18 @@ struct Studio {
     hidden_to_tray: bool,
     /// Active OS tray / menu bar handle (`None` when the host has no tray).
     tray: Option<greencam_io::shell::TrayHandle>,
+    /// Transient floating notice shown for tray actions (hide-to-tray / camera busy).
+    tray_toast: Option<TrayToast>,
+    /// Whether the app was launched with `--mock` (used when re-enabling camera from tray).
+    mock: bool,
+    /// Whether the camera + processing pipeline is currently enabled (`false` after tray Turn off).
+    camera_enabled: bool,
+    /// `true` while a tray "Turn on camera" reopen request is in flight.
+    camera_turn_on_pending: bool,
+    /// Friendly name of the camera being turned on (for the busy toast message).
+    pending_camera_name: Option<String>,
+    /// Virtual-camera sink paused when turning the camera off from the tray.
+    paused_output_sink: Option<String>,
     next_probe: Instant,
     last_sink_state: SinkState,
     preview_slot: PreviewSlot,
@@ -1159,6 +1178,181 @@ fn decide_window_close(has_tray: bool, dirty: bool) -> CloseDecision {
     } else {
         CloseDecision::ExitNow
     }
+}
+
+/// Transient borderless notice shown centered on the primary monitor after
+/// hiding the main Studio window to the system tray.
+struct TrayToast {
+    // Field order matters: drop `wgpu::Surface` (inside `presenter`) before `Arc<Window>`.
+    presenter: PreviewPresenter,
+    backend: EguiBackend,
+    pass: Arc<Mutex<PassState>>,
+    ctx: egui::Context,
+    window: Arc<Window>,
+    message: String,
+    dismiss_at: Instant,
+    needs_paint: bool,
+}
+
+impl TrayToast {
+    fn create(
+        event_loop: &ActiveEventLoop,
+        instance: &wgpu::Instance,
+        adapter: &wgpu::Adapter,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        message: &str,
+        now: Instant,
+    ) -> Result<Self, String> {
+        let toast_size = tray_toast_size(message);
+        let mut attrs = WindowAttributes::default()
+            .with_title("GreenCam")
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_active(false)
+            .with_window_level(WindowLevel::AlwaysOnTop)
+            .with_inner_size(winit::dpi::LogicalSize::new(toast_size.0, toast_size.1))
+            .with_visible(false);
+        if let Some(monitor) = event_loop.primary_monitor() {
+            let scale = monitor.scale_factor();
+            let toast_px = (
+                (toast_size.0 * scale).round().max(1.0) as u32,
+                (toast_size.1 * scale).round().max(1.0) as u32,
+            );
+            let pos = monitor.position();
+            let size = monitor.size();
+            let (x, y) =
+                centered_toast_position((pos.x, pos.y), (size.width, size.height), toast_px);
+            attrs = attrs.with_position(winit::dpi::PhysicalPosition::new(x, y));
+        }
+        let window: Arc<Window> = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .map_err(|err| format!("tray toast window creation failed: {err}"))?,
+        );
+        let surface = instance
+            .create_surface(Arc::clone(&window))
+            .map_err(|err| format!("tray toast surface creation failed: {err}"))?;
+        let caps = surface.get_capabilities(adapter);
+        let size = window.inner_size();
+        let mut presenter = PreviewPresenter::new(device.clone(), queue.clone(), None);
+        presenter
+            .attach_surface(
+                Box::new(WgpuSurfaceApi::new(surface)),
+                &caps,
+                (size.width, size.height),
+            )
+            .map_err(|err| format!("tray toast surface configure failed: {err}"))?;
+        let pass = Arc::new(Mutex::new(PassState::default()));
+        let renderer = EguiWgpu31Renderer::new(device, queue, presenter.surface_format());
+        let backend = EguiBackend::new(renderer, Arc::clone(&pass));
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        window.set_visible(true);
+        let mut toast = Self {
+            presenter,
+            backend,
+            pass,
+            ctx,
+            window,
+            message: message.to_owned(),
+            dismiss_at: now + TRAY_TOAST_DURATION,
+            needs_paint: true,
+        };
+        toast.present();
+        Ok(toast)
+    }
+
+    fn present(&mut self) {
+        let size = self.window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            self.needs_paint = true;
+            return;
+        }
+        let ppp = (self.window.scale_factor() as f32).max(0.5);
+        let mut raw_input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(size.width as f32 / ppp, size.height as f32 / ppp),
+            )),
+            ..Default::default()
+        };
+        // Apply display scale immediately on the first pass (`set_pixels_per_point`
+        // defers to the next pass, leaving a single-frame toast at 1.0x on HiDPI).
+        raw_input
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(ppp);
+        let message = &self.message;
+        let output = self.ctx.run_ui(raw_input, |ui| {
+            let frame = egui::Frame::new()
+                .fill(theme::BG_SURFACE)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER_STRONG))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(16, 10));
+            egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+                ui.centered_and_justified(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(message)
+                                .size(TRAY_TOAST_FONT_SIZE)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+        });
+        let paint_jobs = self.ctx.tessellate(output.shapes, output.pixels_per_point);
+        {
+            let mut st = self.pass.lock().expect("pass state mutex poisoned");
+            st.paint_jobs = paint_jobs;
+            st.screen = Some(ScreenDescriptor {
+                size_in_pixels: [size.width, size.height],
+                pixels_per_point: output.pixels_per_point,
+            });
+            st.pending_deltas.push(output.textures_delta);
+        }
+        let outcome = self.presenter.present(&mut self.backend);
+        self.needs_paint = matches!(
+            outcome,
+            SurfaceFrameOutcome::Reconfigured | SurfaceFrameOutcome::SurfaceRecreated
+        );
+    }
+}
+
+/// Physical top-left position centering `toast_size` inside a monitor rect.
+fn centered_toast_position(
+    monitor_pos: (i32, i32),
+    monitor_size: (u32, u32),
+    toast_size: (u32, u32),
+) -> (i32, i32) {
+    let dx = (monitor_size.0.saturating_sub(toast_size.0) / 2) as i32;
+    let dy = (monitor_size.1.saturating_sub(toast_size.1) / 2) as i32;
+    (
+        monitor_pos.0.saturating_add(dx),
+        monitor_pos.1.saturating_add(dy),
+    )
+}
+
+fn tray_toast_size(message: &str) -> (f64, f64) {
+    let est_width = (message.chars().count() as f64) * 7.2 + 48.0;
+    let width = est_width.clamp(TRAY_TOAST_SIZE.0, 560.0);
+    let height = if est_width > 560.0 {
+        64.0
+    } else {
+        TRAY_TOAST_SIZE.1
+    };
+    (width, height)
+}
+
+fn camera_busy_toast_message(camera_name: &str) -> String {
+    format!("{camera_name} is busy. Please close other applications using the camera.")
+}
+
+fn tray_toast_expired(dismiss_at: Instant, now: Instant) -> bool {
+    now >= dismiss_at
 }
 
 /// Whether hiding to tray must destroy and recreate the OS window.
@@ -1373,6 +1567,12 @@ impl Studio {
             occluded: false,
             hidden_to_tray: false,
             tray: None,
+            tray_toast: None,
+            mock: opts.mock,
+            camera_enabled: true,
+            camera_turn_on_pending: false,
+            pending_camera_name: None,
+            paused_output_sink: None,
             next_probe: Instant::now() + REPROBE_INTERVAL,
             last_sink_state: SinkState::Ready,
             preview_slot: PreviewSlot::TargetA,
@@ -1448,6 +1648,34 @@ impl Studio {
     ) {
         let defer_surface_reconfigure = self.device_handover_required();
         if self
+            .tray_toast
+            .as_ref()
+            .is_some_and(|toast| toast.window.id() == window_id)
+        {
+            match event {
+                WindowEvent::CloseRequested | WindowEvent::Destroyed => self.tray_toast = None,
+                WindowEvent::Resized(size) => {
+                    if !defer_surface_reconfigure {
+                        if let Some(toast) = self.tray_toast.as_mut() {
+                            toast
+                                .presenter
+                                .reconfigure_for_size((size.width, size.height));
+                        }
+                    }
+                    if let Some(toast) = self.tray_toast.as_mut() {
+                        toast.needs_paint = true;
+                    }
+                }
+                WindowEvent::RedrawRequested | WindowEvent::ScaleFactorChanged { .. } => {
+                    if let Some(toast) = self.tray_toast.as_mut() {
+                        toast.needs_paint = true;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self
             .preview_window
             .as_ref()
             .is_some_and(|popup| popup.window.id() == window_id)
@@ -1489,7 +1717,7 @@ impl Studio {
             WindowEvent::CloseRequested => {
                 let dirty = self.frontend.with_controller(|ctrl| ctrl.is_dirty());
                 match decide_window_close(self.tray.is_some(), dirty) {
-                    CloseDecision::HideToTray => self.hide_to_tray(),
+                    CloseDecision::HideToTray => self.hide_to_tray(event_loop),
                     CloseDecision::PromptUnsaved => self.frontend.request_close(),
                     CloseDecision::ExitNow => self.exit_with_remembered_size(event_loop),
                 }
@@ -1841,6 +2069,9 @@ impl Studio {
             AppEvent::Tray(greencam_io::shell::TrayEvent::Show) => {
                 self.show_from_tray(event_loop);
             }
+            AppEvent::Tray(greencam_io::shell::TrayEvent::ToggleCamera) => {
+                self.toggle_camera_from_tray();
+            }
             AppEvent::Tray(greencam_io::shell::TrayEvent::Exit) => {
                 let dirty = self.frontend.with_controller(|ctrl| ctrl.is_dirty());
                 match decide_tray_exit(self.hidden_to_tray, dirty) {
@@ -1862,6 +2093,17 @@ impl Studio {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        if self
+            .tray_toast
+            .as_ref()
+            .is_some_and(|toast| tray_toast_expired(toast.dismiss_at, now))
+        {
+            self.tray_toast = None;
+        } else if let Some(toast) = self.tray_toast.as_mut() {
+            if toast.needs_paint {
+                toast.present();
+            }
+        }
         if now >= self.next_probe {
             self.next_probe = now + REPROBE_INTERVAL;
             if !self.occluded && !self.hidden_to_tray {
@@ -1992,6 +2234,7 @@ impl Studio {
                 }
             }
         }
+        self.handle_capture_open_event(event_loop);
         if skip_ui {
             self.set_wait_until(event_loop, now);
             return;
@@ -2331,7 +2574,7 @@ impl Studio {
     /// an in-place `set_visible(false)`. On Wayland (`is_visible() == None`),
     /// `winit::Window::set_visible(false)` is a no-op, so we detach the surface
     /// and drop the window cleanly, recreating it on [`Self::show_from_tray`].
-    fn hide_to_tray(&mut self) {
+    fn hide_to_tray(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(window) = self.window.as_ref() {
             if hide_mode_destroys_window(window.is_visible()) {
                 let size = logical_window_size(window.inner_size(), window.scale_factor());
@@ -2350,10 +2593,141 @@ impl Studio {
         self.hidden_to_tray = true;
         self.focused = false;
         self.update_attention();
+        self.show_tray_toast(event_loop, TRAY_TOAST_MESSAGE);
+    }
+
+    fn toggle_camera_from_tray(&mut self) {
+        if self.camera_enabled {
+            self.camera_enabled = false;
+            self.camera_turn_on_pending = false;
+            self.pending_camera_name = None;
+            if let Some(sink) = self.port.with(|p| p.active_sink()) {
+                if sink.id != greencam_io::host::PREVIEW_SINK_ID {
+                    self.paused_output_sink = Some(sink.id);
+                    self.port.with(|p| p.send_output_cmd(OutputCmd::Stop));
+                }
+            }
+            self.port.with(|p| p.disconnect_capture());
+            if let Some(tray) = &self.tray {
+                tray.set_camera_enabled(false);
+            }
+            if !self.hidden_to_tray {
+                self.ctx.request_repaint();
+            }
+            return;
+        }
+        if self.camera_turn_on_pending {
+            return;
+        }
+        let req = self.frontend.with_controller(|ctrl| {
+            let prefs = ctrl.prefs();
+            let device_id = prefs
+                .camera_id
+                .clone()
+                .or_else(|| self.mock.then(|| MOCK_DEVICE_ID.to_owned()));
+            CaptureReq {
+                device_id,
+                width: self.capture_dims.0.max(1),
+                height: self.capture_dims.1.max(1),
+                fps: prefs.capture_fps.max(1),
+                preferred_formats: vec![FrameFormat::Yuyv, FrameFormat::Nv12],
+                prefer_mjpg: prefs.capture_mjpg,
+            }
+        });
+        let name = self.resolve_camera_name(req.device_id.as_deref());
+        self.pending_camera_name = Some(name);
+        self.camera_turn_on_pending = true;
+        self.port.with(|p| p.reconfigure_capture(req));
+    }
+
+    fn resolve_camera_name(&self, device_id: Option<&str>) -> String {
+        let Some(id) = device_id else {
+            return "Selected camera".to_owned();
+        };
+        enumerate_capture_devices()
+            .into_iter()
+            .find(|dev| dev.device_id == id)
+            .map_or_else(|| "Selected camera".to_owned(), |dev| dev.label)
+    }
+
+    fn handle_capture_open_event(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(event) = self.port.with(|p| p.take_capture_open_event()) else {
+            return;
+        };
+        match event {
+            Ok(()) => {
+                self.camera_enabled = true;
+                self.camera_turn_on_pending = false;
+                self.pending_camera_name = None;
+                if let Some(tray) = &self.tray {
+                    tray.set_camera_enabled(true);
+                }
+                if let Some(sink_id) = self.paused_output_sink.take() {
+                    let resolution = self
+                        .frontend
+                        .with_controller(|ctrl| ctrl.prefs().output_resolution);
+                    let layout = crate::frontend::egui::panels::StudioShell::output_preset_layout(
+                        resolution,
+                    );
+                    self.port
+                        .with(|p| p.send_output_cmd(OutputCmd::Start { sink_id, layout }));
+                }
+            }
+            Err(err) => {
+                if self.camera_turn_on_pending {
+                    self.camera_enabled = false;
+                    self.camera_turn_on_pending = false;
+                    if let Some(tray) = &self.tray {
+                        tray.set_camera_enabled(false);
+                    }
+                    let name = self
+                        .pending_camera_name
+                        .take()
+                        .unwrap_or_else(|| "Selected camera".to_owned());
+                    if matches!(err, HostError::DeviceBusy) {
+                        let msg = camera_busy_toast_message(&name);
+                        self.show_tray_toast(event_loop, &msg);
+                    }
+                }
+            }
+        }
+    }
+
+    fn show_tray_toast(&mut self, event_loop: &ActiveEventLoop, message: &str) {
+        if self.device_handover_required() {
+            return;
+        }
+        let (instance, adapter, device, queue) = self.port.with(|p| {
+            let ctx = p.engine().ctx();
+            (
+                ctx.instance().clone(),
+                ctx.adapter().clone(),
+                ctx.device().clone(),
+                ctx.queue().clone(),
+            )
+        });
+        match TrayToast::create(
+            event_loop,
+            &instance,
+            &adapter,
+            &device,
+            &queue,
+            message,
+            Instant::now(),
+        ) {
+            Ok(toast) => self.tray_toast = Some(toast),
+            Err(err) => {
+                greencam_core::gc_error!(
+                    greencam_core::LogChannel::Ui,
+                    "failed to display tray notice: {err}"
+                );
+            }
+        }
     }
 
     /// Restore and focus the main Studio window from the OS tray / menu bar.
     fn show_from_tray(&mut self, event_loop: &ActiveEventLoop) {
+        self.tray_toast = None;
         if self.window.is_none() {
             if let Err(err) = self.recreate_main_window(event_loop) {
                 greencam_core::gc_error!(
@@ -2461,7 +2835,8 @@ impl Studio {
     /// Save the final inner size in logical points (UI-2), report a failure,
     /// then exit either way.
     fn exit_with_remembered_size(&mut self, event_loop: &ActiveEventLoop) {
-        // Remove the tray icon immediately before exiting the event loop.
+        // Remove the tray icon and transient notice immediately before exiting.
+        self.tray_toast = None;
         self.tray.take();
         if self.preview_window.is_some() {
             self.close_preview_window();
@@ -2804,6 +3179,7 @@ impl Studio {
     /// ever reaches the old handles. Returns false without changing anything
     /// when the fresh views are not ready.
     fn finish_tdr_recovery(&mut self, device_generation: u64, target_generation: u64) -> bool {
+        self.tray_toast = None;
         if !self.preview_views_ready() {
             return false;
         }
@@ -2889,6 +3265,12 @@ impl Studio {
                 // main governor's idle interval. While recovery is pending,
                 // however, immediate repaints must not become a busy loop.
                 deadline = now;
+            }
+            if let Some(toast) = self.tray_toast.as_ref() {
+                deadline = deadline.min(toast.dismiss_at);
+                if toast.needs_paint {
+                    deadline = now;
+                }
             }
         }
         event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
@@ -3424,6 +3806,44 @@ mod tests {
         assert!(hide_mode_destroys_window(None));
         assert!(!hide_mode_destroys_window(Some(true)));
         assert!(!hide_mode_destroys_window(Some(false)));
+    }
+
+    #[test]
+    fn tray_toast_positions_center_and_expires_after_duration() {
+        assert_eq!(
+            centered_toast_position((0, 0), (1920, 1080), (360, 48)),
+            (780, 516)
+        );
+        // Offset secondary/primary monitor origin and oversized toast clamp cleanly.
+        assert_eq!(
+            centered_toast_position((1920, -100), (1280, 720), (360, 48)),
+            (2380, 236)
+        );
+        assert_eq!(
+            centered_toast_position((10, 20), (200, 30), (360, 48)),
+            (10, 20)
+        );
+
+        let now = Instant::now();
+        let dismiss_at = now + TRAY_TOAST_DURATION;
+        assert!(!tray_toast_expired(dismiss_at, now));
+        assert!(!tray_toast_expired(
+            dismiss_at,
+            now + Duration::from_millis(2299)
+        ));
+        assert!(tray_toast_expired(dismiss_at, dismiss_at));
+        assert!(tray_toast_expired(
+            dismiss_at,
+            now + Duration::from_millis(2400)
+        ));
+
+        assert_eq!(
+            camera_busy_toast_message("Elgato Facecam"),
+            "Elgato Facecam is busy. Please close other applications using the camera."
+        );
+        let (wide_w, wide_h) = tray_toast_size(&camera_busy_toast_message("Elgato Facecam"));
+        assert!((360.0..=560.0).contains(&wide_w));
+        assert!(wide_h >= 48.0);
     }
 
     /// Finding 11: counts presents through the window's real wake decision

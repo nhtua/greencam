@@ -1888,8 +1888,16 @@ impl StudioShell {
             }
         };
         if let Some(rect) = ring {
+            let (draw_rect, radius) = if region == StudioRegion::Viewport {
+                (
+                    rect.shrink(viewport::VIEWPORT_CONTAINER_MARGIN),
+                    viewport::VIEWPORT_CORNER_RADIUS,
+                )
+            } else {
+                (rect, 0.0)
+            };
             ui.painter()
-                .rect_stroke(rect, 0.0, stroke, egui::StrokeKind::Middle);
+                .rect_stroke(draw_rect, radius, stroke, egui::StrokeKind::Inside);
             pass.focus_ring_rect = Some(rect);
         }
     }
@@ -2512,7 +2520,7 @@ impl StudioShell {
     /// packs YUYV/NV12), never capture-sized RGBA. Shared by `CtaStart` and
     /// the live sink/resolution reconfiguration so every Start carries the
     /// same preset geometry.
-    fn output_preset_layout(height: u32) -> FrameLayout {
+    pub(crate) fn output_preset_layout(height: u32) -> FrameLayout {
         let (width, out_height) = match height {
             360 => OutputPreset::P360.dimensions(),
             720 => OutputPreset::P720.dimensions(),
