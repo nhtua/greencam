@@ -27,6 +27,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="2.6.0" date="2026-12-31">
+      <description>
+        <p>Add GIPHY GIF and sticker search modal with local offline cache, Downloaded tab, and multi-select deletion for GIF-capable plugins.</p>
+      </description>
+    </release>
     <release version="2.5.4" date="2026-12-31">
       <description>
         <p>Resume camera and pipeline when showing GreenCam from the tray, and add smooth animated drag-and-drop layer reordering.</p>
