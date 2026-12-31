@@ -97,8 +97,16 @@ pub struct LayerStackState {
     /// current buffer (seeded with the row's current label). `Enter` commits
     /// via [`LayerStackAction::RenameLayer`], `Escape` cancels.
     pub renaming: Option<(u64, String)>,
-    /// Pointer-drag reorder in flight: (instance id, insertion index).
+    /// Pointer-drag reorder in flight: (instance id, target rail index).
     pub dragging: Option<(u64, usize)>,
+    /// Pointer Y offset from the dragged row's top edge at grab time.
+    pub(crate) drag_grab_offset_y: f32,
+    /// Dragged row's current visual top Y relative to the list top.
+    pub(crate) drag_visual_y_rel: f32,
+    /// Per-row animated visual top Y relative to the list top.
+    pub(crate) row_y_rel: HashMap<u64, f32>,
+    /// Cached per-row heights from the previous frame.
+    pub(crate) row_heights: HashMap<u64, f32>,
     /// Last-frame row geometry (drag insertion math reads the previous
     /// frame's rects).
     pub last_row_rects: Vec<(u64, Rect)>,
@@ -648,8 +656,112 @@ fn rail_footer(
 // Layer rows (compact 2-line anatomy, top = foreground)
 // ---------------------------------------------------------------------------
 
-/// The layer row list with roving tabindex, pointer-drag reorder, per-row
-/// context menus, cost badges, and 2 px share-of-total cost bars
+/// Exponential ease-out speed for layer reorder animations (higher = snappier).
+const DRAG_ANIM_SPEED: f32 = 18.0;
+/// Distance (pt) at which an animated row snaps cleanly to its resting slot.
+const SNAP_EPSILON_PX: f32 = 0.5;
+
+/// Advance one row's visual Y toward `target` using frame-rate-independent
+/// exponential smoothing. Returns `(next_y, still_animating)`.
+pub(super) fn step_animated_y(current: f32, target: f32, dt: f32) -> (f32, bool) {
+    let diff = target - current;
+    if diff.abs() <= SNAP_EPSILON_PX {
+        return (target, false);
+    }
+    let alpha = 1.0 - (-DRAG_ANIM_SPEED * dt.clamp(0.0, 0.05)).exp();
+    let next = current + diff * alpha;
+    if (target - next).abs() <= SNAP_EPSILON_PX {
+        (target, false)
+    } else {
+        (next, true)
+    }
+}
+
+/// Choose the final rail index (`0..heights.len()`) whose resting center is
+/// closest to `dragged_center_rel`, using the undisplaced heights of the
+/// other rows so switching thresholds never oscillate during animation.
+pub(super) fn compute_drag_target(
+    heights: &[f32],
+    gap: f32,
+    from: usize,
+    dragged_center_rel: f32,
+) -> usize {
+    let n = heights.len();
+    if n <= 1 || from >= n {
+        return 0;
+    }
+    let drag_h = heights[from];
+    let mut y = 0.0;
+    let mut best_slot = 0;
+    let mut best_dist = f32::INFINITY;
+    let mut slot = 0;
+    for (i, &h) in heights.iter().enumerate() {
+        if i == from {
+            continue;
+        }
+        let dist = (dragged_center_rel - (y + drag_h * 0.5)).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best_slot = slot;
+        }
+        y += h + gap;
+        slot += 1;
+    }
+    let dist = (dragged_center_rel - (y + drag_h * 0.5)).abs();
+    if dist < best_dist {
+        best_slot = slot;
+    }
+    best_slot
+}
+
+/// Compute each layer's target top Y (relative to `list_top`) and the empty
+/// drop-slot top Y while a drag is active.
+pub(super) fn compute_slot_layout(
+    heights: &[f32],
+    gap: f32,
+    drag_indices: Option<(usize, usize)>,
+) -> (Vec<f32>, Option<f32>) {
+    let n = heights.len();
+    let mut tops = vec![0.0; n];
+    let Some((from, target)) = drag_indices else {
+        let mut y = 0.0;
+        for (i, &h) in heights.iter().enumerate() {
+            tops[i] = y;
+            y += h + gap;
+        }
+        return (tops, None);
+    };
+    if from >= n {
+        return compute_slot_layout(heights, gap, None);
+    }
+    let target = target.min(n.saturating_sub(1));
+    let drag_h = heights[from];
+    let mut y = 0.0;
+    let mut placed_drag = false;
+    let mut placeholder_top = 0.0;
+    for (i, &h) in heights.iter().enumerate() {
+        if i == from {
+            continue;
+        }
+        let slot_index = i - usize::from(i > from);
+        if slot_index == target {
+            placeholder_top = y;
+            tops[from] = y;
+            y += drag_h + gap;
+            placed_drag = true;
+        }
+        tops[i] = y;
+        y += h + gap;
+    }
+    if !placed_drag {
+        placeholder_top = y;
+        tops[from] = y;
+    }
+    (tops, Some(placeholder_top))
+}
+
+/// The layer row list with roving tabindex, animated pointer-drag reorder,
+/// per-row context menus, cost badges, and 2 px share-of-total cost bars
 /// (`ui-ux` §4.3 "Compact 2-Line Layer Row Anatomy").
 #[allow(clippy::too_many_arguments)]
 fn layer_list(
@@ -676,12 +788,222 @@ fn layer_list(
         ui.colored_label(theme::TEXT_MUTED, strings.get(StrKey::AnchorForeground));
     });
 
-    let mut row_rects: Vec<(u64, Rect)> = Vec::new();
+    let list_left = ui.cursor().left();
+    let list_top = ui.cursor().top();
+    let list_width = ui.available_width();
+    let gap = ui.spacing().item_spacing.y;
+    let line_h = ui.text_style_height(&egui::TextStyle::Body);
+    let fallback_h = 2.0 * line_h + gap + 2.0 * theme::spacing::XS;
+    let heights: Vec<f32> = vm
+        .layers
+        .iter()
+        .map(|row| {
+            state
+                .row_heights
+                .get(&row.instance_id)
+                .copied()
+                .unwrap_or(fallback_h)
+        })
+        .collect();
+    let total_h = heights.iter().sum::<f32>() + gap * vm.layers.len().saturating_sub(1) as f32;
+    let total = vm.layers.len();
+
+    // Update drag lifecycle BEFORE drawing so the dragged card and every
+    // displaced sibling respond on the same frame with zero lag.
+    let drag_stopped = ui.ctx().drag_stopped_id();
+    let drag_started = ui.ctx().drag_started_id();
+    let dragged_widget = ui.ctx().dragged_id();
+
+    if let Some((drag_id, target)) = state.dragging {
+        let drag_widget_id = Id::new(("layer_drag", drag_id));
+        match vm.layers.iter().position(|r| r.instance_id == drag_id) {
+            None => state.dragging = None,
+            Some(current) if drag_stopped == Some(drag_widget_id) => {
+                state.row_y_rel.insert(drag_id, state.drag_visual_y_rel);
+                if target != current {
+                    actions.push(LayerStackAction::MoveLayer {
+                        instance_id: drag_id,
+                        target,
+                    });
+                    if let Some(dragged_row) = vm.layers.get(current) {
+                        state.last_announcement = Some(strings.moved_to_position(
+                            &row_display_name(ctrl, dragged_row),
+                            target + 1,
+                            total,
+                        ));
+                    }
+                }
+                state.dragging = None;
+            }
+            Some(_) => {}
+        }
+    }
+
+    if state.dragging.is_none() {
+        if let Some(started) = drag_started {
+            if let Some((idx, row)) = vm
+                .layers
+                .iter()
+                .enumerate()
+                .find(|(_, r)| Id::new(("layer_drag", r.instance_id)) == started)
+            {
+                let (home_tops, _) = compute_slot_layout(&heights, gap, None);
+                let current_top_rel = state
+                    .row_y_rel
+                    .get(&row.instance_id)
+                    .copied()
+                    .unwrap_or(home_tops[idx]);
+                let current_top_abs = list_top + current_top_rel;
+                let grab_y = ui
+                    .ctx()
+                    .input(|i| {
+                        i.pointer
+                            .press_origin()
+                            .or_else(|| i.pointer.interact_pos())
+                    })
+                    .map(|p| p.y);
+                state.drag_grab_offset_y = grab_y.map_or(heights[idx] * 0.5, |py| {
+                    (py - current_top_abs).clamp(0.0, heights[idx])
+                });
+                state.drag_visual_y_rel = current_top_rel;
+                state.dragging = Some((row.instance_id, idx));
+            }
+        }
+    }
+
+    if let Some((drag_id, _)) = state.dragging {
+        let drag_widget_id = Id::new(("layer_drag", drag_id));
+        if dragged_widget == Some(drag_widget_id) {
+            if let Some(from) = vm.layers.iter().position(|r| r.instance_id == drag_id) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                if let Some(pointer) = ui.ctx().pointer_interact_pos() {
+                    let drag_h = heights[from];
+                    let max_y = (total_h - drag_h).max(0.0);
+                    let next_y_rel =
+                        (pointer.y - state.drag_grab_offset_y - list_top).clamp(0.0, max_y);
+                    state.drag_visual_y_rel = next_y_rel;
+                    let target =
+                        compute_drag_target(&heights, gap, from, next_y_rel + drag_h * 0.5);
+                    state.dragging = Some((drag_id, target));
+                }
+            }
+        } else {
+            state.row_y_rel.insert(drag_id, state.drag_visual_y_rel);
+            state.dragging = None;
+        }
+    }
+
+    let drag_indices = state.dragging.and_then(|(id, target)| {
+        vm.layers
+            .iter()
+            .position(|r| r.instance_id == id)
+            .map(|from| (from, target))
+    });
+    let (desired_tops, placeholder_top) = compute_slot_layout(&heights, gap, drag_indices);
+    let dt = ui.ctx().input(|i| i.stable_dt);
+    let mut animating = false;
+    let mut visual_tops = Vec::with_capacity(vm.layers.len());
+    for (i, row) in vm.layers.iter().enumerate() {
+        let is_dragged = drag_indices.is_some_and(|(from, _)| from == i);
+        let y_rel = if is_dragged {
+            state
+                .row_y_rel
+                .insert(row.instance_id, state.drag_visual_y_rel);
+            state.drag_visual_y_rel
+        } else if let Some(&cur) = state.row_y_rel.get(&row.instance_id) {
+            let (next, moving) = step_animated_y(cur, desired_tops[i], dt);
+            animating |= moving;
+            state.row_y_rel.insert(row.instance_id, next);
+            next
+        } else {
+            state.row_y_rel.insert(row.instance_id, desired_tops[i]);
+            desired_tops[i]
+        };
+        visual_tops.push(y_rel);
+    }
+
+    let all_heights_known = vm
+        .layers
+        .iter()
+        .all(|r| state.row_heights.contains_key(&r.instance_id));
+
+    // Subtle empty drop-slot placeholder behind the moving cards while dragging.
+    if all_heights_known {
+        if let (Some((from, _)), Some(py)) = (drag_indices, placeholder_top) {
+            let slot_rect = Rect::from_min_size(
+                pos2(list_left, list_top + py),
+                vec2(list_width, heights[from]),
+            );
+            ui.painter().rect(
+                slot_rect,
+                theme::spacing::XS,
+                theme::ACCENT_SIGNAL.gamma_multiply(0.08),
+                Stroke::new(1.0, theme::ACCENT_SIGNAL.gamma_multiply(0.55)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
+    let mut row_rects: Vec<Option<(u64, Rect)>> = vec![None; vm.layers.len()];
+    // Pass 1: non-dragged rows in normal order. Each row gets a stable
+    // `id_salt` keyed by `instance_id` so auto-generated widget IDs never
+    // collide across rows or change when reordering / entering drag float.
     for (index, row) in vm.layers.iter().enumerate() {
-        layer_row(
-            ui,
+        if drag_indices.is_some_and(|(from, _)| from == index) {
+            continue;
+        }
+        let mut builder = egui::UiBuilder::new().id_salt(("layer_row_slot", row.instance_id));
+        if all_heights_known {
+            builder = builder.max_rect(Rect::from_min_size(
+                pos2(list_left, list_top + visual_tops[index]),
+                vec2(list_width, heights[index].max(200.0)),
+            ));
+            let mut child_ui = ui.new_child(builder);
+            row_rects[index] = Some(layer_row(
+                &mut child_ui,
+                vm,
+                index,
+                row,
+                strings,
+                ctrl,
+                folded,
+                state,
+                out,
+                actions,
+                false,
+            ));
+        } else {
+            let mut slot_out = None;
+            ui.scope_builder(builder, |ui| {
+                slot_out = Some(layer_row(
+                    ui, vm, index, row, strings, ctrl, folded, state, out, actions, false,
+                ));
+            });
+            row_rects[index] = slot_out;
+        }
+    }
+
+    // Pass 2: dragged row floated above all siblings and anchor labels.
+    if let Some((from, _)) = drag_indices {
+        let row = &vm.layers[from];
+        let drag_layer = egui::LayerId::new(
+            egui::Order::Foreground,
+            Id::new(("layer_drag_float", row.instance_id)),
+        );
+        let row_max_rect = Rect::from_min_size(
+            pos2(list_left, list_top + state.drag_visual_y_rel),
+            vec2(list_width, heights[from].max(200.0)),
+        );
+        let mut child_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("layer_row_slot", row.instance_id))
+                .max_rect(row_max_rect)
+                .layer_id(drag_layer),
+        );
+        row_rects[from] = Some(layer_row(
+            &mut child_ui,
             vm,
-            index,
+            from,
             row,
             strings,
             ctrl,
@@ -689,20 +1011,15 @@ fn layer_list(
             state,
             out,
             actions,
-            &mut row_rects,
-        );
+            true,
+        ));
     }
 
-    // 2 px accent insertion bar while dragging (ui-ux §4.3).
-    if let Some((_, insertion)) = state.dragging {
-        if let Some(bar_y) = insertion_bar_y(&state.last_row_rects, insertion) {
-            let x = ui.min_rect().left();
-            ui.painter().rect_filled(
-                Rect::from_min_size(pos2(x, bar_y), vec2(ui.max_rect().right() - x, 2.0)),
-                0.0,
-                theme::ACCENT_SIGNAL,
-            );
-        }
+    if all_heights_known {
+        ui.advance_cursor_after_rect(Rect::from_min_size(
+            pos2(list_left, list_top),
+            vec2(list_width, total_h),
+        ));
     }
 
     ui.horizontal(|ui| {
@@ -715,19 +1032,25 @@ fn layer_list(
         );
         ui.colored_label(theme::TEXT_MUTED, strings.get(StrKey::AnchorBackground));
     });
-    state.last_row_rects = row_rects;
-}
 
-/// Y coordinate for the drag insertion bar: top edge of the row being
-/// inserted before, or the bottom edge when appending at the end.
-fn insertion_bar_y(row_rects: &[(u64, Rect)], insertion: usize) -> Option<f32> {
-    if row_rects.is_empty() {
-        return None;
+    let live_rects: Vec<(u64, Rect)> = row_rects.into_iter().flatten().collect();
+    for &(id, rect) in &live_rects {
+        state.row_heights.insert(id, rect.height());
+        if !all_heights_known {
+            state.row_y_rel.insert(id, rect.top() - list_top);
+        }
     }
-    row_rects.get(insertion).map_or_else(
-        || row_rects.last().map(|(_, rect)| rect.bottom()),
-        |(_, rect)| Some(rect.top()),
-    )
+    state
+        .row_y_rel
+        .retain(|id, _| vm.layers.iter().any(|r| r.instance_id == *id));
+    state
+        .row_heights
+        .retain(|id, _| vm.layers.iter().any(|r| r.instance_id == *id));
+    state.last_row_rects = live_rects;
+
+    if animating || state.dragging.is_some() {
+        ui.ctx().request_repaint();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -742,8 +1065,8 @@ fn layer_row(
     state: &mut LayerStackState,
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<LayerStackAction>,
-    row_rects: &mut Vec<(u64, Rect)>,
-) {
+    is_dragged: bool,
+) -> (u64, Rect) {
     let row_id = Id::new(("layer_row", row.instance_id));
     let selected = ctrl.selected_layer() == Some(row.instance_id);
     let is_builtin = matches!(row.plugin_id.as_str(), "person-cutout" | "background-blur");
@@ -759,29 +1082,31 @@ fn layer_row(
     // Register the row background click BEFORE painting child widgets so the
     // `⋯` menu button, enabled checkbox, drag handle, and re-enable button sit
     // on top and receive primary clicks instead of being occluded.
-    let prev_rect = state
-        .last_row_rects
-        .iter()
-        .find(|(id, _)| *id == row.instance_id)
-        .map(|(_, rect)| *rect);
-    if let Some(rect) = prev_rect {
-        let row_resp = ui.interact(rect, row_id, Sense::click());
-        if row_resp.clicked() {
-            state.roving_index = Some(index);
-            ui.ctx().memory_mut(|m| m.request_focus(row_id));
-            out.push(UiCommand::SelectLayer(Some(row.instance_id)));
+    if !is_dragged {
+        let prev_rect = state
+            .last_row_rects
+            .iter()
+            .find(|(id, _)| *id == row.instance_id)
+            .map(|(_, rect)| *rect);
+        if let Some(rect) = prev_rect {
+            let row_resp = ui.interact(rect, row_id, Sense::click());
+            if row_resp.clicked() {
+                state.roving_index = Some(index);
+                ui.ctx().memory_mut(|m| m.request_focus(row_id));
+                out.push(UiCommand::SelectLayer(Some(row.instance_id)));
+            }
         }
     }
 
-    let frame_resp = Frame::new()
-        .fill(if selected {
+    let mut frame = Frame::new()
+        .fill(if selected || is_dragged {
             theme::BG_SURFACE_ACTIVE
         } else {
             theme::BG_SURFACE
         })
         .stroke(Stroke::new(
-            1.0,
-            if selected {
+            if is_dragged { 1.5 } else { 1.0 },
+            if selected || is_dragged {
                 theme::ACCENT_SIGNAL
             } else {
                 theme::BORDER_SUBTLE
@@ -791,323 +1116,294 @@ fn layer_row(
         .inner_margin(Margin::symmetric(
             theme::spacing::XS as i8,
             theme::spacing::XS as i8,
-        ))
-        .show(ui, |ui| {
-            // The icon column spans two text lines; the 28 px ⋯ button grows
-            // line 1, so the two-line stack decides the final card height.
-            let line_h = ui.text_style_height(&egui::TextStyle::Body);
-            let rows_h = 2.0 * line_h + ui.spacing().item_spacing.y;
+        ));
+    if is_dragged {
+        frame = frame.shadow(egui::Shadow {
+            offset: [0, 4],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(110),
+        });
+    }
+    let frame_resp = frame.show(ui, |ui| {
+        // The icon column spans two text lines; the 28 px ⋯ button grows
+        // line 1, so the two-line stack decides the final card height.
+        let line_h = ui.text_style_height(&egui::TextStyle::Body);
+        let rows_h = 2.0 * line_h + ui.spacing().item_spacing.y;
 
-            ui.horizontal(|ui| {
-                // Tighter row spacing (default is 8 px) so the icon column and
-                // text stack sit close to the drag handle. Scoped to this row
-                // (child Uis inherit the copy).
-                ui.spacing_mut().item_spacing.x = theme::spacing::XS;
-                // UX-03: drag handle — painted grip dots (the `⠿` glyph was a
-                // fallback box), a ≥28×28 hit target, visible tooltip and
-                // AccessKit name (frozen `A11yDrag`). The layout slot hugs the
-                // glyph so the icon column sits close; the hit target is an
-                // invisible interact rect anchored at the slot's left edge (a
-                // centered rect would be clipped by the frame). egui routes a
-                // drag to the only drag-sensing widget under the pointer, so
-                // the overlap with the hover-only icon column is harmless.
-                // Pointer reorder keeps the insertion bar.
-                const GRIP_SLOT_WIDTH: f32 = 16.0;
-                let (slot_rect, _) = ui.allocate_exact_size(
-                    vec2(GRIP_SLOT_WIDTH, theme::MIN_HIT_TARGET),
-                    Sense::hover(),
-                );
-                // Paint the grip at its natural size (paint_icon scales by the
-                // rect's short edge), centered in the slot.
-                let glyph_rect = Rect::from_center_size(
-                    slot_rect.center(),
-                    vec2(theme::MIN_HIT_TARGET, theme::MIN_HIT_TARGET),
-                );
-                theme::paint_icon(
-                    &ui.painter_at(glyph_rect),
-                    glyph_rect,
-                    theme::Icon::DragGrip,
-                    theme::TEXT_MUTED,
-                );
-                let hit_rect = Rect::from_min_size(
-                    slot_rect.left_top(),
-                    vec2(theme::MIN_HIT_TARGET, theme::MIN_HIT_TARGET),
-                );
-                let drag_name = strings.get(StrKey::A11yDrag);
-                let drag = ui
-                    .interact(
-                        hit_rect,
-                        Id::new(("layer_drag", row.instance_id)),
-                        Sense::drag(),
-                    )
-                    .on_hover_text(drag_name);
-                let drag_enabled = drag.enabled();
-                drag.widget_info(|| egui::WidgetInfo {
-                    typ: egui::WidgetType::Other,
-                    enabled: drag_enabled,
-                    label: Some(drag_name.to_owned()),
-                    current_text_value: None,
-                    prev_text_value: None,
-                    selected: None,
-                    value: None,
-                    text_selection: None,
-                    hint_text: None,
+        ui.horizontal(|ui| {
+            // Tighter row spacing (default is 8 px) so the icon column and
+            // text stack sit close to the drag handle. Scoped to this row
+            // (child Uis inherit the copy).
+            ui.spacing_mut().item_spacing.x = theme::spacing::XS;
+            // UX-03: drag handle — painted grip dots (the `⠿` glyph was a
+            // fallback box), a ≥28×28 hit target, visible tooltip and
+            // AccessKit name (frozen `A11yDrag`). The layout slot hugs the
+            // glyph so the icon column sits close; the hit target is an
+            // invisible interact rect anchored at the slot's left edge (a
+            // centered rect would be clipped by the frame). egui routes a
+            // drag to the only drag-sensing widget under the pointer, so
+            // the overlap with the hover-only icon column is harmless.
+            // Pointer reorder keeps the insertion bar.
+            const GRIP_SLOT_WIDTH: f32 = 16.0;
+            let (slot_rect, _) = ui
+                .allocate_exact_size(vec2(GRIP_SLOT_WIDTH, theme::MIN_HIT_TARGET), Sense::hover());
+            // Paint the grip at its natural size (paint_icon scales by the
+            // rect's short edge), centered in the slot.
+            let glyph_rect = Rect::from_center_size(
+                slot_rect.center(),
+                vec2(theme::MIN_HIT_TARGET, theme::MIN_HIT_TARGET),
+            );
+            theme::paint_icon(
+                &ui.painter_at(glyph_rect),
+                glyph_rect,
+                theme::Icon::DragGrip,
+                theme::TEXT_MUTED,
+            );
+            let hit_rect = Rect::from_min_size(
+                slot_rect.left_top(),
+                vec2(theme::MIN_HIT_TARGET, theme::MIN_HIT_TARGET),
+            );
+            let drag_name = strings.get(StrKey::A11yDrag);
+            let drag = ui
+                .interact(
+                    hit_rect,
+                    Id::new(("layer_drag", row.instance_id)),
+                    Sense::drag(),
+                )
+                .on_hover_text(drag_name)
+                .on_hover_cursor(if is_dragged {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
                 });
-                if drag.drag_started() {
-                    state.dragging = Some((row.instance_id, index));
-                }
-                if drag.dragged() {
-                    if let Some(pointer) = ui.ctx().pointer_interact_pos() {
-                        let mut insertion = total;
-                        for (i, (_, rect)) in state.last_row_rects.iter().enumerate() {
-                            if pointer.y < rect.center().y {
-                                insertion = i;
-                                break;
-                            }
-                        }
-                        state.dragging = Some((row.instance_id, insertion));
-                    }
-                }
-                if drag.drag_stopped() {
-                    if let Some((dragged_id, target)) = state.dragging.take() {
-                        if let Some(dragged_row) =
-                            vm.layers.iter().find(|r| r.instance_id == dragged_id)
-                        {
-                            let current = vm
-                                .layers
-                                .iter()
-                                .position(|r| r.instance_id == dragged_id)
-                                .unwrap_or(index);
-                            if target != current {
-                                actions.push(LayerStackAction::MoveLayer {
-                                    instance_id: dragged_id,
-                                    target,
-                                });
-                                state.last_announcement = Some(strings.moved_to_position(
-                                    &row_display_name(ctrl, dragged_row),
-                                    target + 1,
-                                    total,
-                                ));
-                            }
-                        }
-                    }
-                }
+            let drag_enabled = drag.enabled();
+            drag.widget_info(|| egui::WidgetInfo {
+                typ: egui::WidgetType::Other,
+                enabled: drag_enabled,
+                label: Some(drag_name.to_owned()),
+                current_text_value: None,
+                prev_text_value: None,
+                selected: None,
+                value: None,
+                text_selection: None,
+                hint_text: None,
+            });
 
-                // Icon column: square, two text lines tall, spanning both
-                // rows. Decode + cache shared with the Plugin Manager modal;
-                // plugins without an icon fall back to a grey monogram on the
-                // icon surface (same as the modal's list rows).
-                let (icon_rect, _) = ui.allocate_exact_size(vec2(rows_h, rows_h), Sense::hover());
-                let painter = ui.painter_at(icon_rect);
-                let mut icon_drawn = false;
-                if let Some(listing) = rail_listing(vm, &row.plugin_id) {
-                    if let Some(tex) =
-                        super::modals::resolve_plugin_icon(&mut state.icon_cache, ui.ctx(), listing)
-                    {
-                        paint_rail_icon(&painter, icon_rect, &tex);
-                        icon_drawn = true;
-                    }
+            // Icon column: square, two text lines tall, spanning both
+            // rows. Decode + cache shared with the Plugin Manager modal;
+            // plugins without an icon fall back to a grey monogram on the
+            // icon surface (same as the modal's list rows).
+            let (icon_rect, _) = ui.allocate_exact_size(vec2(rows_h, rows_h), Sense::hover());
+            let painter = ui.painter_at(icon_rect);
+            let mut icon_drawn = false;
+            if let Some(listing) = rail_listing(vm, &row.plugin_id) {
+                if let Some(tex) =
+                    super::modals::resolve_plugin_icon(&mut state.icon_cache, ui.ctx(), listing)
+                {
+                    paint_rail_icon(&painter, icon_rect, &tex);
+                    icon_drawn = true;
                 }
-                if !icon_drawn {
-                    // White rounded square, grey monogram (user spec) — the
-                    // 4 px radius matches the Plugin Manager's icon chip. One
-                    // shape carries fill + stroke so both share a single
-                    // tessellated path; drawing them as two rects (fill via
-                    // `rect_filled`, stroke via `rect_stroke`) tessellates the
-                    // rounded corners independently and the edges diverge at
-                    // the corners — visible as broken corners on the white chip.
-                    painter.rect(
-                        icon_rect,
-                        4.0,
-                        Color32::WHITE,
-                        egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
-                        egui::StrokeKind::Inside,
+            }
+            if !icon_drawn {
+                // White rounded square, grey monogram (user spec) — the
+                // 4 px radius matches the Plugin Manager's icon chip. One
+                // shape carries fill + stroke so both share a single
+                // tessellated path; drawing them as two rects (fill via
+                // `rect_filled`, stroke via `rect_stroke`) tessellates the
+                // rounded corners independently and the edges diverge at
+                // the corners — visible as broken corners on the white chip.
+                painter.rect(
+                    icon_rect,
+                    4.0,
+                    Color32::WHITE,
+                    egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    egui::StrokeKind::Inside,
+                );
+                if let Some(monogram) = super::modals::monogram_for_name(
+                    ctrl.plugin_display_name(&row.plugin_id).as_str(),
+                ) {
+                    let font = egui::FontId::new(
+                        (rows_h * 0.36).clamp(11.0, 15.0),
+                        egui::FontFamily::Proportional,
                     );
-                    if let Some(monogram) = super::modals::monogram_for_name(
-                        ctrl.plugin_display_name(&row.plugin_id).as_str(),
-                    ) {
-                        let font = egui::FontId::new(
-                            (rows_h * 0.36).clamp(11.0, 15.0),
-                            egui::FontFamily::Proportional,
+                    painter.text(
+                        icon_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        monogram,
+                        font,
+                        theme::TEXT_MUTED,
+                    );
+                }
+            }
+
+            ui.vertical(|ui| {
+                // --- Line 1: switch, name, ⋯ menu ---
+                ui.horizontal(|ui| {
+                    // Enable switch — toggling emits SetLayerEnabled.
+                    let mut enabled = row.enabled;
+                    if ui.checkbox(&mut enabled, "").changed() {
+                        actions.push(LayerStackAction::SetLayerEnabled {
+                            instance_id: row.instance_id,
+                            enabled,
+                        });
+                    }
+
+                    // Truncated name with stable `#N` + full tooltip — or the
+                    // inline rename editor (finding 24) when this row is the one
+                    // being renamed. The ⋯ menu's width is reserved so a long
+                    // name truncates with "…" instead of painting over it.
+                    if state
+                        .renaming
+                        .as_ref()
+                        .is_some_and(|(id, _)| *id == row.instance_id)
+                    {
+                        render_rename_editor(ui, state, out, actions, row.instance_id);
+                    } else {
+                        let reserve = theme::MIN_HIT_TARGET + ui.spacing().item_spacing.x;
+                        let name_width =
+                            (ui.available_width() - reserve).max(theme::MIN_HIT_TARGET);
+                        // Explicit left-aligned slot: `add_sized` wraps the label
+                        // in a centered-and-justified layout, which centers short
+                        // names and stretches them across the whole slot.
+                        let title_resp = ui
+                            .allocate_ui_with_layout(
+                                vec2(name_width, line_h),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        Label::new(RichText::new(format!(
+                                            "#{} {name}",
+                                            row.instance_id
+                                        )))
+                                        .truncate()
+                                        .selectable(false)
+                                        .sense(Sense::click()),
+                                    )
+                                },
+                            )
+                            .inner
+                            .on_hover_text(name.as_str());
+                        if title_resp.clicked() {
+                            state.roving_index = Some(index);
+                            ui.ctx().memory_mut(|m| m.request_focus(row_id));
+                            out.push(UiCommand::SelectLayer(Some(row.instance_id)));
+                        }
+                    }
+
+                    // Right-aligned ⋯ menu. UX-03: painted three-dot icon (the
+                    // `⋯` glyph was a fallback box), ≥28×28 target, frozen
+                    // `A11yLayerMenu` name + visible tooltip.
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let menu_name = strings.get(StrKey::A11yLayerMenu);
+                        theme::icon_menu_button(
+                            ui,
+                            Id::new(("row_menu_button", row.instance_id)),
+                            theme::Icon::MenuDots,
+                            theme::TEXT_SECONDARY,
+                            menu_name,
+                            menu_name,
+                            |ui| {
+                                row_menu(
+                                    ui,
+                                    row,
+                                    index,
+                                    total,
+                                    strings,
+                                    state,
+                                    name.as_str(),
+                                    out,
+                                    actions,
+                                );
+                            },
                         );
-                        painter.text(
-                            icon_rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            monogram,
-                            font,
-                            theme::TEXT_MUTED,
+                    });
+                });
+
+                // --- Line 2: status pills + right-aligned cost badge (under the
+                // ⋯ menu); the share bar is drawn below the frame ---
+                ui.horizontal(|ui| {
+                    let is_interactive = ctrl.manifest(&row.plugin_id).is_some_and(|m| {
+                        m.kind == Some(LayerKind::Interactive) || m.wasm.is_some()
+                    });
+                    if missing {
+                        ui.colored_label(
+                            theme::STATE_WARN_TEXT,
+                            strings.get(StrKey::PillMissingPlugin),
                         );
                     }
-                }
-
-                ui.vertical(|ui| {
-                    // --- Line 1: switch, name, ⋯ menu ---
-                    ui.horizontal(|ui| {
-                        // Enable switch — toggling emits SetLayerEnabled.
-                        let mut enabled = row.enabled;
-                        if ui.checkbox(&mut enabled, "").changed() {
-                            actions.push(LayerStackAction::SetLayerEnabled {
-                                instance_id: row.instance_id,
-                                enabled,
+                    if row.is_trapped {
+                        let label = strings.get(StrKey::Tier2TrappedClickReset);
+                        let btn = Button::new(RichText::new(label).color(theme::STATE_ERROR_TEXT))
+                            .fill(theme::BG_SURFACE)
+                            .stroke(Stroke::new(1.0, theme::STATE_ERROR))
+                            .small();
+                        let resp = ui
+                            .add(btn)
+                            .on_hover_text(row.last_trap_reason.as_deref().unwrap_or(label));
+                        if resp.clicked() {
+                            out.push(UiCommand::ResetTrappedPlugin(row.plugin_id.clone()));
+                        }
+                    } else if traps >= 1 {
+                        ui.colored_label(
+                            theme::STATE_ERROR_TEXT,
+                            strings.get(StrKey::PillTrappedTdr),
+                        );
+                        if ui
+                            .small_button(strings.get(ctrl.re_enable_key(&row.plugin_id)))
+                            .clicked()
+                        {
+                            actions.push(LayerStackAction::ReEnableShader {
+                                plugin_id: row.plugin_id.clone(),
                             });
                         }
-
-                        // Truncated name with stable `#N` + full tooltip — or the
-                        // inline rename editor (finding 24) when this row is the one
-                        // being renamed. The ⋯ menu's width is reserved so a long
-                        // name truncates with "…" instead of painting over it.
-                        if state
-                            .renaming
-                            .as_ref()
-                            .is_some_and(|(id, _)| *id == row.instance_id)
-                        {
-                            render_rename_editor(ui, state, out, actions, row.instance_id);
-                        } else {
-                            let reserve = theme::MIN_HIT_TARGET + ui.spacing().item_spacing.x;
-                            let name_width =
-                                (ui.available_width() - reserve).max(theme::MIN_HIT_TARGET);
-                            // Explicit left-aligned slot: `add_sized` wraps the label
-                            // in a centered-and-justified layout, which centers short
-                            // names and stretches them across the whole slot.
-                            let title_resp = ui
-                                .allocate_ui_with_layout(
-                                    vec2(name_width, line_h),
-                                    Layout::left_to_right(Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            Label::new(RichText::new(format!(
-                                                "#{} {name}",
-                                                row.instance_id
-                                            )))
-                                            .truncate()
-                                            .selectable(false)
-                                            .sense(Sense::click()),
-                                        )
-                                    },
-                                )
-                                .inner
-                                .on_hover_text(name.as_str());
-                            if title_resp.clicked() {
-                                state.roving_index = Some(index);
-                                ui.ctx().memory_mut(|m| m.request_focus(row_id));
-                                out.push(UiCommand::SelectLayer(Some(row.instance_id)));
-                            }
-                        }
-
-                        // Right-aligned ⋯ menu. UX-03: painted three-dot icon (the
-                        // `⋯` glyph was a fallback box), ≥28×28 target, frozen
-                        // `A11yLayerMenu` name + visible tooltip.
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let menu_name = strings.get(StrKey::A11yLayerMenu);
-                            theme::icon_menu_button(
-                                ui,
-                                Id::new(("row_menu_button", row.instance_id)),
-                                theme::Icon::MenuDots,
-                                theme::TEXT_SECONDARY,
-                                menu_name,
-                                menu_name,
-                                |ui| {
-                                    row_menu(
-                                        ui,
-                                        row,
-                                        index,
-                                        total,
-                                        strings,
-                                        state,
-                                        name.as_str(),
-                                        out,
-                                        actions,
-                                    );
-                                },
-                            );
-                        });
-                    });
-
-                    // --- Line 2: status pills + right-aligned cost badge (under the
-                    // ⋯ menu); the share bar is drawn below the frame ---
-                    ui.horizontal(|ui| {
-                        let is_interactive = ctrl.manifest(&row.plugin_id).is_some_and(|m| {
-                            m.kind == Some(LayerKind::Interactive) || m.wasm.is_some()
-                        });
-                        if missing {
-                            ui.colored_label(
-                                theme::STATE_WARN_TEXT,
-                                strings.get(StrKey::PillMissingPlugin),
-                            );
-                        }
-                        if row.is_trapped {
-                            let label = strings.get(StrKey::Tier2TrappedClickReset);
-                            let btn =
-                                Button::new(RichText::new(label).color(theme::STATE_ERROR_TEXT))
-                                    .fill(theme::BG_SURFACE)
-                                    .stroke(Stroke::new(1.0, theme::STATE_ERROR))
-                                    .small();
-                            let resp = ui
-                                .add(btn)
-                                .on_hover_text(row.last_trap_reason.as_deref().unwrap_or(label));
-                            if resp.clicked() {
-                                out.push(UiCommand::ResetTrappedPlugin(row.plugin_id.clone()));
-                            }
-                        } else if traps >= 1 {
-                            ui.colored_label(
-                                theme::STATE_ERROR_TEXT,
-                                strings.get(StrKey::PillTrappedTdr),
-                            );
-                            if ui
-                                .small_button(strings.get(ctrl.re_enable_key(&row.plugin_id)))
-                                .clicked()
-                            {
-                                actions.push(LayerStackAction::ReEnableShader {
-                                    plugin_id: row.plugin_id.clone(),
-                                });
-                            }
-                        } else if row.enabled && !missing && row.is_idle_zero_gpu {
-                            ui.colored_label(
-                                theme::TEXT_MUTED,
-                                format!(
-                                    "{} · {}",
-                                    strings.get(StrKey::Tier2WasmBadge),
-                                    strings.get(StrKey::Tier2IdleZeroGpu),
-                                ),
-                            );
-                        } else if is_interactive && row.enabled && !missing {
-                            ui.colored_label(
-                                theme::TEXT_SECONDARY,
+                    } else if row.enabled && !missing && row.is_idle_zero_gpu {
+                        ui.colored_label(
+                            theme::TEXT_MUTED,
+                            format!(
+                                "{} · {}",
                                 strings.get(StrKey::Tier2WasmBadge),
-                            );
+                                strings.get(StrKey::Tier2IdleZeroGpu),
+                            ),
+                        );
+                    } else if is_interactive && row.enabled && !missing {
+                        ui.colored_label(
+                            theme::TEXT_SECONDARY,
+                            strings.get(StrKey::Tier2WasmBadge),
+                        );
+                    }
+                    if row.enabled && !missing && !row.is_trapped && !row.is_idle_zero_gpu {
+                        if let Some(badge) = folded.layer(row.instance_id) {
+                            let ms = badge.median_ns as f32 / 1_000_000.0;
+                            let approximate = badge.source == BadgeSource::CpuFallbackApprox;
+                            let text = strings.cost_badge(ms, approximate);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if approximate {
+                                    // CPU-fallback approximation: "~" pill with a
+                                    // subtle stroke (dashed styling is cosmetic).
+                                    Frame::new()
+                                        .fill(theme::BG_CHROME)
+                                        .stroke(Stroke::new(1.0, theme::TEXT_MUTED))
+                                        .corner_radius(theme::spacing::XS)
+                                        .inner_margin(Margin::symmetric(
+                                            theme::spacing::XS as i8,
+                                            1,
+                                        ))
+                                        .show(ui, |ui| {
+                                            ui.monospace(text);
+                                        });
+                                } else {
+                                    ui.monospace(
+                                        RichText::new(text).color(theme::ACCENT_SIGNAL_TEXT),
+                                    );
+                                }
+                            });
                         }
-                        if row.enabled && !missing && !row.is_trapped && !row.is_idle_zero_gpu {
-                            if let Some(badge) = folded.layer(row.instance_id) {
-                                let ms = badge.median_ns as f32 / 1_000_000.0;
-                                let approximate = badge.source == BadgeSource::CpuFallbackApprox;
-                                let text = strings.cost_badge(ms, approximate);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if approximate {
-                                        // CPU-fallback approximation: "~" pill with a
-                                        // subtle stroke (dashed styling is cosmetic).
-                                        Frame::new()
-                                            .fill(theme::BG_CHROME)
-                                            .stroke(Stroke::new(1.0, theme::TEXT_MUTED))
-                                            .corner_radius(theme::spacing::XS)
-                                            .inner_margin(Margin::symmetric(
-                                                theme::spacing::XS as i8,
-                                                1,
-                                            ))
-                                            .show(ui, |ui| {
-                                                ui.monospace(text);
-                                            });
-                                    } else {
-                                        ui.monospace(
-                                            RichText::new(text).color(theme::ACCENT_SIGNAL_TEXT),
-                                        );
-                                    }
-                                });
-                            }
-                        }
-                    });
+                    }
                 });
             });
         });
+    });
 
     let row_rect = frame_resp.response.rect;
 
@@ -1146,8 +1442,6 @@ fn layer_row(
         );
     }
 
-    row_rects.push((row.instance_id, row_rect));
-
     // Right-click context menu (same content as the ⋯ menu).
     if state.context_menu_row == Some(row.instance_id) {
         let mut menu_open = true;
@@ -1176,6 +1470,8 @@ fn layer_row(
             state.context_menu_row = None;
         }
     }
+
+    (row.instance_id, row_rect)
 }
 
 /// Per-row context menu / ⋯ menu content (ui-ux §4.3 line 1).
