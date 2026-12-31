@@ -171,6 +171,8 @@ pub fn bind_quit_target(window: &winit::window::Window) {
 pub enum TrayEvent {
     /// Restore and focus the main Studio window.
     Show,
+    /// Toggle the active camera on or off (disconnect/pause for power saving).
+    ToggleCamera,
     /// Exit the application completely (triggers the unsaved-Look check if dirty).
     Exit,
 }
@@ -192,6 +194,8 @@ pub struct TrayIconData {
 pub enum TrayMenuEntry {
     /// Restore the main Studio window ("Show <app>").
     ShowApp,
+    /// Toggle the camera ("Turn off camera" / "Turn on camera").
+    ToggleCamera,
     /// Visual separator.
     Separator,
     /// Exit the application completely ("Quit <app>" on macOS, "Exit" elsewhere).
@@ -199,11 +203,28 @@ pub enum TrayMenuEntry {
 }
 
 impl TrayMenuEntry {
-    /// Visible menu label for `app_name` and `platform`.
+    /// Visible menu label for `app_name` and `platform` (assumes camera is on).
     #[must_use]
     pub fn label(self, app_name: &str, platform: greencam_core::HostPlatform) -> String {
+        self.label_with_state(app_name, platform, true)
+    }
+
+    /// Visible menu label for `app_name`, `platform`, and camera enabled state.
+    #[must_use]
+    pub fn label_with_state(
+        self,
+        app_name: &str,
+        platform: greencam_core::HostPlatform,
+        camera_enabled: bool,
+    ) -> String {
         match self {
             Self::ShowApp => format!("Show {app_name}"),
+            Self::ToggleCamera => if camera_enabled {
+                "Turn off camera"
+            } else {
+                "Turn on camera"
+            }
+            .to_owned(),
             Self::Separator => String::new(),
             Self::ExitApp => match platform {
                 greencam_core::HostPlatform::MacOs => format!("Quit {app_name}"),
@@ -217,14 +238,16 @@ impl TrayMenuEntry {
     pub const fn event(self) -> Option<TrayEvent> {
         match self {
             Self::ShowApp => Some(TrayEvent::Show),
+            Self::ToggleCamera => Some(TrayEvent::ToggleCamera),
             Self::Separator => None,
             Self::ExitApp => Some(TrayEvent::Exit),
         }
     }
 }
 
-const TRAY_MENU: [TrayMenuEntry; 3] = [
+const TRAY_MENU: [TrayMenuEntry; 4] = [
     TrayMenuEntry::ShowApp,
+    TrayMenuEntry::ToggleCamera,
     TrayMenuEntry::Separator,
     TrayMenuEntry::ExitApp,
 ];
@@ -241,17 +264,35 @@ pub fn tray_menu_spec() -> &'static [TrayMenuEntry] {
 /// event thread cleanly.
 pub struct TrayHandle {
     #[cfg(all(target_os = "linux", feature = "backend-linux"))]
-    _inner: crate::linux::tray::LinuxTray,
+    inner: crate::linux::tray::LinuxTray,
     #[cfg(all(target_os = "macos", feature = "backend-macos"))]
-    _inner: crate::macos::tray::MacOsTray,
+    inner: crate::macos::tray::MacOsTray,
     #[cfg(all(target_os = "windows", feature = "backend-windows"))]
-    _inner: crate::windows::tray::WindowsTray,
+    inner: crate::windows::tray::WindowsTray,
     #[cfg(not(any(
         all(target_os = "linux", feature = "backend-linux"),
         all(target_os = "macos", feature = "backend-macos"),
         all(target_os = "windows", feature = "backend-windows"),
     )))]
     _inner: (),
+}
+
+impl TrayHandle {
+    /// Update the `"Turn on/off camera"` menu item label to match live state.
+    pub fn set_camera_enabled(&self, enabled: bool) {
+        #[cfg(any(
+            all(target_os = "linux", feature = "backend-linux"),
+            all(target_os = "macos", feature = "backend-macos"),
+            all(target_os = "windows", feature = "backend-windows"),
+        ))]
+        self.inner.set_camera_enabled(enabled);
+        #[cfg(not(any(
+            all(target_os = "linux", feature = "backend-linux"),
+            all(target_os = "macos", feature = "backend-macos"),
+            all(target_os = "windows", feature = "backend-windows"),
+        )))]
+        let _ = enabled;
+    }
 }
 
 /// Install the OS system tray / menu bar icon.
@@ -270,7 +311,7 @@ pub fn install_tray(
         return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::linux::tray::install(app_name, icon, cb)
         })) {
-            Ok(Some(inner)) => Some(TrayHandle { _inner: inner }),
+            Ok(Some(inner)) => Some(TrayHandle { inner }),
             Ok(None) => None,
             Err(_) => {
                 greencam_core::gc_error!(
@@ -286,7 +327,7 @@ pub fn install_tray(
         return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::macos::tray::install(app_name, icon, cb)
         })) {
-            Ok(Some(inner)) => Some(TrayHandle { _inner: inner }),
+            Ok(Some(inner)) => Some(TrayHandle { inner }),
             Ok(None) => None,
             Err(_) => {
                 greencam_core::gc_error!(
@@ -302,7 +343,7 @@ pub fn install_tray(
         return match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             crate::windows::tray::install(app_name, icon, cb)
         })) {
-            Ok(Some(inner)) => Some(TrayHandle { _inner: inner }),
+            Ok(Some(inner)) => Some(TrayHandle { inner }),
             Ok(None) => None,
             Err(_) => {
                 greencam_core::gc_error!(
@@ -407,22 +448,43 @@ mod tests {
     }
 
     #[test]
-    fn tray_menu_spec_has_show_separator_and_platform_exit_labels() {
+    fn tray_menu_spec_has_show_toggle_separator_and_platform_exit_labels() {
         let spec = tray_menu_spec();
         assert_eq!(
             spec,
             [
                 TrayMenuEntry::ShowApp,
+                TrayMenuEntry::ToggleCamera,
                 TrayMenuEntry::Separator,
                 TrayMenuEntry::ExitApp,
             ]
         );
         assert_eq!(TrayMenuEntry::ShowApp.event(), Some(TrayEvent::Show));
+        assert_eq!(
+            TrayMenuEntry::ToggleCamera.event(),
+            Some(TrayEvent::ToggleCamera)
+        );
         assert_eq!(TrayMenuEntry::Separator.event(), None);
         assert_eq!(TrayMenuEntry::ExitApp.event(), Some(TrayEvent::Exit));
         assert_eq!(
             TrayMenuEntry::ShowApp.label("GreenCam", greencam_core::HostPlatform::Linux),
             "Show GreenCam"
+        );
+        assert_eq!(
+            TrayMenuEntry::ToggleCamera.label_with_state(
+                "GreenCam",
+                greencam_core::HostPlatform::Linux,
+                true
+            ),
+            "Turn off camera"
+        );
+        assert_eq!(
+            TrayMenuEntry::ToggleCamera.label_with_state(
+                "GreenCam",
+                greencam_core::HostPlatform::Linux,
+                false
+            ),
+            "Turn on camera"
         );
         assert_eq!(
             TrayMenuEntry::ExitApp.label("GreenCam", greencam_core::HostPlatform::Linux),

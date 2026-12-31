@@ -26,6 +26,12 @@ use crate::frontend::egui::theme;
 /// Dedicated viewport toolbar height (ui-ux §4.4: 28 px, in layout — never
 /// overlapping the top-right video/stickers).
 pub const VIEWPORT_TOOLBAR_HEIGHT: f32 = 28.0;
+/// Outer breathing room around the rounded viewport container.
+pub const VIEWPORT_CONTAINER_MARGIN: f32 = 16.0;
+/// Corner radius applied to the viewport container and all inner elements.
+pub const VIEWPORT_CORNER_RADIUS: f32 = 10.0;
+/// Solid black backdrop inside the viewport container.
+const VIEWPORT_CONTAINER_BG: egui::Color32 = egui::Color32::BLACK;
 
 /// Corner-handle hit size in logical pixels (ui-ux §4.4: `8×8 px` handles;
 /// converted to normalized output units against the well width).
@@ -154,19 +160,102 @@ pub fn viewport(
     ctx: &ViewportCtx<'_>,
     out: &mut PanelOut,
 ) -> ViewportOutput {
-    viewport_toolbar(ui, strings, ctx, out);
-    let (well_rect, stage_rect, response) = video_well(ui, strings, vm, ctx, out);
-    // Gizmo projection/hit/drag use the well's draw-time flip
-    // (`mirror_output && !mirror_preview`, or `mirror_preview` under Compare),
-    // staying aligned with plugin coordinates across all four flag combos.
-    let mirrored = display_mirrored(ctx.mirror_preview, ctx.mirror_output, ctx.compare_hold);
-    if let Some(rect) = well_rect {
-        gizmo_overlay(ui, strings, vm, rect, mirrored, response, out);
-    }
-    let _ = response;
+    let outer_rect = ui.available_rect_before_wrap();
+    let container_rect = outer_rect.shrink(VIEWPORT_CONTAINER_MARGIN);
+    let (well_rect, stage_rect) = if container_rect.width() > 2.0 && container_rect.height() > 2.0 {
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(container_rect));
+        viewport_toolbar(&mut inner, strings, ctx, out);
+        let (well_rect, stage_rect, response) = video_well(&mut inner, strings, vm, ctx, out);
+        let mirrored = display_mirrored(ctx.mirror_preview, ctx.mirror_output, ctx.compare_hold);
+        if let Some(rect) = well_rect {
+            gizmo_overlay(&mut inner, strings, vm, rect, mirrored, response, out);
+        }
+        // Clip inner toolbar, camera texture, guides, and letterbox to the
+        // container's rounded corners using the window backdrop color (`BG_VIEWPORT`),
+        // not `ui.visuals().panel_fill` (which is a lighter default gray).
+        let overlay = ui.painter_at(outer_rect);
+        paint_rounded_corner_cutouts(
+            &overlay,
+            container_rect,
+            VIEWPORT_CORNER_RADIUS,
+            theme::BG_VIEWPORT,
+        );
+        let hairline = theme::physical_hairline(1.0, ui.ctx().pixels_per_point());
+        overlay.rect_stroke(
+            container_rect,
+            VIEWPORT_CORNER_RADIUS,
+            egui::Stroke::new(hairline, theme::BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+        (well_rect, stage_rect)
+    } else {
+        viewport_toolbar(ui, strings, ctx, out);
+        let (well_rect, stage_rect, response) = video_well(ui, strings, vm, ctx, out);
+        let mirrored = display_mirrored(ctx.mirror_preview, ctx.mirror_output, ctx.compare_hold);
+        if let Some(rect) = well_rect {
+            gizmo_overlay(ui, strings, vm, rect, mirrored, response, out);
+        }
+        (well_rect, stage_rect)
+    };
     ViewportOutput {
         video_well: well_rect,
         stage: stage_rect,
+    }
+}
+
+/// Paints 4 opaque concave corner cutouts over `rect` so child content
+/// (including `TextureId::User` video quads and the top toolbar) matches
+/// `radius` cleanly without custom GPU shaders.
+fn paint_rounded_corner_cutouts(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    radius: f32,
+    fill: egui::Color32,
+) {
+    let r = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
+    if r <= 0.5 {
+        return;
+    }
+    const SEGMENTS: usize = 14;
+    let corners = [
+        (
+            rect.left_top(),
+            rect.left_top() + egui::vec2(r, r),
+            std::f32::consts::PI,
+            std::f32::consts::FRAC_PI_2 * 3.0,
+        ),
+        (
+            rect.right_top(),
+            rect.right_top() + egui::vec2(-r, r),
+            std::f32::consts::FRAC_PI_2 * 3.0,
+            std::f32::consts::TAU,
+        ),
+        (
+            rect.right_bottom(),
+            rect.right_bottom() + egui::vec2(-r, -r),
+            0.0,
+            std::f32::consts::FRAC_PI_2,
+        ),
+        (
+            rect.left_bottom(),
+            rect.left_bottom() + egui::vec2(r, -r),
+            std::f32::consts::FRAC_PI_2,
+            std::f32::consts::PI,
+        ),
+    ];
+    for (outer, center, start, end) in corners {
+        let mut mesh = egui::epaint::Mesh::default();
+        mesh.colored_vertex(outer, fill);
+        for step in 0..=SEGMENTS {
+            let t = step as f32 / SEGMENTS as f32;
+            let angle = start + (end - start) * t;
+            let p = center + egui::vec2(angle.cos() * r, angle.sin() * r);
+            mesh.colored_vertex(p, fill);
+        }
+        for i in 1..=(SEGMENTS as u32) {
+            mesh.add_triangle(0, i, i + 1);
+        }
+        painter.add(egui::Shape::mesh(mesh));
     }
 }
 
@@ -370,16 +459,10 @@ fn video_well(
     );
     let painter = ui.painter_at(stage_rect);
 
-    // `bg.viewport` stage + 1 px hairline around the ACTUAL output
-    // (physical-pixel crisp, OPEN-UI-5).
-    painter.rect_filled(stage_rect, 0.0, theme::BG_VIEWPORT);
+    // Solid black container stage behind the fitted output (clean letterbox
+    // blending, clipped to the container's rounded corners).
+    painter.rect_filled(stage_rect, 0.0, VIEWPORT_CONTAINER_BG);
     let hairline = theme::physical_hairline(1.0, ui.ctx().pixels_per_point());
-    painter.rect_stroke(
-        fitted,
-        0.0,
-        egui::Stroke::new(hairline, theme::BORDER_SUBTLE),
-        egui::StrokeKind::Inside,
-    );
     // The interaction response stays on the CENTERED rect (stable id, not
     // the auto id of a cursor allocation) — T5's gizmos are fully
     // well-relative, so centering preserves their alignment.
@@ -1050,20 +1133,20 @@ mod tests {
         );
     }
 
-    /// The single `bg.viewport`-filled rect in a rendered frame — the painted
-    /// stage. UX-09 (Task 10): the WHOLE available stage is painted with the
-    /// neutral viewport token, so exactly one such rect exists and it is the
-    /// stage the fitted output rect centers inside.
+    /// The single black-filled rect in a rendered frame — the painted
+    /// container stage. UX-09 (Task 10): the WHOLE available stage is painted
+    /// black, so exactly one such rect exists and it is the stage the fitted
+    /// output rect centers inside.
     fn painted_stage(out: &egui::FullOutput) -> egui::Rect {
         let painted: Vec<egui::Rect> = out
             .shapes
             .iter()
             .filter_map(|s| match &s.shape {
-                egui::Shape::Rect(r) if r.fill == theme::BG_VIEWPORT => Some(r.rect),
+                egui::Shape::Rect(r) if r.fill == VIEWPORT_CONTAINER_BG => Some(r.rect),
                 _ => None,
             })
             .collect();
-        assert_eq!(painted.len(), 1, "exactly one bg.viewport stage fill");
+        assert_eq!(painted.len(), 1, "exactly one black viewport stage fill");
         painted[0]
     }
 

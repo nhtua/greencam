@@ -2,7 +2,7 @@
 
 [package]
 name = "greencam-media-source"
-version = "2.5.2"
+version = "2.5.3"
 edition = "2024"
 license = "Apache-2.0"
 publish = false

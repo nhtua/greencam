@@ -628,11 +628,14 @@ fn resolve_device(device_id: Option<&str>) -> Result<Retained<AVCaptureDevice>, 
 pub(crate) fn open(req: CaptureReq) -> Result<OpenedCapture, HostError> {
     let mut capture = MacCapture::new();
     let layout = capture.open(req)?;
-    let wire_format = capture.diagnostics().map(|diag| diag.raw_format);
+    let diagnostics = capture.diagnostics();
+    let wire_format = diagnostics.as_ref().map(|diag| diag.raw_format);
+    let device_id = diagnostics.map(|diag| diag.device_id);
     Ok(OpenedCapture {
         capture: Box::new(capture),
         layout,
         wire_format,
+        device_id,
     })
 }
 

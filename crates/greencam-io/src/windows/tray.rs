@@ -7,6 +7,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -39,6 +40,7 @@ const WM_TRAYICON: u32 = WM_APP + 1;
 const TRAY_ICON_ID: u32 = 1;
 const CMD_SHOW: usize = 1001;
 const CMD_EXIT: usize = 1002;
+const CMD_TOGGLE_CAMERA: usize = 1003;
 
 type TrayCallback = Arc<dyn Fn(TrayEvent) + Send + Sync>;
 
@@ -47,6 +49,7 @@ struct TrayWindowState {
     nid: NOTIFYICONDATAW,
     hicon: HICON,
     taskbar_created_msg: u32,
+    camera_enabled: Arc<AtomicBool>,
     on_event: TrayCallback,
 }
 
@@ -55,7 +58,14 @@ struct TrayWindowState {
 /// message-loop thread.
 pub(crate) struct WindowsTray {
     hwnd: isize,
+    camera_enabled: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+}
+
+impl WindowsTray {
+    pub(crate) fn set_camera_enabled(&self, enabled: bool) {
+        self.camera_enabled.store(enabled, Ordering::Relaxed);
+    }
 }
 
 impl Drop for WindowsTray {
@@ -81,16 +91,19 @@ pub(crate) fn install(
     on_event: TrayCallback,
 ) -> Option<WindowsTray> {
     let app_name = app_name.to_owned();
+    let camera_enabled = Arc::new(AtomicBool::new(true));
+    let state_camera_enabled = Arc::clone(&camera_enabled);
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Option<isize>>(1);
 
     let thread = thread::Builder::new()
         .name("greencam-tray".to_owned())
-        .spawn(move || run_tray_thread(app_name, icon, on_event, ready_tx))
+        .spawn(move || run_tray_thread(app_name, icon, state_camera_enabled, on_event, ready_tx))
         .ok()?;
 
     match ready_rx.recv() {
         Ok(Some(hwnd)) => Some(WindowsTray {
             hwnd,
+            camera_enabled,
             thread: Some(thread),
         }),
         _ => {
@@ -104,6 +117,7 @@ pub(crate) fn install(
 fn run_tray_thread(
     app_name: String,
     icon: TrayIconData,
+    camera_enabled: Arc<AtomicBool>,
     on_event: TrayCallback,
     ready_tx: mpsc::SyncSender<Option<isize>>,
 ) {
@@ -211,6 +225,7 @@ fn run_tray_thread(
         nid,
         hicon,
         taskbar_created_msg,
+        camera_enabled,
         on_event,
     });
     let state_ptr = Box::into_raw(state);
@@ -296,18 +311,24 @@ fn show_context_menu(hwnd: HWND, state: &TrayWindowState) {
         let Ok(hmenu) = CreatePopupMenu() else {
             return;
         };
+        let camera_enabled = state.camera_enabled.load(Ordering::Relaxed);
         for &entry in tray_menu_spec() {
             match entry {
                 TrayMenuEntry::Separator => {
                     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
                 }
-                TrayMenuEntry::ShowApp | TrayMenuEntry::ExitApp => {
+                TrayMenuEntry::ShowApp | TrayMenuEntry::ToggleCamera | TrayMenuEntry::ExitApp => {
                     let cmd_id = match entry {
                         TrayMenuEntry::ShowApp => CMD_SHOW,
+                        TrayMenuEntry::ToggleCamera => CMD_TOGGLE_CAMERA,
                         TrayMenuEntry::ExitApp => CMD_EXIT,
                         TrayMenuEntry::Separator => unreachable!(),
                     };
-                    let label = to_wide_null(&entry.label(&state.app_name, HostPlatform::Windows));
+                    let label = to_wide_null(&entry.label_with_state(
+                        &state.app_name,
+                        HostPlatform::Windows,
+                        camera_enabled,
+                    ));
                     let _ = AppendMenuW(hmenu, MF_STRING, cmd_id, PCWSTR::from_raw(label.as_ptr()));
                 }
             }
@@ -327,6 +348,7 @@ fn show_context_menu(hwnd: HWND, state: &TrayWindowState) {
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             match cmd.0 as usize {
                 CMD_SHOW => (state.on_event)(TrayEvent::Show),
+                CMD_TOGGLE_CAMERA => (state.on_event)(TrayEvent::ToggleCamera),
                 CMD_EXIT => (state.on_event)(TrayEvent::Exit),
                 _ => {}
             }
