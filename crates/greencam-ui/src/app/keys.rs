@@ -965,4 +965,46 @@ pub enum StrKey {
     HelpButtonLabel,
     /// Compact Help button tooltip in the diagnostics bar.
     HelpButtonTooltip,
+
+    // ---- GIPHY GIF Search modal (additive; never reorder) ----
+    /// Inspector file picker button beside `"Choose File…"`: `"Search GIF"`.
+    FileSearchGif,
+    /// GIPHY modal heading: `"Search GIF on GIPHY"`.
+    GifModalTitle,
+    /// Search box hint text: `"Search GIPHY…"`.
+    GifModalSearchHint,
+    /// Search submit button: `"Search"`.
+    GifModalSearchButton,
+    /// Catalog toggle for regular GIFs: `"GIFs"`.
+    GifModalTabGifs,
+    /// Catalog toggle for transparent stickers: `"Stickers"`.
+    GifModalTabStickers,
+    /// Catalog toggle for locally downloaded GIFs: `"Downloaded"`.
+    GifModalTabDownloaded,
+    /// Empty-state guidance when no downloaded GIFs exist yet.
+    GifModalNoDownloaded,
+    /// Downloaded tab delete mode trigger: `"Delete"`.
+    GifModalDelete,
+    /// Downloaded tab delete mode confirm button: `"OK"`.
+    GifModalDeleteOk,
+    /// Downloaded tab delete mode cancel button: `"Cancel"`.
+    GifModalDeleteCancel,
+    /// Downloaded tab delete mode prompt: `"Select images to delete:"`.
+    GifModalDeleteHint,
+    /// Empty-state guidance before the first query.
+    GifModalPromptEmpty,
+    /// Busy label while fetching search results: `"Searching GIPHY…"`.
+    GifModalSearching,
+    /// Empty results label: `"No GIFs found for that query."`.
+    GifModalNoResults,
+    /// Load-more fallback button: `"Load more"`.
+    GifModalLoadMore,
+    /// Busy label while fetching the next page: `"Loading more…"`.
+    GifModalLoadingMore,
+    /// Busy label while downloading a clicked GIF: `"Downloading GIF…"`.
+    GifModalDownloading,
+    /// GIPHY attribution footer: `"Powered by GIPHY"`.
+    GifModalAttribution,
+    /// Modal close button: `"Close"`.
+    GifModalClose,
 }

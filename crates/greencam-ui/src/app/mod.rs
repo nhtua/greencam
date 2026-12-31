@@ -7,6 +7,7 @@ pub mod command;
 pub mod controller;
 pub mod diagnostics;
 pub mod effect;
+pub mod giphy;
 pub mod i18n;
 pub mod keys;
 pub mod persistence;

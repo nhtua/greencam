@@ -90,6 +90,73 @@ pub enum PanelIntent {
     /// Viewport toolbar `Compare (\)` hold-to-compare (press = `true`,
     /// release = `false`).
     SetCompareHold(bool),
+    /// Close the GIPHY GIF Search modal.
+    CloseGifSearch,
+    /// Fetch a GIPHY search page (`page == 0` starts a new query; `page >= 1` loads more).
+    SubmitGifSearch {
+        query: String,
+        kind: crate::app::giphy::GiphyKind,
+        page: u8,
+    },
+    /// Fetch and decode one preview thumbnail for the GIF search modal.
+    RequestGifThumbnail {
+        id: String,
+        preview_url: String,
+        fallback_url: String,
+    },
+    /// Download a selected GIF from GIPHY and assign it to the target layer `file` param.
+    SelectGif {
+        instance_id: u64,
+        param_name: String,
+        item: crate::app::giphy::GiphyItem,
+    },
+    /// Refresh the list of locally downloaded GIFs for the `Downloaded` tab.
+    RefreshDownloadedGifs,
+    /// Decode one locally downloaded GIF into a preview thumbnail.
+    RequestLocalGifThumbnail {
+        id: String,
+        path: std::path::PathBuf,
+    },
+    /// Select an already-downloaded local GIF directly without network calls.
+    SelectDownloadedGif {
+        instance_id: u64,
+        param_name: String,
+        path: std::path::PathBuf,
+    },
+    /// Delete the ticked downloaded GIF IDs from GreenCam's local data directory.
+    DeleteDownloadedGifs(Vec<String>),
+}
+
+/// Async GIPHY worker requests drained by the windowed runner after each shell dispatch.
+#[derive(Clone, Debug)]
+pub enum GifShellRequest {
+    Search {
+        generation: u64,
+        query: String,
+        kind: crate::app::giphy::GiphyKind,
+        page: u8,
+    },
+    FetchThumbnail {
+        id: String,
+        preview_url: String,
+        fallback_url: String,
+    },
+    DownloadAndSelect {
+        instance_id: u64,
+        param_name: String,
+        item: crate::app::giphy::GiphyItem,
+    },
+    ListDownloaded,
+    LoadLocalThumbnail {
+        id: String,
+        path: std::path::PathBuf,
+    },
+    SelectDownloaded {
+        instance_id: u64,
+        param_name: String,
+        path: std::path::PathBuf,
+    },
+    DeleteDownloaded(Vec<String>),
 }
 
 /// One panel pass's output: frozen [`UiCommand`]s plus the shell-translated
@@ -799,9 +866,13 @@ pub struct StudioShell {
     pub model_manager_modal: modals::ModelManagerModalState,
     /// 3-tab Plugin Manager modal state.
     pub plugin_manager_modal: modals::PluginManagerModalState,
+    /// GIPHY GIF Search modal state.
+    pub gif_search_modal: modals::GifSearchModalState,
     /// Queued `(StartSystemSetup, ReprobeSystemSetup)` requests for the window shell.
     pending_setup_password: Option<String>,
     want_setup_reprobe: bool,
+    /// Queued GIPHY search / thumbnail / download requests for the window shell.
+    pending_gif_requests: Vec<GifShellRequest>,
     /// Available newer GitHub release shown in the inline banner under `io_bar`.
     available_update: Option<crate::app::update_check::AvailableUpdate>,
     /// Last release tag announced through the AccessKit live region.
@@ -863,8 +934,10 @@ impl StudioShell {
             setup_modal: modals::SystemSetupModalState::default(),
             model_manager_modal: modals::ModelManagerModalState::default(),
             plugin_manager_modal: modals::PluginManagerModalState::default(),
+            gif_search_modal: modals::GifSearchModalState::default(),
             pending_setup_password: None,
             want_setup_reprobe: false,
+            pending_gif_requests: Vec::new(),
             available_update: None,
             update_announced_tag: None,
         }
@@ -972,6 +1045,11 @@ impl StudioShell {
     /// Drain a queued `ReprobeSystemSetup` request from the modal.
     pub fn take_setup_reprobe(&mut self) -> bool {
         std::mem::take(&mut self.want_setup_reprobe)
+    }
+
+    /// Drain queued GIPHY search/thumbnail/download requests for background workers.
+    pub fn take_gif_requests(&mut self) -> Vec<GifShellRequest> {
+        std::mem::take(&mut self.pending_gif_requests)
     }
 
     /// Record one rendered frame's production diagnostics (finding F14).
@@ -1283,6 +1361,10 @@ impl StudioShell {
                 &mut self.plugin_manager_modal,
                 &mut pass.out,
             );
+        }
+        // --- GIPHY GIF Search modal ---
+        if self.gif_search_modal.open {
+            modals::gif_search_modal(ui, strings, &mut self.gif_search_modal, &mut pass.out);
         }
         // --- Guided system dependencies setup modal (drawn last so Doctor /
         // Install Dependencies stays on top when opened from Model/Plugin Manager) ---
@@ -2336,6 +2418,71 @@ impl StudioShell {
             PanelIntent::SetCompareHold(hold) => {
                 self.compare_hold = hold;
             }
+            PanelIntent::CloseGifSearch => {
+                self.gif_search_modal.close();
+            }
+            PanelIntent::SubmitGifSearch { query, kind, page } => {
+                let generation = if page == 0 {
+                    self.gif_search_modal.begin_search(query.clone(), kind)
+                } else {
+                    self.gif_search_modal.begin_load_more()
+                };
+                self.pending_gif_requests.push(GifShellRequest::Search {
+                    generation,
+                    query,
+                    kind,
+                    page,
+                });
+            }
+            PanelIntent::RequestGifThumbnail {
+                id,
+                preview_url,
+                fallback_url,
+            } => {
+                self.pending_gif_requests
+                    .push(GifShellRequest::FetchThumbnail {
+                        id,
+                        preview_url,
+                        fallback_url,
+                    });
+            }
+            PanelIntent::SelectGif {
+                instance_id,
+                param_name,
+                item,
+            } => {
+                self.gif_search_modal.begin_download(&item.id);
+                self.pending_gif_requests
+                    .push(GifShellRequest::DownloadAndSelect {
+                        instance_id,
+                        param_name,
+                        item,
+                    });
+            }
+            PanelIntent::RefreshDownloadedGifs => {
+                self.pending_gif_requests
+                    .push(GifShellRequest::ListDownloaded);
+            }
+            PanelIntent::RequestLocalGifThumbnail { id, path } => {
+                self.pending_gif_requests
+                    .push(GifShellRequest::LoadLocalThumbnail { id, path });
+            }
+            PanelIntent::SelectDownloadedGif {
+                instance_id,
+                param_name,
+                path,
+            } => {
+                self.pending_gif_requests
+                    .push(GifShellRequest::SelectDownloaded {
+                        instance_id,
+                        param_name,
+                        path,
+                    });
+            }
+            PanelIntent::DeleteDownloadedGifs(ids) => {
+                self.pending_gif_requests
+                    .push(GifShellRequest::DeleteDownloaded(ids));
+            }
         }
     }
 
@@ -2456,6 +2603,12 @@ impl StudioShell {
             }
             inspector::InspectorAction::OpenModelManager(id) => {
                 self.model_manager_modal.open_for(id);
+            }
+            inspector::InspectorAction::OpenGifSearch {
+                instance_id,
+                param_name,
+            } => {
+                self.gif_search_modal.open_for(instance_id, param_name);
             }
         }
     }

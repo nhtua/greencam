@@ -3914,6 +3914,780 @@ pub fn plugin_list_item(
     });
 }
 
+// ---------------------------------------------------------------------------
+// GIPHY GIF Search modal
+// ---------------------------------------------------------------------------
+
+use std::collections::HashSet;
+
+use crate::app::giphy::{
+    DecodedThumbnail, DownloadedGif, GiphyItem, GiphyKind, GIF_GRID_COLUMNS, GIF_PAGE_SIZE,
+    MAX_CONCURRENT_THUMBNAILS, MAX_REMOTE_PAGES,
+};
+use crate::frontend::egui::panels::PanelIntent;
+
+/// Active tab in the GIPHY GIF Search modal.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GifModalTab {
+    #[default]
+    Gifs,
+    Stickers,
+    Downloaded,
+}
+
+const GIF_MODAL_WIDTH: f32 = 640.0;
+const GIF_GRID_MAX_HEIGHT: f32 = 300.0;
+const GIF_TILE_WIDTH: f32 = 114.0;
+const GIF_TILE_HEIGHT: f32 = 98.0;
+const GIF_TILE_GAP: f32 = 8.0;
+const GIF_THUMB_CACHE_CAP: usize = 120;
+
+/// UI state for the GIPHY GIF Search modal (pure presentation; HTTP and disk
+/// I/O live on background threads in `window.rs` + `app/giphy.rs`).
+#[derive(Default)]
+pub struct GifSearchModalState {
+    pub open: bool,
+    pub target: Option<(u64, String)>,
+    pub tab: GifModalTab,
+    pub query: String,
+    pub active_query: String,
+    pub kind: GiphyKind,
+    pub results: Vec<GiphyItem>,
+    pub visible_count: usize,
+    pub downloaded: Vec<DownloadedGif>,
+    pub downloaded_visible_count: usize,
+    pub downloaded_refresh_needed: bool,
+    pub delete_mode: bool,
+    pub selected_for_delete: HashSet<String>,
+    pub loaded_pages: u8,
+    pub has_more_remote: bool,
+    pub searching: bool,
+    pub loading_more: bool,
+    pub downloading_id: Option<String>,
+    pub error: Option<String>,
+    pub search_generation: u64,
+    pub focus_search: bool,
+    thumbnails: HashMap<String, Option<egui::TextureHandle>>,
+    thumbnails_in_flight: HashSet<String>,
+}
+
+impl std::fmt::Debug for GifSearchModalState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GifSearchModalState")
+            .field("open", &self.open)
+            .field("target", &self.target)
+            .field("query", &self.query)
+            .field("active_query", &self.active_query)
+            .field("kind", &self.kind)
+            .field("results_len", &self.results.len())
+            .field("visible_count", &self.visible_count)
+            .field("loaded_pages", &self.loaded_pages)
+            .field("searching", &self.searching)
+            .field("loading_more", &self.loading_more)
+            .field("downloading_id", &self.downloading_id)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+impl GifSearchModalState {
+    /// Opens the modal targeting `(instance_id, param_name)`.
+    pub fn open_for(&mut self, instance_id: u64, param_name: String) {
+        self.open = true;
+        self.target = Some((instance_id, param_name));
+        self.error = None;
+        self.downloading_id = None;
+        self.focus_search = self.tab != GifModalTab::Downloaded;
+        self.downloaded_refresh_needed = true;
+        self.delete_mode = false;
+        self.selected_for_delete.clear();
+        if self.visible_count == 0 {
+            self.visible_count = GIF_PAGE_SIZE;
+        }
+        if self.downloaded_visible_count == 0 {
+            self.downloaded_visible_count = GIF_PAGE_SIZE;
+        }
+    }
+
+    /// Replaces the cached list of locally downloaded GIFs.
+    pub fn apply_downloaded_list(&mut self, items: Vec<DownloadedGif>) {
+        self.downloaded = items;
+        self.downloaded_refresh_needed = false;
+        if self.downloaded_visible_count == 0 {
+            self.downloaded_visible_count = GIF_PAGE_SIZE;
+        }
+    }
+
+    /// Closes the modal without discarding cached thumbnail textures.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.downloading_id = None;
+        self.delete_mode = false;
+        self.selected_for_delete.clear();
+    }
+
+    /// Starts a fresh page-0 search and returns the new generation token.
+    pub fn begin_search(&mut self, query: String, kind: GiphyKind) -> u64 {
+        self.search_generation = self.search_generation.saturating_add(1);
+        self.active_query = query;
+        self.kind = kind;
+        self.results.clear();
+        self.visible_count = GIF_PAGE_SIZE;
+        self.loaded_pages = 0;
+        self.has_more_remote = true;
+        self.searching = true;
+        self.loading_more = false;
+        self.downloading_id = None;
+        self.error = None;
+        self.thumbnails_in_flight.clear();
+        self.search_generation
+    }
+
+    /// Marks the next remote page fetch in flight for the current query.
+    pub fn begin_load_more(&mut self) -> u64 {
+        self.loading_more = true;
+        self.error = None;
+        self.search_generation
+    }
+
+    /// Marks `id` as currently downloading so duplicate clicks are ignored.
+    pub fn begin_download(&mut self, id: &str) {
+        self.downloading_id = Some(id.to_owned());
+        self.error = None;
+    }
+
+    /// Applies one background search response (ignores stale generations).
+    pub fn apply_search_result(
+        &mut self,
+        generation: u64,
+        page: u8,
+        result: Result<Vec<GiphyItem>, String>,
+    ) {
+        if generation != self.search_generation {
+            return;
+        }
+        self.searching = false;
+        self.loading_more = false;
+        match result {
+            Ok(items) => {
+                let mut existing: HashSet<String> =
+                    self.results.iter().map(|i| i.id.clone()).collect();
+                let mut added_any = false;
+                for item in items {
+                    if existing.insert(item.id.clone()) {
+                        self.results.push(item);
+                        added_any = true;
+                    }
+                }
+                self.loaded_pages = self.loaded_pages.max(page.saturating_add(1));
+                self.has_more_remote = added_any && self.loaded_pages < MAX_REMOTE_PAGES;
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+    }
+
+    /// Uploads a decoded preview thumbnail texture into egui's atlas.
+    pub fn apply_thumbnail(
+        &mut self,
+        ctx: &egui::Context,
+        id: String,
+        decoded: Option<DecodedThumbnail>,
+    ) {
+        self.thumbnails_in_flight.remove(&id);
+        let handle = decoded.and_then(|thumb| {
+            if thumb.width == 0 || thumb.height == 0 {
+                return None;
+            }
+            let image = egui::ColorImage::from_rgba_premultiplied(
+                [thumb.width as usize, thumb.height as usize],
+                &thumb.rgba_premultiplied,
+            );
+            Some(ctx.load_texture(
+                format!("greencam.giphy_thumb.{id}"),
+                image,
+                egui::TextureOptions::LINEAR,
+            ))
+        });
+        if self.thumbnails.len() >= GIF_THUMB_CACHE_CAP && !self.thumbnails.contains_key(&id) {
+            let active_ids: HashSet<&str> = self.results.iter().map(|i| i.id.as_str()).collect();
+            self.thumbnails
+                .retain(|cached_id, _| active_ids.contains(cached_id.as_str()));
+            if self.thumbnails.len() >= GIF_THUMB_CACHE_CAP {
+                self.thumbnails.clear();
+            }
+        }
+        self.thumbnails.insert(id, handle);
+    }
+
+    /// Handles completion of downloading the clicked GIF.
+    pub fn apply_download_result(&mut self, result: Result<(), String>) {
+        self.downloading_id = None;
+        match result {
+            Ok(()) => self.close(),
+            Err(err) => self.error = Some(err),
+        }
+    }
+}
+
+/// Stable modal id for the GIPHY GIF Search window.
+#[must_use]
+pub fn gif_search_modal_id() -> egui::Id {
+    egui::Id::new("greencam.gif_search_modal")
+}
+
+fn gif_search_input_id() -> egui::Id {
+    gif_search_modal_id().with("search_input")
+}
+
+/// Renders the GIPHY GIF Search modal: search input, GIFs/Stickers toggle,
+/// 5-column thumbnail grid showing 15 items initially with scroll-to-load-more,
+/// click-to-download selection, and GIPHY attribution.
+pub fn gif_search_modal(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    state: &mut GifSearchModalState,
+    out: &mut PanelOut,
+) {
+    if !state.open {
+        return;
+    }
+
+    let modal = egui::Modal::new(gif_search_modal_id())
+        .frame(
+            egui::Frame::popup(ui.style())
+                .fill(theme::BG_SURFACE)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .inner_margin(theme::spacing::LG),
+        )
+        .backdrop_color(BACKDROP)
+        .show(ui.ctx(), |ui| {
+            ui.set_min_width(GIF_MODAL_WIDTH);
+            ui.set_max_width(GIF_MODAL_WIDTH);
+            ui.spacing_mut().item_spacing.y = theme::spacing::SM;
+
+            // Header row: title + GIFs / Stickers / Downloaded tabs.
+            let mut submit_search = false;
+            if state.downloaded_refresh_needed {
+                state.downloaded_refresh_needed = false;
+                out.intent(PanelIntent::RefreshDownloadedGifs);
+            }
+            ui.horizontal(|ui| {
+                ui.heading(strings.get(StrKey::GifModalTitle));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .selectable_label(
+                            state.tab == GifModalTab::Downloaded,
+                            strings.get(StrKey::GifModalTabDownloaded),
+                        )
+                        .clicked()
+                        && state.tab != GifModalTab::Downloaded
+                    {
+                        state.tab = GifModalTab::Downloaded;
+                        state.error = None;
+                        state.downloaded_visible_count = GIF_PAGE_SIZE;
+                        out.intent(PanelIntent::RefreshDownloadedGifs);
+                    }
+                    if ui
+                        .selectable_label(
+                            state.tab == GifModalTab::Stickers,
+                            strings.get(StrKey::GifModalTabStickers),
+                        )
+                        .clicked()
+                        && state.tab != GifModalTab::Stickers
+                    {
+                        state.tab = GifModalTab::Stickers;
+                        state.kind = GiphyKind::Stickers;
+                        state.delete_mode = false;
+                        state.selected_for_delete.clear();
+                        if !state.query.trim().is_empty() {
+                            submit_search = true;
+                        }
+                    }
+                    if ui
+                        .selectable_label(
+                            state.tab == GifModalTab::Gifs,
+                            strings.get(StrKey::GifModalTabGifs),
+                        )
+                        .clicked()
+                        && state.tab != GifModalTab::Gifs
+                    {
+                        state.tab = GifModalTab::Gifs;
+                        state.kind = GiphyKind::Gifs;
+                        state.delete_mode = false;
+                        state.selected_for_delete.clear();
+                        if !state.query.trim().is_empty() {
+                            submit_search = true;
+                        }
+                    }
+                });
+            });
+
+            // Search input + Search button (remote GIPHY tabs only).
+            if state.tab != GifModalTab::Downloaded {
+                ui.horizontal(|ui| {
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut state.query)
+                            .id(gif_search_input_id())
+                            .hint_text(strings.get(StrKey::GifModalSearchHint))
+                            .desired_width(GIF_MODAL_WIDTH - 108.0),
+                    );
+                    if state.focus_search {
+                        state.focus_search = false;
+                        ui.ctx().memory_mut(|m| m.request_focus(edit.id));
+                    }
+                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_search = true;
+                    }
+                    let can_submit = !state.query.trim().is_empty() && !state.searching;
+                    if ui
+                        .add_enabled(
+                            can_submit,
+                            egui::Button::new(strings.get(StrKey::GifModalSearchButton)),
+                        )
+                        .clicked()
+                    {
+                        submit_search = true;
+                    }
+                });
+
+                if submit_search {
+                    let trimmed = state.query.trim().to_owned();
+                    if !trimmed.is_empty() {
+                        out.intent(PanelIntent::SubmitGifSearch {
+                            query: trimmed,
+                            kind: state.kind,
+                            page: 0,
+                        });
+                    }
+                }
+            }
+
+            if let Some(err) = state.error.as_deref() {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(err).color(theme::STATE_WARN_TEXT))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            }
+
+            if state.downloading_id.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.colored_label(
+                        theme::STATE_INFO_TEXT,
+                        strings.get(StrKey::GifModalDownloading),
+                    );
+                });
+            }
+
+            ui.separator();
+
+            if state.tab == GifModalTab::Downloaded {
+                if !state.downloaded.is_empty() {
+                    ui.horizontal(|ui| {
+                        if state.delete_mode {
+                            ui.label(strings.get(StrKey::GifModalDeleteHint));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button(strings.get(StrKey::GifModalDeleteCancel))
+                                        .clicked()
+                                    {
+                                        state.delete_mode = false;
+                                        state.selected_for_delete.clear();
+                                    }
+                                    let can_confirm = !state.selected_for_delete.is_empty();
+                                    if ui
+                                        .add_enabled(
+                                            can_confirm,
+                                            egui::Button::new(
+                                                strings.get(StrKey::GifModalDeleteOk),
+                                            )
+                                            .small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        let ids: Vec<String> =
+                                            state.selected_for_delete.drain().collect();
+                                        for id in &ids {
+                                            state.thumbnails.remove(id);
+                                        }
+                                        state.delete_mode = false;
+                                        out.intent(PanelIntent::DeleteDownloadedGifs(ids));
+                                    }
+                                },
+                            );
+                        } else {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button(strings.get(StrKey::GifModalDelete))
+                                        .clicked()
+                                    {
+                                        state.delete_mode = true;
+                                        state.selected_for_delete.clear();
+                                    }
+                                },
+                            );
+                        }
+                    });
+                } else if state.delete_mode {
+                    state.delete_mode = false;
+                    state.selected_for_delete.clear();
+                }
+
+                let mut want_load_more = false;
+                let mut clicked_local: Option<std::path::PathBuf> = None;
+                let mut toggled_delete_id: Option<String> = None;
+                let mut to_load_local: Vec<(String, std::path::PathBuf)> = Vec::new();
+                let shown = state.downloaded_visible_count.min(state.downloaded.len());
+                let has_more_local = shown < state.downloaded.len();
+
+                let scroll_output = egui::ScrollArea::vertical()
+                    .id_salt("greencam.gif_downloaded_grid")
+                    .max_height(GIF_GRID_MAX_HEIGHT)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if state.downloaded.is_empty() {
+                            ui.weak(strings.get(StrKey::GifModalNoDownloaded));
+                        } else {
+                            let mut in_flight_budget = MAX_CONCURRENT_THUMBNAILS
+                                .saturating_sub(state.thumbnails_in_flight.len());
+                            ui.spacing_mut().item_spacing = egui::vec2(GIF_TILE_GAP, GIF_TILE_GAP);
+                            for row in state.downloaded[..shown].chunks(GIF_GRID_COLUMNS) {
+                                ui.horizontal(|ui| {
+                                    for item in row {
+                                        let tex =
+                                            state.thumbnails.get(&item.id).and_then(Option::as_ref);
+                                        let known = state.thumbnails.contains_key(&item.id);
+                                        let loading_thumb =
+                                            state.thumbnails_in_flight.contains(&item.id);
+                                        if !known && !loading_thumb && in_flight_budget > 0 {
+                                            in_flight_budget -= 1;
+                                            to_load_local
+                                                .push((item.id.clone(), item.path.clone()));
+                                        }
+                                        let delete_check = state
+                                            .delete_mode
+                                            .then(|| state.selected_for_delete.contains(&item.id));
+                                        let resp = paint_gif_tile(
+                                            ui,
+                                            &item.id,
+                                            1.0,
+                                            tex,
+                                            loading_thumb || !known,
+                                            false,
+                                            delete_check,
+                                        );
+                                        if resp.clicked() {
+                                            if state.delete_mode {
+                                                toggled_delete_id = Some(item.id.clone());
+                                            } else {
+                                                clicked_local = Some(item.path.clone());
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                            ui.add_space(theme::spacing::XS);
+                            if has_more_local
+                                && ui
+                                    .small_button(strings.get(StrKey::GifModalLoadMore))
+                                    .clicked()
+                            {
+                                want_load_more = true;
+                            }
+                        }
+                    });
+
+                if let Some(id) = toggled_delete_id {
+                    if !state.selected_for_delete.remove(&id) {
+                        state.selected_for_delete.insert(id);
+                    }
+                }
+
+                for (id, path) in to_load_local {
+                    state.thumbnails_in_flight.insert(id.clone());
+                    out.intent(PanelIntent::RequestLocalGifThumbnail { id, path });
+                }
+
+                if !state.downloaded.is_empty() {
+                    let max_scroll =
+                        (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
+                    let near_bottom = scroll_output.state.offset.y > 0.0
+                        && max_scroll > 0.0
+                        && scroll_output.state.offset.y >= (max_scroll - 48.0).max(0.0);
+                    if (want_load_more || near_bottom) && has_more_local {
+                        state.downloaded_visible_count =
+                            state.downloaded_visible_count.saturating_add(GIF_PAGE_SIZE);
+                    }
+                }
+
+                if let Some(path) = clicked_local {
+                    if let Some((instance_id, param_name)) = state.target.clone() {
+                        out.intent(PanelIntent::SelectDownloadedGif {
+                            instance_id,
+                            param_name,
+                            path,
+                        });
+                    }
+                }
+            } else {
+                // Scrollable 5-column remote GIPHY results grid.
+                let mut want_load_more = false;
+                let mut clicked_item: Option<GiphyItem> = None;
+                let mut to_fetch: Vec<(String, String, String)> = Vec::new();
+                let shown = state.visible_count.min(state.results.len());
+                let has_more_buffered = shown < state.results.len();
+                let can_fetch_next_remote =
+                    state.has_more_remote && !state.loading_more && state.error.is_none();
+
+                let scroll_output = egui::ScrollArea::vertical()
+                    .id_salt("greencam.gif_search_grid")
+                    .max_height(GIF_GRID_MAX_HEIGHT)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if state.searching {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(strings.get(StrKey::GifModalSearching));
+                            });
+                        } else if state.results.is_empty() {
+                            let empty_key = if state.active_query.is_empty() {
+                                StrKey::GifModalPromptEmpty
+                            } else {
+                                StrKey::GifModalNoResults
+                            };
+                            ui.weak(strings.get(empty_key));
+                        } else {
+                            let mut in_flight_budget = MAX_CONCURRENT_THUMBNAILS
+                                .saturating_sub(state.thumbnails_in_flight.len());
+                            ui.spacing_mut().item_spacing = egui::vec2(GIF_TILE_GAP, GIF_TILE_GAP);
+                            for row in state.results[..shown].chunks(GIF_GRID_COLUMNS) {
+                                ui.horizontal(|ui| {
+                                    for item in row {
+                                        let tex =
+                                            state.thumbnails.get(&item.id).and_then(Option::as_ref);
+                                        let known = state.thumbnails.contains_key(&item.id);
+                                        let loading_thumb =
+                                            state.thumbnails_in_flight.contains(&item.id);
+                                        if !known && !loading_thumb && in_flight_budget > 0 {
+                                            in_flight_budget -= 1;
+                                            to_fetch.push((
+                                                item.id.clone(),
+                                                item.preview_url.clone(),
+                                                item.fallback_preview_url.clone(),
+                                            ));
+                                        }
+                                        let is_downloading = state.downloading_id.as_deref()
+                                            == Some(item.id.as_str());
+                                        let resp = paint_gif_tile(
+                                            ui,
+                                            &item.title,
+                                            item.aspect_ratio,
+                                            tex,
+                                            loading_thumb || !known,
+                                            is_downloading,
+                                            None,
+                                        );
+                                        if resp.clicked() && state.downloading_id.is_none() {
+                                            clicked_item = Some(item.clone());
+                                        }
+                                    }
+                                });
+                            }
+
+                            ui.add_space(theme::spacing::XS);
+                            if state.loading_more {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.weak(strings.get(StrKey::GifModalLoadingMore));
+                                });
+                            } else if (has_more_buffered || can_fetch_next_remote)
+                                && ui
+                                    .small_button(strings.get(StrKey::GifModalLoadMore))
+                                    .clicked()
+                            {
+                                want_load_more = true;
+                            }
+                        }
+                    });
+
+                for (id, preview_url, fallback_url) in to_fetch {
+                    state.thumbnails_in_flight.insert(id.clone());
+                    out.intent(PanelIntent::RequestGifThumbnail {
+                        id,
+                        preview_url,
+                        fallback_url,
+                    });
+                }
+
+                if !state.searching && !state.results.is_empty() {
+                    let max_scroll =
+                        (scroll_output.content_size.y - scroll_output.inner_rect.height()).max(0.0);
+                    let near_bottom = scroll_output.state.offset.y > 0.0
+                        && max_scroll > 0.0
+                        && scroll_output.state.offset.y >= (max_scroll - 48.0).max(0.0);
+                    if want_load_more || near_bottom {
+                        if has_more_buffered {
+                            state.visible_count = state.visible_count.saturating_add(GIF_PAGE_SIZE);
+                        }
+                        let next_shown = state.visible_count.min(state.results.len());
+                        if next_shown >= state.results.len()
+                            && can_fetch_next_remote
+                            && !state.active_query.is_empty()
+                        {
+                            out.intent(PanelIntent::SubmitGifSearch {
+                                query: state.active_query.clone(),
+                                kind: state.kind,
+                                page: state.loaded_pages,
+                            });
+                        }
+                    }
+                }
+
+                if let Some(item) = clicked_item {
+                    if let Some((instance_id, param_name)) = state.target.clone() {
+                        out.intent(PanelIntent::SelectGif {
+                            instance_id,
+                            param_name,
+                            item,
+                        });
+                    }
+                }
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.weak(strings.get(StrKey::GifModalAttribution));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(strings.get(StrKey::GifModalClose)).clicked() {
+                        out.intent(PanelIntent::CloseGifSearch);
+                    }
+                });
+            });
+        });
+
+    if modal.should_close() {
+        out.intent(PanelIntent::CloseGifSearch);
+    }
+}
+
+fn paint_gif_tile(
+    ui: &mut egui::Ui,
+    title: &str,
+    aspect_ratio: f32,
+    texture: Option<&egui::TextureHandle>,
+    loading: bool,
+    downloading: bool,
+    delete_check: Option<bool>,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(GIF_TILE_WIDTH, GIF_TILE_HEIGHT),
+        egui::Sense::click(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, theme::BG_CHROME);
+    let ticked = delete_check == Some(true);
+    let border_color = if ticked {
+        theme::STATE_ERROR
+    } else if downloading || resp.hovered() {
+        theme::ACCENT_SIGNAL
+    } else {
+        theme::BORDER_SUBTLE
+    };
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(
+            if ticked || resp.hovered() || downloading {
+                1.5
+            } else {
+                1.0
+            },
+            border_color,
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink(3.0);
+    if let Some(tex) = texture {
+        let tex_size = tex.size_vec2();
+        let aspect = if tex_size.y > 0.0 {
+            tex_size.x / tex_size.y
+        } else {
+            aspect_ratio.max(0.25)
+        };
+        let (draw_w, draw_h) = if inner.width() / inner.height() > aspect {
+            (inner.height() * aspect, inner.height())
+        } else {
+            (inner.width(), inner.width() / aspect)
+        };
+        let img_rect = egui::Rect::from_center_size(inner.center(), egui::vec2(draw_w, draw_h));
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        painter.image(tex.id(), img_rect, uv, egui::Color32::WHITE);
+    } else if loading {
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+        child.centered_and_justified(|ui| {
+            ui.spinner();
+        });
+    } else {
+        painter.text(
+            inner.center(),
+            egui::Align2::CENTER_CENTER,
+            title,
+            theme::body_font(),
+            theme::TEXT_SECONDARY,
+        );
+    }
+
+    if downloading {
+        painter.rect_filled(rect, 4.0, egui::Color32::from_black_alpha(140));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+        child.centered_and_justified(|ui| {
+            ui.spinner();
+        });
+    }
+
+    if let Some(checked) = delete_check {
+        let box_size = 18.0;
+        let box_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - box_size - 6.0, rect.top() + 6.0),
+            egui::vec2(box_size, box_size),
+        );
+        let fill = if checked {
+            theme::STATE_ERROR
+        } else {
+            egui::Color32::from_black_alpha(170)
+        };
+        let stroke = if checked {
+            theme::STATE_ERROR
+        } else {
+            theme::TEXT_SECONDARY
+        };
+        painter.rect_filled(box_rect, 3.0, fill);
+        painter.rect_stroke(
+            box_rect,
+            3.0,
+            egui::Stroke::new(1.5, stroke),
+            egui::StrokeKind::Inside,
+        );
+        if checked {
+            let p1 = egui::pos2(box_rect.left() + 4.0, box_rect.center().y + 0.5);
+            let p2 = egui::pos2(box_rect.center().x - 1.0, box_rect.bottom() - 4.5);
+            let p3 = egui::pos2(box_rect.right() - 3.5, box_rect.top() + 4.5);
+            painter.line_segment([p1, p2], egui::Stroke::new(2.0, egui::Color32::WHITE));
+            painter.line_segment([p2, p3], egui::Stroke::new(2.0, egui::Color32::WHITE));
+        }
+    }
+
+    resp.on_hover_text(title)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5562,5 +6336,255 @@ mod tests {
         assert!(has(&nodes, strings.get(StrKey::SetupModalVcamLabel)));
         assert!(!has(&nodes, strings.get(StrKey::SetupModalInstallNow)));
         assert!(!has(&nodes, strings.get(StrKey::SetupModalHomebrewMissing)));
+    }
+
+    fn fake_giphy_items(count: usize, prefix: &str) -> Vec<GiphyItem> {
+        (0..count)
+            .map(|i| GiphyItem {
+                id: format!("{prefix}{i}"),
+                title: format!("GIF {prefix}{i}"),
+                aspect_ratio: 1.0,
+                is_sticker: false,
+                preview_url: format!("https://media0.giphy.com/media/v1.t/{prefix}{i}/200_s.gif"),
+                fallback_preview_url: format!(
+                    "https://media0.giphy.com/media/v1.t/{prefix}{i}/200.gif"
+                ),
+                download_url: format!("https://media0.giphy.com/media/v1.t/{prefix}{i}/giphy.gif"),
+                fallback_download_url: format!(
+                    "https://media0.giphy.com/media/v1.t/{prefix}{i}/200.gif"
+                ),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gif_search_modal_shows_first_15_caps_thumbnails_and_ignores_stale_generation() {
+        let strings = StringTable::new();
+        let ctx = egui::Context::default();
+        let mut state = GifSearchModalState::default();
+        state.open_for(7, "custom_file".to_owned());
+        let gen1 = state.begin_search("cats".to_owned(), GiphyKind::Gifs);
+        let gen2 = state.begin_search("dogs".to_owned(), GiphyKind::Gifs);
+
+        // Stale gen1 result must be ignored.
+        state.apply_search_result(gen1, 0, Ok(fake_giphy_items(5, "cat")));
+        assert!(state.results.is_empty());
+
+        // Current gen2 result loads 25 items; initial visible_count stays 15.
+        state.apply_search_result(gen2, 0, Ok(fake_giphy_items(25, "dog")));
+        assert_eq!(state.results.len(), 25);
+        assert_eq!(state.visible_count, GIF_PAGE_SIZE);
+        assert!(state.has_more_remote);
+
+        let mut out = PanelOut::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1024.0, 768.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(raw, |ui| {
+            gif_search_modal(ui, &strings, &mut state, &mut out);
+        });
+
+        let thumb_reqs = out
+            .intents
+            .iter()
+            .filter(|i| matches!(i, PanelIntent::RequestGifThumbnail { .. }))
+            .count();
+        assert_eq!(thumb_reqs, MAX_CONCURRENT_THUMBNAILS);
+
+        // Dedup check on page 1: overlap is skipped and has_more_remote clears at MAX_REMOTE_PAGES.
+        let mut page1 = fake_giphy_items(2, "dog");
+        page1.extend(fake_giphy_items(10, "recent"));
+        state.apply_search_result(gen2, 1, Ok(page1));
+        assert_eq!(state.results.len(), 35);
+        assert!(!state.has_more_remote);
+    }
+
+    #[test]
+    fn inspector_shows_search_gif_button_only_when_gif_extension_supported() {
+        let strings = StringTable::new();
+        let ctx = egui::Context::default();
+        let mut state = super::super::inspector::InspectorState::default();
+
+        let mut run_picker = |exts: &[&str]| -> Vec<String> {
+            let (_dir, mut ctrl, _mock) = testutil::controller(greencam_core::SinkState::Ready);
+            let mut manifest = PluginManifest {
+                id: "sticker-test".to_owned(),
+                version: "1.0.0".to_owned(),
+                api_version: HOST_API_VERSION,
+                name: Some("Sticker Test".to_owned()),
+                publisher: None,
+                description: None,
+                released_at: None,
+                kind: Some(LayerKind::Overlay),
+                requires: Vec::new(),
+                shaders: Vec::new(),
+                wasm: None,
+                assets: Vec::new(),
+                params: vec![greencam_plugin::manifest::ParamDescriptor::File {
+                    name: "custom_file".to_owned(),
+                    index: 0,
+                    extensions: exts.iter().map(|s| (*s).to_owned()).collect(),
+                }],
+                limits: Default::default(),
+                icon: None,
+                homepage: None,
+                trusted: true,
+            };
+            manifest.params.shrink_to_fit();
+            ctrl.register_manifest(manifest);
+            let id = ctrl.instantiate_layer("sticker-test").expect("layer");
+            let vm = ctrl.build_view_model(0);
+            let mut cmds = Vec::new();
+            let mut actions = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(400.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(raw, |ui| {
+                super::super::inspector::render(
+                    ui,
+                    &vm,
+                    &strings,
+                    &ctrl,
+                    &mut state,
+                    &mut cmds,
+                    &mut actions,
+                );
+            });
+            let _ = id;
+            let mut labels = Vec::new();
+            for shape in &output.shapes {
+                if let egui::epaint::Shape::Text(t) = &shape.shape {
+                    labels.push(t.galley.text().to_owned());
+                }
+            }
+            labels
+        };
+
+        let with_gif = run_picker(&["png", "jpg", "gif"]);
+        assert!(
+            with_gif
+                .iter()
+                .any(|t| t == strings.get(StrKey::FileSearchGif)),
+            "expected Search GIF button when gif extension is supported; got {with_gif:?}"
+        );
+
+        let png_only = run_picker(&["png"]);
+        assert!(
+            !png_only
+                .iter()
+                .any(|t| t == strings.get(StrKey::FileSearchGif)),
+            "Search GIF button must not appear for png-only file params"
+        );
+    }
+
+    #[test]
+    fn gif_search_modal_downloaded_tab_caps_local_thumbnails_and_shows_15() {
+        let strings = StringTable::new();
+        let ctx = egui::Context::default();
+        let mut state = GifSearchModalState::default();
+        state.open_for(9, "custom_file".to_owned());
+        state.tab = GifModalTab::Downloaded;
+        state.apply_downloaded_list(
+            (0..20)
+                .map(|i| DownloadedGif {
+                    id: format!("SavedGif{i}"),
+                    path: std::path::PathBuf::from(format!("/tmp/SavedGif{i}.gif")),
+                    modified_unix_ms: 1000 + i as u128,
+                })
+                .collect(),
+        );
+
+        let mut out = PanelOut::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1024.0, 768.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(raw, |ui| {
+            gif_search_modal(ui, &strings, &mut state, &mut out);
+        });
+
+        let local_thumb_reqs = out
+            .intents
+            .iter()
+            .filter(|i| matches!(i, PanelIntent::RequestLocalGifThumbnail { .. }))
+            .count();
+        assert_eq!(local_thumb_reqs, MAX_CONCURRENT_THUMBNAILS);
+        assert_eq!(state.downloaded_visible_count, GIF_PAGE_SIZE);
+    }
+
+    #[test]
+    fn gif_search_modal_downloaded_delete_mode_shows_ok_and_cancel() {
+        let strings = StringTable::new();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut state = GifSearchModalState::default();
+        state.open_for(9, "custom_file".to_owned());
+        state.tab = GifModalTab::Downloaded;
+        state.apply_downloaded_list(vec![DownloadedGif {
+            id: "SavedGif0".to_owned(),
+            path: std::path::PathBuf::from("/tmp/SavedGif0.gif"),
+            modified_unix_ms: 1000,
+        }]);
+
+        let find_btn = |full: &egui::FullOutput, label: &str| -> Option<bool> {
+            let update = full.platform_output.accesskit_update.as_ref()?;
+            update.nodes.iter().find_map(|(_, n)| {
+                (n.role() == egui::accesskit::Role::Button && n.label() == Some(label))
+                    .then(|| n.is_disabled())
+            })
+        };
+
+        // Warm up frame 1 so egui records the modal as topmost (finding 48).
+        let mut out = PanelOut::default();
+        let _ = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            gif_search_modal(ui, &strings, &mut state, &mut out);
+        });
+
+        // Normal mode shows enabled Delete (not OK/Cancel).
+        let full = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            gif_search_modal(ui, &strings, &mut state, &mut out);
+        });
+        assert_eq!(
+            find_btn(&full, strings.get(StrKey::GifModalDelete)),
+            Some(false)
+        );
+        assert_eq!(find_btn(&full, strings.get(StrKey::GifModalDeleteOk)), None);
+
+        // Delete mode with 0 selected shows disabled OK and enabled Cancel.
+        state.delete_mode = true;
+        let mut out2 = PanelOut::default();
+        let full2 = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            gif_search_modal(ui, &strings, &mut state, &mut out2);
+        });
+        assert_eq!(
+            find_btn(&full2, strings.get(StrKey::GifModalDeleteOk)),
+            Some(true)
+        );
+        assert_eq!(
+            find_btn(&full2, strings.get(StrKey::GifModalDeleteCancel)),
+            Some(false)
+        );
+
+        // Ticking an image enables OK.
+        state.selected_for_delete.insert("SavedGif0".to_owned());
+        let mut out3 = PanelOut::default();
+        let full3 = testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, Vec::new(), |ui| {
+            gif_search_modal(ui, &strings, &mut state, &mut out3);
+        });
+        assert_eq!(
+            find_btn(&full3, strings.get(StrKey::GifModalDeleteOk)),
+            Some(false)
+        );
     }
 }

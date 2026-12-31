@@ -160,6 +160,28 @@ pub enum AppEvent {
     },
     /// Background GitHub release check completed.
     UpdateCheckFinished(crate::app::update_check::UpdateCheckResult),
+    /// Background GIPHY search page fetch completed.
+    GifSearchFinished {
+        generation: u64,
+        slug: String,
+        kind: crate::app::giphy::GiphyKind,
+        page: u8,
+        result: Result<Vec<crate::app::giphy::GiphyItem>, crate::app::giphy::GiphyError>,
+    },
+    /// Background GIPHY preview thumbnail fetch + decode completed.
+    GifThumbnailDecoded {
+        id: String,
+        decoded: Option<crate::app::giphy::DecodedThumbnail>,
+        rate_limited: Option<Option<u64>>,
+    },
+    /// Background GIPHY GIF download completed for the selected sticker/layer.
+    GifDownloaded {
+        instance_id: u64,
+        param_name: String,
+        result: Result<(PathBuf, Option<(u32, u32)>), crate::app::giphy::GiphyError>,
+    },
+    /// Background listing of locally downloaded GIFs completed.
+    GifDownloadedListLoaded(Vec<crate::app::giphy::DownloadedGif>),
     /// User clicked an action on the OS system tray / menu bar icon.
     Tray(greencam_io::shell::TrayEvent),
 }
@@ -615,6 +637,44 @@ impl EguiFrontend {
         self.shell.take_setup_reprobe()
     }
 
+    /// Drain queued GIPHY search, thumbnail, and download requests.
+    pub fn take_gif_requests(&mut self) -> Vec<crate::frontend::egui::panels::GifShellRequest> {
+        self.shell.take_gif_requests()
+    }
+
+    /// Deliver one GIPHY search page result to the GIF search modal.
+    pub fn apply_gif_search_result(
+        &mut self,
+        generation: u64,
+        page: u8,
+        result: Result<Vec<crate::app::giphy::GiphyItem>, String>,
+    ) {
+        self.shell
+            .gif_search_modal
+            .apply_search_result(generation, page, result);
+    }
+
+    /// Upload a decoded GIPHY thumbnail into the GIF search modal texture cache.
+    pub fn apply_gif_thumbnail(
+        &mut self,
+        id: String,
+        decoded: Option<crate::app::giphy::DecodedThumbnail>,
+    ) {
+        self.shell
+            .gif_search_modal
+            .apply_thumbnail(&self.ctx, id, decoded);
+    }
+
+    /// Deliver completion status for a clicked GIPHY GIF download.
+    pub fn apply_gif_download_result(&mut self, result: Result<(), String>) {
+        self.shell.gif_search_modal.apply_download_result(result);
+    }
+
+    /// Deliver the refreshed list of locally downloaded GIFs to the modal.
+    pub fn apply_downloaded_gifs(&mut self, items: Vec<crate::app::giphy::DownloadedGif>) {
+        self.shell.gif_search_modal.apply_downloaded_list(items);
+    }
+
     /// Drain the effects the shell dispatch produced this tick.
     pub fn take_effects(&mut self) -> Vec<AppEffect> {
         std::mem::take(&mut self.pending_effects)
@@ -1013,6 +1073,10 @@ struct Studio {
     setup_in_flight: bool,
     /// Off-thread `diagnose_system_deps` state for the Dependencies modal.
     deps_check: DepsCheck,
+    /// Client-side pacing and rate-limit cooldown state for GIPHY requests.
+    giphy_limiter: crate::app::giphy::GiphyRateLimiter,
+    /// In-memory session cache for parsed GIPHY search pages.
+    giphy_cache: crate::app::giphy::GiphySearchCache,
     /// Last `PluginManagerView::revision` synchronized into `EguiFrontend.manifests`.
     last_plugin_revision: u64,
     /// Finding 11: the deadline of the pending egui repaint, as ns since
@@ -1597,6 +1661,8 @@ impl Studio {
             tdr_reported: false,
             setup_in_flight: false,
             deps_check: DepsCheck::default(),
+            giphy_limiter: crate::app::giphy::GiphyRateLimiter::default(),
+            giphy_cache: crate::app::giphy::GiphySearchCache::default(),
             last_plugin_revision: 0,
             repaint_deadline_ns,
         });
@@ -2038,42 +2104,96 @@ impl Studio {
                 path: Some(path),
                 dimensions,
             } => {
-                let mut commands = vec![UiCommand::SetLayerParam {
-                    instance_id,
-                    name: param_name,
-                    value: ParamValue::File(Some(path)),
-                }];
-                if let Some((img_w, img_h)) = dimensions {
-                    let rect_cmd = self.frontend.with_controller(|ctrl| {
-                        let (pos_param, size_param) = ctrl.rect_param_pair(instance_id)?;
-                        let (out_w, out_h) = match ctrl.prefs().output_resolution {
-                            360 => greencam_core::OutputPreset::P360,
-                            720 => greencam_core::OutputPreset::P720,
-                            _ => greencam_core::OutputPreset::P1080,
-                        }
-                        .dimensions();
-                        let [x, y, w, h] = crate::app::viewport_math::centered_rect_for_image(
-                            img_w, img_h, out_w, out_h,
-                        );
-                        Some(UiCommand::UpdateLayerRect {
-                            instance_id,
-                            pos_param,
-                            pos: [x, y],
-                            size_param,
-                            size: [w, h],
-                            dragging: false,
-                        })
-                    });
-                    if let Some(cmd) = rect_cmd {
-                        commands.push(cmd);
-                    }
-                }
-                self.apply_commands(commands, event_loop);
-                // F39: the applied param changed layer state — schedule the
-                // pass that shows it.
-                self.ctx.request_repaint();
+                self.apply_picked_layer_file(instance_id, param_name, path, dimensions, event_loop);
             }
             AppEvent::PluginFilePicked { path: None, .. } => {}
+            AppEvent::GifSearchFinished {
+                generation,
+                slug,
+                kind,
+                page,
+                result,
+            } => {
+                match result {
+                    Ok(items) => {
+                        self.giphy_limiter.record_success();
+                        self.giphy_cache.insert(slug, kind, page, items.clone());
+                        self.frontend
+                            .apply_gif_search_result(generation, page, Ok(items));
+                    }
+                    Err(crate::app::giphy::GiphyError::RateLimited { retry_after_secs }) => {
+                        let secs = self
+                            .giphy_limiter
+                            .record_rate_limit(Instant::now(), retry_after_secs);
+                        self.frontend.apply_gif_search_result(
+                            generation,
+                            page,
+                            Err(crate::app::giphy::GiphyError::RateLimited {
+                                retry_after_secs: Some(secs),
+                            }
+                            .to_string()),
+                        );
+                    }
+                    Err(err) => {
+                        self.frontend.apply_gif_search_result(
+                            generation,
+                            page,
+                            Err(err.to_string()),
+                        );
+                    }
+                }
+                self.ctx.request_repaint();
+            }
+            AppEvent::GifThumbnailDecoded {
+                id,
+                decoded,
+                rate_limited,
+            } => {
+                if let Some(retry_after) = rate_limited {
+                    let _ = self
+                        .giphy_limiter
+                        .record_rate_limit(Instant::now(), retry_after);
+                }
+                self.frontend.apply_gif_thumbnail(id, decoded);
+                self.ctx.request_repaint();
+            }
+            AppEvent::GifDownloaded {
+                instance_id,
+                param_name,
+                result,
+            } => match result {
+                Ok((path, dimensions)) => {
+                    self.frontend.apply_gif_download_result(Ok(()));
+                    self.apply_picked_layer_file(
+                        instance_id,
+                        param_name,
+                        path,
+                        dimensions,
+                        event_loop,
+                    );
+                }
+                Err(crate::app::giphy::GiphyError::RateLimited { retry_after_secs }) => {
+                    let secs = self
+                        .giphy_limiter
+                        .record_rate_limit(Instant::now(), retry_after_secs);
+                    self.frontend.apply_gif_download_result(Err(
+                        crate::app::giphy::GiphyError::RateLimited {
+                            retry_after_secs: Some(secs),
+                        }
+                        .to_string(),
+                    ));
+                    self.ctx.request_repaint();
+                }
+                Err(err) => {
+                    self.frontend
+                        .apply_gif_download_result(Err(err.to_string()));
+                    self.ctx.request_repaint();
+                }
+            },
+            AppEvent::GifDownloadedListLoaded(items) => {
+                self.frontend.apply_downloaded_gifs(items);
+                self.ctx.request_repaint();
+            }
             AppEvent::Tray(greencam_io::shell::TrayEvent::Show) => {
                 self.show_from_tray(event_loop);
                 if should_resume_camera_on_tray_show(
@@ -2391,6 +2511,12 @@ impl Studio {
                 });
                 self.ctx.request_repaint();
             }
+        }
+
+        // 6a-bis. GIPHY GIF search / thumbnail / download intents.
+        let gif_requests = self.frontend.take_gif_requests();
+        if !gif_requests.is_empty() {
+            self.dispatch_gif_requests(gif_requests);
         }
 
         // 6b. VL (Task 2/3): drain the shell's re-lock request; skip presenting
@@ -3341,6 +3467,215 @@ impl Studio {
                 dimensions,
             });
         });
+    }
+
+    fn apply_picked_layer_file(
+        &mut self,
+        instance_id: u64,
+        param_name: String,
+        path: PathBuf,
+        dimensions: Option<(u32, u32)>,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let mut commands = vec![UiCommand::SetLayerParam {
+            instance_id,
+            name: param_name,
+            value: ParamValue::File(Some(path)),
+        }];
+        if let Some((img_w, img_h)) = dimensions {
+            let rect_cmd = self.frontend.with_controller(|ctrl| {
+                let (pos_param, size_param) = ctrl.rect_param_pair(instance_id)?;
+                let (out_w, out_h) = match ctrl.prefs().output_resolution {
+                    360 => greencam_core::OutputPreset::P360,
+                    720 => greencam_core::OutputPreset::P720,
+                    _ => greencam_core::OutputPreset::P1080,
+                }
+                .dimensions();
+                let [x, y, w, h] =
+                    crate::app::viewport_math::centered_rect_for_image(img_w, img_h, out_w, out_h);
+                Some(UiCommand::UpdateLayerRect {
+                    instance_id,
+                    pos_param,
+                    pos: [x, y],
+                    size_param,
+                    size: [w, h],
+                    dragging: false,
+                })
+            });
+            if let Some(cmd) = rect_cmd {
+                commands.push(cmd);
+            }
+        }
+        self.apply_commands(commands, event_loop);
+        // F39: the applied param changed layer state — schedule the pass that shows it.
+        self.ctx.request_repaint();
+    }
+
+    fn dispatch_gif_requests(
+        &mut self,
+        requests: Vec<crate::frontend::egui::panels::GifShellRequest>,
+    ) {
+        use crate::app::giphy::{
+            default_gif_download_dir, delete_downloaded_gifs, download_gif_to_dir,
+            fetch_thumbnail_rgba, list_downloaded_gifs, load_local_thumbnail_rgba, search_giphy,
+            slugify_query, GiphyClientConfig, GiphyError,
+        };
+        use crate::frontend::egui::panels::GifShellRequest;
+
+        for req in requests {
+            match req {
+                GifShellRequest::Search {
+                    generation,
+                    query,
+                    kind,
+                    page,
+                } => {
+                    let Some(slug) = slugify_query(&query) else {
+                        self.frontend.apply_gif_search_result(
+                            generation,
+                            page,
+                            Err(GiphyError::EmptyQuery.to_string()),
+                        );
+                        self.ctx.request_repaint();
+                        continue;
+                    };
+                    if let Some(cached) = self.giphy_cache.get(&slug, kind, page) {
+                        self.frontend.apply_gif_search_result(
+                            generation,
+                            page,
+                            Ok(cached.to_vec()),
+                        );
+                        self.ctx.request_repaint();
+                        continue;
+                    }
+                    let now = Instant::now();
+                    if let Some(secs) = self.giphy_limiter.blocked_remaining_secs(now) {
+                        self.frontend.apply_gif_search_result(
+                            generation,
+                            page,
+                            Err(GiphyError::RateLimited {
+                                retry_after_secs: Some(secs),
+                            }
+                            .to_string()),
+                        );
+                        self.ctx.request_repaint();
+                        continue;
+                    }
+                    let pace_wait = match self.giphy_limiter.check_allowed(now) {
+                        Ok(()) => Duration::ZERO,
+                        Err(wait) => wait,
+                    };
+                    self.giphy_limiter.record_request(now + pace_wait);
+                    let proxy = self.proxy.clone();
+                    thread::spawn(move || {
+                        if !pace_wait.is_zero() {
+                            thread::sleep(pace_wait);
+                        }
+                        let result =
+                            search_giphy(&GiphyClientConfig::default(), &query, kind, page);
+                        let _ = proxy.send_event(AppEvent::GifSearchFinished {
+                            generation,
+                            slug,
+                            kind,
+                            page,
+                            result,
+                        });
+                    });
+                }
+                GifShellRequest::FetchThumbnail {
+                    id,
+                    preview_url,
+                    fallback_url,
+                } => {
+                    if self
+                        .giphy_limiter
+                        .blocked_remaining_secs(Instant::now())
+                        .is_some()
+                    {
+                        self.frontend.apply_gif_thumbnail(id, None);
+                        continue;
+                    }
+                    let proxy = self.proxy.clone();
+                    thread::spawn(move || {
+                        let (decoded, rate_limited) =
+                            match fetch_thumbnail_rgba(&preview_url, &fallback_url, false) {
+                                Ok(thumb) => (Some(thumb), None),
+                                Err(GiphyError::RateLimited { retry_after_secs }) => {
+                                    (None, Some(retry_after_secs))
+                                }
+                                Err(_) => (None, None),
+                            };
+                        let _ = proxy.send_event(AppEvent::GifThumbnailDecoded {
+                            id,
+                            decoded,
+                            rate_limited,
+                        });
+                    });
+                }
+                GifShellRequest::DownloadAndSelect {
+                    instance_id,
+                    param_name,
+                    item,
+                } => {
+                    let proxy = self.proxy.clone();
+                    let dest_dir = default_gif_download_dir();
+                    thread::spawn(move || {
+                        let result = download_gif_to_dir(&item, &dest_dir, false).map(|path| {
+                            let dims = greencam_gpu::texture::probe_asset_dimensions(&path);
+                            (path, dims)
+                        });
+                        let _ = proxy.send_event(AppEvent::GifDownloaded {
+                            instance_id,
+                            param_name,
+                            result,
+                        });
+                    });
+                }
+                GifShellRequest::ListDownloaded => {
+                    let proxy = self.proxy.clone();
+                    let dest_dir = default_gif_download_dir();
+                    thread::spawn(move || {
+                        let items = list_downloaded_gifs(&dest_dir);
+                        let _ = proxy.send_event(AppEvent::GifDownloadedListLoaded(items));
+                    });
+                }
+                GifShellRequest::LoadLocalThumbnail { id, path } => {
+                    let proxy = self.proxy.clone();
+                    thread::spawn(move || {
+                        let decoded = load_local_thumbnail_rgba(&path).ok();
+                        let _ = proxy.send_event(AppEvent::GifThumbnailDecoded {
+                            id,
+                            decoded,
+                            rate_limited: None,
+                        });
+                    });
+                }
+                GifShellRequest::SelectDownloaded {
+                    instance_id,
+                    param_name,
+                    path,
+                } => {
+                    let proxy = self.proxy.clone();
+                    thread::spawn(move || {
+                        let dims = greencam_gpu::texture::probe_asset_dimensions(&path);
+                        let _ = proxy.send_event(AppEvent::GifDownloaded {
+                            instance_id,
+                            param_name,
+                            result: Ok((path, dims)),
+                        });
+                    });
+                }
+                GifShellRequest::DeleteDownloaded(ids) => {
+                    let proxy = self.proxy.clone();
+                    let dest_dir = default_gif_download_dir();
+                    thread::spawn(move || {
+                        let _ = delete_downloaded_gifs(&ids, &dest_dir);
+                        let items = list_downloaded_gifs(&dest_dir);
+                        let _ = proxy.send_event(AppEvent::GifDownloadedListLoaded(items));
+                    });
+                }
+            }
+        }
     }
 }
 
