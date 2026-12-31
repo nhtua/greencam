@@ -93,6 +93,20 @@ pre-commit install       # once per clone (or: prek install)
 * PRs that touch the hot path must include measured frame-time numbers before and after. No
   numbers, no merge.
 
+## Version bumps
+
+Update all of the following together in a `chore(release): bump version to X.Y.Z` commit:
+
+1. `Cargo.toml` — `[workspace.package] version`
+2. `crates/greencam-io/windows-vcam/Cargo.toml` — `[package] version` (excluded from the root workspace)
+3. `packaging/linux/com.greencam.GreenCam.appdata.xml` — prepend a `<release version="X.Y.Z" date="YYYY-MM-DD">` entry
+4. Regenerate both lockfiles so CI `--locked` checks pass:
+   ```sh
+   cargo update --workspace --offline
+   cargo update --manifest-path crates/greencam-io/windows-vcam/Cargo.toml -p greencam-media-source --offline
+   ```
+   (Fallback without `--offline` if Cargo needs index metadata.)
+
 ## Rust performance discipline
 
 * Measure on the current branch **before** optimizing: `cargo bench` (criterion in `benches/`) and
