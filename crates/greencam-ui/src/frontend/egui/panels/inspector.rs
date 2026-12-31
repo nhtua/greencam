@@ -63,6 +63,11 @@ pub enum InspectorAction {
     ChooseRvmFolder,
     /// Open the guided AI Model Manager modal, optionally selecting a catalog model ID.
     OpenModelManager(Option<String>),
+    /// Open the GIPHY GIF Search modal for a layer `file` param accepting `.gif`.
+    OpenGifSearch {
+        instance_id: u64,
+        param_name: String,
+    },
 }
 
 /// Persistent UI state for the Inspector rail (owned by the Task 11 shell).
@@ -401,7 +406,7 @@ fn layer_section(
         ui.separator();
     }
     for spec in &vm.inspector {
-        render_spec(ui, strings, manifest, spec, state, out);
+        render_spec(ui, strings, manifest, spec, state, out, actions);
     }
 
     // --- Cutout Edge (MatteEdge) section: shared across PersonCutout and any
@@ -545,6 +550,7 @@ fn render_spec(
     spec: &WidgetSpec,
     state: &mut InspectorState,
     out: &mut Vec<UiCommand>,
+    actions: &mut Vec<InspectorAction>,
 ) {
     match spec {
         WidgetSpec::Slider {
@@ -836,7 +842,7 @@ fn render_spec(
         }
 
         WidgetSpec::Vec2Rect { .. } | WidgetSpec::FilePicker { .. } => {
-            render_placement_or_file(ui, strings, spec, out);
+            render_placement_or_file(ui, strings, spec, out, actions);
         }
     }
 }
@@ -858,6 +864,7 @@ fn render_placement_or_file(
     strings: &StringTable,
     spec: &WidgetSpec,
     out: &mut Vec<UiCommand>,
+    actions: &mut Vec<InspectorAction>,
 ) {
     match spec {
         WidgetSpec::Vec2Rect {
@@ -945,9 +952,9 @@ fn render_placement_or_file(
         WidgetSpec::FilePicker {
             instance_id,
             param_name,
+            extensions,
             value,
             warning,
-            ..
         } => {
             ui.horizontal(|ui| {
                 ui.label(super::layer_stack::humanize(param_name));
@@ -962,6 +969,16 @@ fn render_placement_or_file(
                     }
                     if ui.small_button(strings.get(StrKey::FileChoose)).clicked() {
                         out.push(UiCommand::RequestLayerFilePick {
+                            instance_id: *instance_id,
+                            param_name: param_name.clone(),
+                        });
+                    }
+                    if extensions.iter().any(|ext| ext.eq_ignore_ascii_case("gif"))
+                        && ui
+                            .small_button(strings.get(StrKey::FileSearchGif))
+                            .clicked()
+                    {
+                        actions.push(InspectorAction::OpenGifSearch {
                             instance_id: *instance_id,
                             param_name: param_name.clone(),
                         });
