@@ -1710,6 +1710,201 @@ fn layer_reorder_announcement_uses_manifest_name() {
 }
 
 #[test]
+fn layer_drag_target_and_slot_layout_handle_equal_and_variable_heights() {
+    use super::layer_stack::{compute_drag_target, compute_slot_layout, step_animated_y};
+
+    // Equal heights: [60, 60, 60], gap = 4 -> centers at 30, 94, 158.
+    let eq = [60.0, 60.0, 60.0];
+    assert_eq!(compute_drag_target(&eq, 4.0, 0, 20.0), 0);
+    assert_eq!(compute_drag_target(&eq, 4.0, 0, 90.0), 1);
+    assert_eq!(compute_drag_target(&eq, 4.0, 0, 160.0), 2);
+    assert_eq!(compute_drag_target(&eq, 4.0, 2, 10.0), 0);
+    assert_eq!(compute_drag_target(&eq, 4.0, 2, 100.0), 1);
+
+    let (tops_down, slot_down) = compute_slot_layout(&eq, 4.0, Some((0, 1)));
+    assert_eq!(tops_down, vec![64.0, 0.0, 128.0]);
+    assert_eq!(slot_down, Some(64.0));
+
+    let (tops_end, slot_end) = compute_slot_layout(&eq, 4.0, Some((0, 2)));
+    assert_eq!(tops_end, vec![128.0, 0.0, 64.0]);
+    assert_eq!(slot_end, Some(128.0));
+
+    let (tops_up, slot_up) = compute_slot_layout(&eq, 4.0, Some((2, 0)));
+    assert_eq!(tops_up, vec![64.0, 128.0, 0.0]);
+    assert_eq!(slot_up, Some(0.0));
+
+    // Variable heights: [60, 100, 60], gap = 4, dragging row 0 (h=60).
+    // Resting centers for row 0: k=0 -> 30, k=1 -> 134, k=2 -> 198.
+    let var = [60.0, 100.0, 60.0];
+    assert_eq!(compute_drag_target(&var, 4.0, 0, 75.0), 0);
+    assert_eq!(compute_drag_target(&var, 4.0, 0, 90.0), 1);
+    assert_eq!(compute_drag_target(&var, 4.0, 0, 175.0), 2);
+
+    // Smooth step moves partway then snaps within epsilon.
+    let (mid, moving) = step_animated_y(0.0, 100.0, 1.0 / 60.0);
+    assert!(moving);
+    assert!(
+        mid > 0.0 && mid < 100.0,
+        "expected intermediate y, got {mid}"
+    );
+    let (snapped, moving_end) = step_animated_y(99.7, 100.0, 1.0 / 60.0);
+    assert!(!moving_end);
+    assert_eq!(snapped, 100.0);
+}
+
+#[test]
+fn layer_drag_animates_siblings_and_commits_exact_target_on_release() {
+    let (mut ctrl, _tmp) = controller("drag-anim");
+    let bottom = ctrl.instantiate_layer("tint-color").expect("bottom");
+    let middle = ctrl.instantiate_layer("tint-color").expect("middle");
+    let top = ctrl.instantiate_layer("tint-color").expect("top");
+    let vm = ctrl.build_view_model(0);
+    assert_eq!(
+        vm.layers.iter().map(|r| r.instance_id).collect::<Vec<_>>(),
+        vec![top, middle, bottom]
+    );
+
+    let ctx = Context::default();
+    let strings = StringTable::new();
+    let mut state = LayerStackState::default();
+    let mut out: Vec<UiCommand> = Vec::new();
+    let mut actions: Vec<LayerStackAction> = Vec::new();
+
+    let mut time = 0.0;
+    let mut render_input = |events: Vec<egui::Event>,
+                            state: &mut LayerStackState,
+                            actions: &mut Vec<LayerStackAction>| {
+        time += 1.0 / 60.0;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 600.0))),
+            time: Some(time),
+            predicted_dt: 1.0 / 60.0,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            super::layer_stack::render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &folded(0, &[]),
+                state,
+                &mut out,
+                actions,
+            );
+        });
+    };
+
+    // Frame 1: populate row heights & rects.
+    render_input(vec![], &mut state, &mut actions);
+    let top_rect = state
+        .last_row_rects
+        .iter()
+        .find(|(id, _)| *id == top)
+        .expect("top rect")
+        .1;
+    let mid_rect_0 = state
+        .last_row_rects
+        .iter()
+        .find(|(id, _)| *id == middle)
+        .expect("mid rect")
+        .1;
+    let bot_rect_0 = state
+        .last_row_rects
+        .iter()
+        .find(|(id, _)| *id == bottom)
+        .expect("bot rect")
+        .1;
+
+    let grab = pos2(top_rect.left() + 10.0, top_rect.center().y);
+    let drop_over_middle = pos2(grab.x, mid_rect_0.center().y + 6.0);
+
+    // Press down on the top row's 6-dot handle.
+    render_input(
+        vec![
+            egui::Event::PointerMoved(grab),
+            egui::Event::PointerButton {
+                pos: grab,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &mut state,
+        &mut actions,
+    );
+    assert_eq!(state.dragging.map(|(id, _)| id), Some(top));
+
+    // Drag down onto middle row's slot; middle row must move smoothly upward
+    // instead of teleporting straight to the top edge.
+    render_input(
+        vec![egui::Event::PointerMoved(drop_over_middle)],
+        &mut state,
+        &mut actions,
+    );
+    assert_eq!(state.dragging, Some((top, 1)));
+    let top_rect_drag = state
+        .last_row_rects
+        .iter()
+        .find(|(id, _)| *id == top)
+        .expect("dragged top rect")
+        .1;
+    let mid_rect_drag = state
+        .last_row_rects
+        .iter()
+        .find(|(id, _)| *id == middle)
+        .expect("mid rect during drag")
+        .1;
+    assert!(
+        top_rect_drag.top() > top_rect.top(),
+        "dragged row must follow pointer down: before={} after={}",
+        top_rect.top(),
+        top_rect_drag.top()
+    );
+    assert!(
+        mid_rect_drag.top() < mid_rect_0.top() && mid_rect_drag.top() > top_rect.top(),
+        "middle sibling must animate partway up: start={} now={} target={}",
+        mid_rect_0.top(),
+        mid_rect_drag.top(),
+        top_rect.top()
+    );
+    assert!(
+        (state
+            .last_row_rects
+            .iter()
+            .find(|(id, _)| *id == bottom)
+            .expect("bot rect")
+            .1
+            .top()
+            - bot_rect_0.top())
+        .abs()
+            < 0.5,
+        "bottom row stays put when dragging top into slot 1"
+    );
+
+    // Release emits exactly one MoveLayer placing `top` at final rail index 1.
+    render_input(
+        vec![egui::Event::PointerButton {
+            pos: drop_over_middle,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &mut state,
+        &mut actions,
+    );
+    assert_eq!(state.dragging, None);
+    assert_eq!(
+        actions,
+        vec![LayerStackAction::MoveLayer {
+            instance_id: top,
+            target: 1
+        }]
+    );
+}
+
+#[test]
 fn layer_row_truncates_long_name_without_overlapping_menu() {
     let (mut ctrl, _tmp) = controller("trunc");
     // The id humanizes to the same long string, so the row is long-named

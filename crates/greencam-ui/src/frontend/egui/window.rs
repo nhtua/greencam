@@ -1383,6 +1383,14 @@ fn decide_tray_exit(hidden_to_tray: bool, dirty: bool) -> TrayExitDecision {
     }
 }
 
+fn should_resume_camera_on_tray_show(
+    hidden_to_tray: bool,
+    camera_enabled: bool,
+    camera_turn_on_pending: bool,
+) -> bool {
+    !hidden_to_tray && !camera_enabled && !camera_turn_on_pending
+}
+
 impl Studio {
     /// The full spec §6.6 startup sequence; `Err` aborts with a user-facing
     /// message (the handler surfaces it through [`EguiAppRunner::run`]).
@@ -2068,6 +2076,13 @@ impl Studio {
             AppEvent::PluginFilePicked { path: None, .. } => {}
             AppEvent::Tray(greencam_io::shell::TrayEvent::Show) => {
                 self.show_from_tray(event_loop);
+                if should_resume_camera_on_tray_show(
+                    self.hidden_to_tray,
+                    self.camera_enabled,
+                    self.camera_turn_on_pending,
+                ) {
+                    self.enable_camera_from_tray();
+                }
             }
             AppEvent::Tray(greencam_io::shell::TrayEvent::ToggleCamera) => {
                 self.toggle_camera_from_tray();
@@ -2616,7 +2631,11 @@ impl Studio {
             }
             return;
         }
-        if self.camera_turn_on_pending {
+        self.enable_camera_from_tray();
+    }
+
+    fn enable_camera_from_tray(&mut self) {
+        if self.camera_enabled || self.camera_turn_on_pending {
             return;
         }
         let req = self.frontend.with_controller(|ctrl| {
@@ -3799,6 +3818,14 @@ mod tests {
             decide_tray_exit(true, true),
             TrayExitDecision::RestoreAndPromptUnsaved
         );
+    }
+
+    #[test]
+    fn tray_show_resumes_camera_only_when_visible_disabled_and_idle() {
+        assert!(should_resume_camera_on_tray_show(false, false, false));
+        assert!(!should_resume_camera_on_tray_show(true, false, false));
+        assert!(!should_resume_camera_on_tray_show(false, true, false));
+        assert!(!should_resume_camera_on_tray_show(false, false, true));
     }
 
     #[test]
