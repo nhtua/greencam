@@ -136,6 +136,13 @@ fn step_aura(
     ];
     let intensity = sanitize_clamp(read_f32_le(input, PARAMS_OFFSET + 16), 0.0, 2.0, 1.0);
     let radius = sanitize_clamp(read_f32_le(input, PARAMS_OFFSET + 20), 0.05, 0.50, 0.30);
+    // Anchor halo pixel radius to the short side so 9:16 portrait matches 16:9.
+    let size_scale = if height > 1.0 {
+        width.min(height) / height
+    } else {
+        1.0
+    };
+    let radius = radius * size_scale;
     let pulse_speed = sanitize_clamp(read_f32_le(input, PARAMS_OFFSET + 24), 0.0, 4.0, 1.4);
     let motion_boost = sanitize_clamp(read_f32_le(input, PARAMS_OFFSET + 28), 0.0, 2.0, 1.0);
 
@@ -384,5 +391,24 @@ mod tests {
         assert!(gc_output_cap() as usize >= WASM_OUTPUT_HEADER_BYTES + AURA_UNIFORM_BYTES);
         assert_eq!(gc_init(), 0);
         assert_eq!(gc_update(64), 0);
+    }
+
+    #[test]
+    fn portrait_matches_landscape_pixel_radius() {
+        let mut s_l = AuraState::new();
+        let mut s_p = AuraState::new();
+        let in_l = make_input(0.05, 1, 0.35, [0.5, 0.5], 0.25, 1.0, 1.0);
+        let mut in_p = in_l;
+        write_u32_le(&mut in_p, 16, 720);
+        write_u32_le(&mut in_p, 20, 1280);
+        let mut out_l = [0u8; OUTPUT_CAP];
+        let mut out_p = [0u8; OUTPUT_CAP];
+        assert_eq!(step_aura(&mut s_l, &in_l, 64, &mut out_l), 0);
+        assert_eq!(step_aura(&mut s_p, &in_p, 64, &mut out_p), 0);
+        let r_l = read_f32_le(&out_l, WASM_OUTPUT_HEADER_BYTES + 20);
+        let r_p = read_f32_le(&out_p, WASM_OUTPUT_HEADER_BYTES + 20);
+        let px_l = r_l * 720.0;
+        let px_p = r_p * 1280.0;
+        assert!((px_l - px_p).abs() < 1e-3, "px_l={px_l} px_p={px_p}");
     }
 }

@@ -1,0 +1,2693 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0B0D10">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>GreenCam Studio Companion</title>
+  <style>
+    :root {
+      --bg-stage: #0B0D10;
+      --bg-chrome: #12151A;
+      --bg-chrome-glass: rgba(18, 21, 26, 0.84);
+      --bg-surface: #1A1E26;
+      --bg-surface-hover: #232934;
+      --bg-surface-active: #2A3240;
+      --border-subtle: #262C37;
+      --border-strong: #667286;
+      --text-primary: #EDF1F7;
+      --text-secondary: #9CA7B8;
+      --text-muted: #8691A3;
+      --signal: #16A366;
+      --signal-bright: #4ADE80;
+      --signal-teal: #14B8A6;
+      --signal-on: #051A10;
+      --signal-wash: rgba(22, 163, 102, 0.14);
+      --signal-rim: rgba(74, 222, 128, 0.28);
+      --warn: #D97706;
+      --warn-text: #FBBF24;
+      --warn-wash: rgba(217, 119, 6, 0.14);
+      --warn-rim: rgba(251, 191, 36, 0.34);
+      --error: #DC2626;
+      --error-text: #F87171;
+      --error-wash: rgba(220, 38, 38, 0.14);
+      --error-rim: rgba(248, 113, 113, 0.38);
+      --info-text: #60A5FA;
+      --focus-ring: #38BDF8;
+
+      --font-sans: "SF Pro Display", "Segoe UI Variable Display", "Avenir Next", -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: "SF Mono", "JetBrains Mono", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+      --space-1: 4px;
+      --space-2: 8px;
+      --space-3: 12px;
+      --space-4: 16px;
+      --space-5: 20px;
+      --space-6: 24px;
+      --space-8: 32px;
+
+      --radius-sm: 8px;
+      --radius-md: 12px;
+      --radius-lg: 16px;
+      --radius-pill: 999px;
+
+      --safe-top: env(safe-area-inset-top, 0px);
+      --safe-right: env(safe-area-inset-right, 0px);
+      --safe-bottom: env(safe-area-inset-bottom, 0px);
+      --safe-left: env(safe-area-inset-left, 0px);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      min-height: 100dvh;
+      background-color: var(--bg-stage);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+      overflow-x: hidden;
+    }
+
+    body {
+      background-image:
+        radial-gradient(ellipse 90% 52% at 50% -10%, rgba(22, 163, 102, 0.16) 0%, rgba(20, 184, 166, 0.05) 48%, transparent 78%),
+        radial-gradient(circle, rgba(237, 241, 247, 0.045) 1px, transparent 1px);
+      background-size: 100% 100%, 24px 24px;
+      background-attachment: fixed;
+    }
+
+    button, input {
+      font-family: inherit;
+      color: inherit;
+    }
+
+    button:focus-visible, input:focus-visible, a:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
+    /* App Shell */
+    .shell {
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      max-width: 780px;
+      margin: 0 auto;
+      padding:
+        calc(var(--safe-top) + var(--space-4))
+        calc(var(--safe-right) + var(--space-4))
+        calc(var(--safe-bottom) + var(--space-4))
+        calc(var(--safe-left) + var(--space-4));
+    }
+
+    /* Header */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-3);
+      padding-bottom: var(--space-4);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: var(--space-3);
+      min-width: 0;
+    }
+
+    .brand-mark {
+      width: 44px;
+      height: 44px;
+      flex: 0 0 44px;
+      border-radius: 11px;
+      background: var(--bg-chrome);
+      border: 1px solid var(--signal-rim);
+      display: grid;
+      place-items: center;
+      overflow: hidden;
+    }
+
+    .brand-mark img,
+    .brand-mark svg {
+      width: 36px;
+      height: 36px;
+      display: block;
+    }
+
+    .brand-text {
+      min-width: 0;
+    }
+
+    .brand-name {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.15;
+      color: var(--text-primary);
+    }
+
+    .brand-sub {
+      margin: 2px 0 0;
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      line-height: 1.2;
+    }
+
+    /* Status Pill */
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 30px;
+      padding: 0 11px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--signal-rim);
+      background: var(--signal-wash);
+      color: var(--signal-bright);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .status-pill .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      flex: 0 0 7px;
+    }
+
+    .status-pill.is-paired .dot {
+      animation: tallyPulse 2.2s ease-in-out infinite;
+    }
+
+    .status-pill.is-warn {
+      border-color: var(--warn-rim);
+      background: var(--warn-wash);
+      color: var(--warn-text);
+    }
+
+    .status-pill.is-error {
+      border-color: var(--error-rim);
+      background: var(--error-wash);
+      color: var(--error-text);
+    }
+
+    /* Main Views */
+    .view-panel {
+      flex: 1 1 auto;
+      display: flex;
+      flex-direction: column;
+      padding: var(--space-6) 0 var(--space-4);
+    }
+
+    .hero {
+      margin-bottom: var(--space-5);
+      animation: fadeSlideIn 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;
+      animation-delay: 40ms;
+    }
+
+    .hero-title {
+      margin: 0 0 var(--space-1);
+      font-size: clamp(24px, 5.5vw, 30px);
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.15;
+      color: var(--text-primary);
+    }
+
+    .hero-copy {
+      margin: 0;
+      font-size: 14px;
+      color: var(--text-secondary);
+      max-width: 46ch;
+    }
+
+    /* Feature Tile Grid */
+    .tile-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: var(--space-4);
+    }
+
+    @media (min-width: 600px) {
+      .tile-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    .tile {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      text-align: left;
+      width: 100%;
+      min-height: 192px;
+      padding: var(--space-5);
+      border-radius: var(--radius-lg);
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      cursor: pointer;
+      overflow: hidden;
+      transition: transform 0.14s ease, background-color 0.16s ease, border-color 0.16s ease;
+      animation: fadeSlideIn 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+
+    .tile:hover {
+      background: var(--bg-surface-hover);
+      border-color: var(--border-strong);
+    }
+
+    .tile:active {
+      transform: scale(0.985);
+      background: var(--bg-surface-active);
+    }
+
+    .tile-primary {
+      animation-delay: 110ms;
+      border-color: rgba(74, 222, 128, 0.34);
+      background:
+        linear-gradient(160deg, rgba(22, 163, 102, 0.14) 0%, rgba(20, 184, 166, 0.04) 48%, rgba(26, 30, 38, 0.96) 100%);
+    }
+
+    .tile-primary::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: linear-gradient(90deg, var(--signal) 0%, var(--signal-bright) 48%, var(--signal-teal) 100%);
+    }
+
+    .tile-primary:hover {
+      border-color: rgba(74, 222, 128, 0.62);
+      background:
+        linear-gradient(160deg, rgba(22, 163, 102, 0.2) 0%, rgba(20, 184, 166, 0.06) 50%, rgba(35, 41, 52, 0.98) 100%);
+    }
+
+    .tile-secondary {
+      animation-delay: 185ms;
+    }
+
+    .tile-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: var(--space-3);
+      margin-bottom: var(--space-4);
+    }
+
+    .tile-icon {
+      width: 56px;
+      height: 56px;
+      border-radius: 14px;
+      display: grid;
+      place-items: center;
+      background: var(--bg-chrome);
+      border: 1px solid var(--border-subtle);
+      flex: 0 0 56px;
+    }
+
+    .tile-primary .tile-icon {
+      border-color: var(--signal-rim);
+      background: linear-gradient(145deg, rgba(22, 163, 102, 0.22), rgba(18, 21, 26, 0.94));
+      color: var(--signal-bright);
+    }
+
+    .tile-secondary .tile-icon {
+      color: var(--text-primary);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 8px;
+      border-radius: var(--radius-pill);
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      line-height: 1;
+      white-space: nowrap;
+    }
+
+    .badge-ready {
+      border: 1px solid var(--signal-rim);
+      background: var(--signal-wash);
+      color: var(--signal-bright);
+    }
+
+    .badge-soon {
+      border: 1px solid var(--warn-rim);
+      background: var(--warn-wash);
+      color: var(--warn-text);
+    }
+
+    .tile-title {
+      margin: 0 0 var(--space-1);
+      font-size: 19px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      line-height: 1.25;
+      color: var(--text-primary);
+    }
+
+    .tile-desc {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--text-secondary);
+      line-height: 1.45;
+    }
+
+    .tile-footer {
+      margin-top: var(--space-5);
+      padding-top: var(--space-3);
+      border-top: 1px solid rgba(237, 241, 247, 0.08);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+    }
+
+    .chip-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 7px;
+      border-radius: 6px;
+      background: rgba(11, 13, 16, 0.6);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      letter-spacing: 0.02em;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .tile-arrow {
+      width: 34px;
+      height: 34px;
+      flex: 0 0 34px;
+      border-radius: 50%;
+      display: grid;
+      place-items: center;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-chrome);
+      color: var(--text-primary);
+      transition: transform 0.14s ease, background-color 0.14s ease;
+    }
+
+    .tile-primary .tile-arrow {
+      background: var(--signal);
+      border-color: var(--signal-bright);
+      color: var(--signal-on);
+    }
+
+    .tile:hover .tile-arrow {
+      transform: translateX(2px);
+    }
+
+    /* Footer */
+    .shell-footer {
+      margin-top: auto;
+      padding-top: var(--space-4);
+      border-top: 1px solid var(--border-subtle);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    /* Cards (PIN, Remote Coming Soon, Errors) */
+    .card {
+      background: var(--bg-chrome);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: var(--space-6);
+      max-width: 480px;
+      width: 100%;
+      margin: auto;
+      animation: fadeSlideIn 0.3s cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+
+    .card-title {
+      margin: var(--space-3) 0 var(--space-2);
+      font-size: 22px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+    }
+
+    .card-copy {
+      margin: 0 0 var(--space-5);
+      font-size: 14px;
+      color: var(--text-secondary);
+    }
+
+    .alert {
+      display: flex;
+      align-items: flex-start;
+      gap: var(--space-2);
+      padding: var(--space-3);
+      margin-bottom: var(--space-4);
+      border-radius: var(--radius-md);
+      border: 1px solid var(--error-rim);
+      background: var(--error-wash);
+      color: var(--error-text);
+      font-size: 13px;
+      line-height: 1.4;
+    }
+
+    .pin-label {
+      display: block;
+      margin-bottom: var(--space-2);
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-secondary);
+    }
+
+    .pin-input {
+      width: 100%;
+      height: 56px;
+      padding: 0 var(--space-4);
+      margin-bottom: var(--space-4);
+      border-radius: var(--radius-md);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-stage);
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: 0.32em;
+      text-align: center;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .pin-input::placeholder {
+      color: var(--text-muted);
+      letter-spacing: 0.24em;
+    }
+
+    /* Buttons */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--space-2);
+      min-height: 46px;
+      padding: 0 var(--space-4);
+      border-radius: var(--radius-md);
+      border: 1px solid transparent;
+      font-size: 14.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      cursor: pointer;
+      transition: transform 0.12s ease, background-color 0.14s ease, border-color 0.14s ease, opacity 0.14s ease;
+    }
+
+    .btn:active {
+      transform: scale(0.985);
+    }
+
+    .btn:disabled {
+      opacity: 0.52;
+      cursor: not-allowed;
+      transform: none;
+    }
+
+    .btn-block {
+      width: 100%;
+    }
+
+    .btn-primary {
+      background: var(--signal);
+      border-color: var(--signal-bright);
+      color: var(--signal-on);
+      font-weight: 700;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: #1AB873;
+    }
+
+    .btn-secondary {
+      background: var(--bg-surface);
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+
+    .btn-secondary:hover:not(:disabled) {
+      background: var(--bg-surface-hover);
+    }
+
+    .btn-ghost {
+      background: transparent;
+      border-color: var(--border-subtle);
+      color: var(--text-secondary);
+      min-height: 40px;
+      padding: 0 var(--space-3);
+      font-size: 13px;
+    }
+
+    .btn-ghost:hover:not(:disabled) {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+      background: var(--bg-surface);
+    }
+
+    .btn-row {
+      display: flex;
+      gap: var(--space-3);
+      flex-wrap: wrap;
+    }
+
+    .btn-row > .btn {
+      flex: 1 1 130px;
+    }
+
+    .btn-stack {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-3);
+    }
+
+    /* Remote Control Coming Soon Deck */
+    .remote-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-3);
+      margin-bottom: var(--space-4);
+    }
+
+    .deck-preview {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: var(--space-3);
+      padding: var(--space-4);
+      margin-bottom: var(--space-5);
+      border-radius: var(--radius-md);
+      background: var(--bg-stage);
+      border: 1px solid var(--border-subtle);
+    }
+
+    .deck-pad {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: var(--space-2);
+      min-height: 88px;
+      padding: var(--space-3) var(--space-2);
+      border-radius: 10px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      color: var(--text-secondary);
+      text-align: center;
+      font-size: 11.5px;
+      font-weight: 600;
+      line-height: 1.25;
+    }
+
+    .deck-pad.is-accent {
+      border-color: var(--signal-rim);
+      color: var(--text-primary);
+    }
+
+    .deck-pad svg {
+      width: 22px;
+      height: 22px;
+      color: var(--text-muted);
+    }
+
+    .deck-pad.is-accent svg {
+      color: var(--signal-bright);
+    }
+
+    .steps-list {
+      margin: 0 0 var(--space-5);
+      padding-left: 18px;
+      color: var(--text-secondary);
+      font-size: 13.5px;
+    }
+
+    .steps-list li {
+      margin-bottom: var(--space-2);
+    }
+
+    /* Full-Screen Camera Stage (Framing & Live HUD) */
+    .camera-stage {
+      position: fixed;
+      inset: 0;
+      z-index: 20;
+      width: 100%;
+      height: 100dvh;
+      background: #000000;
+      overflow: hidden;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    .viewfinder,
+    .demo-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      background: #05070A;
+      transition: transform 0.2s ease;
+    }
+
+    .viewfinder.is-mirrored {
+      transform: scaleX(-1);
+    }
+
+    .viewfinder-tap {
+      position: absolute;
+      inset: 0;
+      z-index: 22;
+      background: transparent;
+      border: 0;
+      padding: 0;
+      margin: 0;
+      cursor: pointer;
+    }
+
+    /* Orientation Lock Sheet */
+    .lock-backdrop {
+      position: absolute;
+      inset: 0;
+      z-index: 30;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+      padding:
+        calc(var(--safe-top) + var(--space-3))
+        calc(var(--safe-right) + var(--space-3))
+        calc(var(--safe-bottom) + var(--space-3))
+        calc(var(--safe-left) + var(--space-3));
+      background: linear-gradient(to top, rgba(11, 13, 16, 0.86) 0%, rgba(11, 13, 16, 0.14) 45%, rgba(11, 13, 16, 0.45) 100%);
+    }
+
+    .framing-top-bar {
+      width: 100%;
+      max-width: 680px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+      flex-shrink: 0;
+    }
+
+    .orient-pill,
+    .res-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      height: 36px;
+      padding: 0 12px;
+      border-radius: var(--radius-pill);
+      background: rgba(11, 13, 16, 0.82);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .orient-pill {
+      border: 1px solid var(--signal-rim);
+      color: var(--signal-bright);
+    }
+
+    .orient-pill svg {
+      width: 16px;
+      height: 16px;
+      flex: 0 0 16px;
+      transition: transform 0.22s ease;
+    }
+
+    .orient-pill.is-landscape svg {
+      transform: rotate(90deg);
+    }
+
+    .res-pill {
+      border: 1px solid rgba(237, 241, 247, 0.18);
+      color: var(--text-primary);
+    }
+
+    .lock-sheet {
+      width: 100%;
+      max-width: 480px;
+      max-height: calc(100dvh - var(--safe-top) - var(--safe-bottom) - 68px);
+      overflow-y: auto;
+      padding: var(--space-5);
+      border-radius: 20px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-chrome-glass);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      box-shadow: 0 20px 56px rgba(0, 0, 0, 0.6);
+      animation: sheetSlideUp 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+    }
+
+    .lock-copy {
+      min-width: 0;
+    }
+
+    .lock-controls {
+      display: flex;
+      flex-direction: column;
+    }
+
+    @media (max-height: 540px) {
+      .lock-backdrop {
+        padding:
+          calc(var(--safe-top) + var(--space-2))
+          calc(var(--safe-right) + var(--space-3))
+          calc(var(--safe-bottom) + var(--space-2))
+          calc(var(--safe-left) + var(--space-3));
+      }
+
+      .lock-sheet {
+        max-width: 680px;
+        padding: 10px 14px;
+        border-radius: 16px;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 12px;
+        align-items: center;
+      }
+
+      .lock-sheet .ratio-banner {
+        display: none;
+      }
+
+      .lock-question {
+        font-size: 14px;
+        margin-bottom: 2px;
+      }
+
+      .lock-note {
+        font-size: 11.5px;
+        margin-bottom: 0;
+      }
+
+      .lock-controls {
+        min-width: 312px;
+      }
+
+      .prestream-controls {
+        gap: 6px;
+        margin-bottom: 6px;
+      }
+
+      .prestream-btn {
+        min-height: 36px;
+        padding: 0 10px;
+        font-size: 12px;
+      }
+
+      .lock-controls .btn-row {
+        gap: 6px;
+      }
+
+      .lock-controls .btn {
+        min-height: 36px;
+        padding: 0 12px;
+        font-size: 12.5px;
+      }
+    }
+
+    .ratio-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+      padding: var(--space-2) var(--space-3);
+      margin-bottom: var(--space-3);
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--signal-rim);
+      background: rgba(22, 163, 102, 0.14);
+    }
+
+    .ratio-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--signal-bright);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ratio-quality {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: rgba(11, 13, 16, 0.65);
+      border: 1px solid var(--border-subtle);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .lock-question {
+      margin: 0 0 var(--space-1);
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      line-height: 1.3;
+      color: var(--text-primary);
+    }
+
+    .lock-note {
+      margin: 0 0 var(--space-4);
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      line-height: 1.4;
+    }
+
+    .prestream-controls {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: var(--space-2);
+      margin-bottom: var(--space-4);
+    }
+
+    .prestream-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      min-height: 44px;
+      padding: 0 var(--space-3);
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .prestream-btn:hover {
+      background: var(--bg-surface-hover);
+    }
+
+    .prestream-btn svg {
+      width: 17px;
+      height: 17px;
+      color: var(--signal-bright);
+      flex: 0 0 17px;
+    }
+
+    /* Live Streaming HUD */
+    .hud-layer {
+      position: absolute;
+      inset: 0;
+      z-index: 25;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding:
+        calc(var(--safe-top) + var(--space-3))
+        calc(var(--safe-right) + var(--space-3))
+        calc(var(--safe-bottom) + var(--space-4))
+        calc(var(--safe-left) + var(--space-3));
+      pointer-events: none;
+      opacity: 1;
+      transition: opacity 0.28s ease;
+    }
+
+    .hud-layer.is-faded {
+      opacity: 0;
+    }
+
+    .hud-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+    }
+
+    .hud-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      height: 34px;
+      padding: 0 12px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-chrome-glass);
+      border: 1px solid rgba(237, 241, 247, 0.16);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+      pointer-events: auto;
+    }
+
+    .live-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--error);
+      animation: livePulse 1.4s ease-in-out infinite;
+    }
+
+    .live-dot.is-connecting {
+      background: var(--warn-text);
+    }
+
+    .live-dot.is-error {
+      background: var(--error-text);
+      animation: none;
+    }
+
+    .hud-error {
+      align-self: center;
+      max-width: 420px;
+      padding: var(--space-2) var(--space-3);
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--error-rim);
+      background: rgba(18, 21, 26, 0.92);
+      color: var(--error-text);
+      font-size: 12.5px;
+      text-align: center;
+      pointer-events: auto;
+    }
+
+    .hud-bottom {
+      display: flex;
+      justify-content: center;
+      width: 100%;
+    }
+
+    .hud-dock {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: var(--space-2);
+      width: 100%;
+      max-width: 480px;
+      padding: var(--space-2);
+      border-radius: 18px;
+      background: var(--bg-chrome-glass);
+      border: 1px solid rgba(237, 241, 247, 0.14);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      pointer-events: auto;
+    }
+
+    .dock-btn {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      min-height: 54px;
+      padding: 6px 4px;
+      border-radius: 12px;
+      border: 1px solid transparent;
+      background: rgba(26, 30, 38, 0.72);
+      color: var(--text-primary);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      cursor: pointer;
+      transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+    }
+
+    .dock-btn:hover {
+      background: var(--bg-surface-hover);
+      border-color: var(--border-strong);
+    }
+
+    .dock-btn:active {
+      transform: scale(0.96);
+    }
+
+    .dock-btn svg {
+      width: 22px;
+      height: 22px;
+    }
+
+    .dock-btn-stop {
+      background: rgba(220, 38, 38, 0.22);
+      border-color: rgba(248, 113, 113, 0.45);
+      color: #FECACA;
+    }
+
+    .dock-btn-stop:hover {
+      background: rgba(220, 38, 38, 0.36);
+      border-color: var(--error-text);
+    }
+
+    .hud-layer.is-faded .hud-pill,
+    .hud-layer.is-faded .hud-dock,
+    .hud-layer.is-faded .hud-error {
+      pointer-events: none;
+    }
+
+    /* OLED Dim Cover */
+    .oled-dim {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      width: 100%;
+      height: 100dvh;
+      border: 0;
+      padding: var(--space-6);
+      margin: 0;
+      background: #000000;
+      color: rgba(156, 167, 184, 0.48);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: var(--space-2);
+      cursor: pointer;
+      text-align: center;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      letter-spacing: 0.06em;
+    }
+
+    .oled-dim-tally {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      text-transform: uppercase;
+      font-weight: 600;
+    }
+
+    .oled-dim-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: rgba(220, 38, 38, 0.65);
+    }
+
+    .oled-dim-hint {
+      font-family: var(--font-sans);
+      font-size: 13px;
+      color: rgba(134, 145, 163, 0.42);
+    }
+
+    /* Animations */
+    @keyframes fadeSlideIn {
+      from {
+        opacity: 0;
+        transform: translateY(10px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    @keyframes sheetSlideUp {
+      from {
+        opacity: 0;
+        transform: translateY(20px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
+    }
+
+    @keyframes tallyPulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.45; }
+    }
+
+    @keyframes livePulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.42; transform: scale(0.88); }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div id="appShell" class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <img id="brandLogoImg" src="/logo.png" alt="GreenCam" width="36" height="36">
+          <svg id="brandLogoFallback" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="36" height="36" hidden>
+            <defs>
+              <linearGradient id="gcBack" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#0B7A4A"/>
+                <stop offset="100%" stop-color="#0F9D58"/>
+              </linearGradient>
+              <linearGradient id="gcFront" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#5CF29F"/>
+                <stop offset="48%" stop-color="#16A366"/>
+                <stop offset="100%" stop-color="#14B8A6"/>
+              </linearGradient>
+              <linearGradient id="gcTeal" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#14B8A6"/>
+                <stop offset="100%" stop-color="#0C8787"/>
+              </linearGradient>
+            </defs>
+            <rect x="2" y="2" width="60" height="60" rx="14" fill="#0B0F17"/>
+            <rect x="5" y="9" width="44" height="38" rx="8" fill="url(#gcBack)" stroke="#22F07A" stroke-width="2.5"/>
+            <rect x="13" y="15" width="46" height="40" rx="8" fill="url(#gcTeal)" stroke="#14E8D4" stroke-width="2.5"/>
+            <rect x="11" y="14" width="40" height="36" rx="7" fill="url(#gcFront)" stroke="#121822" stroke-width="1.5"/>
+            <path d="M16 24.5a7.5 7.5 0 0 1 7.5-7.5" fill="none" stroke="#0B1018" stroke-width="2.2" stroke-linecap="round"/>
+            <path d="M19.5 24.5a4 4 0 0 1 4-4" fill="none" stroke="#0B1018" stroke-width="2.2" stroke-linecap="round"/>
+            <path d="M48 16l1.3 3.2L52.5 20.5l-3.2 1.3L48 25l-1.3-3.2L43.5 20.5l3.2-1.3Z" fill="#EDF7F6"/>
+            <rect x="22" y="49" width="20" height="6" rx="2.5" fill="#1E2736" stroke="#0B1018" stroke-width="1.8"/>
+            <rect x="29" y="44" width="6" height="6" fill="#1A2230"/>
+            <circle cx="32" cy="33" r="14" fill="#1B2433" stroke="#0B1018" stroke-width="2.4"/>
+            <circle cx="32" cy="33" r="9.5" fill="#0B1018"/>
+            <circle cx="32" cy="33" r="8" fill="none" stroke="#22E87A" stroke-width="3.2"/>
+            <circle cx="32" cy="33" r="5" fill="#070B10"/>
+            <circle cx="29.8" cy="31" r="2.1" fill="#4ADE80"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <h1 class="brand-name">GreenCam</h1>
+          <p class="brand-sub">Studio Companion</p>
+        </div>
+      </div>
+
+      <div id="statusPill" class="status-pill is-warn" role="status" aria-live="polite">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="statusPillText">Pairing…</span>
+      </div>
+    </header>
+
+    <!-- Screen E1: Manual 6-digit PIN Fallback -->
+    <main id="viewPin" class="view-panel" hidden>
+      <section class="card" aria-labelledby="pinHeading">
+        <span class="badge badge-soon">Pairing Required</span>
+        <h2 id="pinHeading" class="card-title">Enter Pairing PIN</h2>
+        <p class="card-copy">Enter the 6-digit PIN shown in GreenCam's Wi-Fi Camera Setup modal on your computer.</p>
+
+        <div id="pinAlert" class="alert" role="alert" hidden>
+          <span id="pinAlertText"></span>
+        </div>
+
+        <form id="pinForm" novalidate>
+          <label for="pinInput" class="pin-label">6-Digit PIN</label>
+          <input
+            id="pinInput"
+            class="pin-input"
+            type="text"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            pattern="[0-9]*"
+            maxlength="6"
+            placeholder="000000"
+            required
+          >
+          <button id="pinSubmitBtn" type="submit" class="btn btn-primary btn-block">Pair with GreenCam</button>
+        </form>
+      </section>
+    </main>
+
+    <!-- Screen A: Landing Page -->
+    <main id="viewLanding" class="view-panel" hidden>
+      <section class="hero">
+        <h2 class="hero-title">Ready on your desk</h2>
+        <p class="hero-copy">Choose how you want to use this phone with <span id="pairedHostLabel">GreenCam</span>.</p>
+      </section>
+
+      <div class="tile-grid">
+        <button id="tileStream" type="button" class="tile tile-primary">
+          <div>
+            <div class="tile-head">
+              <div class="tile-icon" aria-hidden="true">
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M10.5 7.5a8.2 8.2 0 0 1 11 0" stroke="#14B8A6"/>
+                  <path d="M13.2 10.6a4.4 4.4 0 0 1 5.6 0" stroke="#4ADE80"/>
+                  <rect x="4" y="13.5" width="17" height="12.5" rx="3"/>
+                  <path d="M21 17.5l6.5-3.4a.8.8 0 0 1 1.2.7v9.9a.8.8 0 0 1-1.2.7L21 22"/>
+                  <circle cx="12.5" cy="19.75" r="3.2"/>
+                </svg>
+              </div>
+              <span class="badge badge-ready">Ready</span>
+            </div>
+            <h3 class="tile-title">Stream to GreenCam app</h3>
+            <p class="tile-desc">Use this phone's rear or front camera as a low-latency Wi-Fi cam.</p>
+          </div>
+
+          <div class="tile-footer">
+            <div class="chip-row">
+              <span class="chip">720p / 1080p</span>
+              <span class="chip">30 FPS</span>
+              <span class="chip">16:9 · 9:16</span>
+            </div>
+            <span class="tile-arrow" aria-hidden="true">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5 12h14"/>
+                <path d="m13 6 6 6-6 6"/>
+              </svg>
+            </span>
+          </div>
+        </button>
+
+        <button id="tileRemote" type="button" class="tile tile-secondary">
+          <div>
+            <div class="tile-head">
+              <div class="tile-icon" aria-hidden="true">
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="30" height="30" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M8 6v20"/>
+                  <path d="M16 6v20"/>
+                  <path d="M24 6v20"/>
+                  <circle cx="8" cy="12" r="2.8" fill="#4ADE80" stroke="#4ADE80"/>
+                  <circle cx="16" cy="20.5" r="2.8" fill="#12151A" stroke="currentColor"/>
+                  <circle cx="24" cy="14" r="2.8" fill="#12151A" stroke="currentColor"/>
+                </svg>
+              </div>
+              <span class="badge badge-soon">Coming Soon</span>
+            </div>
+            <h3 class="tile-title">Remote Control</h3>
+            <p class="tile-desc">Switch Looks, toggle overlay layers, and control your virtual camera.</p>
+          </div>
+
+          <div class="tile-footer">
+            <div class="chip-row">
+              <span class="chip">Looks</span>
+              <span class="chip">Layers</span>
+              <span class="chip">Studio Deck</span>
+            </div>
+            <span class="tile-arrow" aria-hidden="true">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5 12h14"/>
+                <path d="m13 6 6 6-6 6"/>
+              </svg>
+            </span>
+          </div>
+        </button>
+      </div>
+    </main>
+
+    <!-- Screen B: Remote Control (Coming Soon) -->
+    <main id="viewRemote" class="view-panel" hidden>
+      <div class="remote-header">
+        <button id="remoteBackTopBtn" type="button" class="btn btn-ghost">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M19 12H5"/>
+            <path d="m12 19-7-7 7-7"/>
+          </svg>
+          Back
+        </button>
+        <span class="badge badge-soon">Coming Soon</span>
+      </div>
+
+      <section class="card" aria-labelledby="remoteHeading">
+        <h2 id="remoteHeading" class="card-title">Remote Control</h2>
+        <p class="card-copy">Control your desktop GreenCam studio right from this phone in an upcoming release.</p>
+
+        <div class="deck-preview" aria-label="Planned Remote Control features">
+          <div class="deck-pad is-accent">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="7" height="7" rx="1.5"/>
+              <rect x="14" y="3" width="7" height="7" rx="1.5"/>
+              <rect x="3" y="14" width="7" height="7" rx="1.5"/>
+              <rect x="14" y="14" width="7" height="7" rx="1.5"/>
+            </svg>
+            <span>Switch Looks</span>
+          </div>
+          <div class="deck-pad">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m12 3 9 5-9 5-9-5 9-5Z"/>
+              <path d="m3 12 9 5 9-5"/>
+              <path d="m3 16 9 5 9-5"/>
+            </svg>
+            <span>Toggle Layers</span>
+          </div>
+          <div class="deck-pad">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="8"/>
+              <path d="M12 8v8"/>
+              <path d="M8 12h8"/>
+            </svg>
+            <span>Start / Stop</span>
+          </div>
+        </div>
+
+        <div class="btn-stack">
+          <button id="remoteStreamBtn" type="button" class="btn btn-primary btn-block">Stream Camera Instead</button>
+          <button id="remoteBackBtn" type="button" class="btn btn-secondary btn-block">Back to Home</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- Screen E2: Camera Permission / Device Error -->
+    <main id="viewCameraError" class="view-panel" hidden>
+      <section class="card" aria-labelledby="camErrHeading">
+        <span class="badge badge-soon">Camera Access</span>
+        <h2 id="camErrHeading" class="card-title">Camera Unavailable</h2>
+        <div class="alert" role="alert">
+          <span id="camErrText">Allow camera permission in your browser settings to stream video to GreenCam.</span>
+        </div>
+        <ol class="steps-list">
+          <li><strong>iPhone / iPad Safari:</strong> Tap the address bar icon (aA / page menu) → Website Settings → Camera → Allow.</li>
+          <li><strong>Android Chrome:</strong> Tap the tune/lock icon beside the URL → Permissions → Camera → Allow.</li>
+        </ol>
+        <div class="btn-row">
+          <button id="camErrBackBtn" type="button" class="btn btn-secondary">Back</button>
+          <button id="camErrRetryBtn" type="button" class="btn btn-primary">Try Again</button>
+        </div>
+      </section>
+    </main>
+
+    <footer class="shell-footer">
+      <span>Local Wi-Fi · Direct LAN<span id="demoFooterTag" hidden> · Demo Preview</span></span>
+      <span>VP8 · DTLS-SRTP</span>
+    </footer>
+  </div>
+
+  <!-- Screen C & D: Camera Framing + Orientation Lock + Live Streaming HUD -->
+  <div id="cameraStage" class="camera-stage" hidden>
+    <video id="cameraVideo" class="viewfinder" autoplay playsinline muted></video>
+    <canvas id="demoCanvas" class="demo-canvas" hidden></canvas>
+
+    <button id="viewfinderTap" type="button" class="viewfinder-tap" aria-label="Toggle stream controls" hidden></button>
+
+    <!-- Screen C: Orientation-Lock Confirmation Sheet -->
+    <div id="lockBackdrop" class="lock-backdrop" role="dialog" aria-modal="true" aria-labelledby="lockQuestion" hidden>
+      <div class="framing-top-bar" role="status" aria-live="polite">
+        <span id="orientPill" class="orient-pill">
+          <svg id="orientPhoneIcon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="7" y="2.5" width="10" height="19" rx="2.5"/>
+            <line x1="10.5" y1="18.5" x2="13.5" y2="18.5"/>
+          </svg>
+          <span id="topOrientLabel">Vertical · 9:16</span>
+        </span>
+        <span id="topResLabel" class="res-pill">720p30</span>
+      </div>
+
+      <div class="lock-sheet">
+        <div class="ratio-banner">
+          <span id="detectedRatioLabel" class="ratio-label">Vertical · 9:16</span>
+          <span id="prestreamQualityBadge" class="ratio-quality">720p30</span>
+        </div>
+
+        <div class="lock-copy">
+          <h2 id="lockQuestion" class="lock-question">Do you want to lock this view? You cannot change orientation once streaming starts.</h2>
+          <p class="lock-note">Rotate your phone now to frame the shot. Locking fixes GreenCam's stream aspect ratio and pipeline geometry.</p>
+        </div>
+
+        <div class="lock-controls">
+          <div class="prestream-controls">
+            <button id="preFlipBtn" type="button" class="prestream-btn">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M17 2l4 4-4 4"/>
+                <path d="M3 11V9a4 4 0 0 1 4-4h14"/>
+                <path d="M7 22l-4-4 4-4"/>
+                <path d="M21 13v2a4 4 0 0 1-4 4H3"/>
+              </svg>
+              <span id="preFlipLabel">Front</span>
+            </button>
+
+            <button id="preQualityBtn" type="button" class="prestream-btn">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2.5" y="5" width="19" height="14" rx="2.5"/>
+                <path d="M7 10h2.5v4"/>
+                <path d="M13 10h3.5l-2 4"/>
+              </svg>
+              <span id="preQualityLabel">720p</span>
+            </button>
+
+            <button id="preFpsBtn" type="button" class="prestream-btn">
+              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9"/>
+                <path d="M12 7v5l3 2"/>
+              </svg>
+              <span id="preFpsLabel">30 fps</span>
+            </button>
+          </div>
+
+          <div class="btn-row">
+            <button id="lockCancelBtn" type="button" class="btn btn-secondary">Cancel</button>
+            <button id="lockStartBtn" type="button" class="btn btn-primary">Lock &amp; Start</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Screen D: Auto-Fading Live Streaming HUD -->
+    <div id="hudLayer" class="hud-layer" hidden>
+      <div class="hud-top">
+        <div class="hud-pill" role="status" aria-live="polite">
+          <span id="hudLiveDot" class="live-dot is-connecting" aria-hidden="true"></span>
+          <span id="hudLiveText">CONNECTING</span>
+          <span id="hudTimer" class="mono">00:00</span>
+        </div>
+
+        <div id="hudGeometryPill" class="hud-pill mono">16:9 · 720p30</div>
+      </div>
+
+      <div id="hudErrorBanner" class="hud-error" role="alert" hidden></div>
+
+      <div class="hud-bottom">
+        <div class="hud-dock" role="toolbar" aria-label="Live stream controls">
+          <button id="hudFlipBtn" type="button" class="dock-btn" aria-label="Flip camera">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M17 2l4 4-4 4"/>
+              <path d="M3 11V9a4 4 0 0 1 4-4h14"/>
+              <path d="M7 22l-4-4 4-4"/>
+              <path d="M21 13v2a4 4 0 0 1-4 4H3"/>
+            </svg>
+            <span>Flip</span>
+          </button>
+
+          <button id="hudQualityBtn" type="button" class="dock-btn" aria-label="Toggle video resolution">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="2.5" y="5" width="19" height="14" rx="2.5"/>
+              <path d="M7.5 12h9"/>
+              <path d="M12 8.5v7"/>
+            </svg>
+            <span id="hudQualityLabel">720p</span>
+          </button>
+
+          <button id="hudFpsBtn" type="button" class="dock-btn" aria-label="Toggle frame rate">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"/>
+              <path d="M12 7v5l3 2"/>
+            </svg>
+            <span id="hudFpsLabel">30fps</span>
+          </button>
+
+          <button id="hudDimBtn" type="button" class="dock-btn" aria-label="Dim screen for battery saving">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/>
+            </svg>
+            <span>Dim</span>
+          </button>
+
+          <button id="hudStopBtn" type="button" class="dock-btn dock-btn-stop" aria-label="Stop streaming">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <rect x="5" y="5" width="14" height="14" rx="3"/>
+            </svg>
+            <span>Stop</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- OLED Dim Cover -->
+  <button id="oledDimOverlay" type="button" class="oled-dim" aria-label="Wake screen" hidden>
+    <span class="oled-dim-tally">
+      <span class="oled-dim-dot" aria-hidden="true"></span>
+      <span>Streaming to GreenCam</span>
+    </span>
+    <span class="oled-dim-hint">Tap anywhere to wake screen</span>
+  </button>
+
+  <script>
+    (() => {
+      'use strict';
+
+      const RESOLUTIONS = {
+        '720p': { long: 1280, short: 720, label: '720p30', shortLabel: '720p' },
+        '1080p': { long: 1920, short: 1080, label: '1080p30', shortLabel: '1080p' },
+      };
+
+      const ICE_GATHER_TIMEOUT_MS = 1500;
+      const HUD_AUTO_FADE_MS = 4000;
+
+      const urlParams = new URLSearchParams(location.search);
+      const IS_DEMO = location.protocol === 'file:' || urlParams.get('demo') === '1';
+
+      const state = {
+        paired: false,
+        authToken: null,
+        pairedHost: 'GreenCam',
+        view: 'pin',
+        facingMode: 'user',
+        resolution: '720p',
+        fps: 30,
+        detectedOrientation: 'landscape',
+        lockedOrientation: 'landscape',
+        isStreaming: false,
+        isDimmed: false,
+        hudVisible: true,
+        streamStartMs: 0,
+        stream: null,
+        videoTrack: null,
+        pc: null,
+        videoSender: null,
+        wakeLock: null,
+        demoActive: false,
+        demoRafId: 0,
+        ratioPollId: 0,
+        timerId: 0,
+        hudFadeTimerId: 0,
+      };
+
+      const el = {
+        appShell: document.getElementById('appShell'),
+        brandLogoImg: document.getElementById('brandLogoImg'),
+        brandLogoFallback: document.getElementById('brandLogoFallback'),
+        statusPill: document.getElementById('statusPill'),
+        statusPillText: document.getElementById('statusPillText'),
+        pairedHostLabel: document.getElementById('pairedHostLabel'),
+        demoFooterTag: document.getElementById('demoFooterTag'),
+
+        viewPin: document.getElementById('viewPin'),
+        pinForm: document.getElementById('pinForm'),
+        pinInput: document.getElementById('pinInput'),
+        pinSubmitBtn: document.getElementById('pinSubmitBtn'),
+        pinAlert: document.getElementById('pinAlert'),
+        pinAlertText: document.getElementById('pinAlertText'),
+
+        viewLanding: document.getElementById('viewLanding'),
+        tileStream: document.getElementById('tileStream'),
+        tileRemote: document.getElementById('tileRemote'),
+
+        viewRemote: document.getElementById('viewRemote'),
+        remoteBackTopBtn: document.getElementById('remoteBackTopBtn'),
+        remoteBackBtn: document.getElementById('remoteBackBtn'),
+        remoteStreamBtn: document.getElementById('remoteStreamBtn'),
+
+        viewCameraError: document.getElementById('viewCameraError'),
+        camErrText: document.getElementById('camErrText'),
+        camErrBackBtn: document.getElementById('camErrBackBtn'),
+        camErrRetryBtn: document.getElementById('camErrRetryBtn'),
+
+        cameraStage: document.getElementById('cameraStage'),
+        cameraVideo: document.getElementById('cameraVideo'),
+        demoCanvas: document.getElementById('demoCanvas'),
+        viewfinderTap: document.getElementById('viewfinderTap'),
+
+        lockBackdrop: document.getElementById('lockBackdrop'),
+        orientPill: document.getElementById('orientPill'),
+        orientPhoneIcon: document.getElementById('orientPhoneIcon'),
+        topOrientLabel: document.getElementById('topOrientLabel'),
+        topResLabel: document.getElementById('topResLabel'),
+        detectedRatioLabel: document.getElementById('detectedRatioLabel'),
+        prestreamQualityBadge: document.getElementById('prestreamQualityBadge'),
+        preFlipBtn: document.getElementById('preFlipBtn'),
+        preFlipLabel: document.getElementById('preFlipLabel'),
+        preQualityBtn: document.getElementById('preQualityBtn'),
+        preQualityLabel: document.getElementById('preQualityLabel'),
+        preFpsBtn: document.getElementById('preFpsBtn'),
+        preFpsLabel: document.getElementById('preFpsLabel'),
+        lockCancelBtn: document.getElementById('lockCancelBtn'),
+        lockStartBtn: document.getElementById('lockStartBtn'),
+
+        hudLayer: document.getElementById('hudLayer'),
+        hudLiveDot: document.getElementById('hudLiveDot'),
+        hudLiveText: document.getElementById('hudLiveText'),
+        hudTimer: document.getElementById('hudTimer'),
+        hudGeometryPill: document.getElementById('hudGeometryPill'),
+        hudErrorBanner: document.getElementById('hudErrorBanner'),
+        hudFlipBtn: document.getElementById('hudFlipBtn'),
+        hudQualityBtn: document.getElementById('hudQualityBtn'),
+        hudQualityLabel: document.getElementById('hudQualityLabel'),
+        hudFpsBtn: document.getElementById('hudFpsBtn'),
+        hudFpsLabel: document.getElementById('hudFpsLabel'),
+        hudDimBtn: document.getElementById('hudDimBtn'),
+        hudStopBtn: document.getElementById('hudStopBtn'),
+
+        oledDimOverlay: document.getElementById('oledDimOverlay'),
+      };
+
+      function showLogoFallback() {
+        el.brandLogoImg.hidden = true;
+        el.brandLogoFallback.hidden = false;
+      }
+
+      function initLogo() {
+        if (IS_DEMO) {
+          showLogoFallback();
+          el.demoFooterTag.hidden = false;
+          return;
+        }
+        el.brandLogoImg.addEventListener('error', showLogoFallback, { once: true });
+        if (el.brandLogoImg.complete && el.brandLogoImg.naturalWidth === 0) {
+          showLogoFallback();
+        }
+      }
+
+      function setStatusPill(mode, text) {
+        el.statusPill.classList.remove('is-paired', 'is-warn', 'is-error');
+        if (mode === 'paired') {
+          el.statusPill.classList.add('is-paired');
+        } else if (mode === 'error') {
+          el.statusPill.classList.add('is-error');
+        } else {
+          el.statusPill.classList.add('is-warn');
+        }
+        el.statusPillText.textContent = text;
+      }
+
+      function showView(name) {
+        state.view = name;
+        const isStage = name === 'framing' || name === 'streaming';
+
+        el.appShell.hidden = isStage;
+        el.viewPin.hidden = name !== 'pin';
+        el.viewLanding.hidden = name !== 'landing';
+        el.viewRemote.hidden = name !== 'remote';
+        el.viewCameraError.hidden = name !== 'camera-error';
+
+        el.cameraStage.hidden = !isStage;
+        el.lockBackdrop.hidden = name !== 'framing';
+        el.hudLayer.hidden = name !== 'streaming';
+        el.viewfinderTap.hidden = name !== 'streaming';
+
+        if (!isStage) {
+          setDimmed(false);
+        }
+      }
+
+      function showPinError(message) {
+        el.pinAlertText.textContent = message;
+        el.pinAlert.hidden = false;
+      }
+
+      function clearPinError() {
+        el.pinAlert.hidden = true;
+        el.pinAlertText.textContent = '';
+      }
+
+      function authHeaders(extra) {
+        const headers = Object.assign({}, extra || {});
+        if (state.authToken) {
+          headers['Authorization'] = 'Bearer ' + state.authToken;
+        }
+        return headers;
+      }
+
+      async function pairWithPin(rawPin) {
+        const pin = String(rawPin || '').replace(/\D/g, '').slice(0, 6);
+        if (pin.length !== 6) {
+          showPinError('Please enter a valid 6-digit PIN.');
+          setStatusPill('warn', 'Unpaired');
+          showView('pin');
+          return false;
+        }
+
+        clearPinError();
+        setStatusPill('warn', 'Pairing…');
+        el.pinSubmitBtn.disabled = true;
+
+        try {
+          const resp = await fetch('/api/pair', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin }),
+          });
+
+          if (resp.status === 429) {
+            setStatusPill('error', 'Locked');
+            showPinError('Too many failed attempts. Regenerate the PIN in GreenCam and try again.');
+            showView('pin');
+            return false;
+          }
+
+          if (!resp.ok) {
+            setStatusPill('warn', 'Unpaired');
+            showPinError(resp.status === 401
+              ? 'Invalid or expired PIN. Check the 6-digit code shown on your desktop.'
+              : 'Pairing failed (HTTP ' + resp.status + ').');
+            showView('pin');
+            return false;
+          }
+
+          const data = await resp.json();
+          if (!data || !data.paired || !data.token) {
+            setStatusPill('error', 'Pair Error');
+            showPinError('Unexpected pairing response from GreenCam.');
+            showView('pin');
+            return false;
+          }
+
+          state.paired = true;
+          state.authToken = String(data.token);
+          state.pairedHost = data.host ? String(data.host) : location.host;
+          el.pairedHostLabel.textContent = state.pairedHost;
+          setStatusPill('paired', 'Paired');
+          showView('landing');
+          return true;
+        } catch (_err) {
+          setStatusPill('error', 'Offline');
+          showPinError('Unable to reach GreenCam on local Wi-Fi. Confirm your phone is on the same network.');
+          showView('pin');
+          return false;
+        } finally {
+          el.pinSubmitBtn.disabled = false;
+        }
+      }
+
+      function stripPinFromUrl() {
+        try {
+          if (location.search && new URLSearchParams(location.search).has('pin')) {
+            history.replaceState(null, '', '/');
+          }
+        } catch (_err) {
+          // Ignore environments that restrict history.replaceState (e.g. strict file://).
+        }
+      }
+
+      async function bootstrapPairing() {
+        const pin = urlParams.get('pin');
+        if (pin !== null) {
+          stripPinFromUrl();
+        }
+
+        if (IS_DEMO) {
+          state.paired = true;
+          state.authToken = 'demo-token';
+          state.pairedHost = 'GreenCam Studio (Demo)';
+          el.pairedHostLabel.textContent = state.pairedHost;
+          setStatusPill('paired', 'Paired');
+          showView('landing');
+          return;
+        }
+
+        if (pin) {
+          await pairWithPin(pin);
+        } else {
+          setStatusPill('warn', 'Unpaired');
+          showView('pin');
+        }
+      }
+
+      function videoConstraintsFor() {
+        const spec = RESOLUTIONS[state.resolution];
+        // Always request native sensor long edge x short edge with 16:9 aspectRatio.
+        // Swapping width/height on Android Chrome forces Camera2 into a mis-negotiated
+        // landscape mode and crops/zooms the center instead of delivering full FOV.
+        return {
+          video: {
+            facingMode: { ideal: state.facingMode },
+            width: { ideal: spec.long },
+            height: { ideal: spec.short },
+            aspectRatio: { ideal: 16 / 9 },
+            frameRate: { ideal: state.fps, max: state.fps },
+          },
+          audio: false,
+        };
+      }
+
+      function detectOrientation() {
+        if (screen.orientation && typeof screen.orientation.type === 'string') {
+          if (screen.orientation.type.startsWith('portrait')) return 'portrait';
+          if (screen.orientation.type.startsWith('landscape')) return 'landscape';
+        }
+        return window.innerHeight > window.innerWidth ? 'portrait' : 'landscape';
+      }
+
+      function formatRatioLabel(orientation) {
+        return orientation === 'portrait' ? 'Vertical · 9:16' : 'Horizontal · 16:9';
+      }
+
+      function formatRatioShort(orientation) {
+        return orientation === 'portrait' ? '9:16' : '16:9';
+      }
+
+      function formatActualDims() {
+        const vw = el.cameraVideo.videoWidth || 0;
+        const vh = el.cameraVideo.videoHeight || 0;
+        if (vw > 0 && vh > 0) {
+          return vw + '×' + vh;
+        }
+        if (state.videoTrack && typeof state.videoTrack.getSettings === 'function') {
+          const settings = state.videoTrack.getSettings();
+          if (settings && settings.width > 0 && settings.height > 0) {
+            return settings.width + '×' + settings.height;
+          }
+        }
+        return '';
+      }
+
+      function modeLabel() {
+        return state.resolution + state.fps;
+      }
+
+      function syncFramingLabels() {
+        const spec = RESOLUTIONS[state.resolution];
+        const label = modeLabel();
+        const ratioText = formatRatioLabel(state.detectedOrientation);
+        const actual = formatActualDims();
+        el.detectedRatioLabel.textContent = ratioText;
+        el.topOrientLabel.textContent = ratioText;
+        el.orientPill.classList.toggle('is-landscape', state.detectedOrientation === 'landscape');
+        el.topResLabel.textContent = actual ? label + ' · ' + actual : label;
+        el.prestreamQualityBadge.textContent = label;
+        el.preFlipLabel.textContent = state.facingMode === 'user' ? 'Front' : 'Rear';
+        el.preQualityLabel.textContent = spec.shortLabel;
+        el.preFpsLabel.textContent = state.fps + ' fps';
+        el.hudQualityLabel.textContent = spec.shortLabel;
+        el.hudFpsLabel.textContent = state.fps + 'fps';
+        el.hudGeometryPill.textContent = formatRatioShort(state.lockedOrientation) + ' · ' + label;
+        el.cameraVideo.classList.toggle('is-mirrored', state.facingMode === 'user');
+      }
+
+      function updateDetectedOrientation() {
+        state.detectedOrientation = detectOrientation();
+        syncFramingLabels();
+      }
+
+      function stopDemoCanvas() {
+        if (state.demoRafId) {
+          cancelAnimationFrame(state.demoRafId);
+          state.demoRafId = 0;
+        }
+        state.demoActive = false;
+        el.demoCanvas.hidden = true;
+        el.cameraVideo.hidden = false;
+      }
+
+      function startDemoCanvas() {
+        state.demoActive = true;
+        el.cameraVideo.hidden = true;
+        el.demoCanvas.hidden = false;
+        const ctx = el.demoCanvas.getContext('2d');
+        const start = performance.now();
+
+        function draw(now) {
+          if (!state.demoActive) return;
+          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          const w = Math.max(1, Math.floor(window.innerWidth * dpr));
+          const h = Math.max(1, Math.floor(window.innerHeight * dpr));
+          if (el.demoCanvas.width !== w || el.demoCanvas.height !== h) {
+            el.demoCanvas.width = w;
+            el.demoCanvas.height = h;
+          }
+          const t = (now - start) / 1000;
+          const grad = ctx.createLinearGradient(0, 0, w, h);
+          grad.addColorStop(0, '#0C1814');
+          grad.addColorStop(0.5, '#101A22');
+          grad.addColorStop(1, '#0B1218');
+          ctx.fillStyle = grad;
+          ctx.fillRect(0, 0, w, h);
+
+          ctx.strokeStyle = 'rgba(237, 241, 247, 0.08)';
+          ctx.lineWidth = Math.max(1, dpr);
+          for (let i = 1; i < 3; i += 1) {
+            const x = (w / 3) * i;
+            const y = (h / 3) * i;
+            ctx.beginPath();
+            ctx.moveTo(x, 0);
+            ctx.lineTo(x, h);
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.moveTo(0, y);
+            ctx.lineTo(w, y);
+            ctx.stroke();
+          }
+
+          const cx = w * 0.5;
+          const cy = h * 0.45;
+          const r = Math.min(w, h) * 0.14;
+          const pulse = 1 + Math.sin(t * 2.2) * 0.06;
+          ctx.strokeStyle = 'rgba(74, 222, 128, 0.45)';
+          ctx.lineWidth = 2 * dpr;
+          ctx.beginPath();
+          ctx.arc(cx, cy, r * pulse, 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.fillStyle = 'rgba(237, 241, 247, 0.78)';
+          ctx.font = '600 ' + Math.round(13 * dpr) + 'px ui-monospace, monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(
+            (state.facingMode === 'user' ? 'FRONT' : 'REAR') + ' · DEMO PREVIEW',
+            cx,
+            cy + r + 26 * dpr
+          );
+
+          state.demoRafId = requestAnimationFrame(draw);
+        }
+
+        state.demoRafId = requestAnimationFrame(draw);
+      }
+
+      function stopMediaStream() {
+        if (state.ratioPollId) {
+          clearInterval(state.ratioPollId);
+          state.ratioPollId = 0;
+        }
+        if (state.stream) {
+          state.stream.getTracks().forEach((track) => track.stop());
+        }
+        state.stream = null;
+        state.videoTrack = null;
+        el.cameraVideo.srcObject = null;
+        stopDemoCanvas();
+      }
+
+      async function openCameraPreview() {
+        stopMediaStream();
+
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          if (IS_DEMO) {
+            startDemoCanvas();
+            state.detectedOrientation = detectOrientation();
+            syncFramingLabels();
+            showView('framing');
+            startRatioPolling();
+            return;
+          }
+          el.camErrText.textContent = 'Camera access requires HTTPS and a supported browser (Safari on iOS or Chrome on Android).';
+          showView('camera-error');
+          return;
+        }
+
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia(videoConstraintsFor());
+          state.stream = stream;
+          state.videoTrack = stream.getVideoTracks()[0] || null;
+          el.cameraVideo.srcObject = stream;
+          await el.cameraVideo.play().catch(() => {});
+
+          state.detectedOrientation = detectOrientation();
+          syncFramingLabels();
+          showView('framing');
+          startRatioPolling();
+        } catch (err) {
+          if (IS_DEMO) {
+            startDemoCanvas();
+            state.detectedOrientation = detectOrientation();
+            syncFramingLabels();
+            showView('framing');
+            startRatioPolling();
+            return;
+          }
+          const denied = err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError');
+          el.camErrText.textContent = denied
+            ? 'Camera permission was blocked. Allow camera access below and tap Try Again.'
+            : 'Could not open your phone camera (' + ((err && err.message) || 'device error') + ').';
+          showView('camera-error');
+        }
+      }
+
+      function startRatioPolling() {
+        if (state.ratioPollId) clearInterval(state.ratioPollId);
+        state.ratioPollId = setInterval(() => {
+          if (state.view === 'framing') {
+            updateDetectedOrientation();
+          }
+        }, 350);
+      }
+
+      function maxBitrateFor() {
+        if (state.resolution === '1080p') {
+          return state.fps === 60 ? 5500000 : 4000000;
+        }
+        return state.fps === 60 ? 3500000 : 2500000;
+      }
+
+      async function applySenderEncodingParams(sender, track) {
+        try {
+          if (track && 'contentHint' in track) track.contentHint = 'motion';
+          if (!sender || typeof sender.getParameters !== 'function') return;
+          const params = sender.getParameters();
+          if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+          params.encodings[0].maxBitrate = maxBitrateFor();
+          params.encodings[0].maxFramerate = state.fps;
+          params.encodings[0].scaleResolutionDownBy = 1.0;
+          params.degradationPreference = 'maintain-resolution';
+          await sender.setParameters(params);
+        } catch (_err) {}
+      }
+
+      async function flipCamera() {
+        const nextFacing = state.facingMode === 'environment' ? 'user' : 'environment';
+        state.facingMode = nextFacing;
+        syncFramingLabels();
+
+        if (state.demoActive || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          return;
+        }
+
+        if (state.stream) state.stream.getTracks().forEach((t) => t.stop());
+        try {
+          const newStream = await navigator.mediaDevices.getUserMedia(videoConstraintsFor());
+          const newTrack = newStream.getVideoTracks()[0];
+          if (!newTrack) {
+            newStream.getTracks().forEach((t) => t.stop());
+            throw new Error('no video track');
+          }
+
+          if (state.isStreaming && state.videoSender && typeof state.videoSender.replaceTrack === 'function') {
+            await state.videoSender.replaceTrack(newTrack);
+            await applySenderEncodingParams(state.videoSender, newTrack);
+          }
+
+          const oldTrack = state.videoTrack;
+          state.stream = newStream;
+          state.videoTrack = newTrack;
+          el.cameraVideo.srcObject = newStream;
+          await el.cameraVideo.play().catch(() => {});
+          if (oldTrack && oldTrack !== newTrack) {
+            oldTrack.stop();
+          }
+          if (!state.isStreaming) {
+            state.detectedOrientation = detectOrientation();
+          }
+          syncFramingLabels();
+        } catch (err) {
+          state.facingMode = nextFacing === 'environment' ? 'user' : 'environment';
+          syncFramingLabels();
+          try {
+            const prev = await navigator.mediaDevices.getUserMedia(videoConstraintsFor());
+            const prevTrack = prev.getVideoTracks()[0];
+            if (prevTrack) {
+              if (state.isStreaming && state.videoSender && typeof state.videoSender.replaceTrack === 'function') {
+                await state.videoSender.replaceTrack(prevTrack);
+              }
+              state.stream = prev;
+              state.videoTrack = prevTrack;
+              el.cameraVideo.srcObject = prev;
+              await el.cameraVideo.play().catch(() => {});
+            }
+          } catch (_e) {}
+          if (state.isStreaming) {
+            showHudError('Could not switch camera (' + ((err && err.name) || 'error') + ').');
+          }
+        }
+      }
+
+      async function toggleResolution() {
+        state.resolution = state.resolution === '720p' ? '1080p' : '720p';
+        syncFramingLabels();
+
+        if (state.isStreaming && !IS_DEMO && state.authToken) {
+          fetch('/api/resolution', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({ resolution: state.resolution }),
+          }).catch(() => {});
+        }
+
+        if (state.demoActive || !state.videoTrack) {
+          return;
+        }
+
+        const spec = RESOLUTIONS[state.resolution];
+        const prevWidth = el.cameraVideo.videoWidth || 0;
+        const prevHeight = el.cameraVideo.videoHeight || 0;
+        let appliedOk = false;
+
+        if (typeof state.videoTrack.applyConstraints === 'function') {
+          try {
+            await state.videoTrack.applyConstraints({
+              width: { ideal: spec.long },
+              height: { ideal: spec.short },
+              aspectRatio: { ideal: 16 / 9 },
+              frameRate: { ideal: state.fps, max: state.fps },
+            });
+            const settings = typeof state.videoTrack.getSettings === 'function'
+              ? state.videoTrack.getSettings()
+              : null;
+            const sw = (settings && settings.width) || el.cameraVideo.videoWidth || 0;
+            const sh = (settings && settings.height) || el.cameraVideo.videoHeight || 0;
+            const longDim = Math.max(sw, sh);
+            const changed = sw !== prevWidth || sh !== prevHeight;
+            if (longDim > 0 && Math.abs(longDim - spec.long) <= 160 && (changed || prevWidth === 0)) {
+              appliedOk = true;
+            }
+          } catch (_err) {
+            appliedOk = false;
+          }
+        }
+
+        if (!appliedOk && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+          try {
+            if (state.stream) state.stream.getTracks().forEach((t) => t.stop());
+            const newStream = await navigator.mediaDevices.getUserMedia(videoConstraintsFor());
+            const newTrack = newStream.getVideoTracks()[0];
+            if (newTrack) {
+              if (state.isStreaming && state.videoSender && typeof state.videoSender.replaceTrack === 'function') {
+                await state.videoSender.replaceTrack(newTrack);
+              }
+              const oldTrack = state.videoTrack;
+              state.stream = newStream;
+              state.videoTrack = newTrack;
+              el.cameraVideo.srcObject = newStream;
+              await el.cameraVideo.play().catch(() => {});
+              if (oldTrack && oldTrack !== newTrack) {
+                oldTrack.stop();
+              }
+              appliedOk = true;
+            } else {
+              newStream.getTracks().forEach((t) => t.stop());
+            }
+          } catch (_err) {
+            appliedOk = false;
+          }
+        }
+
+        if (appliedOk && state.isStreaming && state.videoSender && state.videoTrack) {
+          await applySenderEncodingParams(state.videoSender, state.videoTrack);
+        }
+        if (!appliedOk && state.isStreaming) {
+          showHudError('Camera kept the previous resolution on this device.');
+        }
+        if (!state.isStreaming) {
+          updateDetectedOrientation();
+        } else {
+          syncFramingLabels();
+        }
+      }
+
+      async function toggleFps() {
+        state.fps = state.fps === 30 ? 60 : 30;
+        syncFramingLabels();
+
+        if (state.demoActive || !state.videoTrack) {
+          return;
+        }
+
+        const spec = RESOLUTIONS[state.resolution];
+        if (typeof state.videoTrack.applyConstraints === 'function') {
+          try {
+            await state.videoTrack.applyConstraints({
+              width: { ideal: spec.long },
+              height: { ideal: spec.short },
+              aspectRatio: { ideal: 16 / 9 },
+              frameRate: { ideal: state.fps, max: state.fps },
+            });
+          } catch (_err) {
+            if (state.isStreaming) {
+              showHudError('Could not switch frame rate on this camera.');
+            }
+          }
+        }
+
+        if (state.isStreaming && state.videoSender && state.videoTrack) {
+          await applySenderEncodingParams(state.videoSender, state.videoTrack);
+        }
+
+        if (state.fps === 60 && typeof state.videoTrack.getSettings === 'function') {
+          const settings = state.videoTrack.getSettings();
+          const actualFps = settings && typeof settings.frameRate === 'number' ? settings.frameRate : 0;
+          if (actualFps > 0 && actualFps < 45 && state.isStreaming) {
+            showHudError('Camera reported ' + Math.round(actualFps) + ' fps max at ' + state.resolution + '.');
+          }
+        }
+      }
+
+      async function acquireWakeLock() {
+        if (!('wakeLock' in navigator) || !navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') {
+          return;
+        }
+        try {
+          const sentinel = await navigator.wakeLock.request('screen');
+          state.wakeLock = sentinel;
+          sentinel.addEventListener('release', () => {
+            if (state.wakeLock === sentinel) {
+              state.wakeLock = null;
+            }
+          });
+        } catch (_err) {
+          // Non-fatal: iOS battery saver or background tab may decline wake lock.
+        }
+      }
+
+      async function releaseWakeLock() {
+        if (!state.wakeLock) return;
+        const sentinel = state.wakeLock;
+        state.wakeLock = null;
+        try {
+          await sentinel.release();
+        } catch (_err) {
+          // Ignore already-released sentinels.
+        }
+      }
+
+      function requestFullscreenBestEffort() {
+        const root = document.documentElement;
+        if (typeof root.requestFullscreen === 'function') {
+          root.requestFullscreen({ navigationUI: 'hide' }).catch(() => {});
+        }
+      }
+
+      function exitFullscreenBestEffort() {
+        if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+          document.exitFullscreen().catch(() => {});
+        }
+      }
+
+      function lockOrientationBestEffort(orientation) {
+        if (screen.orientation && typeof screen.orientation.lock === 'function') {
+          screen.orientation.lock(orientation).catch(() => {});
+        }
+      }
+
+      function unlockOrientationBestEffort() {
+        if (screen.orientation && typeof screen.orientation.unlock === 'function') {
+          try {
+            screen.orientation.unlock();
+          } catch (_err) {
+            // Ignore unsupported unlock.
+          }
+        }
+      }
+
+      function setHudLiveState(kind, label) {
+        el.hudLiveDot.classList.remove('is-connecting', 'is-error');
+        if (kind === 'connecting') el.hudLiveDot.classList.add('is-connecting');
+        if (kind === 'error') el.hudLiveDot.classList.add('is-error');
+        el.hudLiveText.textContent = label;
+      }
+
+      function showHudError(message) {
+        el.hudErrorBanner.textContent = message;
+        el.hudErrorBanner.hidden = false;
+        showHud();
+      }
+
+      function clearHudError() {
+        el.hudErrorBanner.hidden = true;
+        el.hudErrorBanner.textContent = '';
+      }
+
+      function formatDuration(ms) {
+        const total = Math.max(0, Math.floor(ms / 1000));
+        const mins = String(Math.floor(total / 60)).padStart(2, '0');
+        const secs = String(total % 60).padStart(2, '0');
+        return mins + ':' + secs;
+      }
+
+      function startStreamTimer() {
+        stopStreamTimer();
+        state.streamStartMs = Date.now();
+        el.hudTimer.textContent = '00:00';
+        state.timerId = setInterval(() => {
+          el.hudTimer.textContent = formatDuration(Date.now() - state.streamStartMs);
+        }, 1000);
+      }
+
+      function stopStreamTimer() {
+        if (state.timerId) {
+          clearInterval(state.timerId);
+          state.timerId = 0;
+        }
+      }
+
+      function clearHudFadeTimer() {
+        if (state.hudFadeTimerId) {
+          clearTimeout(state.hudFadeTimerId);
+          state.hudFadeTimerId = 0;
+        }
+      }
+
+      function scheduleHudFade() {
+        clearHudFadeTimer();
+        if (!state.isStreaming || state.isDimmed) return;
+        state.hudFadeTimerId = setTimeout(() => {
+          if (state.isStreaming && !state.isDimmed) {
+            state.hudVisible = false;
+            el.hudLayer.classList.add('is-faded');
+          }
+        }, HUD_AUTO_FADE_MS);
+      }
+
+      function showHud() {
+        state.hudVisible = true;
+        el.hudLayer.classList.remove('is-faded');
+        scheduleHudFade();
+      }
+
+      function toggleHud() {
+        if (state.hudVisible) {
+          clearHudFadeTimer();
+          state.hudVisible = false;
+          el.hudLayer.classList.add('is-faded');
+        } else {
+          showHud();
+        }
+      }
+
+      function setDimmed(dim) {
+        state.isDimmed = dim;
+        el.oledDimOverlay.hidden = !dim;
+        if (dim) {
+          clearHudFadeTimer();
+        } else if (state.isStreaming) {
+          showHud();
+        }
+      }
+
+      function waitForIceGatheringComplete(pc, timeoutMs) {
+        if (pc.iceGatheringState === 'complete') {
+          return Promise.resolve();
+        }
+        return new Promise((resolve) => {
+          let settled = false;
+          function done() {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            pc.removeEventListener('icegatheringstatechange', onStateChange);
+            resolve();
+          }
+          function onStateChange() {
+            if (pc.iceGatheringState === 'complete') {
+              done();
+            }
+          }
+          const timer = setTimeout(done, timeoutMs);
+          pc.addEventListener('icegatheringstatechange', onStateChange);
+        });
+      }
+
+      function preferVp8Codec(transceiver) {
+        if (
+          !transceiver ||
+          typeof transceiver.setCodecPreferences !== 'function' ||
+          typeof RTCRtpSender === 'undefined' ||
+          typeof RTCRtpSender.getCapabilities !== 'function'
+        ) {
+          return;
+        }
+        const caps = RTCRtpSender.getCapabilities('video');
+        if (!caps || !Array.isArray(caps.codecs) || caps.codecs.length === 0) {
+          return;
+        }
+        const vp8 = [];
+        const rest = [];
+        for (const codec of caps.codecs) {
+          if (codec.mimeType && codec.mimeType.toLowerCase() === 'video/vp8') {
+            vp8.push(codec);
+          } else {
+            rest.push(codec);
+          }
+        }
+        if (vp8.length > 0) {
+          try {
+            transceiver.setCodecPreferences(vp8.concat(rest));
+          } catch (_err) {
+            // Leave browser defaults if codec list is rejected.
+          }
+        }
+      }
+
+      function closePeerConnection() {
+        if (state.pc) {
+          try {
+            state.pc.close();
+          } catch (_err) {
+            // Ignore close errors.
+          }
+        }
+        state.pc = null;
+        state.videoSender = null;
+      }
+
+      async function startWhipStream() {
+        if (IS_DEMO || state.demoActive || !state.videoTrack) {
+          setHudLiveState('live', 'LIVE');
+          startStreamTimer();
+          return;
+        }
+
+        if (typeof RTCPeerConnection === 'undefined') {
+          setHudLiveState('error', 'ERROR');
+          showHudError('WebRTC is unavailable in this browser.');
+          return;
+        }
+
+        closePeerConnection();
+        clearHudError();
+        setHudLiveState('connecting', 'CONNECTING');
+
+        const pc = new RTCPeerConnection({ iceServers: [] });
+        state.pc = pc;
+
+        const sender = pc.addTrack(state.videoTrack, state.stream);
+        state.videoSender = sender;
+        applySenderEncodingParams(sender, state.videoTrack);
+
+        const transceiver = pc.getTransceivers().find((tr) => tr.sender === sender);
+        if (transceiver) {
+          try {
+            transceiver.direction = 'sendonly';
+          } catch (_err) {
+            // Some browsers manage direction via createOffer.
+          }
+          preferVp8Codec(transceiver);
+        }
+
+        pc.addEventListener('connectionstatechange', () => {
+          if (state.pc !== pc) return;
+          if (pc.connectionState === 'connected') {
+            clearHudError();
+            setHudLiveState('live', 'LIVE');
+          } else if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+            setHudLiveState('error', 'RECONNECTING');
+            showHudError('Connection interrupted. Check that your phone and computer are on the same Wi-Fi.');
+          }
+        });
+
+        try {
+          const offer = await pc.createOffer({
+            offerToReceiveAudio: false,
+            offerToReceiveVideo: false,
+          });
+          await pc.setLocalDescription(offer);
+          await waitForIceGatheringComplete(pc, ICE_GATHER_TIMEOUT_MS);
+
+          const sdpOffer = pc.localDescription ? pc.localDescription.sdp : offer.sdp;
+          const resp = await fetch('/api/whip', {
+            method: 'POST',
+            headers: authHeaders({
+              'Content-Type': 'application/sdp',
+              'X-GreenCam-Orientation': state.lockedOrientation,
+              'X-GreenCam-Resolution': state.resolution,
+            }),
+            body: sdpOffer,
+          });
+
+          if (resp.status === 401) {
+            await stopStreaming(false);
+            setStatusPill('warn', 'Unpaired');
+            showPinError('Pairing session expired. Enter the PIN shown in GreenCam to reconnect.');
+            showView('pin');
+            return;
+          }
+
+          if (!resp.ok) {
+            throw new Error('Server rejected stream (HTTP ' + resp.status + ')');
+          }
+
+          const answerSdp = await resp.text();
+          if (state.pc !== pc) return;
+          await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
+          setHudLiveState('live', 'LIVE');
+          startStreamTimer();
+        } catch (err) {
+          if (state.pc !== pc) return;
+          setHudLiveState('error', 'ERROR');
+          showHudError('Unable to start WebRTC stream: ' + ((err && err.message) || 'network error'));
+        }
+      }
+
+      async function lockAndStart() {
+        if (state.ratioPollId) {
+          clearInterval(state.ratioPollId);
+          state.ratioPollId = 0;
+        }
+        state.lockedOrientation = detectOrientation();
+        state.isStreaming = true;
+        stripPinFromUrl();
+        syncFramingLabels();
+        showView('streaming');
+        showHud();
+
+        lockOrientationBestEffort(state.lockedOrientation);
+        requestFullscreenBestEffort();
+        await acquireWakeLock();
+        await startWhipStream();
+      }
+
+      async function stopStreaming(notifyServer) {
+        state.isStreaming = false;
+        clearHudFadeTimer();
+        stopStreamTimer();
+        setDimmed(false);
+        clearHudError();
+        closePeerConnection();
+        stopMediaStream();
+        await releaseWakeLock();
+        unlockOrientationBestEffort();
+        exitFullscreenBestEffort();
+
+        if (notifyServer && !IS_DEMO && state.authToken) {
+          fetch('/api/stop', {
+            method: 'POST',
+            headers: authHeaders(),
+          }).catch(() => {});
+        }
+
+        if (state.paired) {
+          showView('landing');
+        } else {
+          showView('pin');
+        }
+      }
+
+      // Wire events
+      el.pinForm.addEventListener('submit', (event) => {
+        event.preventDefault();
+        pairWithPin(el.pinInput.value);
+      });
+
+      el.pinInput.addEventListener('input', () => {
+        el.pinInput.value = el.pinInput.value.replace(/\D/g, '').slice(0, 6);
+      });
+
+      el.tileStream.addEventListener('click', () => {
+        openCameraPreview();
+      });
+
+      el.tileRemote.addEventListener('click', () => {
+        showView('remote');
+      });
+
+      el.remoteBackTopBtn.addEventListener('click', () => showView('landing'));
+      el.remoteBackBtn.addEventListener('click', () => showView('landing'));
+      el.remoteStreamBtn.addEventListener('click', () => openCameraPreview());
+
+      el.camErrBackBtn.addEventListener('click', () => showView('landing'));
+      el.camErrRetryBtn.addEventListener('click', () => openCameraPreview());
+
+      el.cameraVideo.addEventListener('loadedmetadata', updateDetectedOrientation);
+      el.cameraVideo.addEventListener('resize', updateDetectedOrientation);
+      if (screen.orientation && typeof screen.orientation.addEventListener === 'function') {
+        screen.orientation.addEventListener('change', () => {
+          if (state.view === 'framing') updateDetectedOrientation();
+        });
+      }
+      window.addEventListener('resize', () => {
+        if (state.view === 'framing') updateDetectedOrientation();
+      });
+      window.addEventListener('orientationchange', () => {
+        setTimeout(() => {
+          if (state.view === 'framing') updateDetectedOrientation();
+        }, 120);
+      });
+
+      el.preFlipBtn.addEventListener('click', () => flipCamera());
+      el.preQualityBtn.addEventListener('click', () => toggleResolution());
+      el.preFpsBtn.addEventListener('click', () => toggleFps());
+      el.lockCancelBtn.addEventListener('click', () => {
+        stopMediaStream();
+        showView('landing');
+      });
+      el.lockStartBtn.addEventListener('click', () => lockAndStart());
+
+      el.viewfinderTap.addEventListener('click', () => toggleHud());
+
+      el.hudFlipBtn.addEventListener('click', () => {
+        showHud();
+        flipCamera();
+      });
+      el.hudQualityBtn.addEventListener('click', () => {
+        showHud();
+        toggleResolution();
+      });
+      el.hudFpsBtn.addEventListener('click', () => {
+        showHud();
+        toggleFps();
+      });
+      el.hudDimBtn.addEventListener('click', () => setDimmed(true));
+      el.hudStopBtn.addEventListener('click', () => stopStreaming(true));
+      el.oledDimOverlay.addEventListener('click', () => setDimmed(false));
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && state.isStreaming && !state.wakeLock) {
+          acquireWakeLock();
+        }
+      });
+
+      window.addEventListener('pagehide', () => {
+        if (state.isStreaming) {
+          closePeerConnection();
+          stopMediaStream();
+        }
+      });
+
+      initLogo();
+      bootstrapPairing();
+    })();
+  </script>
+</body>
+</html>

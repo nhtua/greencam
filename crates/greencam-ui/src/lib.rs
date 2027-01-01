@@ -14,6 +14,10 @@
 //! `tests/ui_boundary_scan.rs` fails on any such import statement in the
 //! source tree.
 
+/// Embedded 128×128 RGBA app icon shared between the I/O bar and the
+/// companion webapp's `/logo.png` endpoint.
+pub const LOGO_ICON_PNG: &[u8] = include_bytes!("../assets/icon-128x128.png");
+
 pub mod app;
 pub mod surface;
 

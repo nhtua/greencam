@@ -334,6 +334,14 @@ pub trait PipelinePort {
     }
     /// Set shared matte contour smoothing / anti-aliasing strength (`0.0..=1.0`).
     fn set_matte_smooth(&mut self, _smooth: f32) {}
+    /// Live state of the Wi-Fi phone camera companion session, if active.
+    fn companion_state(&self) -> Option<greencam_companion::CompanionSessionState> {
+        None
+    }
+    /// Select the LAN IPv4 address used by the active companion pairing URL / ICE candidate.
+    fn select_companion_ip(&mut self, _ip: std::net::Ipv4Addr) {}
+    /// Regenerate the pairing PIN (invalidating the previous PIN and bearer token).
+    fn regenerate_companion_pin(&mut self) {}
 }
 
 /// Deterministic headless [`PipelinePort`] (spec §6.3): records every call
@@ -379,6 +387,12 @@ pub struct MockPipeline {
     pub plugin_diagnostics: Vec<PluginDiagnostics>,
     /// Canned control timing (ns) returned by [`PipelinePort::poll_control_timing_ns`].
     pub control_timing_ns: u32,
+    /// Canned companion state returned by [`PipelinePort::companion_state`].
+    pub companion_state: Option<greencam_companion::CompanionSessionState>,
+    /// Recorded [`PipelinePort::select_companion_ip`] calls.
+    pub companion_selected_ips: Vec<std::net::Ipv4Addr>,
+    /// Recorded [`PipelinePort::regenerate_companion_pin`] call count.
+    pub companion_regenerate_pin_calls: u64,
 }
 
 impl Default for MockPipeline {
@@ -410,6 +424,9 @@ impl Default for MockPipeline {
             reset_trapped_calls: Vec::new(),
             plugin_diagnostics: Vec::new(),
             control_timing_ns: 0,
+            companion_state: None,
+            companion_selected_ips: Vec::new(),
+            companion_regenerate_pin_calls: 0,
         }
     }
 }
@@ -478,5 +495,17 @@ impl PipelinePort for MockPipeline {
 
     fn poll_control_timing_ns(&self) -> u32 {
         self.control_timing_ns
+    }
+
+    fn companion_state(&self) -> Option<greencam_companion::CompanionSessionState> {
+        self.companion_state.clone()
+    }
+
+    fn select_companion_ip(&mut self, ip: std::net::Ipv4Addr) {
+        self.companion_selected_ips.push(ip);
+    }
+
+    fn regenerate_companion_pin(&mut self) {
+        self.companion_regenerate_pin_calls += 1;
     }
 }

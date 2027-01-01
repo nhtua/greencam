@@ -76,6 +76,8 @@ pub enum ViewportSource {
     Connecting,
     /// `"No camera connected — open Camera selector"`.
     NoCamera,
+    /// `"Waiting for camera to start"`.
+    WaitingForPhone,
 }
 
 /// Shell-supplied viewport state (mirror flags span the Look draft and the
@@ -95,6 +97,10 @@ pub struct ViewportCtx<'a> {
     pub compare_hold: bool,
     /// Cadence governor state for the toolbar pill.
     pub cadence: CadencePill,
+    /// Active output orientation (`16:9` for landscape, `9:16` for portrait).
+    pub output_orientation: greencam_core::OutputOrientation,
+    /// Active output resolution height in pixels (`360` / `720` / `1080`).
+    pub output_resolution: u32,
 }
 
 /// Finding 35: the well's ACTUAL draw-time flip — the flag every gizmo
@@ -130,6 +136,9 @@ pub struct ViewportOutput {
     /// out into — painted with `bg.viewport`, with the fitted output rect
     /// centered inside it (test seam: letterbox balance).
     pub stage: egui::Rect,
+    /// Set to `true` when the user clicks the reopen-QR button in
+    /// [`ViewportSource::WaitingForPhone`].
+    pub reopen_wifi_setup: bool,
 }
 
 impl Default for ViewportOutput {
@@ -137,6 +146,7 @@ impl Default for ViewportOutput {
         Self {
             video_well: None,
             stage: egui::Rect::NOTHING,
+            reopen_wifi_setup: false,
         }
     }
 }
@@ -162,10 +172,13 @@ pub fn viewport(
 ) -> ViewportOutput {
     let outer_rect = ui.available_rect_before_wrap();
     let container_rect = outer_rect.shrink(VIEWPORT_CONTAINER_MARGIN);
-    let (well_rect, stage_rect) = if container_rect.width() > 2.0 && container_rect.height() > 2.0 {
+    let (well_rect, stage_rect, reopen_wifi_setup) = if container_rect.width() > 2.0
+        && container_rect.height() > 2.0
+    {
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(container_rect));
         viewport_toolbar(&mut inner, strings, ctx, out);
-        let (well_rect, stage_rect, response) = video_well(&mut inner, strings, vm, ctx, out);
+        let (well_rect, stage_rect, response, reopen_wifi_setup) =
+            video_well(&mut inner, strings, vm, ctx, out);
         let mirrored = display_mirrored(ctx.mirror_preview, ctx.mirror_output, ctx.compare_hold);
         if let Some(rect) = well_rect {
             gizmo_overlay(&mut inner, strings, vm, rect, mirrored, response, out);
@@ -187,19 +200,21 @@ pub fn viewport(
             egui::Stroke::new(hairline, theme::BORDER_SUBTLE),
             egui::StrokeKind::Inside,
         );
-        (well_rect, stage_rect)
+        (well_rect, stage_rect, reopen_wifi_setup)
     } else {
         viewport_toolbar(ui, strings, ctx, out);
-        let (well_rect, stage_rect, response) = video_well(ui, strings, vm, ctx, out);
+        let (well_rect, stage_rect, response, reopen_wifi_setup) =
+            video_well(ui, strings, vm, ctx, out);
         let mirrored = display_mirrored(ctx.mirror_preview, ctx.mirror_output, ctx.compare_hold);
         if let Some(rect) = well_rect {
             gizmo_overlay(ui, strings, vm, rect, mirrored, response, out);
         }
-        (well_rect, stage_rect)
+        (well_rect, stage_rect, reopen_wifi_setup)
     };
     ViewportOutput {
         video_well: well_rect,
         stage: stage_rect,
+        reopen_wifi_setup,
     }
 }
 
@@ -276,6 +291,19 @@ fn viewport_toolbar(
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 cadence_pill(ui, strings, ctx.cadence);
+                let ratio = match ctx.output_orientation {
+                    greencam_core::OutputOrientation::Landscape => "16:9",
+                    greencam_core::OutputOrientation::Portrait => "9:16",
+                };
+                let meta = format!("· {ratio} · {}p", ctx.output_resolution);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(meta)
+                            .color(theme::TEXT_SECONDARY)
+                            .font(theme::mono_font()),
+                    )
+                    .truncate(),
+                );
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = theme::spacing::SM;
@@ -428,7 +456,7 @@ fn video_well(
     _vm: &UiViewModel,
     ctx: &ViewportCtx<'_>,
     _out: &mut PanelOut,
-) -> (Option<egui::Rect>, egui::Rect, egui::Response) {
+) -> (Option<egui::Rect>, egui::Rect, egui::Response, bool) {
     let available = ui.available_size();
     let (width, height) = match ctx.source {
         ViewportSource::Live(preview) => (
@@ -468,6 +496,7 @@ fn video_well(
     // well-relative, so centering preserves their alignment.
     let response = ui.interact(fitted, well_key(), egui::Sense::click_and_drag());
 
+    let mut reopen_wifi_setup = false;
     match ctx.source {
         ViewportSource::Live(preview) => {
             // Zero-copy preview quad: the renderer resolves
@@ -475,12 +504,13 @@ fn video_well(
             // bind groups (per-draw UV mirror via
             // `EguiWgpu31Renderer::set_preview_mirror`) — the panel only
             // places the image; zero GPU passes here.
+            let image_size = fitted.shrink(hairline).size();
             let image =
                 egui::Image::new(egui::ImageSource::Texture(egui::load::SizedTexture::new(
                     preview.texture_id,
                     egui::vec2(preview.width as f32, preview.height as f32),
                 )))
-                .max_size(fitted.size());
+                .fit_to_exact_size(image_size);
             response.widget_info(|| {
                 let mirrored = if ctx.mirror_preview {
                     format!(", {}", strings.get(StrKey::A11yMirroredSuffix))
@@ -521,6 +551,36 @@ fn video_well(
                 theme::TEXT_MUTED,
             );
         }
+        ViewportSource::WaitingForPhone => {
+            let center = fitted.center();
+            painter.text(
+                egui::pos2(center.x, center.y - theme::spacing::LG),
+                egui::Align2::CENTER_CENTER,
+                strings.get(StrKey::PlaceholderWaitingForCamera),
+                theme::body_font(),
+                theme::TEXT_MUTED,
+            );
+            let btn_rect = egui::Rect::from_min_size(
+                egui::pos2(fitted.left(), center.y),
+                egui::vec2(fitted.width().max(1.0), theme::MIN_HIT_TARGET),
+            );
+            let btn = egui::Button::new(
+                egui::RichText::new(strings.get(StrKey::WifiShowQrButton))
+                    .font(theme::body_font())
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .fill(theme::BG_SURFACE)
+            .stroke(egui::Stroke::new(hairline, theme::BORDER_STRONG))
+            .min_size(egui::vec2(0.0, theme::MIN_HIT_TARGET));
+            let mut btn_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(btn_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Center)),
+            );
+            if btn_ui.add(btn).clicked() {
+                reopen_wifi_setup = true;
+            }
+        }
     }
 
     // Finding 35: the ACTUAL guide drawing (ui-ux §4.4) — rule-of-thirds +
@@ -550,7 +610,7 @@ fn video_well(
         );
     }
 
-    (Some(fitted), stage_rect, response)
+    (Some(fitted), stage_rect, response, reopen_wifi_setup)
 }
 
 /// Stable interaction key for the centered well (allowlisted non-displayed
@@ -893,6 +953,8 @@ mod tests {
                             fps: 59.8,
                             frame_ms: 6.2,
                         },
+                        output_orientation: greencam_core::OutputOrientation::Landscape,
+                        output_resolution: 720,
                     };
                     for (width, height) in testutil::SIZES {
                         for scale in testutil::SCALES {
@@ -1071,6 +1133,8 @@ mod tests {
             mirror_output: false,
             compare_hold: false,
             cadence: CadencePill::Idle,
+            output_orientation: greencam_core::OutputOrientation::Landscape,
+            output_resolution: 720,
         };
         assert_ne!(ctx_divergent.mirror_preview, ctx_divergent.mirror_output);
         let ctx_agreeing = ViewportCtx {
@@ -1079,6 +1143,8 @@ mod tests {
             mirror_output: true,
             compare_hold: false,
             cadence: CadencePill::Idle,
+            output_orientation: greencam_core::OutputOrientation::Landscape,
+            output_resolution: 720,
         };
         assert_eq!(ctx_agreeing.mirror_preview, ctx_agreeing.mirror_output);
     }
@@ -1104,6 +1170,8 @@ mod tests {
                 mirror_output: false,
                 compare_hold: false,
                 cadence: CadencePill::Idle,
+                output_orientation: greencam_core::OutputOrientation::Landscape,
+                output_resolution: 720,
             };
             let output = testutil::headless_in(&ctx, 1280.0, 720.0, 1.0, Vec::new(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
@@ -1172,6 +1240,8 @@ mod tests {
                     mirror_output: false,
                     compare_hold: false,
                     cadence: CadencePill::Idle,
+                    output_orientation: greencam_core::OutputOrientation::Landscape,
+                    output_resolution: 720,
                 };
                 let mut captured: Option<egui::Rect> = None;
                 let mut out = PanelOut::default();
@@ -1233,6 +1303,8 @@ mod tests {
             mirror_output: false,
             compare_hold: false,
             cadence: CadencePill::Idle,
+            output_orientation: greencam_core::OutputOrientation::Landscape,
+            output_resolution: 720,
         };
         let egui_ctx = egui::Context::default();
         crate::frontend::egui::theme::apply(&egui_ctx);
@@ -1342,6 +1414,8 @@ mod tests {
             mirror_output: false,
             compare_hold: false,
             cadence: CadencePill::Idle,
+            output_orientation: greencam_core::OutputOrientation::Landscape,
+            output_resolution: 720,
         };
         for (width, height) in [(1440.0, 900.0), (932.0, 618.0)] {
             let mut out = PanelOut::default();
@@ -1388,6 +1462,8 @@ mod tests {
             mirror_output: false,
             compare_hold: false,
             cadence: CadencePill::Idle,
+            output_orientation: greencam_core::OutputOrientation::Landscape,
+            output_resolution: 720,
         };
         let mut output = ViewportOutput::default();
         let mut out = PanelOut::default();
@@ -1402,5 +1478,179 @@ mod tests {
             strip_h >= CAPTION_HEIGHT_PX - 0.5,
             "divergent caption strip must be >= {CAPTION_HEIGHT_PX}px below well, got {strip_h}px"
         );
+    }
+
+    #[test]
+    fn waiting_for_phone_renders_and_tracks_reopen_button() {
+        let strings = StringTable::new();
+        let source = ViewportSource::WaitingForPhone;
+        let view_ctx = ViewportCtx {
+            source: &source,
+            mirror_preview: false,
+            mirror_output: false,
+            compare_hold: false,
+            cadence: CadencePill::Idle,
+            output_orientation: greencam_core::OutputOrientation::Landscape,
+            output_resolution: 720,
+        };
+        let egui_ctx = egui::Context::default();
+        crate::frontend::egui::theme::apply(&egui_ctx);
+        egui_ctx.enable_accesskit();
+
+        let mut output = ViewportOutput::default();
+        let mut out = PanelOut::default();
+        let frame = testutil::headless_in(&egui_ctx, 1280.0, 720.0, 1.0, Vec::new(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                output = viewport(ui, &strings, &UiViewModel::default(), &view_ctx, &mut out);
+            });
+        });
+        assert!(output.video_well.is_some());
+        assert!(!output.reopen_wifi_setup);
+
+        let qr_label = strings.get(StrKey::WifiShowQrButton);
+        let btn_rect = node_rect(&frame, egui::accesskit::Role::Button, qr_label)
+            .expect("WaitingForPhone renders reopen-QR button");
+
+        let mut clicked_output = ViewportOutput::default();
+        let _ = testutil::headless_in(
+            &egui_ctx,
+            1280.0,
+            720.0,
+            1.0,
+            testutil::pointer_click(btn_rect.center()),
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    clicked_output = viewport(
+                        ui,
+                        &strings,
+                        &UiViewModel::default(),
+                        &view_ctx,
+                        &mut PanelOut::default(),
+                    );
+                });
+            },
+        );
+        assert!(clicked_output.reopen_wifi_setup);
+    }
+
+    #[test]
+    fn small_preview_upscales_to_fill_fitted_viewport() {
+        let strings = StringTable::new();
+        let tex_id = egui::TextureId::User(1);
+        let live = ViewportSource::Live(ViewportPreview {
+            texture_id: tex_id,
+            width: 426,
+            height: 240,
+        });
+        let view_ctx = ViewportCtx {
+            source: &live,
+            mirror_preview: false,
+            mirror_output: false,
+            compare_hold: false,
+            cadence: CadencePill::Live {
+                fps: 30.0,
+                frame_ms: 8.0,
+            },
+            output_orientation: greencam_core::OutputOrientation::Landscape,
+            output_resolution: 720,
+        };
+        let mut output = ViewportOutput::default();
+        let frame = testutil::headless(1280.0, 720.0, 1.0, Vec::new(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                output = viewport(
+                    ui,
+                    &strings,
+                    &UiViewModel::default(),
+                    &view_ctx,
+                    &mut PanelOut::default(),
+                );
+            });
+        });
+        let well = output.video_well.expect("fitted video well");
+        let expected = well.shrink(theme::physical_hairline(1.0, 1.0));
+        let quad = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(rect_shape)
+                    if rect_shape
+                        .brush
+                        .as_ref()
+                        .is_some_and(|b| b.fill_texture_id == tex_id) =>
+                {
+                    Some(rect_shape.rect)
+                }
+                egui::Shape::Mesh(mesh) if mesh.texture_id == tex_id => Some(mesh.calc_bounds()),
+                _ => None,
+            })
+            .expect("live preview quad");
+        assert!(
+            quad.width() > 900.0 && quad.height() > 500.0,
+            "426x240 preview must upscale beyond native size, got {quad:?}"
+        );
+        let aspect = quad.width() / quad.height();
+        assert!(
+            (aspect - 426.0 / 240.0).abs() < 0.005,
+            "preview must preserve exact source aspect ratio (got {aspect:.4})"
+        );
+        assert!(
+            (quad.height() - expected.height()).abs() < 1.0
+                && (quad.width() - expected.width()).abs() < 3.0,
+            "preview quad {quad:?} must fill fitted rect {expected:?}"
+        );
+    }
+
+    #[test]
+    fn toolbar_displays_output_ratio_and_resolution_metadata() {
+        let strings = StringTable::new();
+        let source = ViewportSource::Connecting;
+        for (orientation, res, expected) in [
+            (
+                greencam_core::OutputOrientation::Landscape,
+                720,
+                "· 16:9 · 720p",
+            ),
+            (
+                greencam_core::OutputOrientation::Portrait,
+                1080,
+                "· 9:16 · 1080p",
+            ),
+            (
+                greencam_core::OutputOrientation::Landscape,
+                360,
+                "· 16:9 · 360p",
+            ),
+        ] {
+            let egui_ctx = egui::Context::default();
+            crate::frontend::egui::theme::apply(&egui_ctx);
+            egui_ctx.enable_accesskit();
+            let view_ctx = ViewportCtx {
+                source: &source,
+                mirror_preview: false,
+                mirror_output: false,
+                compare_hold: false,
+                cadence: CadencePill::Live {
+                    fps: 30.0,
+                    frame_ms: 6.0,
+                },
+                output_orientation: orientation,
+                output_resolution: res,
+            };
+            let frame = testutil::headless_in(&egui_ctx, 1280.0, 720.0, 1.0, Vec::new(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = viewport(
+                        ui,
+                        &strings,
+                        &UiViewModel::default(),
+                        &view_ctx,
+                        &mut PanelOut::default(),
+                    );
+                });
+            });
+            assert!(
+                node_rect(&frame, egui::accesskit::Role::Label, expected).is_some(),
+                "expected toolbar metadata label {expected:?}"
+            );
+        }
     }
 }

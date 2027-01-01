@@ -56,7 +56,8 @@ use std::fmt;
 
 use greencam_core::{
     layer::{
-        AspectMode, BlendMode, LayerKind, LayerScope, ModelInputPreset, OutputPreset, PassScale,
+        AspectMode, BlendMode, LayerKind, LayerScope, ModelInputPreset, OutputOrientation,
+        OutputPreset, PassScale,
     },
     HostError, MatteChannelFrame, ModelInputFrame, PipelineConfig, PipelineError, StageTimingRing,
     TripleConsumer, TripleProducer,
@@ -146,6 +147,7 @@ struct OverlayReg {
 /// (frame_loop cuts it into every frame), never sync-consumed.
 struct PipelineStructureKey {
     output_preset: OutputPreset,
+    output_orientation: OutputOrientation,
     aspect_mode: AspectMode,
     mirror_output: bool,
     /// `config.matte_edge.feather_px` clamped to 0..=32 — the exact value the
@@ -174,6 +176,7 @@ impl PipelineStructureKey {
     fn from_config(config: &PipelineConfig) -> Self {
         Self {
             output_preset: config.output_preset,
+            output_orientation: config.output_orientation,
             aspect_mode: config.aspect_mode,
             mirror_output: config.mirror_output,
             matte_feather_px: config.matte_edge.feather_px.min(32),
@@ -199,6 +202,7 @@ impl PipelineStructureKey {
     /// `sync_pipelines` must NOT run.
     fn matches(&self, config: &PipelineConfig) -> bool {
         self.output_preset == config.output_preset
+            && self.output_orientation == config.output_orientation
             && self.aspect_mode == config.aspect_mode
             && self.mirror_output == config.mirror_output
             && self.matte_feather_px == config.matte_edge.feather_px.min(32)
@@ -940,13 +944,13 @@ impl RenderEngine {
                 self.targets_installed = true;
                 self.target_generation += 1;
             }
-            // An output_preset change recreates the ping-pong targets inside
-            // `sync_pipelines` — bump the epoch the UI presenter keys on.
-            if self
-                .structure_key
-                .as_ref()
-                .is_some_and(|key| key.output_preset != config.output_preset)
-            {
+            // An output_preset or output_orientation change recreates the
+            // ping-pong targets inside `sync_pipelines` — bump the epoch the
+            // UI presenter keys on.
+            if self.structure_key.as_ref().is_some_and(|key| {
+                key.output_preset != config.output_preset
+                    || key.output_orientation != config.output_orientation
+            }) {
                 self.target_generation += 1;
                 // Finding 28: the replaced targets' cached pack passes must
                 // not be retained — invalidate, and prebuild the stable
@@ -1003,7 +1007,7 @@ impl RenderEngine {
             |enc, tex_a_view| {
                 if let (Some(ai), Some(meta)) = (ai_opt, meta) {
                     if config.effective_requires_any_capability() {
-                        let output_dims = config.output_preset.dimensions();
+                        let output_dims = config.output_dimensions();
                         if ai.pipeline.encode_downscale(
                             enc,
                             tex_a_view,
@@ -2459,5 +2463,20 @@ mod tests {
             engine.overlays[1].as_ref().map(|reg| reg.handle),
             Some(r1_after)
         );
+    }
+
+    #[test]
+    fn pipeline_structure_key_detects_orientation_flip_at_same_preset() {
+        let mut cfg = passthrough_config();
+        let key = PipelineStructureKey::from_config(&cfg);
+        assert!(key.matches(&cfg));
+
+        cfg.output_orientation = OutputOrientation::Portrait;
+        assert!(!key.matches(&cfg));
+
+        let portrait_key = PipelineStructureKey::from_config(&cfg);
+        assert!(portrait_key.matches(&cfg));
+        assert_eq!(portrait_key.output_preset, key.output_preset);
+        assert_ne!(portrait_key.output_orientation, key.output_orientation);
     }
 }

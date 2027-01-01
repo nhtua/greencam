@@ -32,7 +32,7 @@ pub const IO_BAR_HEIGHT: f32 = 48.0;
 const LOGO_SLOT_SIZE: f32 = 32.0;
 
 /// Embedded 128×128 RGBA app icon for the leading I/O-bar logo slot.
-const LOGO_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icon-128x128.png");
+use crate::LOGO_ICON_PNG;
 /// GitHub Issues URL opened by the top-bar Menu → Help item.
 const HELP_ISSUES_URL: &str = "https://github.com/nhtua/greencam/issues";
 

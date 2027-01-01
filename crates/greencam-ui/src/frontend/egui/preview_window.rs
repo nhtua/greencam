@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::num::NonZeroU64;
 
-use greencam_core::OutputPreset;
+use greencam_core::{OutputOrientation, OutputPreset};
 use greencam_gpu::compositor::PreviewSlot;
 use wgpu::{CommandEncoder, Device, Queue, TextureFormat, TextureView};
 use winit::dpi::LogicalSize;
@@ -15,7 +15,7 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowAttributes};
 
 use crate::app::preview_window::{
-    initial_window_size_or_preset, popup_fit_transform, PREVIEW_WINDOW_TITLE,
+    initial_window_size_or_preset_for, popup_fit_transform, PREVIEW_WINDOW_TITLE,
 };
 use crate::surface::{
     PresenterError, PresenterPort, PreviewPresenter, SurfaceApi, SurfaceFactory, UiRendererBackend,
@@ -47,12 +47,13 @@ impl PreviewWindow {
         device: &Device,
         queue: &Queue,
         preset: OutputPreset,
+        orientation: OutputOrientation,
     ) -> Result<Self, String> {
         let monitor = event_loop.primary_monitor().map(|monitor| {
             let size = monitor.size().to_logical::<u32>(monitor.scale_factor());
             (size.width, size.height)
         });
-        let size = initial_window_size_or_preset(preset, monitor);
+        let size = initial_window_size_or_preset_for(preset, orientation, monitor);
         let attrs = WindowAttributes::default()
             .with_title(PREVIEW_WINDOW_TITLE)
             .with_inner_size(LogicalSize::new(f64::from(size.0), f64::from(size.1)))

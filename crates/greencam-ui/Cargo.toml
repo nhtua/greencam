@@ -27,10 +27,11 @@ all = { level = "warn", priority = -1 }
 # (enforced by tests/ui_boundary_scan.rs).
 [features]
 default = ["frontend-egui"]
-frontend-egui = ["dep:egui", "dep:egui-winit", "dep:winit", "dep:rfd"]
+frontend-egui = ["dep:egui", "dep:egui-winit", "dep:winit", "dep:rfd", "dep:qrcode"]
 
 [dependencies]
 greencam-core = { path = "../greencam-core" }
+greencam-companion = { path = "../greencam-companion" }
 greencam-ai = { path = "../greencam-ai" }
 greencam-gpu = { path = "../greencam-gpu" }
 greencam-plugin = { path = "../greencam-plugin" }
@@ -63,6 +64,7 @@ winit = { version = "0.30", optional = true }
 # `xdg-portal`; `tokio` forwards to `ashpd/tokio` (zbus is already in the
 # graph via ashpd) and tokio 1.54 is already locked → zero new crates.
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"], optional = true }
+qrcode = { version = "0.14", default-features = false, optional = true }
 
 [dev-dependencies]
 criterion = "0.7"

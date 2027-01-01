@@ -4,7 +4,7 @@
 //! supplies `HostPlatform` and monitor/frame dimensions; the frontend supplies
 //! presentability and coalesced frame-ready state.
 
-use greencam_core::{AspectMode, HostPlatform, OutputPreset};
+use greencam_core::{AspectMode, HostPlatform, OutputOrientation, OutputPreset};
 use greencam_gpu::compositor::PreviewSlot;
 use greencam_gpu::targets::compute_aspect_uv_scale_offset;
 
@@ -20,14 +20,18 @@ pub const fn uses_preview_window_output(platform: HostPlatform, has_vcam_sink: b
     matches!(platform, HostPlatform::MacOs) && !has_vcam_sink
 }
 
-/// Initial logical popup size for an output preset and primary monitor.
+/// Initial logical popup size for an output preset, orientation, and primary monitor.
 ///
 /// The preset is reduced uniformly when necessary to fit within 80% of the
 /// monitor in both dimensions. Integer rounding is down so the result never
 /// exceeds the clamp. `None` means the monitor has no usable 80% area.
 #[must_use]
-pub fn initial_window_size(preset: OutputPreset, monitor: (u32, u32)) -> Option<(u32, u32)> {
-    let (source_w, source_h) = preset.dimensions();
+pub fn initial_window_size_for(
+    preset: OutputPreset,
+    orientation: OutputOrientation,
+    monitor: (u32, u32),
+) -> Option<(u32, u32)> {
+    let (source_w, source_h) = preset.dimensions_for(orientation);
     let max_w = monitor.0 as u64 * 80 / 100;
     let max_h = monitor.1 as u64 * 80 / 100;
     if max_w == 0 || max_h == 0 {
@@ -48,18 +52,36 @@ pub fn initial_window_size(preset: OutputPreset, monitor: (u32, u32)) -> Option<
     }
 }
 
-/// Initial popup size, using the preset unchanged when no monitor is usable.
+/// Initial logical popup size for a landscape output preset and primary monitor.
+#[must_use]
+pub fn initial_window_size(preset: OutputPreset, monitor: (u32, u32)) -> Option<(u32, u32)> {
+    initial_window_size_for(preset, OutputOrientation::Landscape, monitor)
+}
+
+/// Initial popup size for an output preset and orientation, using the preset
+/// unchanged when no monitor is usable.
 ///
 /// A missing monitor means there is no clamp bound; it must not be replaced
 /// with the preset dimensions and then clamped to 80% of themselves.
+#[must_use]
+pub fn initial_window_size_or_preset_for(
+    preset: OutputPreset,
+    orientation: OutputOrientation,
+    monitor: Option<(u32, u32)>,
+) -> (u32, u32) {
+    monitor
+        .and_then(|monitor| initial_window_size_for(preset, orientation, monitor))
+        .unwrap_or_else(|| preset.dimensions_for(orientation))
+}
+
+/// Initial popup size for a landscape output preset, using the preset unchanged
+/// when no monitor is usable.
 #[must_use]
 pub fn initial_window_size_or_preset(
     preset: OutputPreset,
     monitor: Option<(u32, u32)>,
 ) -> (u32, u32) {
-    monitor
-        .and_then(|monitor| initial_window_size(preset, monitor))
-        .unwrap_or_else(|| preset.dimensions())
+    initial_window_size_or_preset_for(preset, OutputOrientation::Landscape, monitor)
 }
 
 /// Additional horizontal flip required by the popup's output orientation.
@@ -139,4 +161,42 @@ pub const fn popup_presents_repaint(
     presentable: bool,
 ) -> bool {
     repaint && live && !minimized && presentable
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portrait_initial_window_size_preserves_aspect_and_clamps_to_monitor() {
+        let size = initial_window_size_for(
+            OutputPreset::P720,
+            OutputOrientation::Portrait,
+            (1920, 1080),
+        )
+        .expect("usable monitor yields portrait popup size");
+        assert_eq!(size, (486, 864));
+        assert!(size.1 <= 864);
+        assert_eq!(size.0 as u64 * 16, size.1 as u64 * 9);
+        assert_eq!(
+            initial_window_size_or_preset_for(
+                OutputPreset::P720,
+                OutputOrientation::Portrait,
+                None
+            ),
+            (720, 1280)
+        );
+        assert_eq!(
+            initial_window_size(OutputPreset::P720, (1920, 1080)),
+            initial_window_size_for(
+                OutputPreset::P720,
+                OutputOrientation::Landscape,
+                (1920, 1080)
+            )
+        );
+        assert_eq!(
+            initial_window_size_or_preset(OutputPreset::P720, None),
+            (1280, 720)
+        );
+    }
 }

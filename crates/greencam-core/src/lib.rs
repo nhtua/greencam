@@ -40,7 +40,7 @@ pub use inference::{
 };
 pub use layer::{
     AspectMode, BlendMode, LayerInstance, LayerKind, LayerScope, MatteEdge, MatteEdgeBand,
-    ModelInputPreset, OutputPreset, ParamValue, PassScale, PipelineConfig,
+    ModelInputPreset, OutputOrientation, OutputPreset, ParamValue, PassScale, PipelineConfig,
 };
 pub use logging::{LogChannel, LogConfigSnapshot, LogEntry, LogLevel, MAX_LOG_ENTRIES};
 pub use mailbox::{

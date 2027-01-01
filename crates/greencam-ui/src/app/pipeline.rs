@@ -60,6 +60,10 @@ use greencam_ai::catalog::DOWNLOADABLE_CATALOG;
 use greencam_ai::channel::{ai_channel_bus, capability_bit, AiChannelBus};
 use greencam_ai::engine::{InferenceEngine, ModelReloadKey};
 use greencam_ai::manager::{DownloadEvent, ModelManager};
+use greencam_companion::{
+    open_companion_capture, CompanionConfig, CompanionSessionHandle, CompanionSessionState,
+    DEFAULT_COMPANION_PORT, WIFI_CAMERA_DEVICE_ID,
+};
 use greencam_core::{
     triple_mailbox_with, BlendMode, CapabilityId, Capture, CaptureReq, FrameContext, FrameLayout,
     HostError, LayerKind, ModelInputFrame, ModelInputPreset, ParamValue, PermissionState,
@@ -77,7 +81,7 @@ use greencam_gpu::texture::{
 };
 use greencam_gpu::{
     CaptureIngestWriter, FilterPluginShaderDesc, GpuContext, GpuInitError, IngestError,
-    IngestPipeline,
+    IngestPipeline, UnpackInputFormat,
 };
 use greencam_io::host::OpenedCapture;
 use greencam_io::preview::OutputRouter;
@@ -138,10 +142,16 @@ impl fmt::Display for SessionError {
 
 impl std::error::Error for SessionError {}
 
+/// Minimum staging size for Wi-Fi companion frames (1920x1080 I420).
+const WIFI_CAMERA_MAX_FRAME_BYTES: usize = 1920 * 1080 * 3 / 2;
+
 /// UI thread → Capture Thread control messages.
 enum CaptureThreadCmd {
-    /// Hand off the fresh writer after [`PipelinePort::reconfigure_capture`].
-    NewWriter(CaptureIngestWriter),
+    /// Hand off the fresh writer after [`PipelinePort::reconfigure_capture`] or geometry change.
+    NewWriter {
+        writer: CaptureIngestWriter,
+        dims: (u32, u32),
+    },
     /// Finding 9: reopen the device with this request. The Capture Thread owns
     /// the open (worker-side blocking I/O) and reports the negotiated layout or
     /// the failure back over [`CaptureStatus`]. `epoch` tags the request so a
@@ -157,7 +167,6 @@ enum CaptureThreadCmd {
 /// Capture Thread → UI thread reopen reports (finding 9). Consumed at the
 /// `tick_render` boundary; the UI applies the fresh negotiated layout or the
 /// named failure state, keyed by the request `epoch`.
-#[derive(Debug)]
 enum CaptureStatus {
     /// The reopen succeeded; `layout` is the newly negotiated geometry and
     /// `wire_format` the codec the device actually negotiated (finding 17 —
@@ -165,7 +174,11 @@ enum CaptureStatus {
     Reopened {
         layout: FrameLayout,
         wire_format: Option<RawCaptureFormat>,
+        companion_handle: Option<Arc<CompanionSessionHandle>>,
     },
+    /// A live stream (e.g. Wi-Fi phone camera) changed frame dimensions mid-session.
+    /// Capture writes are paused until the UI rebuilds ingest and replies `NewWriter`.
+    GeometryChanged { layout: FrameLayout },
     /// The reopen's `open_capture` failed; the old device keeps running.
     OpenFailed { epoch: u64, err: HostError },
     /// Finding 18: the capture device disconnected/gone mid-stream. Polling
@@ -175,6 +188,37 @@ enum CaptureStatus {
     DeviceDisconnected { err: HostError },
     /// Capture was intentionally disconnected for power saving (tray toggle).
     Disconnected,
+}
+
+impl fmt::Debug for CaptureStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Reopened {
+                layout,
+                wire_format,
+                companion_handle,
+            } => f
+                .debug_struct("Reopened")
+                .field("layout", layout)
+                .field("wire_format", wire_format)
+                .field("has_companion", &companion_handle.is_some())
+                .finish(),
+            Self::GeometryChanged { layout } => f
+                .debug_struct("GeometryChanged")
+                .field("layout", layout)
+                .finish(),
+            Self::OpenFailed { epoch, err } => f
+                .debug_struct("OpenFailed")
+                .field("epoch", epoch)
+                .field("err", err)
+                .finish(),
+            Self::DeviceDisconnected { err } => f
+                .debug_struct("DeviceDisconnected")
+                .field("err", err)
+                .finish(),
+            Self::Disconnected => write!(f, "Disconnected"),
+        }
+    }
 }
 
 /// Finding 18: house remediation for a PROBED (pre-open) camera permission
@@ -207,13 +251,58 @@ fn refresh_runtime_library_hint(lookup: impl FnOnce() -> Option<PathBuf>) -> Opt
     path
 }
 
+fn is_wifi_camera_id(device_id: Option<&str>) -> bool {
+    device_id == Some(WIFI_CAMERA_DEVICE_ID)
+}
+
+fn companion_data_dir() -> PathBuf {
+    directories::ProjectDirs::from(
+        greencam_core::APP_DIRS_ID.0,
+        greencam_core::APP_DIRS_ID.1,
+        greencam_core::APP_DIRS_ID.2,
+    )
+    .map(|dirs| dirs.data_local_dir().join("companion"))
+    .unwrap_or_else(|| std::env::temp_dir().join("greencam-companion"))
+}
+
+fn open_capture_or_companion(
+    req: CaptureReq,
+    companion_dir_override: Option<&Path>,
+) -> Result<(OpenedCapture, Option<Arc<CompanionSessionHandle>>), HostError> {
+    if is_wifi_camera_id(req.device_id.as_deref()) {
+        let data_dir = companion_dir_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(companion_data_dir);
+        let config = CompanionConfig {
+            logo_png: crate::LOGO_ICON_PNG,
+            data_dir,
+            preferred_port: DEFAULT_COMPANION_PORT,
+            restrict_key_perms: Some(greencam_io::host::restrict_private_file_permissions),
+        };
+        let opened = open_companion_capture(config, req)?;
+        return Ok((
+            OpenedCapture {
+                capture: opened.capture,
+                layout: opened.layout,
+                device_id: Some(WIFI_CAMERA_DEVICE_ID.to_owned()),
+                wire_format: None,
+            },
+            Some(opened.handle),
+        ));
+    }
+    open_capture(req).map(|opened| (opened, None))
+}
+
 /// Finding 18: probe camera permission BEFORE the first open (06 §6 / §9.1),
 /// so a denial surfaces the named [`HostError::PermissionDenied`] state
 /// instead of an open attempt that aborts startup. `None` = proceed;
-/// `Some` = the named error to surface. The mock device requires no permission
-/// step ([`open_capture`] contract), so it never blocks.
+/// `Some` = the named error to surface. The mock device and Wi-Fi companion
+/// require no local OS camera permission step, so they never block.
 fn permission_block(req: &CaptureReq) -> Option<HostError> {
-    if req.device_id.as_deref() == Some(MOCK_DEVICE_ID) {
+    if matches!(
+        req.device_id.as_deref(),
+        Some(MOCK_DEVICE_ID) | Some(WIFI_CAMERA_DEVICE_ID)
+    ) {
         return None;
     }
     if let PermissionState::Denied(denied_by) = probe_capture_permission() {
@@ -232,6 +321,17 @@ fn open_checked(req: CaptureReq) -> Result<OpenedCapture, HostError> {
         return Err(err);
     }
     open_capture(req)
+}
+
+/// Like [`open_checked`], also opening `greencam-companion` for [`WIFI_CAMERA_DEVICE_ID`].
+fn open_checked_with_companion(
+    req: CaptureReq,
+    companion_dir_override: Option<&Path>,
+) -> Result<(OpenedCapture, Option<Arc<CompanionSessionHandle>>), HostError> {
+    if let Some(err) = permission_block(&req) {
+        return Err(err);
+    }
+    open_capture_or_companion(req, companion_dir_override)
 }
 
 /// Task 16b: the capture a windowed startup session is built on.
@@ -259,7 +359,10 @@ fn plan_startup_capture(
         reopen: None,
         surfaced: None,
     };
-    if req.device_id.as_deref() == Some(MOCK_DEVICE_ID) {
+    if matches!(
+        req.device_id.as_deref(),
+        Some(MOCK_DEVICE_ID) | Some(WIFI_CAMERA_DEVICE_ID)
+    ) {
         return open(req).map(direct);
     }
     let mock = CaptureReq {
@@ -312,6 +415,18 @@ struct CachedAsset {
     delays_ms: Vec<u32>,
     /// `true` for multi-layer GIFs; drives [`select_gif_slice`] animation.
     animated: bool,
+    /// Decoded texture width in pixels (metadata aspect ratio source).
+    width: u32,
+    /// Decoded texture height in pixels (metadata aspect ratio source).
+    height: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedOverlay {
+    slot: u32,
+    array_slice: u32,
+    width: u32,
+    height: u32,
 }
 
 /// A requested-but-not-yet-registered asset, keyed by its texture slot index.
@@ -600,6 +715,8 @@ pub struct PipelineSession {
     capture_paused: bool,
     /// Latest reopen outcome for the windowed shell (tray Turn-on feedback).
     last_capture_open_event: Option<Result<(), HostError>>,
+    /// Active Wi-Fi phone camera companion handle (`None` for non-Wi-Fi devices).
+    companion_handle: Option<Arc<CompanionSessionHandle>>,
 
     // --- Output Thread ---
     output_cmd_tx: Sender<OutputThreadCmd>,
@@ -737,10 +854,16 @@ impl PipelineSession {
         // Finding 18: probe permission BEFORE opening (06 §6 / §9.1) — a
         // denial surfaces the named PermissionDenied state instead of an open
         // attempt that aborts startup.
-        let opened = open_checked(req).map_err(SessionError::Capture)?;
+        let companion_dir_override = base_url_override
+            .is_some()
+            .then(|| user_plugins_dir.join(".companion"));
+        let (opened, companion_handle) =
+            open_checked_with_companion(req, companion_dir_override.as_deref())
+                .map_err(SessionError::Capture)?;
         Self::from_opened(
             plugin_dirs,
             opened,
+            companion_handle,
             wake,
             ctx,
             user_plugins_dir,
@@ -759,10 +882,43 @@ impl PipelineSession {
         wake: Option<Box<dyn Fn() + Send + Sync>>,
         ctx: GpuContext,
     ) -> Result<Self, SessionError> {
-        let startup = plan_startup_capture(req, capture_open_may_prompt(), open_checked)
-            .map_err(SessionError::Capture)?;
         let user_plugins_dir = PluginManager::default_plugins_dir()
             .unwrap_or_else(|_| std::env::temp_dir().join("greencam-plugins"));
+        if is_wifi_camera_id(req.device_id.as_deref()) {
+            match open_checked_with_companion(req.clone(), None) {
+                Ok((opened, companion_handle)) => {
+                    return Self::from_opened(
+                        plugin_dirs,
+                        opened,
+                        companion_handle,
+                        wake,
+                        ctx,
+                        user_plugins_dir,
+                        None,
+                    );
+                }
+                Err(err) => {
+                    let mock = CaptureReq {
+                        device_id: Some(MOCK_DEVICE_ID.to_owned()),
+                        ..req
+                    };
+                    let opened = open_capture(mock).map_err(SessionError::Capture)?;
+                    return Self::from_startup(
+                        plugin_dirs,
+                        StartupCapture {
+                            opened,
+                            reopen: None,
+                            surfaced: Some(err),
+                        },
+                        wake,
+                        ctx,
+                        user_plugins_dir,
+                    );
+                }
+            }
+        }
+        let startup = plan_startup_capture(req, capture_open_may_prompt(), open_checked)
+            .map_err(SessionError::Capture)?;
         Self::from_startup(plugin_dirs, startup, wake, ctx, user_plugins_dir)
     }
 
@@ -778,6 +934,7 @@ impl PipelineSession {
         let mut session = Self::from_opened(
             plugin_dirs,
             startup.opened,
+            None,
             wake,
             ctx,
             user_plugins_dir,
@@ -800,13 +957,19 @@ impl PipelineSession {
     fn from_opened(
         plugin_dirs: &[&Path],
         opened: OpenedCapture,
+        companion_handle: Option<Arc<CompanionSessionHandle>>,
         wake: Option<Box<dyn Fn() + Send + Sync>>,
         ctx: GpuContext,
         user_plugins_dir: PathBuf,
         base_url_override: Option<String>,
     ) -> Result<Self, SessionError> {
         let layout = opened.layout;
-        let ingest = IngestPipeline::new(&ctx, layout.width, layout.height, layout.byte_len())
+        let max_frame_bytes = if is_wifi_camera_id(opened.device_id.as_deref()) {
+            layout.byte_len().max(WIFI_CAMERA_MAX_FRAME_BYTES)
+        } else {
+            layout.byte_len()
+        };
+        let ingest = IngestPipeline::new(&ctx, layout.width, layout.height, max_frame_bytes)
             .map_err(SessionError::Ingest)?;
         let limits = GpuLimits::default();
         let textures = TextureManager::new(ctx.device(), ctx.queue(), limits);
@@ -935,15 +1098,16 @@ impl PipelineSession {
 
         let writer = engine.ingest_mut().writer();
         let capture_alive = Arc::new(AtomicBool::new(true));
-        let capture_thread = spawn_capture(
-            capture_cmd_rx,
-            capture_status_tx,
+        let capture_thread = spawn_capture(SpawnCaptureArgs {
+            cmd_rx: capture_cmd_rx,
+            status_tx: capture_status_tx,
             writer,
-            opened.capture,
-            opened.device_id,
+            writer_dims: (layout.width, layout.height),
+            capture: opened.capture,
+            initial_device_id: opened.device_id,
             wake,
-            Arc::clone(&capture_alive),
-        )?;
+            alive: Arc::clone(&capture_alive),
+        })?;
         let output_alive = Arc::new(AtomicBool::new(true));
         let output_active = Arc::new(AtomicBool::new(false));
         let output_sink = Arc::new(std::sync::Mutex::new(None));
@@ -995,6 +1159,7 @@ impl PipelineSession {
             reopen_epoch: 0,
             capture_paused: false,
             last_capture_open_event: None,
+            companion_handle,
             output_cmd_tx,
             output_thread: Some(output_thread),
             output_alive,
@@ -1045,26 +1210,40 @@ fn reopen_capture_device(
     }
 }
 
-/// Spawns the Capture Thread: polls `capture` into the writer's cached-RAM
-/// scratch, fires `wake` on every arriving frame, and swaps in fresh writers on
-/// `reconfigure_capture`.
-fn spawn_capture(
+struct SpawnCaptureArgs {
     cmd_rx: Receiver<CaptureThreadCmd>,
     status_tx: Sender<CaptureStatus>,
-    mut writer: CaptureIngestWriter,
+    writer: CaptureIngestWriter,
+    writer_dims: (u32, u32),
     capture: Box<dyn Capture>,
     initial_device_id: Option<String>,
     wake: Option<Box<dyn Fn() + Send + Sync>>,
     alive: Arc<AtomicBool>,
-) -> Result<JoinHandle<()>, SessionError> {
+}
+
+/// Spawns the Capture Thread: polls `capture` into the writer's cached-RAM
+/// scratch, fires `wake` on every arriving frame, and swaps in fresh writers on
+/// `reconfigure_capture`.
+fn spawn_capture(args: SpawnCaptureArgs) -> Result<JoinHandle<()>, SessionError> {
+    let SpawnCaptureArgs {
+        cmd_rx,
+        status_tx,
+        mut writer,
+        mut writer_dims,
+        capture,
+        initial_device_id,
+        wake,
+        alive,
+    } = args;
     thread::Builder::new()
         .name("greencam-capture".to_owned())
         .spawn(move || {
             let mut capture = Some(capture);
             let mut active_device_id = initial_device_id;
-            // Finding 9: between a successful device reopen and the UI handing
-            // back a writer sized for the freshly negotiated layout, writing is
-            // paused (the old writer's geometry no longer matches the device).
+            // Finding 9: between a successful device reopen (or dynamic
+            // geometry change) and the UI handing back a writer sized for the
+            // new layout, writing is paused (the old writer's geometry no
+            // longer matches the device).
             let mut reopen_pending = false;
             // Finding 18: a disconnected/gone device errors on every poll —
             // stop polling it (it would run forever) and stay alive for Reopen.
@@ -1072,40 +1251,63 @@ fn spawn_capture(
             loop {
                 if polling && !reopen_pending {
                     if let Some(active) = capture.as_deref_mut() {
-                        match writer.fill_from_capture(active) {
-                            Ok(Some(_)) => {
-                                if let Some(wake) = &wake {
-                                    wake();
-                                }
+                        let mut geometry_changed: Option<FrameLayout> = None;
+                        let poll_res = writer.try_fill_writable(|scratch| {
+                            let Some(meta) = active.poll(scratch)? else {
+                                return Ok(None);
+                            };
+                            if (meta.layout.width, meta.layout.height) != writer_dims {
+                                geometry_changed = Some(meta.layout);
+                                return Ok(None);
                             }
-                            // `Ok(None)`: no writable slot or no frame ready —
-                            // latest-frame-wins.
-                            Ok(None) => {}
-                            // Finding 18: the device is gone (disconnected). Report
-                            // the named error once, stop polling, and stay alive —
-                            // a later Reopen swaps in a fresh device.
-                            Err(err)
-                                if matches!(
-                                    err,
-                                    HostError::DeviceLost | HostError::ProducerNotConnected
-                                ) =>
-                            {
-                                polling = false;
-                                let _ = status_tx.send(CaptureStatus::DeviceDisconnected { err });
-                                if let Some(wake) = &wake {
-                                    wake();
-                                }
+                            let copy_bytes = meta.layout.byte_len();
+                            let input_format = UnpackInputFormat::from(meta.layout.format);
+                            Ok(Some((meta, input_format, copy_bytes)))
+                        });
+                        if let Some(layout) = geometry_changed {
+                            reopen_pending = true;
+                            let _ = status_tx.send(CaptureStatus::GeometryChanged { layout });
+                            if let Some(wake) = &wake {
+                                wake();
                             }
-                            // Any other error (stale writer mid-rebuild, transient
-                            // capture error): keep polling — shutdown is still
-                            // observed within one interval.
-                            Err(_) => {}
+                        } else {
+                            match poll_res {
+                                Ok(Some(_)) => {
+                                    if let Some(wake) = &wake {
+                                        wake();
+                                    }
+                                }
+                                // `Ok(None)`: no writable slot or no frame ready —
+                                // latest-frame-wins.
+                                Ok(None) => {}
+                                // Finding 18: the device is gone (disconnected). Report
+                                // the named error once, stop polling, and stay alive —
+                                // a later Reopen swaps in a fresh device.
+                                Err(err)
+                                    if matches!(
+                                        err,
+                                        HostError::DeviceLost | HostError::ProducerNotConnected
+                                    ) =>
+                                {
+                                    polling = false;
+                                    let _ =
+                                        status_tx.send(CaptureStatus::DeviceDisconnected { err });
+                                    if let Some(wake) = &wake {
+                                        wake();
+                                    }
+                                }
+                                // Any other error (stale writer mid-rebuild, transient
+                                // capture error): keep polling — shutdown is still
+                                // observed within one interval.
+                                Err(_) => {}
+                            }
                         }
                     }
                 }
                 match cmd_rx.recv_timeout(THREAD_POLL_INTERVAL) {
-                    Ok(CaptureThreadCmd::NewWriter(next)) => {
+                    Ok(CaptureThreadCmd::NewWriter { writer: next, dims }) => {
                         writer = next;
+                        writer_dims = dims;
                         reopen_pending = false;
                     }
                     Ok(CaptureThreadCmd::Reopen { epoch, req }) => {
@@ -1114,18 +1316,21 @@ fn spawn_capture(
                         // handle first to avoid DeviceBusy; switching to a
                         // different device keeps the old one alive on failure.
                         reopen_pending = true;
-                        match reopen_capture_device(
-                            &mut capture,
-                            &mut active_device_id,
-                            req,
-                            open_capture,
-                        ) {
+                        let mut opened_companion: Option<Arc<CompanionSessionHandle>> = None;
+                        let open_res =
+                            reopen_capture_device(&mut capture, &mut active_device_id, req, |r| {
+                                let (opened, handle) = open_capture_or_companion(r, None)?;
+                                opened_companion = handle;
+                                Ok(opened)
+                            });
+                        match open_res {
                             Ok((layout, wire_format)) => {
                                 // A fresh device resumes polling (finding 18).
                                 polling = true;
                                 let _ = status_tx.send(CaptureStatus::Reopened {
                                     layout,
                                     wire_format,
+                                    companion_handle: opened_companion,
                                 });
                             }
                             Err(err) => {
@@ -1505,6 +1710,9 @@ impl PipelinePort for PipelineSession {
     }
 
     fn reconfigure_capture(&mut self, req: CaptureReq) {
+        if !is_wifi_camera_id(req.device_id.as_deref()) {
+            self.companion_handle = None;
+        }
         // Finding 9: reopen the device on the Capture Thread with the new
         // request (worker-owned open). The ingest rebuild + fresh writer happen
         // when the thread reports the freshly negotiated layout back (the
@@ -1969,6 +2177,22 @@ impl PipelinePort for PipelineSession {
         self.last_control_ns
     }
 
+    fn companion_state(&self) -> Option<CompanionSessionState> {
+        self.companion_handle.as_ref().map(|h| h.state())
+    }
+
+    fn select_companion_ip(&mut self, ip: std::net::Ipv4Addr) {
+        if let Some(h) = self.companion_handle.as_ref() {
+            h.select_ip(ip);
+        }
+    }
+
+    fn regenerate_companion_pin(&mut self) {
+        if let Some(h) = self.companion_handle.as_ref() {
+            h.regenerate_pin();
+        }
+    }
+
     fn tick_render(&mut self) -> Result<RenderTickOutcome, RenderError> {
         // 1 — apply Output Thread attach/detach requests at the tick boundary
         // (the engine is UI-thread owned; single GPU submitter, AM-29).
@@ -2000,13 +2224,21 @@ impl PipelinePort for PipelineSession {
         // epochs: the Capture Thread already swapped `capture`, so a newer
         // `OpenFailed` still leaves that reopened device live.
         let mut latest_reopened = None;
+        let mut latest_geometry_changed = None;
         while let Ok(status) = self.capture_status_rx.try_recv() {
             match status {
                 CaptureStatus::Reopened {
                     layout,
                     wire_format,
+                    companion_handle,
                 } => {
-                    latest_reopened = Some((layout, wire_format));
+                    latest_reopened = Some((layout, wire_format, companion_handle));
+                    latest_geometry_changed = None;
+                }
+                CaptureStatus::GeometryChanged { layout } => {
+                    if latest_reopened.is_none() {
+                        latest_geometry_changed = Some(layout);
+                    }
                 }
                 CaptureStatus::OpenFailed { epoch, err } => {
                     if epoch != self.reopen_epoch {
@@ -2024,6 +2256,7 @@ impl PipelinePort for PipelineSession {
                 }
                 CaptureStatus::Disconnected => {
                     self.capture_paused = true;
+                    self.companion_handle = None;
                 }
                 CaptureStatus::DeviceDisconnected { err } => {
                     // Finding 18: the capture device is gone — surface the named
@@ -2038,9 +2271,10 @@ impl PipelinePort for PipelineSession {
                 }
             }
         }
-        if let Some((layout, wire_format)) = latest_reopened {
+        if let Some((layout, wire_format, companion_handle)) = latest_reopened {
             self.capture_paused = false;
             self.last_capture_open_event = Some(Ok(()));
+            self.companion_handle = companion_handle;
             self.negotiated_layout = layout;
             // Finding 17: the negotiated-mode display follows the fresh codec,
             // not the requested one.
@@ -2054,7 +2288,9 @@ impl PipelinePort for PipelineSession {
                 layout.format
             );
             // RGBA worst case (4 B/px) bounds any YUYV/NV12 frame at the
-            // negotiated geometry.
+            // negotiated geometry. For Wi-Fi companion streams, keep staging
+            // slots sized for at least 1080p I420 so dynamic 720p<->1080p and
+            // 16:9<->9:16 transitions never overflow.
             let max_frame_bytes = usize::try_from(layout.width)
                 .ok()
                 .and_then(|width| {
@@ -2062,16 +2298,44 @@ impl PipelinePort for PipelineSession {
                         .ok()
                         .and_then(|height| width.checked_mul(height))
                 })
-                .and_then(|pixels| pixels.checked_mul(4));
+                .and_then(|pixels| pixels.checked_mul(4))
+                .map(|bytes| {
+                    if self.companion_handle.is_some() {
+                        bytes.max(WIFI_CAMERA_MAX_FRAME_BYTES)
+                    } else {
+                        bytes
+                    }
+                });
             if let Some(max_frame_bytes) = max_frame_bytes {
                 if let Ok(writer) =
                     self.engine
                         .reconfigure_capture(layout.width, layout.height, max_frame_bytes)
                 {
-                    let _ = self
-                        .capture_cmd_tx
-                        .send(CaptureThreadCmd::NewWriter(writer));
+                    let _ = self.capture_cmd_tx.send(CaptureThreadCmd::NewWriter {
+                        writer,
+                        dims: (layout.width, layout.height),
+                    });
                 }
+            }
+        } else if let Some(layout) = latest_geometry_changed {
+            self.negotiated_layout = layout;
+            self.capture_dims = (layout.width, layout.height);
+            greencam_core::gc_info!(
+                greencam_core::LogChannel::Io,
+                "capture geometry changed: {}x{} {:?}",
+                layout.width,
+                layout.height,
+                layout.format
+            );
+            let max_frame_bytes = layout.byte_len().max(WIFI_CAMERA_MAX_FRAME_BYTES);
+            if let Ok(writer) =
+                self.engine
+                    .reconfigure_capture(layout.width, layout.height, max_frame_bytes)
+            {
+                let _ = self.capture_cmd_tx.send(CaptureThreadCmd::NewWriter {
+                    writer,
+                    dims: (layout.width, layout.height),
+                });
             }
         }
         if self.capture_paused {
@@ -2124,14 +2388,21 @@ impl PipelinePort for PipelineSession {
         // references into `self.host` from earlier iterations.
         let mut overlays: [Option<OverlayInstanceInput>; MAX_LAYERS] = [None; MAX_LAYERS];
         let mut filter_assets: [Option<u32>; MAX_LAYERS] = [None; MAX_LAYERS];
+        let (out_w, out_h) = self.config.output_dimensions();
         for (index, layer) in prepared.iter().enumerate().take(written) {
             if let Some(eval) = layer.overlay {
                 overlays[index] = self
                     .resolve_overlay(layer.instance_id, eval, elapsed_ms)
-                    .map(|(slot, array_slice)| OverlayInstanceInput {
-                        asset: slot,
-                        array_slice,
-                        rect: eval.rect,
+                    .map(|resolved| OverlayInstanceInput {
+                        asset: resolved.slot,
+                        array_slice: resolved.array_slice,
+                        rect: crate::app::viewport_math::fit_rect_to_asset_aspect(
+                            eval.rect,
+                            resolved.width,
+                            resolved.height,
+                            out_w,
+                            out_h,
+                        ),
                         uv_rect: eval.uv_rect,
                         opacity: eval.opacity,
                     });
@@ -2147,15 +2418,15 @@ impl PipelinePort for PipelineSession {
                 };
                 filter_assets[index] = self
                     .resolve_overlay(layer.instance_id, synth_eval, elapsed_ms)
-                    .map(|(slot, array_slice)| {
+                    .map(|resolved| {
                         if let Some(uniform_slot) = layer.uniform_slot {
                             self.host.set_filter_asset_slice(
                                 uniform_slot,
                                 layer.uniform_len,
-                                array_slice,
+                                resolved.array_slice,
                             );
                         }
-                        slot
+                        resolved.slot
                     });
             }
         }
@@ -2205,10 +2476,15 @@ impl PipelinePort for PipelineSession {
         let ping_pong_swaps = frame.ping_pong_swaps;
         let device_generation = self.engine.ctx().generation();
         let target_generation = self.engine.target_generation();
+        let (out_width, out_height) = if passthrough {
+            self.capture_dims
+        } else {
+            self.config.output_dimensions()
+        };
         let outcome = RenderTickOutcome {
             preview_slot: preview_slot as u32,
-            width: self.capture_dims.0,
-            height: self.capture_dims.1,
+            width: out_width,
+            height: out_height,
             passthrough,
             render_passes_executed,
             ping_pong_swaps,
@@ -2318,9 +2594,10 @@ impl PipelineSession {
     /// (the shell calls it on recovery completion).
     pub fn renew_worker_handles(&mut self) {
         let writer = self.engine.ingest_mut().writer();
-        let _ = self
-            .capture_cmd_tx
-            .send(CaptureThreadCmd::NewWriter(writer));
+        let _ = self.capture_cmd_tx.send(CaptureThreadCmd::NewWriter {
+            writer,
+            dims: self.capture_dims,
+        });
         if let Some(reader) = self.engine.output_reader() {
             let _ = self.reader_tx.send(reader);
         }
@@ -2677,17 +2954,26 @@ impl PipelineSession {
             let Some(slot) = self.engine.register_overlay_asset(&handle) else {
                 continue;
             };
-            let (delays_ms, animated) = self
+            let (delays_ms, animated, width, height) = self
                 .engine
                 .textures()
                 .resolve(&handle)
-                .map(|view| (view.delays_ms.to_vec(), view.layers > 1))
+                .map(|view| {
+                    (
+                        view.delays_ms.to_vec(),
+                        view.layers > 1,
+                        view.width,
+                        view.height,
+                    )
+                })
                 .unwrap_or_default();
             let asset = CachedAsset {
                 handle,
                 slot,
                 delays_ms,
                 animated,
+                width,
+                height,
             };
             // Finding 20: promotion is keyed by the entry's SOURCE identity —
             // an older pending decode lands under its own old key and can
@@ -2724,7 +3010,7 @@ impl PipelineSession {
         instance_id: u64,
         eval: OverlayEval,
         elapsed_ms: u64,
-    ) -> Option<(u32, u32)> {
+    ) -> Option<ResolvedOverlay> {
         // 1 — the cache entry for the current selection.
         let asset = match eval.asset_source {
             OverlayAssetRef::Bundled(index) => self.bundled_slot.get_mut(&(instance_id, index)),
@@ -2749,14 +3035,23 @@ impl PipelineSession {
             let slot = self.engine.register_overlay_asset(&handle)?;
             asset.handle = handle;
             asset.slot = slot;
-            let (delays_ms, animated) = self
+            let (delays_ms, animated, width, height) = self
                 .engine
                 .textures()
                 .resolve(&handle)
-                .map(|view| (view.delays_ms.to_vec(), view.layers > 1))
+                .map(|view| {
+                    (
+                        view.delays_ms.to_vec(),
+                        view.layers > 1,
+                        view.width,
+                        view.height,
+                    )
+                })
                 .unwrap_or_default();
             asset.delays_ms = delays_ms;
             asset.animated = animated;
+            asset.width = width;
+            asset.height = height;
             Some(handle)
         } else {
             None
@@ -2767,21 +3062,27 @@ impl PipelineSession {
         } else {
             0
         };
-        let slot = asset.slot;
+        let resolved = ResolvedOverlay {
+            slot: asset.slot,
+            array_slice,
+            width: asset.width,
+            height: asset.height,
+        };
         if let Some(handle) = refreshed_handle {
             self.record_plugin_asset_handle(instance_id, handle);
         }
-        Some((slot, array_slice))
+        Some(resolved)
     }
 
     fn frame_context(&self) -> FrameContext {
         let elapsed = self.session_start.elapsed();
+        let (width, height) = self.config.output_dimensions();
         FrameContext {
             dt_sec: self.last_tick.elapsed().as_secs_f32(),
             time_sec: elapsed.as_secs_f32(),
             pts_ns: u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX),
-            width: self.capture_dims.0,
-            height: self.capture_dims.1,
+            width,
+            height,
         }
     }
 }
@@ -3084,6 +3385,33 @@ mod tests {
         assert!(matches!(plan.surfaced, Some(HostError::DeviceLost)));
     }
 
+    #[test]
+    fn wifi_camera_is_exempt_from_permission_block_and_startup_mock_fallback() {
+        let wifi = CaptureReq {
+            device_id: Some(WIFI_CAMERA_DEVICE_ID.to_owned()),
+            ..mock_req(1280, 720, 30)
+        };
+        assert_eq!(permission_block(&wifi), None);
+        let plan = plan_startup_capture(wifi, true, open_capture_wifi_stub)
+            .expect("wifi opens directly even when may_prompt is true");
+        assert!(plan.reopen.is_none());
+        assert!(plan.surfaced.is_none());
+        assert_eq!(
+            plan.opened.device_id.as_deref(),
+            Some(WIFI_CAMERA_DEVICE_ID)
+        );
+    }
+
+    fn open_capture_wifi_stub(req: CaptureReq) -> Result<OpenedCapture, HostError> {
+        let mock = CaptureReq {
+            device_id: Some(MOCK_DEVICE_ID.to_owned()),
+            ..req
+        };
+        let mut opened = open_capture(mock)?;
+        opened.device_id = Some(WIFI_CAMERA_DEVICE_ID.to_owned());
+        Ok(opened)
+    }
+
     fn mock_req(width: u32, height: u32, fps: u32) -> CaptureReq {
         CaptureReq {
             device_id: Some(MOCK_DEVICE_ID.to_owned()),
@@ -3355,15 +3683,16 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (status_tx, status_rx) = mpsc::channel();
         let alive = Arc::new(AtomicBool::new(true));
-        let handle = spawn_capture(
+        let handle = spawn_capture(SpawnCaptureArgs {
             cmd_rx,
             status_tx,
             writer,
-            Box::new(capture),
-            Some(MOCK_DEVICE_ID.to_owned()),
-            None,
-            Arc::clone(&alive),
-        )
+            writer_dims: (160, 120),
+            capture: Box::new(capture),
+            initial_device_id: Some(MOCK_DEVICE_ID.to_owned()),
+            wake: None,
+            alive: Arc::clone(&alive),
+        })
         .expect("spawn capture thread");
 
         // The dead device reports its disconnect…
@@ -3422,15 +3751,16 @@ mod tests {
             let _ = wake_tx.send(());
         });
         let alive = Arc::new(AtomicBool::new(true));
-        let handle = spawn_capture(
+        let handle = spawn_capture(SpawnCaptureArgs {
             cmd_rx,
             status_tx,
             writer,
-            Box::new(capture),
-            Some(MOCK_DEVICE_ID.to_owned()),
-            Some(wake),
-            Arc::clone(&alive),
-        )
+            writer_dims: (160, 120),
+            capture: Box::new(capture),
+            initial_device_id: Some(MOCK_DEVICE_ID.to_owned()),
+            wake: Some(wake),
+            alive: Arc::clone(&alive),
+        })
         .expect("spawn capture thread");
 
         // No frames pushed, so no wake fires before Reopen.
@@ -3487,6 +3817,7 @@ mod tests {
             .send(CaptureStatus::Reopened {
                 layout: layout_320,
                 wire_format: None,
+                companion_handle: None,
             })
             .expect("send reopened");
         status_tx
@@ -3500,6 +3831,46 @@ mod tests {
         assert_eq!(session.negotiated_layout(), layout_320);
         assert_eq!(session.capture_dims, (320, 240));
         assert_eq!(session.sink_state, SinkState::DeviceBusy);
+    }
+
+    #[test]
+    fn spawn_capture_emits_geometry_changed_and_pauses_until_new_writer() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let ingest = IngestPipeline::new(&ctx, 160, 120, WIFI_CAMERA_MAX_FRAME_BYTES)
+            .expect("ingest pipeline");
+        let writer = ingest.writer();
+
+        let mut capture = greencam_core::MockCapture::fixed();
+        capture.open(mock_req(320, 240, 30)).expect("mock open");
+
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (status_tx, status_rx) = mpsc::channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let handle = spawn_capture(SpawnCaptureArgs {
+            cmd_rx,
+            status_tx,
+            writer,
+            writer_dims: (160, 120),
+            capture: Box::new(capture),
+            initial_device_id: Some(WIFI_CAMERA_DEVICE_ID.to_owned()),
+            wake: None,
+            alive: Arc::clone(&alive),
+        })
+        .expect("spawn capture thread");
+
+        let status = status_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("geometry changed report");
+        match status {
+            CaptureStatus::GeometryChanged { layout } => {
+                assert_eq!((layout.width, layout.height), (320, 240));
+            }
+            other => panic!("expected GeometryChanged, got {other:?}"),
+        }
+        assert!(alive.load(Ordering::Relaxed));
+
+        cmd_tx.send(CaptureThreadCmd::Shutdown).expect("shutdown");
+        handle.join().expect("join");
     }
 
     #[test]
@@ -3879,9 +4250,10 @@ mod tests {
         // Before B finishes decoding, resolution falls back to the bundled
         // asset — it must NOT render the stale A texture.
         let eval = sticker_eval(&session);
-        let (fallback_slot, _) = session
+        let fallback_slot = session
             .resolve_overlay(2, eval, 0)
-            .expect("bundled fallback");
+            .expect("bundled fallback")
+            .slot;
         assert_eq!(
             fallback_slot,
             session
@@ -3900,9 +4272,10 @@ mod tests {
             .expect("custom B cached")
             .handle;
         assert_ne!(handle_b, handle_a, "B must be a fresh texture, not A's");
-        let (slot_b, _) = session
+        let slot_b = session
             .resolve_overlay(2, sticker_eval(&session), 0)
-            .expect("B resolves");
+            .expect("B resolves")
+            .slot;
         // Only B remains cached for the instance, and resolve returns B's slot.
         let inner = session.custom_slot.get(&2).expect("instance 2 cached");
         assert_eq!(inner.len(), 1);
@@ -4039,9 +4412,10 @@ mod tests {
         // The stale cache entry must re-register — never render the old
         // generation.
         let eval = sticker_eval(&session);
-        let (slot, _) = session
+        let slot = session
             .resolve_overlay(2, eval, 0)
-            .expect("resolve re-registers after recovery");
+            .expect("resolve re-registers after recovery")
+            .slot;
         let cached = session.bundled_slot.get(&(2, 0)).expect("cache updated");
         assert_eq!(
             cached.handle, current,

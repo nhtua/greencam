@@ -93,8 +93,10 @@ use crate::surface::{
     SurfaceApi, SurfaceFactory, SurfaceFrameOutcome, UiFrontend, UiRendererBackend, WgpuSurfaceApi,
     WgpuUiSubmission, WindowAttention, PREVIEW_SLOTS,
 };
+use greencam_companion::{CompanionSessionState, WIFI_CAMERA_DEVICE_ID, WIFI_CAMERA_LABEL};
 use greencam_core::{
-    CaptureReq, FrameFormat, HostError, HostPlatform, ParamValue, SinkKind, SinkState,
+    CaptureReq, FrameFormat, HostError, HostPlatform, OutputOrientation, ParamValue, SinkKind,
+    SinkState,
 };
 use greencam_gpu::compositor::{PreviewSlot, TimingSource};
 use greencam_gpu::ingest::GpuContext;
@@ -1079,6 +1081,14 @@ struct Studio {
     giphy_cache: crate::app::giphy::GiphySearchCache,
     /// Last `PluginManagerView::revision` synchronized into `EguiFrontend.manifests`.
     last_plugin_revision: u64,
+    /// Last polled companion pairing/streaming state for auto-hide and orientation transitions.
+    last_companion_state: Option<CompanionSessionState>,
+    /// Last companion-requested output resolution synced one-way into controller prefs.
+    last_companion_resolution: Option<u32>,
+    /// True after sending a portrait `OutputCmd::Start` to a virtual camera sink.
+    portrait_vcam_start_pending: bool,
+    /// Last observed virtual-camera liveness for portrait rejection fallback.
+    last_vcam_live: bool,
     /// Finding 11: the deadline of the pending egui repaint, as ns since
     /// [`Self::start`] (0 = none). Written by the repaint callback, read by
     /// [`Self::set_wait_until`] so a delayed repaint request is honored
@@ -1664,6 +1674,10 @@ impl Studio {
             giphy_limiter: crate::app::giphy::GiphyRateLimiter::default(),
             giphy_cache: crate::app::giphy::GiphySearchCache::default(),
             last_plugin_revision: 0,
+            last_companion_state: None,
+            last_companion_resolution: None,
+            portrait_vcam_start_pending: false,
+            last_vcam_live: false,
             repaint_deadline_ns,
         });
 
@@ -1689,13 +1703,17 @@ impl Studio {
 
     /// Re-enumerate cameras + output sinks into the frontend.
     fn reprobe(&mut self) {
-        let cameras = enumerate_capture_devices()
+        let mut cameras: Vec<CameraOption> = enumerate_capture_devices()
             .into_iter()
             .map(|dev| CameraOption {
                 id: dev.device_id,
                 name: dev.label,
             })
             .collect();
+        cameras.push(CameraOption {
+            id: WIFI_CAMERA_DEVICE_ID.to_owned(),
+            name: WIFI_CAMERA_LABEL.to_owned(),
+        });
         let sinks = enumerate_output_sinks()
             .into_iter()
             .map(|sink| SinkOption {
@@ -2327,7 +2345,17 @@ impl Studio {
                     self.last_render_ms = render_start.elapsed().as_secs_f32() * 1000.0;
                     self.preview_slot = preview_slot_of(outcome.preview_slot);
                     self.capture_dims = (outcome.width.max(1), outcome.height.max(1));
-                    self.first_frame = true;
+                    let wifi_active = self.frontend.with_controller(|ctrl| {
+                        ctrl.prefs().camera_id.as_deref() == Some(WIFI_CAMERA_DEVICE_ID)
+                    });
+                    if !wifi_active
+                        || matches!(
+                            self.port.with(|p| p.companion_state()),
+                            Some(CompanionSessionState::Streaming { .. })
+                        )
+                    {
+                        self.first_frame = true;
+                    }
                     let main_sync = self
                         .presenter
                         .sync_generations(outcome.device_generation, outcome.target_generation);
@@ -2370,6 +2398,7 @@ impl Studio {
             }
         }
         self.handle_capture_open_event(event_loop);
+        self.poll_companion_state();
         if skip_ui {
             self.set_wait_until(event_loop, now);
             return;
@@ -2406,8 +2435,8 @@ impl Studio {
             self.frontend.record_frame_diagnostics(&self.diag);
         }
         let snapshot = self.port.with(|p| p.poll_status());
-        self.last_sink_state = snapshot.sink_state.clone();
-        let sink_state = snapshot.sink_state;
+        let sink_state = self.handle_portrait_vcam_rejection(snapshot.sink_state);
+        self.last_sink_state = sink_state.clone();
         let pm_revision = self.port.with(|p| p.poll_plugin_manager_view().revision);
         if pm_revision != self.last_plugin_revision {
             self.last_plugin_revision = pm_revision;
@@ -2487,6 +2516,7 @@ impl Studio {
         // 6. Effects the shell/studio produced.
         let effects = self.frontend.take_effects();
         self.dispatch_effects(effects, event_loop);
+        self.handle_wifi_shell_actions();
 
         // 6a. Guided system setup modal intents (re-check / start streaming install).
         // The diagnosis runs child processes (on macOS: `uname`, `sw_vers`
@@ -2789,10 +2819,201 @@ impl Studio {
         let Some(id) = device_id else {
             return "Selected camera".to_owned();
         };
+        if id == WIFI_CAMERA_DEVICE_ID {
+            return WIFI_CAMERA_LABEL.to_owned();
+        }
         enumerate_capture_devices()
             .into_iter()
             .find(|dev| dev.device_id == id)
             .map_or_else(|| "Selected camera".to_owned(), |dev| dev.label)
+    }
+
+    fn poll_companion_state(&mut self) {
+        let wifi_active = self.frontend.with_controller(|ctrl| {
+            ctrl.prefs().camera_id.as_deref() == Some(WIFI_CAMERA_DEVICE_ID)
+        });
+        if !wifi_active {
+            self.last_companion_state = None;
+            self.last_companion_resolution = None;
+            self.portrait_vcam_start_pending = false;
+            self.frontend.shell.wifi_modal_state = None;
+            return;
+        }
+        let state = self.port.with(|p| p.companion_state());
+        let transitioned_paired = matches!(
+            (&self.last_companion_state, &state),
+            (
+                Some(CompanionSessionState::AwaitingPairing { .. }),
+                Some(CompanionSessionState::PairedWaitingForStream)
+            )
+        );
+        if transitioned_paired {
+            self.frontend.shell.wifi_modal_open = false;
+        }
+        match &state {
+            None
+            | Some(CompanionSessionState::AwaitingPairing { .. })
+            | Some(CompanionSessionState::PairedWaitingForStream) => {
+                self.first_frame = false;
+                self.last_companion_resolution = None;
+            }
+            Some(CompanionSessionState::Streaming {
+                orientation,
+                requested_resolution,
+                ..
+            }) => {
+                let orientation = *orientation;
+                let requested_resolution = *requested_resolution;
+                let last_res = &mut self.last_companion_resolution;
+                let (prev_ori, applied_res_change, resolution, sink_pref) =
+                    self.frontend.with_controller(|ctrl| {
+                        apply_companion_streaming_sync(
+                            ctrl,
+                            last_res,
+                            orientation,
+                            requested_resolution,
+                        )
+                    });
+                if prev_ori != orientation || applied_res_change {
+                    if prev_ori != orientation && orientation == OutputOrientation::Landscape {
+                        self.frontend.shell.wifi_portrait_fallback_notice = false;
+                        self.portrait_vcam_start_pending = false;
+                    }
+                    let live_vcam = self
+                        .port
+                        .with(|p| p.active_sink())
+                        .filter(|s| s.kind == SinkKind::VirtualCamera);
+                    if let Some(sink) = live_vcam {
+                        let sink_id = sink_pref
+                            .filter(|id| id != greencam_io::host::PREVIEW_SINK_ID)
+                            .unwrap_or(sink.id);
+                        let layout = StudioShell::output_preset_layout(resolution, orientation);
+                        if orientation == OutputOrientation::Portrait {
+                            self.portrait_vcam_start_pending = true;
+                        }
+                        self.port
+                            .with(|p| p.send_output_cmd(OutputCmd::Start { sink_id, layout }));
+                    }
+                }
+            }
+            Some(CompanionSessionState::Error(_)) => {}
+        }
+        self.frontend.shell.wifi_modal_state = state.clone();
+        if state != self.last_companion_state {
+            self.last_companion_state = state;
+            self.ctx.request_repaint();
+        }
+    }
+
+    fn handle_portrait_vcam_rejection(&mut self, sink_state: SinkState) -> SinkState {
+        let (is_portrait, vcam_selected) = self.frontend.with_controller(|ctrl| {
+            (
+                ctrl.output_orientation() == OutputOrientation::Portrait,
+                ctrl.prefs()
+                    .sink_id
+                    .as_deref()
+                    .is_some_and(|id| id != greencam_io::host::PREVIEW_SINK_ID),
+            )
+        });
+        let is_vcam_live = self
+            .port
+            .with(|p| p.active_sink())
+            .is_some_and(|s| s.kind == SinkKind::VirtualCamera);
+        if is_portrait
+            && vcam_selected
+            && (self.portrait_vcam_start_pending || self.last_vcam_live || is_vcam_live)
+            && matches!(
+                sink_state,
+                SinkState::DeviceLost | SinkState::NeedsSystemInstall { .. }
+            )
+        {
+            self.portrait_vcam_start_pending = false;
+            self.last_vcam_live = false;
+            self.port.with(|p| p.send_output_cmd(OutputCmd::Stop));
+            self.frontend.with_controller(|ctrl| {
+                let _ = ctrl.apply(UiCommand::StopRetrying);
+                let mut prefs = ctrl.prefs().clone();
+                prefs.sink_id = Some(greencam_io::host::PREVIEW_SINK_ID.to_owned());
+                let _ = ctrl.apply_device_prefs(prefs);
+            });
+            self.frontend.shell.wifi_portrait_fallback_notice = true;
+            self.ctx.request_repaint();
+            return SinkState::Ready;
+        }
+        self.last_vcam_live = is_vcam_live;
+        if is_vcam_live && matches!(sink_state, SinkState::Ready) {
+            self.portrait_vcam_start_pending = false;
+        }
+        sink_state
+    }
+
+    fn handle_wifi_shell_actions(&mut self) {
+        if self.frontend.shell.take_reset_first_frame() {
+            self.first_frame = false;
+        }
+        if self.frontend.shell.take_reopen_wifi_setup() {
+            self.frontend.shell.wifi_modal_open = true;
+            self.ctx.request_repaint();
+        }
+        let Some(action) = self.frontend.shell.take_wifi_action() else {
+            return;
+        };
+        use crate::frontend::egui::panels::wifi_modal::WifiModalAction;
+        match action {
+            WifiModalAction::None => {}
+            WifiModalAction::Cancel => {
+                let should_revert = matches!(
+                    self.last_companion_state,
+                    None | Some(CompanionSessionState::AwaitingPairing { .. })
+                        | Some(CompanionSessionState::Error(_))
+                );
+                self.frontend.shell.wifi_modal_open = false;
+                if should_revert {
+                    let prev = self.frontend.shell.previous_camera_id.take();
+                    self.frontend.shell.wifi_modal_state = None;
+                    self.frontend.shell.wifi_portrait_fallback_notice = false;
+                    self.last_companion_state = None;
+                    self.last_companion_resolution = None;
+                    self.portrait_vcam_start_pending = false;
+                    self.first_frame = false;
+                    let req = self.frontend.with_controller(|ctrl| {
+                        ctrl.set_output_orientation(OutputOrientation::Landscape);
+                        let mut prefs = ctrl.prefs().clone();
+                        prefs.camera_id = prev.clone();
+                        let _ = ctrl.apply_device_prefs(prefs.clone());
+                        let target_id =
+                            prev.or_else(|| self.mock.then(|| MOCK_DEVICE_ID.to_owned()));
+                        target_id.map(|device_id| CaptureReq {
+                            device_id: Some(device_id),
+                            width: self.capture_dims.0.max(1),
+                            height: self.capture_dims.1.max(1),
+                            fps: prefs.capture_fps.max(1),
+                            preferred_formats: vec![FrameFormat::Yuyv, FrameFormat::Nv12],
+                            prefer_mjpg: prefs.capture_mjpg,
+                        })
+                    });
+                    if let Some(req) = req {
+                        self.port.with(|p| p.reconfigure_capture(req));
+                    } else {
+                        self.port.with(|p| p.disconnect_capture());
+                    }
+                }
+                self.ctx.request_repaint();
+            }
+            WifiModalAction::SelectIp(ip_str) => {
+                if let Ok(ip) = ip_str.parse::<std::net::Ipv4Addr>() {
+                    self.port.with(|p| p.select_companion_ip(ip));
+                    self.poll_companion_state();
+                }
+            }
+            WifiModalAction::CopyUrl(url) => {
+                self.ctx.copy_text(url);
+            }
+            WifiModalAction::RegeneratePin => {
+                self.port.with(|p| p.regenerate_companion_pin());
+                self.poll_companion_state();
+            }
+        }
     }
 
     fn handle_capture_open_event(&mut self, event_loop: &ActiveEventLoop) {
@@ -2808,11 +3029,12 @@ impl Studio {
                     tray.set_camera_enabled(true);
                 }
                 if let Some(sink_id) = self.paused_output_sink.take() {
-                    let resolution = self
-                        .frontend
-                        .with_controller(|ctrl| ctrl.prefs().output_resolution);
+                    let (resolution, orientation) = self.frontend.with_controller(|ctrl| {
+                        (ctrl.prefs().output_resolution, ctrl.output_orientation())
+                    });
                     let layout = crate::frontend::egui::panels::StudioShell::output_preset_layout(
                         resolution,
+                        orientation,
                     );
                     self.port
                         .with(|p| p.send_output_cmd(OutputCmd::Start { sink_id, layout }));
@@ -3033,7 +3255,9 @@ impl Studio {
                 "GPU recovery is in progress; try Start again after preview resumes".to_owned(),
             );
         }
-        let preset = self.frontend.with_controller(|ctrl| ctrl.output_preset());
+        let (preset, orientation) = self
+            .frontend
+            .with_controller(|ctrl| (ctrl.output_preset(), ctrl.output_orientation()));
         let (instance, adapter, device, queue) = self.port.with(|p| {
             let ctx = p.engine().ctx();
             (
@@ -3043,8 +3267,15 @@ impl Studio {
                 ctx.queue().clone(),
             )
         });
-        let popup =
-            PreviewWindow::create(event_loop, &instance, &adapter, &device, &queue, preset)?;
+        let popup = PreviewWindow::create(
+            event_loop,
+            &instance,
+            &adapter,
+            &device,
+            &queue,
+            preset,
+            orientation,
+        )?;
         self.preview_window = Some(popup);
         let _ = self.rebind_preview_slots();
         self.request_popup_repaint();
@@ -3079,6 +3310,18 @@ impl Studio {
                     self.port.with(|p| p.reconfigure_capture(req));
                 }
                 AppEffect::SendOutputCmd(cmd) => {
+                    match &cmd {
+                        OutputCmd::Start { sink_id, layout }
+                            if sink_id != greencam_io::host::PREVIEW_SINK_ID
+                                && layout.height > layout.width =>
+                        {
+                            self.portrait_vcam_start_pending = true;
+                        }
+                        OutputCmd::Stop => {
+                            self.portrait_vcam_start_pending = false;
+                        }
+                        _ => {}
+                    }
                     self.port.with(|p| p.send_output_cmd(cmd));
                 }
                 AppEffect::OpenPreviewWindow => {
@@ -3490,7 +3733,7 @@ impl Studio {
                     720 => greencam_core::OutputPreset::P720,
                     _ => greencam_core::OutputPreset::P1080,
                 }
-                .dimensions();
+                .dimensions_for(ctrl.output_orientation());
                 let [x, y, w, h] =
                     crate::app::viewport_math::centered_rect_for_image(img_w, img_h, out_w, out_h);
                 Some(UiCommand::UpdateLayerRect {
@@ -3948,6 +4191,34 @@ fn immediate_resize_reconfigure(
     applied: (u32, u32),
 ) -> Option<(u32, u32)> {
     (applied.0 > 0 && applied.1 > 0 && applied != current_surface).then_some(applied)
+}
+
+/// Edge-triggered one-way sync from a streaming Wi-Fi companion into
+/// `AppController`. Returns `(prev_orientation, resolution_changed, effective_resolution, sink_id)`.
+fn apply_companion_streaming_sync(
+    ctrl: &mut AppController,
+    last_companion_resolution: &mut Option<u32>,
+    orientation: OutputOrientation,
+    requested_resolution: u32,
+) -> (OutputOrientation, bool, u32, Option<String>) {
+    let prev_ori = ctrl.output_orientation();
+    ctrl.set_output_orientation(orientation);
+    let mut applied_res_change = false;
+    if *last_companion_resolution != Some(requested_resolution) {
+        *last_companion_resolution = Some(requested_resolution);
+        if ctrl.prefs().output_resolution != requested_resolution {
+            let mut prefs = ctrl.prefs().clone();
+            prefs.output_resolution = requested_resolution;
+            let _ = ctrl.apply_device_prefs(prefs);
+            applied_res_change = true;
+        }
+    }
+    (
+        prev_ori,
+        applied_res_change,
+        ctrl.prefs().output_resolution,
+        ctrl.prefs().sink_id.clone(),
+    )
 }
 
 #[cfg(test)]
@@ -5010,5 +5281,62 @@ mod tests {
         assert_eq!(immediate_resize_reconfigure((1264, 646), (1264, 646)), None);
         assert_eq!(immediate_resize_reconfigure((1264, 537), (0, 646)), None);
         assert_eq!(immediate_resize_reconfigure((1264, 537), (1264, 0)), None);
+    }
+
+    #[test]
+    fn companion_resolution_sync_is_one_way_and_preserves_manual_override() {
+        let (_dir, mut ctrl, _mock) =
+            crate::frontend::egui::panels::testutil::controller(SinkState::Ready);
+        let mut prefs = ctrl.prefs().clone();
+        prefs.output_resolution = 1080;
+        let _ = ctrl.apply_device_prefs(prefs);
+
+        let mut last_res = None;
+
+        // Initial edge sync: phone requests 720p -> GreenCam adopts 720p.
+        let (_, changed, effective, _) = apply_companion_streaming_sync(
+            &mut ctrl,
+            &mut last_res,
+            OutputOrientation::Landscape,
+            720,
+        );
+        assert!(changed);
+        assert_eq!(effective, 720);
+        assert_eq!(ctrl.prefs().output_resolution, 720);
+        assert_eq!(last_res, Some(720));
+
+        // User manually overrides GreenCam back to 1080p while phone still reports 720p.
+        let mut manual = ctrl.prefs().clone();
+        manual.output_resolution = 1080;
+        let _ = ctrl.apply_device_prefs(manual);
+
+        // Next poll still sees requested_resolution=720 -> does NOT overwrite user override.
+        let (_, changed, effective, _) = apply_companion_streaming_sync(
+            &mut ctrl,
+            &mut last_res,
+            OutputOrientation::Landscape,
+            720,
+        );
+        assert!(!changed);
+        assert_eq!(effective, 1080);
+        assert_eq!(ctrl.prefs().output_resolution, 1080);
+        assert_eq!(last_res, Some(720));
+
+        // User manually overrides to 360p, then phone actively toggles to 1080p -> edge sync fires.
+        let mut manual = ctrl.prefs().clone();
+        manual.output_resolution = 360;
+        let _ = ctrl.apply_device_prefs(manual);
+
+        let (_, changed, effective, _) = apply_companion_streaming_sync(
+            &mut ctrl,
+            &mut last_res,
+            OutputOrientation::Portrait,
+            1080,
+        );
+        assert!(changed);
+        assert_eq!(effective, 1080);
+        assert_eq!(ctrl.prefs().output_resolution, 1080);
+        assert_eq!(ctrl.output_orientation(), OutputOrientation::Portrait);
+        assert_eq!(last_res, Some(1080));
     }
 }

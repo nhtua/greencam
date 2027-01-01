@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/greencam-core",
   "crates/greencam-io",
+  "crates/greencam-companion",
   "crates/greencam-gpu",
   "crates/greencam-plugin",
   "crates/greencam-ai",

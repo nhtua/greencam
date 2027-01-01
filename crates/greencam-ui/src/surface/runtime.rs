@@ -154,6 +154,18 @@ impl<P: PipelinePort> PipelinePort for PortHandle<P> {
     fn poll_control_timing_ns(&self) -> u32 {
         self.with(|p| p.poll_control_timing_ns())
     }
+
+    fn companion_state(&self) -> Option<greencam_companion::CompanionSessionState> {
+        self.with(|p| p.companion_state())
+    }
+
+    fn select_companion_ip(&mut self, ip: std::net::Ipv4Addr) {
+        self.with(|p| p.select_companion_ip(ip));
+    }
+
+    fn regenerate_companion_pin(&mut self) {
+        self.with(|p| p.regenerate_companion_pin());
+    }
 }
 
 /// Preview texture supply for TDR/resize rebinds (spec §6.6): the runtime

@@ -163,7 +163,7 @@ impl<'m> LayerCompositor<'m> {
         // frame's timestamp readback slot (stack-only; `None` when the 2-slot
         // ring is busy — this frame writes no queries).
         self.begin_timestamp_frame(encoder, &mut state);
-        let (pw, ph) = config.output_preset.dimensions();
+        let (pw, ph) = config.output_dimensions();
 
         // Step 1 — zero-pass passthrough (AM-28).
         let mirror_source = config.mirror_preview || config.mirror_output;
@@ -383,7 +383,7 @@ impl<'m> LayerCompositor<'m> {
         dst: usize,
         state: &mut FrameState,
     ) {
-        let (pw, ph) = config.output_preset.dimensions();
+        let (pw, ph) = config.output_dimensions();
         let size = camera_base.size();
         let mirror_source = config.mirror_preview || config.mirror_output;
         let uv = compute_aspect_uv_scale_offset(

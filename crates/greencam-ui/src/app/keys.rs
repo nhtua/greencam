@@ -1007,4 +1007,46 @@ pub enum StrKey {
     GifModalAttribution,
     /// Modal close button: `"Close"`.
     GifModalClose,
+
+    // ---- Wi-Fi phone camera companion (additive; never reorder) ----
+    /// Viewport placeholder while waiting for the phone to start streaming.
+    PlaceholderWaitingForCamera,
+    /// Wi-Fi setup modal title.
+    WifiModalTitle,
+    /// Wi-Fi setup step 1 heading.
+    WifiStep1Title,
+    /// Wi-Fi setup step 1 body copy.
+    WifiStep1Body,
+    /// Recommended mobile browser hint shown in the pairing modal.
+    WifiBrowserRecommendation,
+    /// Wi-Fi setup step 2 heading.
+    WifiStep2Title,
+    /// Wi-Fi setup step 2 plain-language TLS explanation.
+    WifiStep2Explain,
+    /// Wi-Fi setup step 2 iOS Safari tap instructions.
+    WifiStep2IosSteps,
+    /// Wi-Fi setup step 2 Android Chrome tap instructions.
+    WifiStep2AndroidSteps,
+    /// Wi-Fi setup step 3 heading.
+    WifiStep3Title,
+    /// Wi-Fi setup step 3 status while waiting for pairing.
+    WifiStep3Waiting,
+    /// Wi-Fi setup step 3 status once paired.
+    WifiStep3Paired,
+    /// Green button to disconnect current phone and show a fresh pairing QR.
+    WifiPairAnotherSession,
+    /// Copy pairing URL button label.
+    WifiCopyUrl,
+    /// Copy feedback label.
+    WifiCopied,
+    /// LAN network interface dropdown label.
+    WifiNetworkInterface,
+    /// Compact viewport button to reopen the QR pairing modal.
+    WifiShowQrButton,
+    /// Modal cancel/close button label.
+    WifiCancelButton,
+    /// Button to rotate the pairing PIN.
+    WifiRegeneratePin,
+    /// Banner shown when a virtual camera sink rejects portrait output.
+    WifiPortraitVcamFallback,
 }

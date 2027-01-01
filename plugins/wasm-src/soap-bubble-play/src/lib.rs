@@ -311,6 +311,9 @@ fn update_state(
     let width = read_u32_le(input, OFF_WIDTH).max(1) as f32;
     let height = read_u32_le(input, OFF_HEIGHT).max(1) as f32;
     let aspect = (width / height).max(0.25);
+    // Keep bubble pixel size anchored to the short side so 9:16 portrait
+    // matches 16:9 landscape instead of scaling up 16/9x with canvas height.
+    let size_scale = width.min(height) / height;
     let instance_seed = read_u64_le(input, OFF_INSTANCE_SEED);
 
     let sil_valid = read_u32_le(input, OFF_SIL_VALID) != 0;
@@ -375,7 +378,7 @@ fn update_state(
                         b.state = STATE_DEAD;
                     }
                 } else if sil_valid && b.cooldown <= 0.0 {
-                    let r = b.radius;
+                    let r = b.radius * size_scale;
                     let rx = r / aspect;
                     let overlaps = (b.x + rx) >= bbox_min_u
                         && (b.x - rx) <= bbox_max_u
@@ -455,7 +458,7 @@ fn update_state(
             };
             write_f32_le(u, base, b.x);
             write_f32_le(u, base + 4, b.y);
-            write_f32_le(u, base + 8, b.radius);
+            write_f32_le(u, base + 8, b.radius * size_scale);
             write_f32_le(u, base + 12, b.wobble);
             write_f32_le(u, base + 16, b.state as f32);
             write_f32_le(u, base + 20, pop_progress);
@@ -686,5 +689,33 @@ mod tests {
     fn uniform_payload_size_matches_std140_spec() {
         assert_eq!(BUBBLE_UNIFORMS_BYTES, 800);
         assert_eq!(OUTPUT_BUF_CAP, 816);
+    }
+
+    #[test]
+    fn portrait_matches_landscape_pixel_radius() {
+        let mut state_l = BubbleState::new();
+        let mut state_p = BubbleState::new();
+        for s in [&mut state_l, &mut state_p] {
+            s.seeded = true;
+            let mut b = Bubble::dead();
+            b.state = STATE_ALIVE;
+            b.x = 0.5;
+            b.y = 0.5;
+            b.radius = 0.052;
+            s.bubbles[0] = b;
+        }
+        let in_l = make_input(0.016, 0.1, 7, 1.0, 0.0, 1.0);
+        let mut in_p = in_l;
+        write_u32_le(&mut in_p, OFF_WIDTH, 720);
+        write_u32_le(&mut in_p, OFF_HEIGHT, 1280);
+        let mut out_l = [0u8; OUTPUT_BUF_CAP];
+        let mut out_p = [0u8; OUTPUT_BUF_CAP];
+        assert_eq!(update_state(&mut state_l, &in_l, 64, &mut out_l), 0);
+        assert_eq!(update_state(&mut state_p, &in_p, 64, &mut out_p), 0);
+        let r_l = read_f32_le(&out_l, WASM_OUTPUT_HEADER_BYTES + UNIFORM_HEADER_BYTES + 8);
+        let r_p = read_f32_le(&out_p, WASM_OUTPUT_HEADER_BYTES + UNIFORM_HEADER_BYTES + 8);
+        let px_l = r_l * 720.0;
+        let px_p = r_p * 1280.0;
+        assert!((px_l - px_p).abs() < 1e-3, "px_l={px_l} px_p={px_p}");
     }
 }
