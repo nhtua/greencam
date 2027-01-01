@@ -27,6 +27,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="2.7.0" date="2027-01-01">
+      <description>
+        <p>Add Wi-Fi phone camera streaming via a local HTTPS companion web app with QR/PIN pairing, true 9:16 portrait pipeline support, 30/60 fps toggle, decoupled VP8 decoding, and orientation-invariant overlay/plugin scaling.</p>
+      </description>
+    </release>
     <release version="2.6.0" date="2026-12-31">
       <description>
         <p>Add GIPHY GIF and sticker search modal with local offline cache, Downloaded tab, and multi-select deletion for GIF-capable plugins.</p>
