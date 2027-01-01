@@ -13,10 +13,10 @@ The layout below is the **plan**: a crate directory appears in `crates/` only wh
 and joins `[workspace] members` in the same commit.
 
 * Cargo workspace at the repo root: `Cargo.toml` + `crates/{greencam-core, greencam-io,
-  greencam-ai, greencam-plugin, greencam-gpu, greencam-ui}` + `plugins/` (first-party examples).
-  Today: `greencam-core` only.
-* One-way, acyclic dependencies: `greencam-ui` → {`io`, `ai`, `plugin`, `gpu`} → `greencam-core`.
-  `greencam-core` must not know wgpu, ONNX, Wasm, cameras, or a display server.
+  greencam-companion, greencam-ai, greencam-plugin, greencam-gpu, greencam-ui}` + `plugins/`
+  (first-party examples).
+* One-way, acyclic dependencies: `greencam-ui` → {`io`, `companion`, `ai`, `plugin`, `gpu`} →
+  `greencam-core`. `greencam-core` must not know wgpu, ONNX, Wasm, cameras, or a display server.
 * Platform code lives only in `greencam-io` behind the `Capture`/`Output` traits, split by
   `#[cfg(target_os)]`. No other crate links a platform framework directly. Design doc **§9** is the
   host-boundary contract (per-OS capture, virtual camera, named host states, the OS-blind rule).

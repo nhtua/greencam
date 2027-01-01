@@ -17,6 +17,7 @@ pub mod host_banner;
 pub mod io_bar;
 pub mod modals;
 pub mod viewport;
+pub mod wifi_modal;
 
 use crate::app::command::{PluginManagerTab, UiCommand};
 
@@ -504,7 +505,8 @@ use crate::app::view_model::UiViewModel;
 use crate::app::AppEffect;
 use egui::{Rect, UiBuilder, Vec2};
 use greencam_core::{
-    CaptureReq, FrameFormat, FrameLayout, HostPlatform, MatteEdge, OutputPreset, SinkState,
+    CaptureReq, FrameFormat, FrameLayout, HostPlatform, MatteEdge, OutputOrientation, OutputPreset,
+    SinkState,
 };
 use greencam_io::RawCaptureFormat;
 use greencam_plugin::manifest::PluginManifest;
@@ -686,6 +688,8 @@ pub struct ShellPass {
     pub want_undo: bool,
     /// Redo request (`Cmd/Ctrl+Shift+Z` / `Ctrl+Y`).
     pub want_redo: bool,
+    /// Viewport `WaitingForPhone` clicked the reopen-QR button.
+    pub reopen_wifi_setup: bool,
 }
 
 /// UI-scale ladder (`1.0 / 1.25 / 1.5 / 2.0`, ui-ux §1, WCAG SC 1.4.4).
@@ -877,6 +881,20 @@ pub struct StudioShell {
     available_update: Option<crate::app::update_check::AvailableUpdate>,
     /// Last release tag announced through the AccessKit live region.
     update_announced_tag: Option<String>,
+    /// Whether the 3-step Wi-Fi phone camera pairing modal is open.
+    pub wifi_modal_open: bool,
+    /// Latest companion pairing/streaming state displayed by `wifi_setup_modal`.
+    pub wifi_modal_state: Option<greencam_companion::CompanionSessionState>,
+    /// Previous non-Wi-Fi camera id saved for `WifiModalAction::Cancel` revert.
+    pub previous_camera_id: Option<String>,
+    /// Queued user action from `wifi_setup_modal` drained by the window shell.
+    pending_wifi_action: Option<wifi_modal::WifiModalAction>,
+    /// Pending request to reopen the Wi-Fi setup modal from the viewport button.
+    pending_reopen_wifi_setup: bool,
+    /// Pending request to clear `Studio::first_frame` when switching cameras.
+    pending_reset_first_frame: bool,
+    /// Shows [`StrKey::WifiPortraitVcamFallback`] notice when a virtual camera rejects portrait.
+    pub wifi_portrait_fallback_notice: bool,
 }
 
 impl Default for StudioShell {
@@ -940,7 +958,29 @@ impl StudioShell {
             pending_gif_requests: Vec::new(),
             available_update: None,
             update_announced_tag: None,
+            wifi_modal_open: false,
+            wifi_modal_state: None,
+            previous_camera_id: None,
+            pending_wifi_action: None,
+            pending_reopen_wifi_setup: false,
+            pending_reset_first_frame: false,
+            wifi_portrait_fallback_notice: false,
         }
+    }
+
+    /// Drain a queued action from [`wifi_modal::wifi_setup_modal`].
+    pub fn take_wifi_action(&mut self) -> Option<wifi_modal::WifiModalAction> {
+        self.pending_wifi_action.take()
+    }
+
+    /// Drain a queued viewport request to reopen the Wi-Fi setup modal.
+    pub fn take_reopen_wifi_setup(&mut self) -> bool {
+        std::mem::take(&mut self.pending_reopen_wifi_setup)
+    }
+
+    /// Drain a queued request to clear the stale first-frame flag on camera switch.
+    pub fn take_reset_first_frame(&mut self) -> bool {
+        std::mem::take(&mut self.pending_reset_first_frame)
     }
 
     /// Monotonic milliseconds since shell start (the `now_ms` clock).
@@ -1212,6 +1252,10 @@ impl StudioShell {
                 None
             }
         });
+        let notice_text = notice_text.or_else(|| {
+            self.wifi_portrait_fallback_notice
+                .then(|| strings.get(StrKey::WifiPortraitVcamFallback).to_owned())
+        });
         // Finding 35: the browser-cache advisory fires on the first
         // transition INTO `Ready` with a live virtual camera while the
         // user has not dismissed it yet (ui-ux §4.2; Dismiss persists
@@ -1371,6 +1415,15 @@ impl StudioShell {
         if self.setup_modal.open {
             modals::system_setup_modal(ui, strings, &mut self.setup_modal, &mut pass.out);
         }
+        // --- 3-step Wi-Fi phone camera setup modal ---
+        if self.wifi_modal_open {
+            if let Some(state) = self.wifi_modal_state.as_ref() {
+                let action = wifi_modal::wifi_setup_modal(ui, strings, state);
+                if action != wifi_modal::WifiModalAction::None {
+                    self.pending_wifi_action = Some(action);
+                }
+            }
+        }
 
         // --- [6] Transient toast overlay (UX-10 / Task 11): bottom-right,
         // OUT of the banner flow — appearance and dismissal never resize
@@ -1490,6 +1543,7 @@ impl StudioShell {
                 Self::render_layers(ui, ctrl, vm, strings, folded, left, stack, pass);
                 Self::render_viewport(
                     ui,
+                    ctrl,
                     vm,
                     strings,
                     data,
@@ -1518,6 +1572,7 @@ impl StudioShell {
                 pass.viewport_pane_rect = Some(center);
                 Self::render_viewport(
                     ui,
+                    ctrl,
                     vm,
                     strings,
                     data,
@@ -1572,6 +1627,7 @@ impl StudioShell {
                 pass.viewport_pane_rect = Some(viewport_rect);
                 Self::render_viewport(
                     ui,
+                    ctrl,
                     vm,
                     strings,
                     data,
@@ -1874,6 +1930,7 @@ impl StudioShell {
     #[allow(clippy::too_many_arguments)]
     fn render_viewport(
         ui: &mut egui::Ui,
+        ctrl: &AppController,
         vm: &UiViewModel,
         strings: &StringTable,
         data: &ShellData,
@@ -1884,8 +1941,11 @@ impl StudioShell {
         pass: &mut ShellPass,
     ) {
         let mut vp = ui.new_child(UiBuilder::new().max_rect(rect));
+        let is_wifi_camera =
+            ctrl.prefs().camera_id.as_deref() == Some(greencam_companion::WIFI_CAMERA_DEVICE_ID);
         let source = match data.preview {
             Some(preview) => viewport::ViewportSource::Live(preview),
+            None if is_wifi_camera => viewport::ViewportSource::WaitingForPhone,
             None if data.camera_selected => viewport::ViewportSource::Connecting,
             None => viewport::ViewportSource::NoCamera,
         };
@@ -1895,10 +1955,15 @@ impl StudioShell {
             mirror_output,
             compare_hold,
             cadence: data.cadence,
+            output_orientation: ctrl.output_orientation(),
+            output_resolution: ctrl.prefs().output_resolution,
         };
         let out = viewport::viewport(&mut vp, strings, vm, &ctx, &mut pass.out);
         pass.video_well = out.video_well;
         pass.viewport_stage_rect = Some(out.stage);
+        if out.reopen_wifi_setup {
+            pass.reopen_wifi_setup = true;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2180,6 +2245,10 @@ impl StudioShell {
         for action in std::mem::take(&mut pass.diag_actions) {
             self.dispatch_diag_action(ctrl, action, &mut effects);
         }
+        if std::mem::take(&mut pass.reopen_wifi_setup) {
+            self.wifi_modal_open = true;
+            self.pending_reopen_wifi_setup = true;
+        }
         effects
     }
 
@@ -2212,6 +2281,23 @@ impl StudioShell {
     ) {
         match intent {
             PanelIntent::SelectCamera(id) => {
+                let prev_camera_id = ctrl.prefs().camera_id.clone();
+                let was_wifi =
+                    prev_camera_id.as_deref() == Some(greencam_companion::WIFI_CAMERA_DEVICE_ID);
+                let is_wifi = id.as_deref() == Some(greencam_companion::WIFI_CAMERA_DEVICE_ID);
+                if is_wifi && !was_wifi {
+                    self.previous_camera_id = prev_camera_id;
+                    self.wifi_modal_open = true;
+                    self.wifi_portrait_fallback_notice = false;
+                    self.pending_reset_first_frame = true;
+                } else if !is_wifi && was_wifi {
+                    self.wifi_modal_open = false;
+                    self.wifi_modal_state = None;
+                    self.previous_camera_id = None;
+                    self.wifi_portrait_fallback_notice = false;
+                    self.pending_reset_first_frame = true;
+                    ctrl.set_output_orientation(OutputOrientation::Landscape);
+                }
                 let mut prefs = ctrl.prefs().clone();
                 prefs.camera_id = id.clone();
                 let _ = ctrl.apply_device_prefs(prefs);
@@ -2237,7 +2323,10 @@ impl StudioShell {
                     {
                         effects.push(AppEffect::SendOutputCmd(OutputCmd::Start {
                             sink_id: sink_id.to_owned(),
-                            layout: Self::output_preset_layout(ctrl.prefs().output_resolution),
+                            layout: Self::output_preset_layout(
+                                ctrl.prefs().output_resolution,
+                                ctrl.output_orientation(),
+                            ),
                         }));
                     }
                 } else if self.output_live {
@@ -2249,7 +2338,10 @@ impl StudioShell {
                         Some(sink_id) if sink_id != greencam_io::host::PREVIEW_SINK_ID => {
                             effects.push(AppEffect::SendOutputCmd(OutputCmd::Start {
                                 sink_id: sink_id.to_owned(),
-                                layout: Self::output_preset_layout(ctrl.prefs().output_resolution),
+                                layout: Self::output_preset_layout(
+                                    ctrl.prefs().output_resolution,
+                                    ctrl.output_orientation(),
+                                ),
                             }));
                         }
                         _ => effects.push(AppEffect::SendOutputCmd(OutputCmd::Stop)),
@@ -2284,7 +2376,7 @@ impl StudioShell {
                     });
                     effects.push(AppEffect::SendOutputCmd(OutputCmd::Start {
                         sink_id,
-                        layout: Self::output_preset_layout(height),
+                        layout: Self::output_preset_layout(height, ctrl.output_orientation()),
                     }));
                 }
             }
@@ -2335,7 +2427,7 @@ impl StudioShell {
                     // sink/resolution reconfiguration (finding 17).
                     effects.push(AppEffect::SendOutputCmd(OutputCmd::Start {
                         sink_id,
-                        layout: Self::output_preset_layout(resolution),
+                        layout: Self::output_preset_layout(resolution, ctrl.output_orientation()),
                     }));
                     // M5 UX remediation Task 2 (UX-01): note the activation request
                     // so the CTA shows the transient "Starting…" until the sink is
@@ -2673,12 +2765,13 @@ impl StudioShell {
     /// packs YUYV/NV12), never capture-sized RGBA. Shared by `CtaStart` and
     /// the live sink/resolution reconfiguration so every Start carries the
     /// same preset geometry.
-    pub(crate) fn output_preset_layout(height: u32) -> FrameLayout {
+    pub(crate) fn output_preset_layout(height: u32, orientation: OutputOrientation) -> FrameLayout {
         let (width, out_height) = match height {
-            360 => OutputPreset::P360.dimensions(),
-            720 => OutputPreset::P720.dimensions(),
-            _ => OutputPreset::P1080.dimensions(),
-        };
+            360 => OutputPreset::P360,
+            720 => OutputPreset::P720,
+            _ => OutputPreset::P1080,
+        }
+        .dimensions_for(orientation);
         let format = greencam_io::host::default_output_format();
         let stride_bytes = match format {
             FrameFormat::Nv12 => width,
@@ -2912,6 +3005,16 @@ mod shell_tests {
             effects.is_empty(),
             "idle sink/resolution changes must not touch the output thread: {effects:?}"
         );
+    }
+
+    #[test]
+    fn output_preset_layout_respects_orientation() {
+        let landscape = StudioShell::output_preset_layout(720, OutputOrientation::Landscape);
+        assert_eq!((landscape.width, landscape.height), (1280, 720));
+        let portrait = StudioShell::output_preset_layout(720, OutputOrientation::Portrait);
+        assert_eq!((portrait.width, portrait.height), (720, 1280));
+        let p1080 = StudioShell::output_preset_layout(1080, OutputOrientation::Portrait);
+        assert_eq!((p1080.width, p1080.height), (1080, 1920));
     }
 
     /// VL (window-lock, Task 2): toggling the stats drawer changes the

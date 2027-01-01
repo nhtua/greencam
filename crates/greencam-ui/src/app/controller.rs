@@ -39,8 +39,8 @@ use greencam_ai::catalog::RVM_GUIDED_DESCRIPTOR;
 use greencam_ai::manager::{import_custom_onnx, import_rvm_onnx};
 use greencam_core::{
     AspectMode, BlendMode, CapabilityId, DeniedBy, HostPlatform, LayerInstance, LayerKind,
-    LayerScope, MatteEdge, ModelInputPreset, OutputPreset, ParamValue, PassScale, PermissionState,
-    PipelineConfig, SinkState,
+    LayerScope, MatteEdge, ModelInputPreset, OutputOrientation, OutputPreset, ParamValue,
+    PassScale, PermissionState, PipelineConfig, SinkState,
 };
 use greencam_io::RawCaptureFormat;
 use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
@@ -177,6 +177,7 @@ pub struct AppController {
     // ---- Look draft (the only dirty-tracked state) ----
     layers: Vec<LayerInstance>,
     selected: Option<u64>,
+    output_orientation: OutputOrientation,
     mirror_output: bool,
     matte_edge: MatteEdge,
     look_name: String,
@@ -309,6 +310,7 @@ impl AppController {
             prefs,
             layers: Vec::new(),
             selected: None,
+            output_orientation: OutputOrientation::Landscape,
             mirror_output: true,
             matte_edge: MatteEdge::default(),
             matte_smooth: 0.0,
@@ -676,6 +678,86 @@ impl AppController {
             360 => OutputPreset::P360,
             720 => OutputPreset::P720,
             _ => OutputPreset::P1080,
+        }
+    }
+
+    /// The output orientation used by the active pipeline configuration.
+    #[must_use]
+    pub fn output_orientation(&self) -> OutputOrientation {
+        self.output_orientation
+    }
+
+    /// Set the output orientation and schedule config publication at the next
+    /// frame boundary (no-op when unchanged).
+    ///
+    /// Rescales aspect-locked overlay rects (paired `position` + `size` `vec2`
+    /// params) so their rendered pixel size and aspect ratio stay invariant
+    /// across landscape/portrait switches instead of stretching with the frame.
+    pub fn set_output_orientation(&mut self, orientation: OutputOrientation) {
+        if self.output_orientation == orientation {
+            return;
+        }
+        let preset = self.output_preset();
+        let old_dims = preset.dimensions_for(self.output_orientation);
+        self.output_orientation = orientation;
+        let new_dims = preset.dimensions_for(orientation);
+        self.rescale_layer_rects_for_output(old_dims, new_dims);
+        self.prefs_pending = true;
+        self.bump_revision();
+    }
+
+    fn rescale_layer_rects_for_output(&mut self, old_dims: (u32, u32), new_dims: (u32, u32)) {
+        let (old_w, old_h) = (old_dims.0.max(1) as f32, old_dims.1.max(1) as f32);
+        let (new_w, new_h) = (new_dims.0.max(1) as f32, new_dims.1.max(1) as f32);
+        if (old_w - new_w).abs() < f32::EPSILON && (old_h - new_h).abs() < f32::EPSILON {
+            return;
+        }
+        for layer in &mut self.layers {
+            let locked = self
+                .aspect_locks
+                .get(&layer.instance_id)
+                .copied()
+                .unwrap_or(true);
+            if !locked {
+                continue;
+            }
+            let Some(manifest) = self.manifests.get(&layer.plugin_id) else {
+                continue;
+            };
+            if paired_vec2_params(manifest).is_none() {
+                continue;
+            }
+            let (Some(old_pos), Some(old_size)) = (
+                layer
+                    .params
+                    .iter()
+                    .find(|(n, _)| n == "position")
+                    .and_then(|(_, v)| as_vec2(v)),
+                layer
+                    .params
+                    .iter()
+                    .find(|(n, _)| n == "size")
+                    .and_then(|(_, v)| as_vec2(v)),
+            ) else {
+                continue;
+            };
+            // Keep pixel size invariant; shrink uniformly only if larger than the new frame.
+            let raw_w = (old_size[0] * old_w) / new_w;
+            let raw_h = (old_size[1] * old_h) / new_h;
+            let fit = (1.0 / raw_w.max(1e-6)).min(1.0 / raw_h.max(1e-6)).min(1.0);
+            let size = [raw_w * fit, raw_h * fit];
+            let cx = old_pos[0] + old_size[0] * 0.5;
+            let cy = old_pos[1] + old_size[1] * 0.5;
+            let pos = [
+                (cx - size[0] * 0.5).clamp(0.0, (1.0 - size[0]).max(0.0)),
+                (cy - size[1] * 0.5).clamp(0.0, (1.0 - size[1]).max(0.0)),
+            ];
+            let (pos, size) = clamp_vec2_pair(Some(manifest), "position", pos, "size", size);
+            for (name, val) in [("position", pos), ("size", size)] {
+                if let Some(slot) = layer.params.iter_mut().find(|(n, _)| n == name) {
+                    slot.1 = ParamValue::Vec2(val);
+                }
+            }
         }
     }
 
@@ -1945,6 +2027,7 @@ impl AppController {
         PipelineConfig {
             layers: self.layers.clone(),
             output_preset,
+            output_orientation: self.output_orientation,
             model_input,
             aspect_mode,
             matte_edge: self.matte_edge,
@@ -5842,5 +5925,71 @@ mod tests {
             effects.as_slice(),
             [AppEffect::ResetTrappedPlugin(id)] if id == "golden-aura"
         ));
+    }
+
+    #[test]
+    fn set_output_orientation_preserves_aspect_locked_overlay_pixel_size() {
+        let (mut c, _tmp) = controller("orientation-sticker-aspect");
+        let id = c.instantiate_layer("image-sticker").expect("sticker");
+        // Set a 320x320 square sticker on 1920x1080 landscape.
+        c.apply(UiCommand::UpdateLayerRect {
+            instance_id: id,
+            pos_param: "position".to_owned(),
+            pos: [0.25, 0.25],
+            size_param: "size".to_owned(),
+            size: [320.0 / 1920.0, 320.0 / 1080.0],
+            dragging: false,
+        });
+        c.set_output_orientation(OutputOrientation::Portrait);
+        let layer = c.layers.iter().find(|l| l.instance_id == id).unwrap();
+        let size = layer
+            .params
+            .iter()
+            .find(|(n, _)| n == "size")
+            .and_then(|(_, v)| as_vec2(v))
+            .unwrap();
+        let px_w = size[0] * 1080.0;
+        let px_h = size[1] * 1920.0;
+        assert!((px_w - 320.0).abs() < 1e-2, "px_w={px_w}");
+        assert!((px_h - 320.0).abs() < 1e-2, "px_h={px_h}");
+
+        // Wide banner (1600x400) shrinks uniformly to fit 1080 portrait width (1080x270).
+        c.set_output_orientation(OutputOrientation::Landscape);
+        c.apply(UiCommand::UpdateLayerRect {
+            instance_id: id,
+            pos_param: "position".to_owned(),
+            pos: [0.05, 0.10],
+            size_param: "size".to_owned(),
+            size: [1600.0 / 1920.0, 400.0 / 1080.0],
+            dragging: false,
+        });
+        c.set_output_orientation(OutputOrientation::Portrait);
+        let layer = c.layers.iter().find(|l| l.instance_id == id).unwrap();
+        let size = layer
+            .params
+            .iter()
+            .find(|(n, _)| n == "size")
+            .and_then(|(_, v)| as_vec2(v))
+            .unwrap();
+        let px_w = size[0] * 1080.0;
+        let px_h = size[1] * 1920.0;
+        assert!((px_w - 1080.0).abs() < 1e-1, "px_w={px_w}");
+        assert!((px_h - 270.0).abs() < 1e-1, "px_h={px_h}");
+
+        // Unlocked sticker keeps normalized size untouched across orientation flip.
+        c.apply(UiCommand::SetGizmoAspectLock {
+            instance_id: id,
+            locked: false,
+        });
+        c.set_output_orientation(OutputOrientation::Landscape);
+        let layer = c.layers.iter().find(|l| l.instance_id == id).unwrap();
+        let after = layer
+            .params
+            .iter()
+            .find(|(n, _)| n == "size")
+            .and_then(|(_, v)| as_vec2(v))
+            .unwrap();
+        assert!((after[0] - size[0]).abs() < 1e-5);
+        assert!((after[1] - size[1]).abs() < 1e-5);
     }
 }

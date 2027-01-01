@@ -367,6 +367,8 @@ pub enum Icon {
     ChevronRight,
     /// Upward arrow (`↑`) — update-available indicator.
     ArrowUp,
+    /// Padlock — PIN / security action.
+    Lock,
 }
 
 /// Paint `icon` centered in `rect`, scaled to the rect's short edge. Pure
@@ -521,6 +523,48 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: 
             painter.line_segment([egui::pos2(c.x, c.y + g * 0.42), tip], line);
             painter.line_segment([egui::pos2(c.x - g * 0.34, c.y - g * 0.06), tip], line);
             painter.line_segment([egui::pos2(c.x + g * 0.34, c.y - g * 0.06), tip], line);
+        }
+        Icon::Lock => {
+            let body = egui::Rect::from_center_size(
+                egui::pos2(c.x, c.y + g * 0.16),
+                egui::vec2(g * 0.72, g * 0.56),
+            );
+            painter.rect_stroke(
+                body,
+                egui::CornerRadius::same(2),
+                line,
+                egui::StrokeKind::Middle,
+            );
+            let shackle_w = g * 0.42;
+            let shackle_r = shackle_w * 0.5;
+            let top_y = body.min.y;
+            let arc_center = egui::pos2(c.x, top_y - shackle_r * 0.65);
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - shackle_r, top_y),
+                    egui::pos2(c.x - shackle_r, arc_center.y),
+                ],
+                line,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x + shackle_r, top_y),
+                    egui::pos2(c.x + shackle_r, arc_center.y),
+                ],
+                line,
+            );
+            let segs = 8usize;
+            let mut prev = egui::pos2(arc_center.x - shackle_r, arc_center.y);
+            for i in 1..=segs {
+                let a = std::f32::consts::PI - (i as f32 / segs as f32) * std::f32::consts::PI;
+                let next = egui::pos2(
+                    arc_center.x + shackle_r * a.cos(),
+                    arc_center.y - shackle_r * a.sin(),
+                );
+                painter.line_segment([prev, next], line);
+                prev = next;
+            }
+            painter.circle_filled(body.center(), (g * 0.075).max(1.0), color);
         }
     }
 }

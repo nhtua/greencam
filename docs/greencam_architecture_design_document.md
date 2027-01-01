@@ -2,7 +2,7 @@
 type: architecture
 summary: Pipeline stages, crate boundaries, host contracts, and the AM-1…AM-39 rulings that own them
 status: approved
-date: 2026-12-28
+date: 2027-01-01
 ---
 
 # Architecture Design Document: `greencam` Real-Time Video Processing Engine
@@ -228,6 +228,7 @@ greencam/
 ├── crates/
 │   ├── greencam-core/          # Frame/TrackingFrame/ModelOutput/Layer types, lock-free mailboxes
 │   ├── greencam-io/            # Camera capture (nokhwa/v4l) & Virtual Cam sinks (v4l2loopback/PipeWire/CMIO/MF)
+│   ├── greencam-companion/     # Local HTTPS/WebRTC WHIP phone camera server, embedded webapp, and Remote Control seam
 │   ├── greencam-ai/            # ort demand-driven scheduler + 4-tier Model Manager + Hands
 │   ├── greencam-plugin/        # Two-tier .gcplug manifest parser + opt-in wasmi runtime (Tier 2)
 │   ├── greencam-gpu/           # Single-submitter wgpu device, Vec<Layer> compositor, WGSL shaders, asset manager
@@ -239,9 +240,10 @@ Dependency direction is one-way and acyclic. Under AM-29 (Single GPU Submitter),
 depends only on `greencam-core`** (no `wgpu` dependency — it consumes RGB8 slices and returns typed
 `ModelOutput` byte buffers/landmarks), and **`greencam-io` depends only on `greencam-core`** on the
 standard mapped-buffer path (an optional `hal-interop` feature adds the `io → gpu` edge strictly for
-M9/M10b DXGI/IOSurface zero-copy spikes). Accepted edges: `greencam-ui` → {`io`, `ai`, `plugin`,
-`gpu`, `core`}; `greencam-gpu` → `core`; `greencam-plugin` → `core`; `greencam-ai` → `core`;
-`greencam-io` → `core` (plus optional `gpu` under `hal-interop` for M9/M10b DXGI/IOSurface spikes). `greencam-core` links nothing —
+M9/M10b DXGI/IOSurface zero-copy spikes). Accepted edges: `greencam-ui` → {`io`, `companion`, `ai`, `plugin`,
+`gpu`, `core`}; `greencam-companion` → `core`; `greencam-gpu` → `core`; `greencam-plugin` → `core`;
+`greencam-ai` → `core`; `greencam-io` → `core` (plus optional `gpu` under `hal-interop` for M9/M10b
+DXGI/IOSurface spikes). `greencam-core` links nothing —
 not `wgpu`, `ort`, `wasmi`, a camera framework, or a display server. Platform frameworks are linked
 only in `greencam-io`, split by `#[cfg(target_os)]`, and per-OS dependencies are Cargo features
 (§9.6). The macOS camera extension is a Swift/ObjC target outside the workspace (§9.3; spike §9.7-1).

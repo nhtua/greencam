@@ -22,6 +22,7 @@ Turn **any webcam** into a local-AI camera — no physical green screen required
 * **Flexible Layer Stack & Saved Looks:** Combine as many backgrounds, filters, stickers, and interactive effects as you like. Drag to reorder layers, toggle them live, tweak sliders in real time, and save your favorite setups as reusable **Looks**.
 * **Built-in AI Model Manager:** Download open-license matting models directly in the app across quality tiers — from lightweight models for laptops/CPUs to high-precision models for discrete GPUs — or import your own `.onnx` models. When no active layer needs background removal, AI goes completely to sleep (**0 ms overhead**).
 * **Real Virtual Camera Output:** Preview your studio feed in the app while publishing to a virtual webcam at the same time (Linux virtual camera via `v4l2loopback` and PipeWire today; macOS studio preview today, with macOS Camera Extension and Windows virtual camera coming next).
+* **Use Your Phone as a Camera (Wi-Fi or USB):** Turn any Android phone or iPhone into a local webcam — either wirelessly via the built-in companion web app (scan a QR code, accept the local HTTPS prompt once, and stream `720p`/`1080p` VP8 in `16:9` or `9:16` with no app install; Chrome/Safari recommended) or over USB / Continuity Camera. See [`docs/manual/how-to-use-your-phone-as-a-webcam.md`](docs/manual/how-to-use-your-phone-as-a-webcam.md).
 * **Open Source & Local-First:** Everything runs locally on your machine — your camera feed never leaves your computer.
 
 ---
@@ -174,6 +175,7 @@ Want to hack on GreenCam, build plugins, or read the technical architecture?
 | Subsystem design docs & roadmap | [`docs/design/README.md`](docs/design/README.md) |
 | Creating & publishing `.gcplug` plugins | [`docs/plugin-developer-guide.md`](docs/plugin-developer-guide.md) |
 | Plugin SDK & ABI reference | [`docs/plugin-framework-sdk.md`](docs/plugin-framework-sdk.md) |
+| Using your phone as a USB / Continuity Camera | [`docs/manual/how-to-use-your-phone-as-a-webcam.md`](docs/manual/how-to-use-your-phone-as-a-webcam.md) |
 | Documentation rules & status workflow | [`docs/README.md`](docs/README.md) |
 | Contributor & coding-agent workflow | [`AGENTS.md`](AGENTS.md) |
 | Legacy v1 web app (frozen) | [`boneyard/README.md`](boneyard/README.md) |

@@ -12,13 +12,30 @@ pub enum OutputPreset {
     P1080,
 }
 
+/// Output frame orientation for an [`OutputPreset`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum OutputOrientation {
+    #[default]
+    Landscape,
+    Portrait,
+}
+
 impl OutputPreset {
-    /// Returns `(width, height)` in pixels for this preset.
+    /// Returns `(width, height)` in pixels for this preset in landscape orientation.
     pub const fn dimensions(self) -> (u32, u32) {
-        match self {
+        self.dimensions_for(OutputOrientation::Landscape)
+    }
+
+    /// Returns `(width, height)` in pixels for this preset in the given `orientation`.
+    pub const fn dimensions_for(self, orientation: OutputOrientation) -> (u32, u32) {
+        let (w, h) = match self {
             Self::P360 => (640, 360),
             Self::P720 => (1280, 720),
             Self::P1080 => (1920, 1080),
+        };
+        match orientation {
+            OutputOrientation::Landscape => (w, h),
+            OutputOrientation::Portrait => (h, w),
         }
     }
 }
@@ -197,6 +214,7 @@ pub struct LayerInstance {
 pub struct PipelineConfig {
     pub layers: Vec<LayerInstance>,
     pub output_preset: OutputPreset,
+    pub output_orientation: OutputOrientation,
     pub model_input: ModelInputPreset,
     pub aspect_mode: AspectMode,
     pub matte_edge: MatteEdge,
@@ -206,6 +224,11 @@ pub struct PipelineConfig {
 }
 
 impl PipelineConfig {
+    /// Returns `(width, height)` in pixels for the configured preset and orientation.
+    pub const fn output_dimensions(&self) -> (u32, u32) {
+        self.output_preset.dimensions_for(self.output_orientation)
+    }
+
     /// Returns `true` when zero layers are enabled (AM-28 zero-pass passthrough).
     pub fn is_passthrough(&self) -> bool {
         !self.layers.iter().any(|layer| layer.enabled)
@@ -273,9 +296,32 @@ mod tests {
     #[test]
     fn output_preset_dimensions() {
         assert_eq!(OutputPreset::default(), OutputPreset::P1080);
+        assert_eq!(OutputOrientation::default(), OutputOrientation::Landscape);
         assert_eq!(OutputPreset::P360.dimensions(), (640, 360));
         assert_eq!(OutputPreset::P720.dimensions(), (1280, 720));
         assert_eq!(OutputPreset::P1080.dimensions(), (1920, 1080));
+        assert_eq!(
+            OutputPreset::P360.dimensions_for(OutputOrientation::Portrait),
+            (360, 640)
+        );
+        assert_eq!(
+            OutputPreset::P720.dimensions_for(OutputOrientation::Portrait),
+            (720, 1280)
+        );
+        assert_eq!(
+            OutputPreset::P1080.dimensions_for(OutputOrientation::Portrait),
+            (1080, 1920)
+        );
+    }
+
+    #[test]
+    fn pipeline_config_output_dimensions() {
+        let mut cfg = PipelineConfig::default();
+        assert_eq!(cfg.output_dimensions(), (1920, 1080));
+        cfg.output_preset = OutputPreset::P720;
+        assert_eq!(cfg.output_dimensions(), (1280, 720));
+        cfg.output_orientation = OutputOrientation::Portrait;
+        assert_eq!(cfg.output_dimensions(), (720, 1280));
     }
 
     #[test]

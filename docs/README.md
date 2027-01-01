@@ -2,7 +2,7 @@
 type: process
 summary: How documents live in this repo — the metadata block, the status vocabulary, the layout, and the doc gate
 status: approved
-date: 2026-12-28
+date: 2027-01-01
 ---
 
 # GreenCam docs — process
@@ -74,6 +74,10 @@ do not build label-timestamp matching for it.
 | [`modules/m10-macos-preview-window/README.md`](modules/m10-macos-preview-window/README.md) | `process` / `spec` / `plan` — M10 on macOS (GPU-resident preview-window output with a combined-submit coordinator; CMIO deferred to M10b) |
 | [`plugin-developer-guide.md`](plugin-developer-guide.md) | `spec` — first GreenCam plugin developer guide & repository specification: standalone and multi-plugin GitHub repo layouts, `manifest.toml` reference, Tier-1 WGSL shader & asset contracts, copy-paste templates, local testing, and publishing checklist |
 | [`plugin-framework-sdk.md`](plugin-framework-sdk.md) | `spec` — technical reference for the GreenCam Plugin Framework SDK: pipeline architecture, data channels, Tier-1 & Tier-2 capabilities, ABI memory layouts, host limits, and fault lifecycle |
+| [`manual/how-to-use-your-phone-as-a-webcam.md`](manual/how-to-use-your-phone-as-a-webcam.md) | `process` — user manual for connecting an Android phone (native USB UVC webcam) or iPhone (macOS Continuity Camera) as a GreenCam camera source, including standard setup flows and troubleshooting |
+| [`superpowers/specs/2027-01-01-wifi-phone-camera-design.md`](superpowers/specs/2027-01-01-wifi-phone-camera-design.md) | `spec` — Dedicated `greencam-companion` crate design: local self-signed HTTPS + WebRTC WHIP server, QR/PIN pairing modal, Studio Dark mobile webapp (Stream + Remote Control tiles), and viewport waiting state |
+| [`superpowers/specs/2027-01-01-wifi-webapp-ui-ux.md`](superpowers/specs/2027-01-01-wifi-webapp-ui-ux.md) | `ui-ux` — Complete UI/UX design for the GreenCam Mobile Companion Webapp (Studio Dark palette, shared logo architecture, wireframes, custom SVG icons, orientation-lock sheet, and accessibility contract) |
+| [`superpowers/plans/2027-01-01-wifi-phone-camera.md`](superpowers/plans/2027-01-01-wifi-phone-camera.md) | `plan` — 5-wave parallel subagent (`se-swarm`) implementation plan for dedicated `greencam-companion` crate (WebRTC WHIP server, companion webapp, Remote Control seam, portrait pipeline, and desktop UI) |
 | `research/`, `decisions/` | reserved for `type: research` notes and `type: process` decision records when they land; same block, same gate |
 
 A subdirectory of `docs/` may carry its own `README.md` index; it is a document like any other and

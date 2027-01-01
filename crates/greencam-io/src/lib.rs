@@ -46,10 +46,11 @@ pub use host::{
     allow_bare_onnxruntime_fallback, capture_open_may_prompt, configure_background_command,
     create_output_sink, current_platform, default_output_format, diagnose_system_deps,
     enumerate_capture_devices, enumerate_output_sinks, onnxruntime_library_path, open_capture,
-    prepare_runtime_library_dir, probe_capture_permission, python3_path, run_system_deps_setup,
-    run_system_deps_setup_streaming, vcam_setup_helper_available, CaptureDeviceInfo,
-    OutputSinkDescriptor, MF_VIRTUAL_CAMERA_SINK_ID, MOCK_DEVICE_ID, PIPEWIRE_SINK_ID,
-    PREVIEW_SINK_ID, V4L2LOOPBACK_SINK_ID,
+    prepare_runtime_library_dir, probe_capture_permission, python3_path,
+    restrict_private_file_permissions, run_system_deps_setup, run_system_deps_setup_streaming,
+    vcam_setup_helper_available, CaptureDeviceInfo, OutputSinkDescriptor,
+    MF_VIRTUAL_CAMERA_SINK_ID, MOCK_DEVICE_ID, PIPEWIRE_SINK_ID, PREVIEW_SINK_ID,
+    V4L2LOOPBACK_SINK_ID,
 };
 pub use setup_helper::{
     linux_os_label, linux_recipe_available, preview_install_command, DistroFamily, GpuVendor,

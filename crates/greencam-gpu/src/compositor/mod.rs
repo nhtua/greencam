@@ -1442,7 +1442,7 @@ impl<'m> LayerCompositor<'m> {
     /// [`PipelineCache`] keyed by shader state — never by list position, so
     /// reordering the layer stack is all cache hits and zero pipelines.
     pub fn sync_pipelines(&mut self, camera_base: &wgpu::Texture, config: &PipelineConfig) {
-        let (pw, ph) = config.output_preset.dimensions();
+        let (pw, ph) = config.output_dimensions();
         if self.target_dims != (pw, ph) {
             self.target_dims = (pw, ph);
             self.targets = [

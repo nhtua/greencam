@@ -1358,6 +1358,8 @@ fn ux03_gizmo_handles_have_28px_hit_targets_and_names() {
         mirror_output: false,
         compare_hold: false,
         cadence: super::viewport::CadencePill::Idle,
+        output_orientation: greencam_core::OutputOrientation::Landscape,
+        output_resolution: 720,
     };
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 768.0))),

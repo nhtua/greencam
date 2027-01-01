@@ -1,7 +1,7 @@
 //! Ping-pong render targets, scaled scratch pairs, and the aspect UV transform
 //! (spec §5.3; `04` §3; AM-22, AM-28, AM-33).
 
-use greencam_core::{AspectMode, OutputPreset};
+use greencam_core::{AspectMode, OutputOrientation, OutputPreset};
 
 /// One cached target texture with its view created at allocation time, so frame
 /// execution creates zero `TextureView`s.
@@ -39,6 +39,7 @@ impl ScratchPair {
 /// on preset change, or on `GpuDeviceLost` rebuild — never in the frame loop.
 pub struct TargetPool {
     preset: OutputPreset,
+    orientation: OutputOrientation,
     full_a: CachedTarget,
     full_b: CachedTarget,
     half: ScratchPair,
@@ -47,10 +48,23 @@ pub struct TargetPool {
 
 impl TargetPool {
     /// Allocates the full-resolution ping-pong pair plus the 0.5x and 0.25x scratch
-    /// pairs for `preset`. Call only at startup, on `OutputPreset` change, or on a
-    /// `GpuDeviceLost` rebuild — never in the frame loop (spec §5.3).
+    /// pairs for `preset` in landscape orientation. Call only at startup, on
+    /// `OutputPreset` change, or on a `GpuDeviceLost` rebuild — never in the frame
+    /// loop (spec §5.3).
     pub fn new(device: &wgpu::Device, preset: OutputPreset) -> Self {
-        let (width, height) = preset.dimensions();
+        Self::new_with_orientation(device, preset, OutputOrientation::Landscape)
+    }
+
+    /// Allocates the full-resolution ping-pong pair plus the 0.5x and 0.25x scratch
+    /// pairs for `preset` and `orientation`. Call only at startup, on preset or
+    /// orientation change, or on a `GpuDeviceLost` rebuild — never in the frame
+    /// loop (spec §5.3).
+    pub fn new_with_orientation(
+        device: &wgpu::Device,
+        preset: OutputPreset,
+        orientation: OutputOrientation,
+    ) -> Self {
+        let (width, height) = preset.dimensions_for(orientation);
         let full_usage = wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_SRC
@@ -60,6 +74,7 @@ impl TargetPool {
 
         Self {
             preset,
+            orientation,
             full_a: cached_target(device, "greencam-target-full-a", width, height, full_usage),
             full_b: cached_target(device, "greencam-target-full-b", width, height, full_usage),
             half: ScratchPair {
@@ -101,8 +116,12 @@ impl TargetPool {
         self.preset
     }
 
+    pub fn orientation(&self) -> OutputOrientation {
+        self.orientation
+    }
+
     pub fn dimensions(&self) -> (u32, u32) {
-        self.preset.dimensions()
+        self.preset.dimensions_for(self.orientation)
     }
 
     pub fn tex_a(&self) -> &wgpu::Texture {
@@ -415,6 +434,29 @@ mod tests {
                     "0.25x scratch format"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn target_pool_portrait_dimensions_p720() {
+        let ctx = GpuContext::new_headless().expect("headless wgpu context");
+        let pool = TargetPool::new_with_orientation(
+            ctx.device(),
+            OutputPreset::P720,
+            OutputOrientation::Portrait,
+        );
+        assert_eq!(pool.preset(), OutputPreset::P720);
+        assert_eq!(pool.orientation(), OutputOrientation::Portrait);
+        assert_eq!(pool.dimensions(), (720, 1280));
+
+        for tex in [pool.tex_a(), pool.tex_b()] {
+            assert_eq!((tex.size().width, tex.size().height), (720, 1280));
+        }
+        for tex in [pool.half().texture_a(), pool.half().texture_b()] {
+            assert_eq!((tex.size().width, tex.size().height), (360, 640));
+        }
+        for tex in [pool.quarter().texture_a(), pool.quarter().texture_b()] {
+            assert_eq!((tex.size().width, tex.size().height), (180, 320));
         }
     }
 

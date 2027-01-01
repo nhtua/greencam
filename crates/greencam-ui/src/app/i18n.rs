@@ -453,6 +453,35 @@ impl StringTable {
             StrKey::GifModalDownloading => "Downloading GIF…",
             StrKey::GifModalAttribution => "Powered by GIPHY",
             StrKey::GifModalClose => "Close",
+            // ---- Wi-Fi phone camera companion (additive; see keys.rs) ----
+            StrKey::PlaceholderWaitingForCamera => "Waiting for camera to start",
+            StrKey::WifiModalTitle => "Stream from Phone over Wi-Fi",
+            StrKey::WifiStep1Title => "1. Scan QR Code",
+            StrKey::WifiStep1Body => {
+                "Scan with your phone camera or open the URL below on the same Wi-Fi network."
+            }
+            StrKey::WifiBrowserRecommendation => {
+                "Recommended: Chrome (Android) or Safari (iOS). Firefox Mobile can lag on longer streams."
+            }
+            StrKey::WifiStep2Title => "2. Accept Certificate Warning",
+            StrKey::WifiStep2Explain => {
+                "Browsers require HTTPS for camera access. GreenCam generates a local self-signed certificate so video stays on your Wi-Fi network."
+            }
+            StrKey::WifiStep2IosSteps => "iOS Safari: Show Details > visit this website.",
+            StrKey::WifiStep2AndroidSteps => "Android Chrome: Advanced > Proceed.",
+            StrKey::WifiStep3Title => "3. Connected",
+            StrKey::WifiStep3Waiting => "Waiting for phone…",
+            StrKey::WifiStep3Paired => "Paired",
+            StrKey::WifiPairAnotherSession => "Pair another session",
+            StrKey::WifiCopyUrl => "Copy URL",
+            StrKey::WifiCopied => "Copied",
+            StrKey::WifiNetworkInterface => "Network interface",
+            StrKey::WifiShowQrButton => "Show QR Code",
+            StrKey::WifiCancelButton => "Cancel",
+            StrKey::WifiRegeneratePin => "New PIN",
+            StrKey::WifiPortraitVcamFallback => {
+                "Virtual camera rejected portrait resolution — showing preview only."
+            }
             StrKey::ModelModalTitle => "AI Model Manager",
             StrKey::ModelModalIntro => "Review model details, download weights, and run local ONNX optimization for GPU compatibility.",
             StrKey::ModelModalTierLabel => "Tier",
@@ -1461,6 +1490,26 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         GifModalDownloading,
         GifModalAttribution,
         GifModalClose,
+        PlaceholderWaitingForCamera,
+        WifiModalTitle,
+        WifiStep1Title,
+        WifiStep1Body,
+        WifiBrowserRecommendation,
+        WifiStep2Title,
+        WifiStep2Explain,
+        WifiStep2IosSteps,
+        WifiStep2AndroidSteps,
+        WifiStep3Title,
+        WifiStep3Waiting,
+        WifiStep3Paired,
+        WifiPairAnotherSession,
+        WifiCopyUrl,
+        WifiCopied,
+        WifiNetworkInterface,
+        WifiShowQrButton,
+        WifiCancelButton,
+        WifiRegeneratePin,
+        WifiPortraitVcamFallback,
     ]
 }
 

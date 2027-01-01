@@ -754,6 +754,25 @@ pub const fn default_output_format() -> FrameFormat {
     }
 }
 
+/// Restricts filesystem permissions on a private secret file (e.g. TLS key
+/// `key.pem`) to owner read/write (`0o600`) on Unix. No-op on non-Unix
+/// platforms; best-effort so callers never fail solely on restricted filesystems.
+pub fn restrict_private_file_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o600);
+            let _ = std::fs::set_permissions(path, perms);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -1109,5 +1128,23 @@ mod tests {
         assert!(!allow_bare_onnxruntime_fallback());
         #[cfg(not(target_os = "windows"))]
         assert!(allow_bare_onnxruntime_fallback());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restrict_private_file_permissions_sets_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let path =
+            std::env::temp_dir().join(format!("greencam-host-priv-key-{}.pem", std::process::id()));
+        std::fs::write(&path, "secret").expect("write temp file");
+        let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&path, perms).expect("set 0644");
+
+        restrict_private_file_permissions(&path);
+
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mode, 0o600);
     }
 }

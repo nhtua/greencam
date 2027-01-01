@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/greencam-core",
   "crates/greencam-io",
+  "crates/greencam-companion",
   "crates/greencam-gpu",
   "crates/greencam-plugin",
   "crates/greencam-ai",
@@ -11,7 +12,7 @@ members = [
 exclude = ["crates/greencam-io/windows-vcam"]
 
 [workspace.package]
-version = "2.6.0"
+version = "2.7.0"
 edition = "2021"
 rust-version = "1.92"
 license = "Apache-2.0"

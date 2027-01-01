@@ -239,6 +239,34 @@ pub fn centered_rect_for_image(img_w: u32, img_h: u32, out_w: u32, out_h: u32) -
     [x, y, w, h]
 }
 
+/// Fits `rect` (`[x, y, w, h]`, normalized y-down output space) to preserve
+/// the loaded asset's exact pixel aspect ratio (`img_w / img_h`) inside
+/// `(out_w, out_h)`, centered within `rect`.
+#[must_use]
+pub fn fit_rect_to_asset_aspect(
+    rect: [f32; 4],
+    img_w: u32,
+    img_h: u32,
+    out_w: u32,
+    out_h: u32,
+) -> [f32; 4] {
+    let [x, y, w, h] = rect;
+    if img_w == 0 || img_h == 0 || out_w == 0 || out_h == 0 || w <= 0.0 || h <= 0.0 {
+        return rect;
+    }
+    let box_w_px = w * out_w as f32;
+    let box_h_px = h * out_h as f32;
+    let scale = (box_w_px / img_w as f32).min(box_h_px / img_h as f32);
+    if !scale.is_finite() || scale <= 0.0 {
+        return rect;
+    }
+    let new_w = (img_w as f32 * scale) / out_w as f32;
+    let new_h = (img_h as f32 * scale) / out_h as f32;
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    [cx - new_w * 0.5, cy - new_h * 0.5, new_w, new_h]
+}
+
 fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
     if lo > hi {
         // Degenerate bound (min > max): pin to `lo` so callers never NaN.
@@ -485,5 +513,24 @@ mod tests {
         // Zero dimensions fall back safely without NaNs.
         let fallback = centered_rect_for_image(0, 100, 1920, 1080);
         assert!(fallback.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn fit_rect_to_asset_aspect_prevents_stretch_across_ratios() {
+        // 32x32 square sticker in default [0.20, 0.20] box on 1280x720 -> 144x144 square.
+        let r_land = fit_rect_to_asset_aspect([0.75, 0.05, 0.20, 0.20], 32, 32, 1280, 720);
+        assert!(close(r_land[2] * 1280.0, 144.0));
+        assert!(close(r_land[3] * 720.0, 144.0));
+        assert!(close(r_land[0] + r_land[2] * 0.5, 0.85));
+        assert!(close(r_land[1] + r_land[3] * 0.5, 0.15));
+
+        // Same [0.20, 0.20] box on 720x1280 portrait -> still 144x144 square.
+        let r_port = fit_rect_to_asset_aspect([0.75, 0.05, 0.20, 0.20], 32, 32, 720, 1280);
+        assert!(close(r_port[2] * 720.0, 144.0));
+        assert!(close(r_port[3] * 1280.0, 144.0));
+
+        // Exact-aspect custom sticker (400x200 on 1920x1080) is unchanged.
+        let exact = centered_rect_for_image(400, 200, 1920, 1080);
+        assert_rect_close(fit_rect_to_asset_aspect(exact, 400, 200, 1920, 1080), exact);
     }
 }

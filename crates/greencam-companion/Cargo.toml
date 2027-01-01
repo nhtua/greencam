@@ -1,0 +1,31 @@
+[package]
+name = "greencam-companion"
+description = "GreenCam local Wi-Fi phone camera server (HTTPS, WebRTC WHIP, VP8 decode) and mobile companion webapp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+greencam-core = { path = "../greencam-core" }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs"] }
+if-addrs = "0.16"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+httparse = "1"
+str0m = { version = "0.26", default-features = false, features = ["aws-lc-rs"] }
+vp8-decoder = "0.1"
+getrandom = "0.4"
+
+[dev-dependencies]
+criterion = "0.7"
+
+[[bench]]
+name = "vp8_decode"
+harness = false
