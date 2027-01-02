@@ -16,7 +16,7 @@
 use egui::{
     pos2, vec2,
     widgets::color_picker::{color_edit_button_srgba, Alpha},
-    Color32, DragValue, Key, Rect, Sense, Slider, Stroke, StrokeKind, Ui,
+    Color32, CornerRadius, DragValue, Key, Rect, Sense, Slider, Stroke, StrokeKind, Ui,
 };
 
 use greencam_ai::catalog::{
@@ -36,6 +36,10 @@ use crate::app::persistence::DeviceViewPrefs;
 use crate::app::port::ModelDownloadState;
 use crate::app::view_model::{LayerRowView, UiViewModel, WidgetSpec};
 use crate::frontend::egui::theme;
+use crate::frontend::egui::widgets::{
+    elevated_card, pill_toggle, segmented_tabs, sunken_well, tactile_button,
+    tactile_capsule_button, tactile_slider_f32, ButtonTone, SliderConfig,
+};
 
 /// Inspector operations the frozen `UiCommand` set cannot express. The
 /// shell (Task 11) dispatches these to `AppController` mutators; panel code
@@ -109,17 +113,12 @@ pub fn render(
     actions: &mut Vec<InspectorAction>,
 ) {
     ui.vertical(|ui| {
-        // UX-05: 4 px control gaps on the 4 px scale (egui's 3 px default
-        // packed the labels/controls against the preview); section breaks
-        // carry the extra space (hairlines + the SM markers below).
-        ui.spacing_mut().item_spacing.y = theme::spacing::XS;
+        ui.spacing_mut().item_spacing.y = theme::spacing::MD;
         right_rail_tabs(ui, vm, strings, ctrl, out);
-        ui.separator();
         match ctrl.right_rail_tab() {
             RightRailTab::Inspector => {
                 if vm.ai_models_attention {
                     missing_model_notice(ui, vm, strings, out);
-                    ui.separator();
                 }
                 match ctrl.selected_layer() {
                     Some(instance_id) => {
@@ -142,35 +141,38 @@ fn right_rail_tabs(
     ctrl: &AppController,
     out: &mut Vec<UiCommand>,
 ) {
-    let active = ctrl.right_rail_tab();
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .selectable_label(
-                active == RightRailTab::Inspector,
-                strings.get(StrKey::RightRailInspector),
-            )
-            .clicked()
-            && active != RightRailTab::Inspector
-        {
-            out.push(UiCommand::SetRightRailTab(RightRailTab::Inspector));
-        }
-        if ui
-            .selectable_label(
-                active == RightRailTab::AiModels,
-                strings.get(StrKey::RightRailAiModels),
-            )
-            .clicked()
-            && active != RightRailTab::AiModels
-        {
-            out.push(UiCommand::SetRightRailTab(RightRailTab::AiModels));
+    let palette = theme::palette_for(ui.ctx());
+    let mut active = ctrl.right_rail_tab();
+    let tabs = [
+        (
+            RightRailTab::Inspector,
+            strings.get(StrKey::RightRailInspector),
+        ),
+        (
+            RightRailTab::AiModels,
+            strings.get(StrKey::RightRailAiModels),
+        ),
+    ];
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = theme::spacing::SM;
+        if segmented_tabs(ui, &mut active, &tabs) && active != ctrl.right_rail_tab() {
+            out.push(UiCommand::SetRightRailTab(active));
         }
         if vm.ai_models_attention {
-            let icon_resp = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover()).1;
+            let (badge_rect, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+            let painter = ui.painter();
+            painter.circle_filled(badge_rect.center(), 9.0, palette.state_warn_bg);
+            painter.circle_stroke(
+                badge_rect.center(),
+                9.0,
+                Stroke::new(1.0, palette.state_warn),
+            );
+            let icon_rect = Rect::from_center_size(badge_rect.center(), vec2(12.0, 12.0));
             theme::paint_icon(
-                &ui.painter_at(icon_resp.rect),
-                icon_resp.rect,
+                &ui.painter_at(icon_rect),
+                icon_rect,
                 theme::Icon::TriangleUp,
-                theme::STATE_WARN_TEXT,
+                ui.visuals().warn_fg_color,
             );
         }
     });
@@ -182,19 +184,31 @@ fn missing_model_notice(
     strings: &StringTable,
     out: &mut Vec<UiCommand>,
 ) {
+    let palette = theme::palette_for(ui.ctx());
+    let warn_fg = ui.visuals().warn_fg_color;
     egui::Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(Stroke::new(1.0, theme::STATE_WARN_TEXT))
-        .corner_radius(theme::spacing::XS)
-        .inner_margin(theme::spacing::SM)
+        .fill(palette.state_warn_bg)
+        .stroke(Stroke::new(1.0, palette.state_warn))
+        .corner_radius(theme::RADIUS_CARD)
+        .inner_margin(theme::CARD_PADDING)
         .show(ui, |ui| {
-            ui.colored_label(
-                theme::STATE_WARN_TEXT,
-                strings.get(StrKey::AiMissingModelTitle),
-            );
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = theme::spacing::SM;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (icon_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                theme::paint_icon(ui.painter(), icon_rect, theme::Icon::TriangleUp, warn_fg);
+                ui.colored_label(
+                    warn_fg,
+                    egui::RichText::new(strings.get(StrKey::AiMissingModelTitle))
+                        .font(theme::semibold_font()),
+                );
+            });
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(strings.get(StrKey::AiMissingModelBody)).weak(),
+                    egui::RichText::new(strings.get(StrKey::AiMissingModelBody))
+                        .font(theme::caption_font())
+                        .color(palette.text_secondary),
                 )
                 .wrap_mode(egui::TextWrapMode::Wrap),
             );
@@ -202,22 +216,43 @@ fn missing_model_notice(
                 if let Some(entry) = lookup_downloadable(rec_id) {
                     let mb = entry.expected_size_bytes / 1_000_000;
                     ui.add(
-                        egui::Label::new(format!("{} (~{mb} MB)", entry.display_name))
-                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        egui::Label::new(
+                            egui::RichText::new(format!("{} (~{mb} MB)", entry.display_name))
+                                .font(theme::caption_font())
+                                .color(palette.text_primary),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
                     );
                 }
             }
-            if ui
-                .small_button(strings.get(StrKey::ActionOpenAiModels))
-                .clicked()
+            if tactile_capsule_button(
+                ui,
+                strings.get(StrKey::ActionOpenAiModels),
+                ButtonTone::Secondary,
+            )
+            .clicked()
             {
                 out.push(UiCommand::SetRightRailTab(RightRailTab::AiModels));
             }
         });
 }
 
-/// Header + Section 1 (`Layer` common controls) + Section 2 (manifest
-/// params) + the `MatteEdge` section (PersonCutout kind only).
+fn status_pill(ui: &mut Ui, text: &str, bg: Color32, fg: Color32) {
+    egui::Frame::new()
+        .fill(bg)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(text)
+                    .font(theme::caption_font())
+                    .color(fg),
+            );
+        });
+}
+
+/// Header + Section 1 (`Layer` common controls card) + Section 2 (manifest
+/// params card) + the `Cutout Edge` card (PersonCutout / matting kinds only).
 // I5 (Task 14) adds the clamp-hint `state` anchor to the signature.
 #[allow(clippy::too_many_arguments)]
 fn layer_section(
@@ -233,235 +268,388 @@ fn layer_section(
     let Some(row) = vm.layers.iter().find(|r| r.instance_id == instance_id) else {
         return;
     };
+    let palette = theme::palette_for(ui.ctx());
+    let warn_fg = ui.visuals().warn_fg_color;
     let manifest = ctrl.manifest(&row.plugin_id);
     let name = ctrl.plugin_display_name(&row.plugin_id);
 
     // Header: stable `#N` badge + humanized name + version + trust pill.
-    ui.horizontal(|ui| {
-        ui.strong(format!("#{instance_id} {name}"));
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.label(
+            egui::RichText::new(format!("#{instance_id} {name}"))
+                .font(theme::semibold_font())
+                .color(palette.text_primary),
+        );
         if let Some(manifest) = manifest {
-            ui.weak(manifest.version.as_str());
+            ui.label(
+                egui::RichText::new(manifest.version.as_str())
+                    .font(theme::mono_font())
+                    .color(palette.text_muted),
+            );
             if manifest.trusted {
-                ui.colored_label(theme::ACCENT_SIGNAL_TEXT, strings.get(StrKey::BadgeBundled));
+                status_pill(
+                    ui,
+                    strings.get(StrKey::BadgeBundled),
+                    palette.state_ok_bg,
+                    palette.accent_signal_text,
+                );
             }
         }
     });
-    ui.separator();
 
     if row.is_trapped {
         trapped_plugin_banner(ui, vm, strings, &name, row, out);
-        ui.separator();
     }
 
     let model_not_loaded = ctrl.prefs().model_id.is_empty()
         && vm.ai_telemetry.active_model_id.is_none()
         && !vm.ai_telemetry.model_loading;
     if ctrl.layer_shows_matte_edge(instance_id) && model_not_loaded {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let (icon_rect, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
-            theme::paint_icon(
-                ui.painter(),
-                icon_rect,
-                theme::Icon::TriangleUp,
-                theme::STATE_WARN_TEXT,
+        egui::Frame::new()
+            .fill(palette.state_warn_bg)
+            .stroke(Stroke::new(1.0, palette.state_warn))
+            .corner_radius(theme::RADIUS_CARD)
+            .inner_margin(theme::spacing::MD)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (icon_rect, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                    theme::paint_icon(ui.painter(), icon_rect, theme::Icon::TriangleUp, warn_fg);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                strings.get(StrKey::LayerRequiresMattingModelNotice),
+                            )
+                            .font(theme::caption_font())
+                            .color(warn_fg),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                });
+            });
+    }
+
+    // --- Card 1: Layer common controls ---
+    elevated_card(ui, theme::CARD_PADDING, false, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = theme::spacing::SM;
+
+        ui.label(
+            egui::RichText::new(strings.get(StrKey::SectionLayer))
+                .font(theme::semibold_font())
+                .color(palette.text_primary),
+        );
+
+        // Enabled pill toggle switch.
+        let mut enabled = row.enabled;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(strings.get(StrKey::ControlEnabled))
+                    .font(theme::medium_font())
+                    .color(palette.text_primary),
             );
-            ui.colored_label(
-                theme::STATE_WARN_TEXT,
-                strings.get(StrKey::LayerRequiresMattingModelNotice),
-            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if pill_toggle(ui, &mut enabled, strings.get(StrKey::ControlEnabled)).changed() {
+                    actions.push(InspectorAction::SetLayerEnabled {
+                        instance_id,
+                        enabled,
+                    });
+                }
+            });
         });
-        ui.separator();
-    }
 
-    // --- Section 1: Layer common controls ---
-    ui.strong(strings.get(StrKey::SectionLayer));
+        // Layer opacity tactile slider (0..=1): finding 40 — renders the VM's
+        // REAL value (`LayerRowView::opacity`) and commits only at interaction
+        // boundaries (finding 21).
+        let mut opacity = row.opacity;
+        ui.label(
+            egui::RichText::new(strings.get(StrKey::ControlLayerOpacity))
+                .font(theme::medium_font())
+                .color(palette.text_secondary),
+        );
+        let opacity_res = tactile_slider_f32(
+            ui,
+            &mut opacity,
+            SliderConfig {
+                id_salt: egui::Id::new(("layer_opacity", instance_id)),
+                range: 0.0..=1.0,
+                step: 0.01,
+                default_value: 1.0,
+                decimals: 2,
+                suffix: "",
+                label: strings.get(StrKey::ControlLayerOpacity),
+                clamp_hint: None,
+            },
+        );
+        if opacity_res.committed {
+            actions.push(InspectorAction::SetLayerOpacity {
+                instance_id,
+                opacity,
+            });
+        }
 
-    // Enabled switch.
-    let mut enabled = row.enabled;
-    if ui
-        .checkbox(&mut enabled, strings.get(StrKey::ControlEnabled))
-        .changed()
-    {
-        actions.push(InspectorAction::SetLayerEnabled {
-            instance_id,
-            enabled,
-        });
-    }
-
-    // Layer opacity slider (0–100%): finding 40 — the slider renders the
-    // VM's REAL value (`LayerRowView::opacity`), so Load / Undo / Redo are
-    // reflected immediately; `SetLayerOpacity` commits at interaction
-    // boundaries.
-    let mut opacity = row.opacity;
-    let opacity_resp =
-        ui.add(Slider::new(&mut opacity, 0.0..=1.0).text(strings.get(StrKey::ControlLayerOpacity)));
-    // Finding 21: the command fires only at interaction boundaries — a
-    // release always commits (even when the release frame itself is a
-    // no-op), and non-drag changes (keyboard, click) emit at once. One undo
-    // entry per drag instead of one per frame.
-    if emits_at_boundary(
-        opacity_resp.drag_stopped(),
-        opacity_resp.changed(),
-        opacity_resp.dragged(),
-    ) {
-        actions.push(InspectorAction::SetLayerOpacity {
-            instance_id,
-            opacity,
-        });
-    }
-
-    // Mask scope segmented control: `All | BG | FG`; BG/FG are M5-disabled
-    // with the `"Requires Person Cutout (M6)"` tooltip. Finding 40: the
-    // selection renders the VM's REAL `LayerRowView::scope`.
-    let mut current_scope = row.scope;
-    ui.horizontal(|ui| {
-        ui.label(strings.get(StrKey::ControlMaskScope));
-        let segments = [
-            (LayerScope::All, StrKey::ScopeAll),
-            (LayerScope::BackgroundOnly, StrKey::ScopeBg),
-            (LayerScope::ForegroundOnly, StrKey::ScopeFg),
-        ];
-        for (scope, key) in segments {
-            let supported = ctrl.mask_scope_supported(scope);
-            let mut resp = ui
-                .add_enabled_ui(supported, |ui| {
-                    ui.radio_value(&mut current_scope, scope, strings.get(key))
-                })
-                .inner;
-            if !supported {
-                resp = resp.on_hover_text(strings.get(StrKey::ScopeM6Tooltip));
-            }
-            if resp.changed() {
+        // Mask scope sunken segmented control: `All | BG | FG`.
+        let mut current_scope = row.scope;
+        ui.label(
+            egui::RichText::new(strings.get(StrKey::ControlMaskScope))
+                .font(theme::medium_font())
+                .color(palette.text_secondary),
+        );
+        let all_supported = [
+            LayerScope::All,
+            LayerScope::BackgroundOnly,
+            LayerScope::ForegroundOnly,
+        ]
+        .into_iter()
+        .all(|s| ctrl.mask_scope_supported(s));
+        if all_supported {
+            let segments = [
+                (LayerScope::All, strings.get(StrKey::ScopeAll)),
+                (LayerScope::BackgroundOnly, strings.get(StrKey::ScopeBg)),
+                (LayerScope::ForegroundOnly, strings.get(StrKey::ScopeFg)),
+            ];
+            if segmented_tabs(ui, &mut current_scope, &segments) {
                 actions.push(InspectorAction::SetMaskScope {
                     instance_id,
                     scope: current_scope,
                 });
             }
-        }
-    });
-
-    // Advanced ▸ disclosure: Render scale + Blend mode. Finding 40: both
-    // render the VM's REAL `LayerRowView` values.
-    ui.collapsing(strings.get(StrKey::AdvancedDisclosure), |ui| {
-        // Render scale: `1× | 0.5× | 0.25×` (numeric labels from the frozen
-        // `PassScale::factor` multipliers — no copy literals).
-        let mut current_scale = row.scale;
-        ui.horizontal(|ui| {
-            for scale in [PassScale::Full, PassScale::Half, PassScale::Quarter] {
-                let label = format!("{}×", scale.factor());
-                if ui.radio_value(&mut current_scale, scale, label).changed() {
-                    actions.push(InspectorAction::SetPassScale {
-                        instance_id,
-                        scale: current_scale,
-                    });
-                }
-            }
-        });
-        // Blend mode: technical identifiers as they appear in manifest TOML
-        // (`blend = "Replace"`), not localized copy — sourced from the
-        // StringTable (finding 47), never inline literals. For interactive
-        // shaders the blend state and binding layout are fixed at load time.
-        let is_interactive =
-            manifest.is_some_and(|m| m.kind == Some(LayerKind::Interactive) || m.wasm.is_some());
-        let blend_label = |blend: BlendMode| match blend {
-            BlendMode::SrcOver => strings.get(StrKey::BlendSrcOver),
-            BlendMode::Additive => strings.get(StrKey::BlendAdditive),
-            BlendMode::Replace => strings.get(StrKey::BlendReplace),
-        };
-        if is_interactive {
-            ui.horizontal(|ui| {
-                ui.colored_label(
-                    theme::TEXT_SECONDARY,
-                    format!(
-                        "{} ({})",
-                        blend_label(row.blend),
-                        strings.get(StrKey::BlendFixedByShader)
-                    ),
-                );
-            });
         } else {
-            let mut current_blend = row.blend;
-            ui.horizontal(|ui| {
-                for blend in [BlendMode::SrcOver, BlendMode::Additive, BlendMode::Replace] {
-                    if ui
-                        .radio_value(&mut current_blend, blend, blend_label(blend))
-                        .changed()
-                    {
+            sunken_well(ui, 3.0, |ui| {
+                ui.horizontal(|ui| {
+                    let segments = [
+                        (LayerScope::All, StrKey::ScopeAll),
+                        (LayerScope::BackgroundOnly, StrKey::ScopeBg),
+                        (LayerScope::ForegroundOnly, StrKey::ScopeFg),
+                    ];
+                    for (scope, key) in segments {
+                        let supported = ctrl.mask_scope_supported(scope);
+                        let mut resp = ui
+                            .add_enabled_ui(supported, |ui| {
+                                ui.radio_value(&mut current_scope, scope, strings.get(key))
+                            })
+                            .inner;
+                        if !supported {
+                            resp = resp.on_hover_text(strings.get(StrKey::ScopeM6Tooltip));
+                        }
+                        if resp.changed() {
+                            actions.push(InspectorAction::SetMaskScope {
+                                instance_id,
+                                scope: current_scope,
+                            });
+                        }
+                    }
+                });
+            });
+        }
+
+        // Advanced ▸ disclosure (collapsed by default): Render scale + Blend mode.
+        egui::CollapsingHeader::new(
+            egui::RichText::new(strings.get(StrKey::AdvancedDisclosure))
+                .font(theme::medium_font())
+                .color(palette.text_secondary),
+        )
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = theme::spacing::SM;
+
+            // Render scale: `1× | 0.5× | 0.25×` (numeric labels from frozen `PassScale::factor`).
+            let mut current_scale = row.scale;
+            let s_full = format!("{}×", PassScale::Full.factor());
+            let s_half = format!("{}×", PassScale::Half.factor());
+            let s_quarter = format!("{}×", PassScale::Quarter.factor());
+            let scale_items = [
+                (PassScale::Full, s_full.as_str()),
+                (PassScale::Half, s_half.as_str()),
+                (PassScale::Quarter, s_quarter.as_str()),
+            ];
+            if segmented_tabs(ui, &mut current_scale, &scale_items) {
+                actions.push(InspectorAction::SetPassScale {
+                    instance_id,
+                    scale: current_scale,
+                });
+            }
+
+            // Blend mode: sourced from StringTable (finding 47). For interactive
+            // shaders the blend state and binding layout are fixed at load time.
+            let is_interactive = manifest
+                .is_some_and(|m| m.kind == Some(LayerKind::Interactive) || m.wasm.is_some());
+            let blend_label = |blend: BlendMode| match blend {
+                BlendMode::SrcOver => strings.get(StrKey::BlendSrcOver),
+                BlendMode::Additive => strings.get(StrKey::BlendAdditive),
+                BlendMode::Replace => strings.get(StrKey::BlendReplace),
+            };
+            if is_interactive {
+                sunken_well(ui, 6.0, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} ({})",
+                            blend_label(row.blend),
+                            strings.get(StrKey::BlendFixedByShader)
+                        ))
+                        .font(theme::caption_font())
+                        .color(palette.text_secondary),
+                    );
+                });
+            } else {
+                let mut current_blend = row.blend;
+                let blend_items = [
+                    (BlendMode::SrcOver, blend_label(BlendMode::SrcOver)),
+                    (BlendMode::Additive, blend_label(BlendMode::Additive)),
+                    (BlendMode::Replace, blend_label(BlendMode::Replace)),
+                ];
+                if ui.available_width() >= 234.0 {
+                    if segmented_tabs(ui, &mut current_blend, &blend_items) {
                         actions.push(InspectorAction::SetBlendMode {
                             instance_id,
                             blend: current_blend,
                         });
                     }
+                } else {
+                    sunken_well(ui, 4.0, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for (blend, label) in blend_items {
+                                if ui.selectable_label(current_blend == blend, label).clicked()
+                                    && current_blend != blend
+                                {
+                                    current_blend = blend;
+                                    actions.push(InspectorAction::SetBlendMode {
+                                        instance_id,
+                                        blend: current_blend,
+                                    });
+                                }
+                            }
+                        });
+                    });
                 }
-            });
-        }
+            }
+        });
     });
 
-    // --- Section 2: manifest params (zero plugin_id hardcoding — every
+    // --- Card 2: manifest params (zero plugin_id hardcoding — every
     // widget comes from Task 6's `WidgetSpec`s built from the manifest). ---
     if !vm.inspector.is_empty() {
-        // UX-05: `border.subtle` hairline between the common controls and
-        // the manifest-param section.
-        ui.separator();
-    }
-    for spec in &vm.inspector {
-        render_spec(ui, strings, manifest, spec, state, out, actions);
+        elevated_card(ui, theme::CARD_PADDING, false, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = theme::spacing::SM;
+            for spec in &vm.inspector {
+                render_spec(ui, strings, manifest, spec, state, out, actions);
+            }
+        });
     }
 
-    // --- Cutout Edge (MatteEdge) section: shared across PersonCutout and any
-    // layer requiring matting or BG/FG scope (zero plugin_id hardcoding). ---
+    // --- Card 3: Cutout Edge (MatteEdge) section: shared across PersonCutout
+    // and any layer requiring matting or BG/FG scope (zero plugin_id hardcoding). ---
     if ctrl.layer_shows_matte_edge(instance_id) {
-        ui.separator();
-        ui.strong(strings.get(StrKey::CutoutEdgeSection));
-        ui.weak(strings.get(StrKey::MatteEdgeSharedCaption));
+        elevated_card(ui, theme::CARD_PADDING, false, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = theme::spacing::SM;
 
-        let edge = ctrl.matte_edge();
-        let mut feather = edge.feather_px as f32;
-        let feather_resp = ui.add(
-            Slider::new(&mut feather, 0.0..=32.0).text(strings.get(StrKey::MatteFeatherRadius)),
-        );
-        if emits_at_boundary(
-            feather_resp.drag_stopped(),
-            feather_resp.changed(),
-            feather_resp.dragged(),
-        ) {
-            actions.push(InspectorAction::SetMatteEdge {
-                feather_px: feather.round() as u32,
-                threshold: edge.threshold,
-            });
-        }
+            ui.label(
+                egui::RichText::new(strings.get(StrKey::CutoutEdgeSection))
+                    .font(theme::semibold_font())
+                    .color(palette.text_primary),
+            );
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(strings.get(StrKey::MatteEdgeSharedCaption))
+                        .font(theme::caption_font())
+                        .color(palette.text_muted),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
 
-        let mut threshold = edge.threshold;
-        let threshold_resp = ui
-            .add(Slider::new(&mut threshold, 0.0..=1.0).text(strings.get(StrKey::MatteThreshold)));
-        if emits_at_boundary(
-            threshold_resp.drag_stopped(),
-            threshold_resp.changed(),
-            threshold_resp.dragged(),
-        ) {
-            actions.push(InspectorAction::SetMatteEdge {
-                feather_px: edge.feather_px,
-                threshold,
-            });
-        }
+            let edge = ctrl.matte_edge();
+            let mut feather = edge.feather_px as f32;
+            ui.label(
+                egui::RichText::new(strings.get(StrKey::MatteFeatherRadius))
+                    .font(theme::medium_font())
+                    .color(palette.text_secondary),
+            );
+            let feather_res = tactile_slider_f32(
+                ui,
+                &mut feather,
+                SliderConfig {
+                    id_salt: egui::Id::new("matte_feather_radius"),
+                    range: 0.0..=32.0,
+                    step: 1.0,
+                    default_value: 2.0,
+                    decimals: 0,
+                    suffix: " px",
+                    label: strings.get(StrKey::MatteFeatherRadius),
+                    clamp_hint: None,
+                },
+            );
+            if feather_res.committed {
+                actions.push(InspectorAction::SetMatteEdge {
+                    feather_px: feather.round() as u32,
+                    threshold: edge.threshold,
+                });
+            }
 
-        let mut smooth = ctrl.matte_smooth();
-        let smooth_resp =
-            ui.add(Slider::new(&mut smooth, 0.0..=1.0).text(strings.get(StrKey::MatteSmooth)));
-        if emits_at_boundary(
-            smooth_resp.drag_stopped(),
-            smooth_resp.changed(),
-            smooth_resp.dragged(),
-        ) {
-            actions.push(InspectorAction::SetMatteSmooth(smooth));
-        }
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(strings.get(StrKey::CutoutEdgeNoReloadCaption)).weak(),
-            )
-            .wrap_mode(egui::TextWrapMode::Wrap),
-        );
+            let mut threshold = edge.threshold;
+            ui.label(
+                egui::RichText::new(strings.get(StrKey::MatteThreshold))
+                    .font(theme::medium_font())
+                    .color(palette.text_secondary),
+            );
+            let threshold_res = tactile_slider_f32(
+                ui,
+                &mut threshold,
+                SliderConfig {
+                    id_salt: egui::Id::new("matte_threshold"),
+                    range: 0.0..=1.0,
+                    step: 0.01,
+                    default_value: 0.5,
+                    decimals: 2,
+                    suffix: "",
+                    label: strings.get(StrKey::MatteThreshold),
+                    clamp_hint: None,
+                },
+            );
+            if threshold_res.committed {
+                actions.push(InspectorAction::SetMatteEdge {
+                    feather_px: edge.feather_px,
+                    threshold,
+                });
+            }
+
+            let mut smooth = ctrl.matte_smooth();
+            ui.label(
+                egui::RichText::new(strings.get(StrKey::MatteSmooth))
+                    .font(theme::medium_font())
+                    .color(palette.text_secondary),
+            );
+            let smooth_res = tactile_slider_f32(
+                ui,
+                &mut smooth,
+                SliderConfig {
+                    id_salt: egui::Id::new("matte_smooth"),
+                    range: 0.0..=1.0,
+                    step: 0.01,
+                    default_value: 0.0,
+                    decimals: 2,
+                    suffix: "",
+                    label: strings.get(StrKey::MatteSmooth),
+                    clamp_hint: None,
+                },
+            );
+            if smooth_res.committed {
+                actions.push(InspectorAction::SetMatteSmooth(smooth));
+            }
+
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(strings.get(StrKey::CutoutEdgeNoReloadCaption))
+                        .font(theme::caption_font())
+                        .color(palette.text_muted),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        });
     }
 }
 
@@ -473,6 +661,8 @@ fn trapped_plugin_banner(
     row: &LayerRowView,
     out: &mut Vec<UiCommand>,
 ) {
+    let palette = theme::palette_for(ui.ctx());
+    let error_fg = ui.visuals().error_fg_color;
     let trap_count = vm
         .diagnostics
         .plugin_diagnostics
@@ -481,29 +671,40 @@ fn trapped_plugin_banner(
         .map(|d| d.trapped_count)
         .unwrap_or(0);
     egui::Frame::new()
-        .fill(theme::BG_SURFACE)
-        .stroke(Stroke::new(1.0, theme::STATE_ERROR))
-        .corner_radius(theme::spacing::XS)
-        .inner_margin(theme::spacing::SM)
+        .fill(palette.state_error_bg)
+        .stroke(Stroke::new(1.0, palette.state_error))
+        .corner_radius(theme::RADIUS_CARD)
+        .inner_margin(theme::CARD_PADDING)
         .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = theme::spacing::SM;
             ui.colored_label(
-                theme::STATE_ERROR_TEXT,
-                strings.get(StrKey::PluginTrappedBannerTitle),
+                error_fg,
+                egui::RichText::new(strings.get(StrKey::PluginTrappedBannerTitle))
+                    .font(theme::semibold_font()),
             );
             if let Some(reason) = row.last_trap_reason.as_deref() {
                 ui.add(
-                    egui::Label::new(egui::RichText::new(reason).weak())
-                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    egui::Label::new(
+                        egui::RichText::new(reason)
+                            .font(theme::caption_font())
+                            .color(palette.text_secondary),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
                 );
             }
             if trap_count > 0 {
-                ui.weak(format!(
-                    "{}: {trap_count}",
-                    strings.get(StrKey::PluginDiagTraps)
-                ));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}: {trap_count}",
+                        strings.get(StrKey::PluginDiagTraps)
+                    ))
+                    .font(theme::mono_font())
+                    .color(palette.text_muted),
+                );
             }
             let btn_text = strings.get(StrKey::PluginResetAndReenable);
-            let btn = ui.add(egui::Button::new(btn_text).small());
+            let btn = tactile_capsule_button(ui, btn_text, ButtonTone::Secondary);
             let a11y_label = format!("{btn_text} {plugin_name}");
             let btn_enabled = btn.enabled();
             btn.widget_info(move || egui::WidgetInfo {
@@ -552,6 +753,8 @@ fn render_spec(
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<InspectorAction>,
 ) {
+    let palette = theme::palette_for(ui.ctx());
+    let warn_fg = ui.visuals().warn_fg_color;
     match spec {
         WidgetSpec::Slider {
             instance_id,
@@ -564,8 +767,33 @@ fn render_spec(
             let mut v = *value;
             let shift = ui.ctx().input(|i| i.modifiers.shift);
             let base_step = (*max - *min) / 100.0;
-            let mut slider =
-                Slider::new(&mut v, *min..=*max).text(super::layer_stack::humanize(param_name));
+            let label = super::layer_stack::humanize(param_name);
+
+            // Preserve the native `Slider` + `DragValue` id-union so AccessKit
+            // exposes both `Role::Slider` and `Role::SpinButton` for I5 typed
+            // clamping and keyboard nudges (`ux14_slider_*`), styled as a
+            // sunken track + Fresh Pine fill + circular knob + sunken mono pill.
+            let prev_style = ui.style().clone();
+            {
+                let style = ui.style_mut();
+                let visuals = &mut style.visuals;
+                visuals.widgets.inactive.bg_fill = palette.bg_sunken;
+                visuals.widgets.inactive.weak_bg_fill = palette.bg_sunken;
+                visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.rim_outer);
+                visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette.text_primary);
+                visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+                visuals.widgets.hovered.bg_fill = palette.bg_surface_elevated;
+                visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.border_strong);
+                visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette.text_primary);
+                visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+                visuals.selection.bg_fill = palette.accent_signal;
+                visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+                visuals.handle_shape = egui::style::HandleShape::Circle;
+                style.spacing.slider_rail_height = 6.0;
+                style.override_text_style = Some(egui::TextStyle::Monospace);
+            }
+
+            let mut slider = Slider::new(&mut v, *min..=*max).text(label);
             if base_step > 0.0 {
                 let step = if shift { base_step / 10.0 } else { base_step };
                 slider = slider.step_by(f64::from(step));
@@ -573,8 +801,7 @@ fn render_spec(
             // I5: record which bound a TYPED value exceeded, for the inline
             // hint. Clamping itself stays egui's — the default
             // `SliderClamping::Always` gives the value box the slider's
-            // range, so typed edits clamp (live, the Slider's
-            // `update_while_editing` default); the parser only flags. It
+            // range, so typed edits clamp; the parser only flags. It
             // must be `Fn`, hence the `Cell`.
             let typed_clamp = Cell::new(0u8); // 1 = max, 2 = min
             let (lo, hi) = (f64::from(*min), f64::from(*max));
@@ -597,6 +824,8 @@ fn render_spec(
                 }
             });
             let resp = ui.add(slider);
+            let typed_clamp_code = typed_clamp.get();
+            ui.set_style(prev_style);
 
             // I5: keyboard editing of the value box (ui-ux §4.5 :223):
             // ←/→ ±1 step, PageUp/PageDown ±10 steps, Home/End min/max.
@@ -605,22 +834,36 @@ fn render_spec(
             // when egui's native track arrows already moved the value this
             // frame (`resp.changed()`), so the two never double-apply; the
             // other keys have no native handler.
-            let mut key_clamp = match typed_clamp.get() {
+            let mut key_clamp = match typed_clamp_code {
                 1 => Some(true),
                 2 => Some(false),
                 _ => None,
             };
             let mut nudged = false;
             if resp.has_focus() && base_step > 0.0 {
+                // Keep ArrowLeft/ArrowRight from jumping directional focus out
+                // of the focused slider / value box onto neighboring controls.
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(
+                        resp.id,
+                        egui::EventFilter {
+                            horizontal_arrows: true,
+                            vertical_arrows: false,
+                            ..Default::default()
+                        },
+                    );
+                });
                 let scale = if shift { 0.1 } else { 1.0 };
                 let mut new_v = f64::from(v);
                 let mut moved = false;
+                let mut clear_focus_dir = false;
                 ui.ctx().input(|i| {
                     let lr = i.num_presses(Key::ArrowRight) as i64
                         - i.num_presses(Key::ArrowLeft) as i64;
                     if lr != 0 && !resp.changed() {
                         new_v += lr as f64 * f64::from(base_step) * scale;
                         moved = true;
+                        clear_focus_dir = true;
                     }
                     let pg =
                         i.num_presses(Key::PageUp) as i64 - i.num_presses(Key::PageDown) as i64;
@@ -637,6 +880,12 @@ fn render_spec(
                         moved = true;
                     }
                 });
+                if clear_focus_dir {
+                    // We handled ArrowLeft/ArrowRight on this frame (even on
+                    // the first frame after click before focus-lock activates),
+                    // so cancel egui's pending cardinal focus jump in end_pass.
+                    ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                }
                 if moved {
                     let clamped = new_v.clamp(lo, hi);
                     if clamped != new_v {
@@ -669,12 +918,8 @@ fn render_spec(
                 || emits_at_boundary(resp.drag_stopped(), resp.changed(), resp.dragged())
             {
                 // Finding 21: emit only at interaction boundaries — the drag
-                // release commits the final value (egui recomputes it from
-                // the pointer on the release frame), and non-drag changes
+                // release commits the final value, and non-drag changes
                 // (keyboard, click) emit at once. One undo entry per drag.
-                // I5: `nudged` covers the post-hoc keyboard edits (which do
-                // not set `resp.changed()`); a clamped no-op nudge emits
-                // nothing (no undo noise).
                 out.push(UiCommand::SetLayerParam {
                     instance_id: *instance_id,
                     name: param_name.clone(),
@@ -683,8 +928,8 @@ fn render_spec(
             }
 
             // I5: inline clamp hint — armed by a typed out-of-range value
-            // or a key-driven edit that hit a bound; 2 s deadline (the
-            // `copied_until` precedent), frozen `ClampHint*` text.
+            // or a key-driven edit that hit a bound; 2 s deadline, frozen
+            // `ClampHint*` text.
             if let Some(to_max) = key_clamp {
                 state.clamp_hint_until.insert(
                     (*instance_id, param_name.clone()),
@@ -705,16 +950,19 @@ fn render_spec(
                         } else {
                             strings.get(StrKey::ClampHintMin)
                         };
-                        ui.colored_label(theme::STATE_WARN_TEXT, text);
+                        ui.colored_label(
+                            warn_fg,
+                            egui::RichText::new(text).font(theme::caption_font()),
+                        );
                     }
                 }
             }
             // Subtle modified dot beside non-default params.
             let modified = default_value.is_some_and(|d| (d - v).abs() > f32::EPSILON);
             if modified {
-                let dot_center = resp.rect.right_top() + vec2(6.0, -2.0);
+                let dot_center = resp.rect.right_top() + vec2(4.0, 2.0);
                 ui.painter()
-                    .circle_filled(dot_center, 2.0, theme::ACCENT_SIGNAL);
+                    .circle_filled(dot_center, 2.5, palette.accent_signal);
             }
         }
 
@@ -724,27 +972,32 @@ fn render_spec(
             value,
         } => {
             let mut v = *value;
+            let label = super::layer_stack::humanize(param_name);
             ui.horizontal(|ui| {
-                if ui
-                    .checkbox(&mut v, super::layer_stack::humanize(param_name))
-                    .changed()
-                {
-                    out.push(UiCommand::SetLayerParam {
-                        instance_id: *instance_id,
-                        name: param_name.clone(),
-                        value: ParamValue::Toggle(v),
-                    });
-                }
-                // Explicit On/Off state label (disambiguated from Layer
-                // Enabled, ui-ux §4.5).
-                ui.colored_label(
-                    theme::TEXT_MUTED,
-                    strings.get(if v {
-                        StrKey::ToggleOn
-                    } else {
-                        StrKey::ToggleOff
-                    }),
+                ui.label(
+                    egui::RichText::new(&label)
+                        .font(theme::medium_font())
+                        .color(palette.text_primary),
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill_toggle(ui, &mut v, &label).changed() {
+                        out.push(UiCommand::SetLayerParam {
+                            instance_id: *instance_id,
+                            name: param_name.clone(),
+                            value: ParamValue::Toggle(v),
+                        });
+                    }
+                    // Explicit On/Off state label (disambiguated from Layer Enabled).
+                    ui.label(
+                        egui::RichText::new(strings.get(if v {
+                            StrKey::ToggleOn
+                        } else {
+                            StrKey::ToggleOff
+                        }))
+                        .font(theme::caption_font())
+                        .color(palette.text_muted),
+                    );
+                });
             });
         }
 
@@ -762,46 +1015,70 @@ fn render_spec(
                     value: ParamValue::Choice(v),
                 });
             };
+            ui.label(
+                egui::RichText::new(super::layer_stack::humanize(param_name))
+                    .font(theme::medium_font())
+                    .color(palette.text_secondary),
+            );
             if options.len() <= 2 {
-                ui.horizontal(|ui| {
-                    ui.label(super::layer_stack::humanize(param_name));
-                    for (i, option) in options.iter().enumerate() {
-                        if ui.radio_value(&mut v, i as i32, option.as_str()).changed() {
-                            emit(v, out);
-                        }
-                    }
-                });
+                let items: Vec<(i32, &str)> = options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| (i as i32, o.as_str()))
+                    .collect();
+                if segmented_tabs(ui, &mut v, &items) {
+                    emit(v, out);
+                }
             } else if options.len() <= 4 {
-                ui.label(super::layer_stack::humanize(param_name));
-                ui.indent(("choice_list", param_name.as_str()), |ui| {
-                    for (i, option) in options.iter().enumerate() {
-                        if ui.radio_value(&mut v, i as i32, option.as_str()).changed() {
-                            emit(v, out);
-                        }
+                let items: Vec<(i32, &str)> = options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, o)| (i as i32, o.as_str()))
+                    .collect();
+                let max_chars = options.iter().map(|o| o.len()).max().unwrap_or(0);
+                let est_width = (max_chars as f32 * 7.5 + 22.0) * options.len() as f32 + 6.0;
+                if est_width <= ui.available_width() {
+                    if segmented_tabs(ui, &mut v, &items) {
+                        emit(v, out);
                     }
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    ui.label(super::layer_stack::humanize(param_name));
-                    // ComboBox with type-ahead for > 4 options.
-                    let selected = options
-                        .get(usize::try_from(v).unwrap_or(0))
-                        .map(String::as_str)
-                        .unwrap_or_default();
-                    egui::ComboBox::from_id_salt(("choice", param_name.as_str()))
-                        .selected_text(selected)
-                        .show_ui(ui, |ui| {
+                } else {
+                    sunken_well(ui, 4.0, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             for (i, option) in options.iter().enumerate() {
                                 if ui
                                     .selectable_label(i as i32 == v, option.as_str())
                                     .clicked()
+                                    && i as i32 != v
                                 {
                                     v = i as i32;
                                     emit(v, out);
                                 }
                             }
                         });
-                });
+                    });
+                }
+            } else {
+                // ComboBox with type-ahead for > 4 options.
+                let selected = options
+                    .get(usize::try_from(v).unwrap_or(0))
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                egui::ComboBox::from_id_salt(("choice", param_name.as_str()))
+                    .width(ui.available_width())
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for (i, option) in options.iter().enumerate() {
+                            if ui
+                                .selectable_label(i as i32 == v, option.as_str())
+                                .clicked()
+                            {
+                                v = i as i32;
+                                emit(v, out);
+                            }
+                        }
+                    });
             }
         }
 
@@ -825,19 +1102,25 @@ fn render_spec(
                 Alpha::OnlyBlend
             };
             ui.horizontal(|ui| {
-                ui.label(super::layer_stack::humanize(param_name));
-                if color_edit_button_srgba(ui, &mut color, alpha).changed() {
-                    out.push(UiCommand::SetLayerParam {
-                        instance_id: *instance_id,
-                        name: param_name.clone(),
-                        value: ParamValue::Color([
-                            f32::from(color.r()) / 255.0,
-                            f32::from(color.g()) / 255.0,
-                            f32::from(color.b()) / 255.0,
-                            f32::from(color.a()) / 255.0,
-                        ]),
-                    });
-                }
+                ui.label(
+                    egui::RichText::new(super::layer_stack::humanize(param_name))
+                        .font(theme::medium_font())
+                        .color(palette.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if color_edit_button_srgba(ui, &mut color, alpha).changed() {
+                        out.push(UiCommand::SetLayerParam {
+                            instance_id: *instance_id,
+                            name: param_name.clone(),
+                            value: ParamValue::Color([
+                                f32::from(color.r()) / 255.0,
+                                f32::from(color.g()) / 255.0,
+                                f32::from(color.b()) / 255.0,
+                                f32::from(color.a()) / 255.0,
+                            ]),
+                        });
+                    }
+                });
             });
         }
 
@@ -866,6 +1149,8 @@ fn render_placement_or_file(
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<InspectorAction>,
 ) {
+    let palette = theme::palette_for(ui.ctx());
+    let warn_fg = ui.visuals().warn_fg_color;
     match spec {
         WidgetSpec::Vec2Rect {
             instance_id,
@@ -880,41 +1165,72 @@ fn render_placement_or_file(
             let old_size = size;
             let mut changed = false;
 
-            // Synchronized keyboard-editable X / Y / W / H fields (axis
-            // letters are field identifiers per ui-ux.md's naming — sourced
-            // from the StringTable, finding 47: no lint exception needed).
-            ui.horizontal(|ui| {
-                ui.label(strings.get(StrKey::AxisFieldX));
-                if ui.add(DragValue::new(&mut pos[0])).changed() {
-                    changed = true;
-                }
-                ui.label(strings.get(StrKey::AxisFieldY));
-                if ui.add(DragValue::new(&mut pos[1])).changed() {
-                    changed = true;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(strings.get(StrKey::AxisFieldW));
-                if ui.add(DragValue::new(&mut size[0])).changed() {
-                    changed = true;
-                }
-                ui.label(strings.get(StrKey::AxisFieldH));
-                if ui.add(DragValue::new(&mut size[1])).changed() {
-                    changed = true;
-                }
+            // Synchronized keyboard-editable X / Y / W / H fields in sunken mono wells.
+            ui.scope(|ui| {
+                let visuals = &mut ui.style_mut().visuals;
+                visuals.widgets.inactive.bg_fill = palette.bg_sunken;
+                visuals.widgets.inactive.weak_bg_fill = palette.bg_sunken;
+                visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.rim_outer);
+                visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+                ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(strings.get(StrKey::AxisFieldX))
+                            .font(theme::caption_font())
+                            .color(palette.text_secondary),
+                    );
+                    if ui.add(DragValue::new(&mut pos[0]).speed(0.01)).changed() {
+                        changed = true;
+                    }
+                    ui.add_space(theme::spacing::SM);
+                    ui.label(
+                        egui::RichText::new(strings.get(StrKey::AxisFieldY))
+                            .font(theme::caption_font())
+                            .color(palette.text_secondary),
+                    );
+                    if ui.add(DragValue::new(&mut pos[1]).speed(0.01)).changed() {
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(strings.get(StrKey::AxisFieldW))
+                            .font(theme::caption_font())
+                            .color(palette.text_secondary),
+                    );
+                    if ui.add(DragValue::new(&mut size[0]).speed(0.01)).changed() {
+                        changed = true;
+                    }
+                    ui.add_space(theme::spacing::SM);
+                    ui.label(
+                        egui::RichText::new(strings.get(StrKey::AxisFieldH))
+                            .font(theme::caption_font())
+                            .color(palette.text_secondary),
+                    );
+                    if ui.add(DragValue::new(&mut size[1]).speed(0.01)).changed() {
+                        changed = true;
+                    }
+                });
             });
 
-            // Aspect Lock toggle (persistent lock state is a frozen command).
+            // Aspect Lock pill toggle.
             let mut locked = *aspect_locked;
-            if ui
-                .checkbox(&mut locked, strings.get(StrKey::AspectLock))
-                .changed()
-            {
-                out.push(UiCommand::SetGizmoAspectLock {
-                    instance_id: *instance_id,
-                    locked,
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(strings.get(StrKey::AspectLock))
+                        .font(theme::medium_font())
+                        .color(palette.text_primary),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill_toggle(ui, &mut locked, strings.get(StrKey::AspectLock)).changed() {
+                        out.push(UiCommand::SetGizmoAspectLock {
+                            instance_id: *instance_id,
+                            locked,
+                        });
+                    }
                 });
-            }
+            });
 
             // Aspect coupling: when locked, an axis edit scales the other.
             if locked
@@ -946,7 +1262,14 @@ fn render_placement_or_file(
 
             // Synchronized 16:9 mini-preview box + caption.
             mini_preview(ui, pos, size);
-            ui.weak(strings.get(StrKey::RectPreviewCaption));
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(strings.get(StrKey::RectPreviewCaption))
+                        .font(theme::caption_font())
+                        .color(palette.text_muted),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
         }
 
         WidgetSpec::FilePicker {
@@ -956,51 +1279,81 @@ fn render_placement_or_file(
             value,
             warning,
         } => {
-            ui.horizontal(|ui| {
-                ui.label(super::layer_stack::humanize(param_name));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if value.is_some() && ui.small_button(strings.get(StrKey::FileClear)).clicked()
-                    {
-                        out.push(UiCommand::SetLayerParam {
-                            instance_id: *instance_id,
-                            name: param_name.clone(),
-                            value: ParamValue::File(None),
-                        });
-                    }
-                    if ui.small_button(strings.get(StrKey::FileChoose)).clicked() {
-                        out.push(UiCommand::RequestLayerFilePick {
-                            instance_id: *instance_id,
-                            param_name: param_name.clone(),
-                        });
-                    }
-                    if extensions.iter().any(|ext| ext.eq_ignore_ascii_case("gif"))
-                        && ui
-                            .small_button(strings.get(StrKey::FileSearchGif))
-                            .clicked()
-                    {
-                        actions.push(InspectorAction::OpenGifSearch {
-                            instance_id: *instance_id,
-                            param_name: param_name.clone(),
-                        });
-                    }
-                });
+            ui.label(
+                egui::RichText::new(super::layer_stack::humanize(param_name))
+                    .font(theme::medium_font())
+                    .color(palette.text_secondary),
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                if extensions.iter().any(|ext| ext.eq_ignore_ascii_case("gif"))
+                    && tactile_capsule_button(
+                        ui,
+                        strings.get(StrKey::FileSearchGif),
+                        ButtonTone::Secondary,
+                    )
+                    .clicked()
+                {
+                    actions.push(InspectorAction::OpenGifSearch {
+                        instance_id: *instance_id,
+                        param_name: param_name.clone(),
+                    });
+                }
+                if tactile_capsule_button(
+                    ui,
+                    strings.get(StrKey::FileChoose),
+                    ButtonTone::Secondary,
+                )
+                .clicked()
+                {
+                    out.push(UiCommand::RequestLayerFilePick {
+                        instance_id: *instance_id,
+                        param_name: param_name.clone(),
+                    });
+                }
+                if value.is_some()
+                    && tactile_button(ui, strings.get(StrKey::FileClear), ButtonTone::Ghost)
+                        .clicked()
+                {
+                    out.push(UiCommand::SetLayerParam {
+                        instance_id: *instance_id,
+                        name: param_name.clone(),
+                        value: ParamValue::File(None),
+                    });
+                }
             });
-            match value {
-                Some(path) => {
-                    let name = path
-                        .file_name()
-                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                    let full = path.display().to_string();
-                    ui.add(egui::Label::new(egui::RichText::new(name).weak()).truncate())
+            sunken_well(ui, 8.0, |ui| {
+                ui.set_width(ui.available_width());
+                match value {
+                    Some(path) => {
+                        let name = path
+                            .file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                        let full = path.display().to_string();
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(name)
+                                    .font(theme::mono_font())
+                                    .color(palette.text_primary),
+                            )
+                            .truncate(),
+                        )
                         .on_hover_text(full);
+                    }
+                    None => {
+                        ui.label(
+                            egui::RichText::new(strings.get(StrKey::FileBuiltinPlaceholder))
+                                .font(theme::caption_font())
+                                .color(palette.text_muted),
+                        );
+                    }
                 }
-                None => {
-                    ui.weak(strings.get(StrKey::FileBuiltinPlaceholder));
-                }
-            }
+            });
             if let Some(warning) = warning {
-                // Controller-provided inline warning (missing file / budget).
-                ui.colored_label(theme::STATE_WARN_TEXT, warning.as_str());
+                ui.colored_label(
+                    warn_fg,
+                    egui::RichText::new(warning.as_str()).font(theme::caption_font()),
+                );
             }
         }
 
@@ -1009,17 +1362,19 @@ fn render_placement_or_file(
 }
 
 /// Synchronized 16:9 mini-preview box: the layer rect drawn in output space
-/// (top-left anchor, normalized coords) inside a 16:9 frame.
+/// (top-left anchor, normalized coords) inside a sunken 16:9 frame.
 fn mini_preview(ui: &mut Ui, pos: [f32; 2], size: [f32; 2]) {
-    let width = ui.available_width().min(160.0);
+    let palette = theme::palette_for(ui.ctx());
+    let width = ui.available_width().min(196.0);
     let height = width * 9.0 / 16.0;
     let (frame_rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let painter = ui.painter();
+    painter.rect_filled(frame_rect, 8.0, palette.bg_sunken);
     painter.rect_stroke(
         frame_rect,
-        theme::spacing::XS,
-        Stroke::new(1.0, theme::BORDER_SUBTLE),
-        StrokeKind::Middle,
+        8.0,
+        Stroke::new(1.0, palette.rim_outer),
+        StrokeKind::Inside,
     );
     let inner = Rect::from_min_size(
         pos2(
@@ -1028,7 +1383,7 @@ fn mini_preview(ui: &mut Ui, pos: [f32; 2], size: [f32; 2]) {
         ),
         vec2(size[0] * frame_rect.width(), size[1] * frame_rect.height()),
     );
-    painter.rect_filled(inner, 1.0, theme::ACCENT_SIGNAL);
+    painter.rect_filled(inner, 3.0, palette.accent_signal);
 }
 
 // ---------------------------------------------------------------------------
@@ -1043,20 +1398,23 @@ fn global_view(
     out: &mut Vec<UiCommand>,
     _actions: &mut Vec<InspectorAction>,
 ) {
-    ui.add_space(theme::spacing::SM);
-    if ui
-        .small_button(strings.get(StrKey::ActionResetAllDefaults))
+    elevated_card(ui, theme::CARD_PADDING, false, |ui| {
+        ui.set_width(ui.available_width());
+        if tactile_button(
+            ui,
+            strings.get(StrKey::ActionResetAllDefaults),
+            ButtonTone::Secondary,
+        )
         .clicked()
-    {
-        out.push(UiCommand::ResetAllDefaults);
-    }
+        {
+            out.push(UiCommand::ResetAllDefaults);
+        }
+    });
 }
 
-/// `AI Models` tab (`ui-ux.md` §3.3): AI Engine header, Mask Quality control,
-/// Right-rail AI Models tab: compact list of models where each row shows
-/// strictly one button: `[Activate | Disable | Setup]`.
-/// All other actions (download, import `.onnx`, convert, delete, logs & progress)
-/// live in the guided Model Manager modal.
+/// Right-rail `AI Models` tab: elevated status/quality card + 5-tier model
+/// cards where each row shows strictly ONE 2.5D pill CTA:
+/// `[Activate | Disable | Setup]`.
 fn ai_models_tab(
     ui: &mut Ui,
     vm: &UiViewModel,
@@ -1065,109 +1423,191 @@ fn ai_models_tab(
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<InspectorAction>,
 ) {
+    let palette = theme::palette_for(ui.ctx());
+    let warn_fg = ui.visuals().warn_fg_color;
+    let error_fg = ui.visuals().error_fg_color;
+
     // Surface model-load errors (and the Install Dependencies CTA) at the top
     // of the AI Models tab so users do not miss them below the model list.
     let ctrl_err = ctrl.model_error();
     let telem_err = vm.ai_telemetry.last_error.as_deref();
     if ctrl_err.is_some() || telem_err.is_some() {
-        let mut needs_deps = false;
-        if let Some(err) = ctrl_err {
-            needs_deps |= super::is_dependency_error(err);
+        egui::Frame::new()
+            .fill(palette.state_error_bg)
+            .stroke(Stroke::new(1.0, palette.state_error))
+            .corner_radius(theme::RADIUS_CARD)
+            .inner_margin(theme::CARD_PADDING)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = theme::spacing::SM;
+                let mut needs_deps = false;
+                if let Some(err) = ctrl_err {
+                    needs_deps |= super::is_dependency_error(err);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(err)
+                                .font(theme::caption_font())
+                                .color(error_fg),
+                        )
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                }
+                if let Some(err) = telem_err {
+                    needs_deps |= super::is_dependency_error(err);
+                    if ctrl_err != Some(err) {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(err)
+                                    .font(theme::caption_font())
+                                    .color(error_fg),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    }
+                }
+                if needs_deps && super::install_deps_button(ui, strings) {
+                    out.push(UiCommand::LaunchSystemSetup);
+                }
+            });
+    }
+
+    // --- AI Engine status & Mask Quality card ---
+    elevated_card(ui, theme::CARD_PADDING, false, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = theme::spacing::SM;
+
+        ui.label(
+            egui::RichText::new(strings.get(StrKey::AiEngineSection))
+                .font(theme::semibold_font())
+                .color(palette.text_primary),
+        );
+        if vm.ai_telemetry.model_loading {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.colored_label(
+                    palette.state_info,
+                    egui::RichText::new(strings.get(StrKey::AiStatusLoading))
+                        .font(theme::caption_font()),
+                );
+            });
+        } else if !ctrl.effective_requires_matting() {
             ui.add(
-                egui::Label::new(egui::RichText::new(err).color(theme::STATE_ERROR_TEXT))
-                    .wrap_mode(egui::TextWrapMode::Wrap),
+                egui::Label::new(
+                    egui::RichText::new(strings.get(StrKey::AiStatusIdle))
+                        .font(theme::caption_font())
+                        .color(palette.text_muted),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+        } else if vm.cpu_ep_clamped {
+            ui.colored_label(
+                palette.state_info,
+                egui::RichText::new(strings.get(StrKey::AiStatusCpuFallback))
+                    .font(theme::caption_font()),
+            );
+        } else if let Some(ep) = vm.ai_telemetry.active_ep {
+            let ms = vm.ai_telemetry.inference_ns as f32 / 1_000_000.0;
+            ui.colored_label(
+                palette.accent_signal_text,
+                egui::RichText::new(format!("{ep} · {ms:.1} ms")).font(theme::mono_font()),
+            );
+        } else {
+            ui.colored_label(
+                warn_fg,
+                egui::RichText::new(strings.get(StrKey::DiagNoGpuProvider))
+                    .font(theme::caption_font()),
             );
         }
-        if let Some(err) = telem_err {
-            needs_deps |= super::is_dependency_error(err);
-            if ctrl_err != Some(err) {
-                ui.add(
-                    egui::Label::new(egui::RichText::new(err).color(theme::STATE_ERROR_TEXT))
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
-            }
-        }
-        if needs_deps && super::install_deps_button(ui, strings) {
-            out.push(UiCommand::LaunchSystemSetup);
-        }
+
         ui.add_space(theme::spacing::XS);
-    }
-
-    // --- AI Engine status ---
-    ui.strong(strings.get(StrKey::AiEngineSection));
-    if vm.ai_telemetry.model_loading {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.colored_label(theme::STATE_INFO_TEXT, strings.get(StrKey::AiStatusLoading));
-        });
-    } else if !ctrl.effective_requires_matting() {
-        ui.add(
-            egui::Label::new(egui::RichText::new(strings.get(StrKey::AiStatusIdle)).weak())
-                .wrap_mode(egui::TextWrapMode::Wrap),
+        ui.label(
+            egui::RichText::new(strings.get(StrKey::MaskQualitySection))
+                .font(theme::semibold_font())
+                .color(palette.text_primary),
         );
-    } else if vm.cpu_ep_clamped {
-        ui.colored_label(
-            theme::STATE_INFO_TEXT,
-            strings.get(StrKey::AiStatusCpuFallback),
-        );
-    } else if let Some(ep) = vm.ai_telemetry.active_ep {
-        let ms = vm.ai_telemetry.inference_ns as f32 / 1_000_000.0;
-        ui.colored_label(theme::ACCENT_SIGNAL_TEXT, format!("{ep} · {ms:.1} ms"));
-    } else {
-        ui.colored_label(
-            theme::STATE_WARN_TEXT,
-            strings.get(StrKey::DiagNoGpuProvider),
-        );
-    }
-
-    // --- Mask Quality ---
-    ui.add_space(theme::spacing::XS);
-    ui.strong(strings.get(StrKey::MaskQualitySection));
-    let mut input = if vm.cpu_ep_clamped {
-        256u32
-    } else {
-        ctrl.prefs().model_input
-    };
-    ui.vertical(|ui| {
-        if ui
-            .radio_value(&mut input, 256, strings.get(StrKey::MaskQualityFast))
-            .changed()
-        {
-            out.push(UiCommand::SetModelInputPreset(ModelInputPreset::M256));
-        }
+        let mut input = if vm.cpu_ep_clamped {
+            256u32
+        } else {
+            ctrl.prefs().model_input
+        };
         let detailed_enabled = !vm.cpu_ep_clamped;
-        if ui
-            .add_enabled(
-                detailed_enabled,
-                egui::RadioButton::new(input == 512, strings.get(StrKey::MaskQualityDetailed)),
-            )
-            .clicked()
-            && detailed_enabled
-        {
-            out.push(UiCommand::SetModelInputPreset(ModelInputPreset::M512));
+        if detailed_enabled && ui.available_width() >= 224.0 {
+            let presets = [
+                (256u32, strings.get(StrKey::MaskQualityFast)),
+                (512u32, strings.get(StrKey::MaskQualityDetailed)),
+            ];
+            if segmented_tabs(ui, &mut input, &presets) {
+                let preset = if input == 512 {
+                    ModelInputPreset::M512
+                } else {
+                    ModelInputPreset::M256
+                };
+                out.push(UiCommand::SetModelInputPreset(preset));
+            }
+        } else {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = theme::spacing::XS;
+                if ui
+                    .radio_value(&mut input, 256, strings.get(StrKey::MaskQualityFast))
+                    .changed()
+                {
+                    out.push(UiCommand::SetModelInputPreset(ModelInputPreset::M256));
+                }
+                if ui
+                    .add_enabled(
+                        detailed_enabled,
+                        egui::RadioButton::new(
+                            input == 512,
+                            strings.get(StrKey::MaskQualityDetailed),
+                        ),
+                    )
+                    .clicked()
+                    && detailed_enabled
+                {
+                    out.push(UiCommand::SetModelInputPreset(ModelInputPreset::M512));
+                }
+            });
         }
         if vm.cpu_ep_clamped {
-            ui.colored_label(theme::STATE_INFO_TEXT, strings.get(StrKey::M256ClampBadge));
+            status_pill(
+                ui,
+                strings.get(StrKey::M256ClampBadge),
+                palette.bg_sunken,
+                palette.state_info,
+            );
         }
         if let Some((w, h)) = vm.ai_telemetry.active_model_input_size {
             let is_custom = vm.ai_telemetry.active_model_id.as_deref() == Some("custom")
                 || ctrl.prefs().model_id == "custom";
             if w != input || h != input {
                 ui.colored_label(
-                    theme::STATE_INFO_TEXT,
-                    format!("Model native: {w}×{h} (overrides {input})"),
+                    palette.state_info,
+                    egui::RichText::new(strings.model_native_overrides(w, h, input))
+                        .font(theme::mono_font()),
                 );
             } else if is_custom {
-                ui.weak(format!("Model native: {w}×{h}"));
+                ui.label(
+                    egui::RichText::new(strings.model_native(w, h))
+                        .font(theme::mono_font())
+                        .color(palette.text_muted),
+                );
             }
         }
     });
 
-    ui.separator();
-    ui.strong(strings.get(StrKey::MattingModelsHeader));
-    if ui
-        .small_button(strings.get(StrKey::ModelActionOpenManager))
-        .clicked()
+    ui.spacing_mut().item_spacing.y = theme::spacing::SM;
+
+    ui.label(
+        egui::RichText::new(strings.get(StrKey::MattingModelsHeader))
+            .font(theme::semibold_font())
+            .color(palette.text_primary),
+    );
+    if tactile_button(
+        ui,
+        strings.get(StrKey::ModelActionOpenManager),
+        ButtonTone::Secondary,
+    )
+    .clicked()
     {
         actions.push(InspectorAction::OpenModelManager(None));
     }
@@ -1210,7 +1650,6 @@ fn ai_models_tab(
                     ModelTier::LowTierCpu => StrKey::ModelTierLowTier,
                 };
                 let subtitle = format!("{} - {}", entry.display_name, entry.license);
-                let notice = None;
                 let dl_state = vm.ai_telemetry.download_states.get(entry.id);
                 let ready = installed
                     && !matches!(
@@ -1227,7 +1666,7 @@ fn ai_models_tab(
                     entry.id,
                     strings.get(tier_key),
                     &subtitle,
-                    notice,
+                    None,
                     ready,
                     active,
                     vm.ai_telemetry.model_loading,
@@ -1344,10 +1783,12 @@ fn ai_models_tab(
         }
     }
 
-    ui.separator();
-    if ui
-        .small_button(strings.get(StrKey::ActionResetAllDefaults))
-        .clicked()
+    if tactile_button(
+        ui,
+        strings.get(StrKey::ActionResetAllDefaults),
+        ButtonTone::Secondary,
+    )
+    .clicked()
     {
         out.push(UiCommand::ResetAllDefaults);
     }
@@ -1368,124 +1809,151 @@ fn compact_model_row(
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<InspectorAction>,
 ) {
-    let border_color = if active && ready {
-        theme::ACCENT_SIGNAL
-    } else {
-        theme::BORDER_SUBTLE
-    };
-    let fill = if active && ready {
-        theme::BG_SURFACE_ACTIVE
-    } else {
-        theme::BG_SURFACE
-    };
+    let palette = theme::palette_for(ui.ctx());
+    let warn_fg = ui.visuals().warn_fg_color;
+    let error_fg = ui.visuals().error_fg_color;
 
     ui.push_id(model_id, |ui| {
-        egui::Frame::new()
-            .fill(fill)
-            .stroke(Stroke::new(1.0, border_color))
-            .corner_radius(theme::spacing::XS)
-            .inner_margin(theme::spacing::SM)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.add(
-                    egui::Label::new(egui::RichText::new(condition).strong().size(15.0))
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
-                ui.add(
-                    egui::Label::new(egui::RichText::new(subtitle).weak())
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
-                if let Some(state) = dl_state {
-                    match state {
-                        ModelDownloadState::Downloading {
-                            downloaded_bytes,
-                            total_bytes,
-                        } => {
-                            let status = if *total_bytes > 0 {
-                                let pct = ((*downloaded_bytes as f32 / *total_bytes as f32)
-                                    .clamp(0.0, 1.0)
-                                    * 100.0)
-                                    .round() as u32;
-                                format!("Downloading… {pct}%")
-                            } else {
-                                "Downloading…".to_owned()
-                            };
-                            ui.colored_label(theme::STATE_INFO_TEXT, status);
-                        }
-                        ModelDownloadState::Verifying => {
-                            ui.colored_label(
-                                theme::STATE_INFO_TEXT,
-                                strings.get(StrKey::ModelStateVerifying),
-                            );
-                        }
-                        ModelDownloadState::Converting { stage, .. } => {
-                            let text = if stage.is_empty() {
-                                strings.get(StrKey::ModelStateConverting)
-                            } else {
-                                stage.as_str()
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(text).color(theme::STATE_INFO_TEXT),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Wrap),
-                            );
-                        }
-                        ModelDownloadState::Failed(err) => {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(err).color(theme::STATE_ERROR_TEXT),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Wrap),
-                            );
-                        }
-                        ModelDownloadState::NotInstalled | ModelDownloadState::Installed => {}
-                    }
-                }
-                if active && model_loading {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.colored_label(
-                            theme::STATE_INFO_TEXT,
-                            strings.get(StrKey::AiStatusLoading),
-                        );
-                    });
-                }
+        elevated_card(ui, theme::CARD_PADDING, active && ready, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = theme::spacing::XS;
 
-                // Strictly ONE of [Activate | Disable | Setup], with optional inline notice.
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+            // Top row: tier title on the left, strictly ONE 2.5D pill CTA on the right.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(condition)
+                            .font(theme::semibold_font())
+                            .color(palette.text_primary),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !ready {
-                        if ui.small_button(strings.get(StrKey::ActionSetup)).clicked() {
+                        if tactile_capsule_button(
+                            ui,
+                            strings.get(StrKey::ActionSetup),
+                            ButtonTone::Secondary,
+                        )
+                        .clicked()
+                        {
                             actions
                                 .push(InspectorAction::OpenModelManager(Some(model_id.to_owned())));
                         }
                     } else if active {
-                        if ui
-                            .small_button(strings.get(StrKey::ModelActionDisable))
-                            .clicked()
+                        if tactile_capsule_button(
+                            ui,
+                            strings.get(StrKey::ModelActionDisable),
+                            ButtonTone::Secondary,
+                        )
+                        .clicked()
                         {
                             out.push(UiCommand::SelectModel(String::new()));
                         }
-                    } else if ui
-                        .small_button(strings.get(StrKey::ModelActionUse))
-                        .clicked()
+                    } else if tactile_capsule_button(
+                        ui,
+                        strings.get(StrKey::ModelActionUse),
+                        ButtonTone::Primary,
+                    )
+                    .clicked()
                     {
                         out.push(UiCommand::SelectModel(model_id.to_owned()));
                     }
-                    if let Some(notice_text) = notice {
-                        let (icon_rect, _) =
-                            ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
-                        theme::paint_icon(
-                            ui.painter(),
-                            icon_rect,
-                            theme::Icon::TriangleUp,
-                            theme::STATE_WARN_TEXT,
-                        );
-                        ui.colored_label(theme::STATE_WARN_TEXT, notice_text);
-                    }
                 });
             });
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(subtitle)
+                        .font(theme::caption_font())
+                        .color(palette.text_secondary),
+                )
+                .wrap_mode(egui::TextWrapMode::Wrap),
+            );
+            if active && ready {
+                ui.label(
+                    egui::RichText::new(strings.get(StrKey::ModelStateActive))
+                        .font(theme::caption_font())
+                        .color(palette.accent_signal_text),
+                );
+            }
+            if let Some(state) = dl_state {
+                match state {
+                    ModelDownloadState::Downloading {
+                        downloaded_bytes,
+                        total_bytes,
+                    } => {
+                        let status = if *total_bytes > 0 {
+                            let pct = ((*downloaded_bytes as f32 / *total_bytes as f32)
+                                .clamp(0.0, 1.0)
+                                * 100.0)
+                                .round() as u32;
+                            strings.model_downloading_pct(pct)
+                        } else {
+                            strings.get(StrKey::ModelDownloading).to_owned()
+                        };
+                        ui.colored_label(
+                            palette.state_info,
+                            egui::RichText::new(status).font(theme::mono_font()),
+                        );
+                    }
+                    ModelDownloadState::Verifying => {
+                        ui.colored_label(
+                            palette.state_info,
+                            egui::RichText::new(strings.get(StrKey::ModelStateVerifying))
+                                .font(theme::caption_font()),
+                        );
+                    }
+                    ModelDownloadState::Converting { stage, .. } => {
+                        let text = if stage.is_empty() {
+                            strings.get(StrKey::ModelStateConverting)
+                        } else {
+                            stage.as_str()
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text)
+                                    .font(theme::caption_font())
+                                    .color(palette.state_info),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    }
+                    ModelDownloadState::Failed(err) => {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(err)
+                                    .font(theme::caption_font())
+                                    .color(error_fg),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    }
+                    ModelDownloadState::NotInstalled | ModelDownloadState::Installed => {}
+                }
+            }
+            if active && model_loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.colored_label(
+                        palette.state_info,
+                        egui::RichText::new(strings.get(StrKey::AiStatusLoading))
+                            .font(theme::caption_font()),
+                    );
+                });
+            }
+            if let Some(notice_text) = notice {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let (icon_rect, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                    theme::paint_icon(ui.painter(), icon_rect, theme::Icon::TriangleUp, warn_fg);
+                    ui.colored_label(
+                        warn_fg,
+                        egui::RichText::new(notice_text).font(theme::caption_font()),
+                    );
+                });
+            }
+        });
     });
 }
 
@@ -2109,6 +2577,52 @@ mod tests {
                 .iter()
                 .any(|(text, ..)| text == hint),
             "hint renders inline ({hint:?})"
+        );
+    }
+
+    #[test]
+    fn active_model_label_aligns_flush_left_with_heading_and_subtitle() {
+        let (dir, mut ctrl, _shared) = ux11_controller();
+        let fake_rvm = dir.path().join("rvm_mobilenetv3_fp16.onnx");
+        std::fs::write(&fake_rvm, b"onnx").expect("write fake rvm");
+        let mut prefs = ctrl.prefs().clone();
+        prefs.model_id = greencam_ai::catalog::RVM_GUIDED_DESCRIPTOR.id.to_owned();
+        prefs.rvm_onnx_path = Some(fake_rvm);
+        let _ = ctrl.apply_device_prefs(prefs);
+        let vm = ctrl.build_view_model(0);
+        let mut rig = Ux11Rig::new();
+        let mut pass = ShellPass::default();
+        let (out, pane) = rig.open_ai_models_tab(&mut ctrl, &vm, 1475.0, 1.0, &mut pass);
+        let nodes = ux11_nodes_in(&out, pane);
+        let active_label = ctrl.strings().get(StrKey::ModelStateActive);
+        let heading_label = ctrl.strings().get(StrKey::ModelTierBalanced);
+        let subtitle_prefix = ctrl.strings().get(StrKey::RvmCardTitle);
+        let active_rect = nodes
+            .iter()
+            .find(|(t, _, _)| t == active_label)
+            .expect("Active label")
+            .1;
+        let heading_rect = nodes
+            .iter()
+            .find(|(t, _, _)| t == heading_label)
+            .expect("Balanced heading")
+            .1;
+        let subtitle_rect = nodes
+            .iter()
+            .find(|(t, _, _)| t.starts_with(subtitle_prefix))
+            .expect("RVM subtitle")
+            .1;
+        assert!(
+            (active_rect.min.x - heading_rect.min.x).abs() <= 0.5,
+            "Active x={} must match heading x={}",
+            active_rect.min.x,
+            heading_rect.min.x
+        );
+        assert!(
+            (active_rect.min.x - subtitle_rect.min.x).abs() <= 0.5,
+            "Active x={} must match subtitle x={}",
+            active_rect.min.x,
+            subtitle_rect.min.x
         );
     }
 }

@@ -1896,7 +1896,7 @@ dependencies = [
 
 [[package]]
 name = "greencam-ai"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "criterion",
  "directories",
@@ -1911,7 +1911,7 @@ dependencies = [
 
 [[package]]
 name = "greencam-companion"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "criterion",
  "getrandom 0.4.4",
@@ -1928,14 +1928,14 @@ dependencies = [
 
 [[package]]
 name = "greencam-core"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "countme",
 ]
 
 [[package]]
 name = "greencam-gpu"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "countme",
  "criterion",
@@ -1948,7 +1948,7 @@ dependencies = [
 
 [[package]]
 name = "greencam-io"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "block2 0.6.2",
  "countme",
@@ -1977,7 +1977,7 @@ dependencies = [
 
 [[package]]
 name = "greencam-plugin"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "countme",
  "criterion",
@@ -1999,7 +1999,7 @@ dependencies = [
 
 [[package]]
 name = "greencam-ui"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "criterion",
  "directories",

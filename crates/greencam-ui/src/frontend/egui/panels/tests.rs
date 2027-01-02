@@ -203,6 +203,7 @@ fn folded(total_ns: u32, layer_costs: &[(u64, u32)]) -> crate::app::diagnostics:
 
 /// Headless frame at `width` × 900 px with optional raw input.
 fn run_frame(ctx: &Context, width: f32, input: RawInput, draw: impl FnMut(&mut egui::Ui)) {
+    crate::frontend::egui::theme::install_fonts(ctx);
     let mut input = input;
     input.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 900.0)));
     let _ = ctx.run_ui(input, draw);
@@ -308,6 +309,7 @@ fn layer_stack_empty_state_renders_caption_and_add_button() {
     assert!(vm.layers.is_empty());
 
     let ctx = Context::default();
+    crate::frontend::egui::theme::install_fonts(&ctx);
     ctx.enable_accesskit();
     let strings = StringTable::new();
     let mut state = LayerStackState::default();
@@ -732,6 +734,7 @@ fn layer_stack_clicking_row_title_selects_layer() {
     let vm = ctrl.build_view_model(1);
     let folded = folded(0, &[]);
     let ctx = Context::default();
+    crate::frontend::egui::theme::install_fonts(&ctx);
     ctx.enable_accesskit();
     let strings = StringTable::new();
     let mut state = LayerStackState::default();
@@ -972,8 +975,8 @@ fn inspector_matte_edge_section_is_person_cutout_only() {
 
 #[test]
 fn diagnostics_bar_dimensions_are_frozen() {
-    assert_eq!(BAR_HEIGHT, 28.0);
-    assert_eq!(DRAWER_HEIGHT, 248.0);
+    assert_eq!(BAR_HEIGHT, 32.0);
+    assert_eq!(DRAWER_HEIGHT, 288.0);
     assert_eq!(WIDE_BREAKPOINT, 1440.0);
 }
 
@@ -1593,6 +1596,7 @@ fn render_rail_frame(
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<LayerStackAction>,
 ) -> egui::FullOutput {
+    crate::frontend::egui::theme::install_fonts(ctx);
     let input = RawInput {
         screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 900.0))),
         ..Default::default()
@@ -1767,6 +1771,7 @@ fn layer_drag_animates_siblings_and_commits_exact_target_on_release() {
     );
 
     let ctx = Context::default();
+    crate::frontend::egui::theme::install_fonts(&ctx);
     let strings = StringTable::new();
     let mut state = LayerStackState::default();
     let mut out: Vec<UiCommand> = Vec::new();
@@ -2010,7 +2015,7 @@ fn layer_cost_badge_renders_on_second_line_right_aligned() {
         "cost badge must render below the name line: badge {bb:?}, title {tb:?}"
     );
     assert!(
-        bb.x1 >= mb.x1 - 2.0,
+        bb.x1 >= mb.x1 - 8.0 && bb.x1 <= mb.x1 + 0.5,
         "cost badge must sit right-aligned under the ⋯ menu: badge {bb:?}, menu {mb:?}"
     );
 }
@@ -2148,16 +2153,16 @@ fn layer_row_no_icon_falls_back_to_monogram() {
         "row label must keep the full display name; saw {labels:?}"
     );
     assert!(
-        painted_text_colors(&frame)
-            .iter()
-            .any(|(t, c)| t == "TC" && *c == crate::frontend::egui::theme::TEXT_MUTED),
-        "icon-less plugin must fall back to a grey monogram of the display \
+        painted_text_colors(&frame).iter().any(|(t, c)| t == "TC"
+            && *c == crate::frontend::egui::theme::palette_for(&ctx).text_secondary),
+        "icon-less plugin must fall back to a muted monogram of the display \
          name (\"Tint Color\" → TC); painted {:#?}",
         painted_text_colors(&frame)
     );
     assert!(
-        painted_rect_fills(&frame).contains(&egui::Color32::WHITE),
-        "the monogram square must be white; fills {:#?}",
+        painted_rect_fills(&frame)
+            .contains(&crate::frontend::egui::theme::palette_for(&ctx).bg_sunken),
+        "the monogram square must use the sunken chip fill; fills {:#?}",
         painted_rect_fills(&frame)
     );
 }
@@ -2293,14 +2298,10 @@ fn layer_stack_tier2_idle_badge_and_trapped_reset_command() {
         &mut out,
         &mut actions,
     );
-    let expected_idle = format!(
-        "{} · {}",
-        strings.get(StrKey::Tier2WasmBadge),
-        strings.get(StrKey::Tier2IdleZeroGpu)
-    );
+    let expected_idle = strings.get(StrKey::Tier2IdleZeroGpu);
     let idle_labels = accesskit_labels(&idle_frame);
     assert!(
-        idle_labels.iter().any(|l| l == &expected_idle),
+        idle_labels.iter().any(|l| l == expected_idle),
         "expected Tier-2 idle badge {expected_idle:?}; saw {idle_labels:?}"
     );
 

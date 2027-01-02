@@ -16,11 +16,10 @@
 use std::collections::HashMap;
 
 use egui::{
-    pos2, vec2, Align, Button, Color32, ComboBox, Event, Frame, Id, Key, Label, Layout, Margin,
-    Popup, PopupAnchor, PopupCloseBehavior, Rect, RichText, Sense, Stroke, TextEdit, Ui,
+    pos2, vec2, Align, Button, Color32, Event, Id, Key, Label, Layout, Popup, PopupAnchor,
+    PopupCloseBehavior, Rect, RichText, Sense, Stroke, TextEdit, Ui,
 };
 
-use greencam_core::LayerKind;
 use greencam_plugin::catalog::PluginListing;
 
 use super::modals::CachedPluginIcon;
@@ -32,6 +31,11 @@ use crate::app::keys::StrKey;
 use crate::app::persistence::DEFAULT_LOOK;
 use crate::app::view_model::{LayerRowView, UiViewModel};
 use crate::frontend::egui::theme;
+use crate::frontend::egui::widgets::gradient::{soft_shadow, Elevation};
+use crate::frontend::egui::widgets::{
+    elevated_card, pill_dropdown, pill_toggle, sheet, sunken_well, tactile_button,
+    tactile_capsule_button, tactile_painted_icon_button, ButtonTone,
+};
 
 /// Layer-stack operations the frozen `UiCommand` set cannot express. The
 /// shell (Task 11) dispatches these to `AppController` mutators; panel code
@@ -117,12 +121,54 @@ pub struct LayerStackState {
     pub(crate) icon_cache: HashMap<String, CachedPluginIcon>,
 }
 
-/// Pictographic glyph kept as text: `*` (dirty marker) — ASCII, renders in
-/// every font in the chain. Every other former panel glyph (⠿ ⋯ ▲ ▼ ▾) is
-/// UX-03: it rendered as a fallback box in the proportional font chain, so
-/// those icons are now painted vectors from [`theme`] (see the Task 5
-/// commit message for the full inventory).
-const GLYPH_DIRTY: &str = "*";
+/// Corner radius for layer icon / monogram chips (concentric inside `RADIUS_CARD`).
+const ICON_CHIP_RADIUS: f32 = 6.0;
+
+/// Full-width, single-line, uniform-height menu row button for Look and Layer popups.
+fn menu_item_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
+    let btn = Button::selectable(false, RichText::new(label).font(theme::medium_font()))
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .min_size(vec2(0.0, theme::MIN_HIT_TARGET));
+    ui.add_enabled(enabled, btn)
+}
+
+/// Circular 2.5D icon-only menu button (`≥ 28×28 pt`, AccessKit name + tooltip)
+/// opening a frosted [`Popup`] menu that closes on click inside.
+fn circular_menu_button(
+    ui: &mut Ui,
+    id: Id,
+    icon: theme::Icon,
+    name: &str,
+    tooltip: &str,
+    add_contents: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    let mut open = ui.data_mut(|d| d.get_temp::<bool>(id).unwrap_or(false));
+    let resp = tactile_painted_icon_button(ui, icon, name, tooltip, ButtonTone::Secondary);
+    if resp.clicked() {
+        open = !open;
+    }
+    if open {
+        let mut open_mut = open;
+        Popup::new(
+            id,
+            ui.ctx().clone(),
+            PopupAnchor::from(&resp),
+            ui.layer_id(),
+        )
+        .open_bool(&mut open_mut)
+        .close_behavior(PopupCloseBehavior::CloseOnClick)
+        .frame(sheet::dropdown_frame(ui.ctx()))
+        .show(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.set_min_width(150.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.with_layout(Layout::top_down_justified(Align::Min), add_contents);
+        });
+        open = open_mut;
+    }
+    ui.data_mut(|d| d.insert_temp(id, open));
+    resp
+}
 
 /// Humanize a plugin slug for display (`tint-color` → `Tint Color`). The
 /// controller's humanizer is private, so panels do it locally (pure string
@@ -156,7 +202,7 @@ fn paint_rail_icon(painter: &egui::Painter, slot: Rect, tex: &egui::TextureHandl
     // (its rounded path is filled with the texture via fill_with_uv). The fill
     // color is the texture tint: WHITE = untinted, matching Painter::image.
     painter.add(
-        egui::epaint::RectShape::filled(icon_rect, 4.0, Color32::WHITE)
+        egui::epaint::RectShape::filled(icon_rect, ICON_CHIP_RADIUS, Color32::WHITE)
             .with_texture(tex.id(), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
     );
 }
@@ -193,24 +239,36 @@ pub fn render(
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<LayerStackAction>,
 ) {
+    // Ensure named font families (`medium` / `semibold`) are bound even if a
+    // caller rendered into a bare `egui::Context::default()`. Guarded by an
+    // init-once temp flag, so steady-state frames pay a single boolean lookup.
+    theme::install_fonts(ui.ctx());
+    let palette = theme::palette_for(ui.ctx());
     handle_keyboard(ui, vm, strings, ctrl, state, out, actions);
     ui.vertical(|ui| {
-        // UX-05: 8 px section gaps on the 4 px scale (egui's 3 px default
-        // packed the header, the count row, and the list together).
         ui.spacing_mut().item_spacing.y = theme::spacing::SM;
         look_header(ui, strings, ctrl, state, out);
-        // UX-05: `border.subtle` hairline between the Look header and the
-        // stack (the theme's noninteractive stroke IS `BORDER_SUBTLE`).
-        ui.separator();
+        // Subtle 1 physical-px hairline between the Look header and the stack.
+        let (sep_rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width().max(1.0), 1.0), Sense::hover());
+        let hair = theme::physical_hairline(1.0, ui.ctx().pixels_per_point());
+        let y = theme::snap_to_physical(sep_rect.center().y, ui.ctx().pixels_per_point());
+        ui.painter().line_segment(
+            [pos2(sep_rect.left(), y), pos2(sep_rect.right(), y)],
+            Stroke::new(hair, palette.border_subtle),
+        );
         stack_controls(ui, vm, strings, actions);
         let enabled = vm.layers.iter().filter(|row| row.enabled).count();
         if enabled == 0 {
-            ui.weak(strings.empty_state_card(0.0));
+            ui.label(
+                RichText::new(strings.empty_state_card(0.0))
+                    .font(theme::caption_font())
+                    .color(palette.text_muted),
+            );
         }
         if !vm.layers.is_empty() {
-            // UX-05: 4 px row/control gaps inside the stack block.
             ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = theme::spacing::XS;
+                ui.spacing_mut().item_spacing.y = theme::spacing::SM;
                 layer_list(ui, vm, strings, ctrl, folded, state, out, actions);
                 rail_footer(ui, strings, ctrl, vm, folded, out);
             });
@@ -368,13 +426,13 @@ fn look_header(
     state: &mut LayerStackState,
     out: &mut Vec<UiCommand>,
 ) {
+    let palette = theme::palette_for(ui.ctx());
     let current = ctrl.look_name().to_owned();
     let dirty = ctrl.is_dirty();
 
     ui.horizontal(|ui| {
-        ui.strong(strings.get(StrKey::LookLabel));
+        ui.spacing_mut().item_spacing.x = theme::spacing::XS;
 
-        // Look selector dropdown: `Default` + saved Looks (ui-ux §4.3).
         let mut options = vec![DEFAULT_LOOK.to_owned()];
         if let Ok(looks) = ctrl.list_looks() {
             for name in looks {
@@ -383,27 +441,71 @@ fn look_header(
                 }
             }
         }
-        let selected_text = if dirty {
-            format!("{current} {GLYPH_DIRTY}")
+
+        // Hide the header `Save` pill while the inline Look-name editor is
+        // open so its `Save` button remains the single unambiguous action.
+        let show_header_save = state.look_edit.is_none();
+        let save_label = strings.get(StrKey::ToolbarSave);
+        let save_w = if show_header_save {
+            let galley = ui.painter().layout_no_wrap(
+                save_label.to_owned(),
+                theme::semibold_font(),
+                Color32::WHITE,
+            );
+            (galley.size().x + theme::BUTTON_PADDING.x * 2.0).max(theme::MIN_HIT_TARGET)
+                + theme::spacing::XS
         } else {
-            current.clone()
+            0.0
         };
-        let chosen = ComboBox::from_id_salt("look_selector")
-            .selected_text(selected_text)
-            .show_ui(ui, |ui| {
-                let mut chosen = None;
+        let look_label_text = strings.get(StrKey::LookLabel);
+        let look_label_w = ui
+            .painter()
+            .layout_no_wrap(
+                look_label_text.to_owned(),
+                theme::caption_font(),
+                Color32::WHITE,
+            )
+            .size()
+            .x;
+        let menu_reserve = theme::MIN_HIT_TARGET + theme::spacing::XS;
+        let dropdown_w =
+            (ui.available_width() - look_label_w - theme::spacing::XS - save_w - menu_reserve)
+                .max(theme::MIN_HIT_TARGET + 40.0);
+
+        ui.label(
+            RichText::new(look_label_text)
+                .font(theme::caption_font())
+                .color(palette.text_secondary),
+        );
+
+        let mut chosen = None;
+        let dd_resp = pill_dropdown(ui, "look_selector", &current, dropdown_w, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
                 for name in &options {
+                    let selected = name.as_str() == current;
                     if ui
-                        .selectable_label(name.as_str() == current, name.as_str())
+                        .add(
+                            Button::selectable(
+                                selected,
+                                RichText::new(name.as_str()).font(theme::medium_font()),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend)
+                            .min_size(vec2(0.0, theme::MIN_HIT_TARGET)),
+                        )
                         .clicked()
                     {
                         chosen = Some(name.clone());
                     }
                 }
-                chosen
-            })
-            .inner
-            .flatten();
+            });
+        });
+        if dirty {
+            // Crisp amber unsaved indicator dot tucked left of the chevron.
+            let dot_center = pos2(dd_resp.rect.right() - 26.0, dd_resp.rect.center().y);
+            ui.painter()
+                .circle_filled(dot_center, 3.5, palette.state_warn);
+        }
         if let Some(name) = chosen {
             if name != current {
                 out.push(UiCommand::Look(LookAction::Load { name }));
@@ -411,21 +513,34 @@ fn look_header(
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // UX-03: painted three-dot menu icon (the `⋯` glyph was a
-            // fallback box), ≥28×28 target, visible tooltip + AccessKit name
-            // (frozen `A11yLookMenu`, Task 5 freeze extension).
             let name = strings.get(StrKey::A11yLookMenu);
-            theme::icon_menu_button(
+            circular_menu_button(
                 ui,
                 Id::new("look_menu"),
                 theme::Icon::MenuDots,
-                theme::TEXT_SECONDARY,
                 name,
                 name,
                 |ui| {
                     look_actions(ui, strings, &current, dirty, state, out);
                 },
             );
+
+            if show_header_save {
+                let tone = if dirty {
+                    ButtonTone::Primary
+                } else {
+                    ButtonTone::Secondary
+                };
+                if tactile_capsule_button(ui, save_label, tone).clicked() {
+                    if current == DEFAULT_LOOK {
+                        state.look_edit = Some(LookEdit::SaveAs { buf: String::new() });
+                    } else {
+                        out.push(UiCommand::Look(LookAction::Save {
+                            name: current.clone(),
+                        }));
+                    }
+                }
+            }
         });
     });
 
@@ -437,44 +552,38 @@ fn look_header(
         };
         let mut commit = false;
         let mut cancel = false;
-        ui.horizontal(|ui| {
-            ui.small(strings.get(StrKey::LookFileNameLabel));
-            ui.add(
-                TextEdit::singleline(&mut buf)
-                    .desired_width(ui.available_width().max(80.0))
-                    .cursor_at_end(true),
-            );
-        });
-        let can_save = !buf.trim().is_empty();
-        ui.horizontal(|ui| {
-            let save_label = strings.get(StrKey::ActionSave);
-            let save_btn = Button::new(save_label).small().min_size(vec2(64.0, 22.0));
-            if theme::icon_text_button(
-                ui,
-                can_save,
-                save_btn,
-                theme::Icon::Check,
-                theme::ACCENT_SIGNAL_TEXT,
-                save_label,
-            )
-            .clicked()
-            {
-                commit = true;
-            }
-            let cancel_label = strings.get(StrKey::QuitCancel);
-            let cancel_btn = Button::new(cancel_label).small().min_size(vec2(72.0, 22.0));
-            if theme::icon_text_button(
-                ui,
-                true,
-                cancel_btn,
-                theme::Icon::Cross,
-                theme::TEXT_SECONDARY,
-                cancel_label,
-            )
-            .clicked()
-            {
-                cancel = true;
-            }
+        let mut can_save = false;
+        elevated_card(ui, theme::spacing::SM, false, |ui| {
+            ui.spacing_mut().item_spacing.y = theme::spacing::XS;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(strings.get(StrKey::LookFileNameLabel))
+                        .font(theme::caption_font())
+                        .color(palette.text_secondary),
+                );
+                ui.add(
+                    TextEdit::singleline(&mut buf)
+                        .desired_width(ui.available_width().max(80.0))
+                        .cursor_at_end(true),
+                );
+            });
+            can_save = !buf.trim().is_empty();
+            ui.horizontal(|ui| {
+                let save_label = strings.get(StrKey::ActionSave);
+                if ui
+                    .add_enabled_ui(can_save, |ui| {
+                        tactile_capsule_button(ui, save_label, ButtonTone::Primary)
+                    })
+                    .inner
+                    .clicked()
+                {
+                    commit = true;
+                }
+                let cancel_label = strings.get(StrKey::QuitCancel);
+                if tactile_capsule_button(ui, cancel_label, ButtonTone::Secondary).clicked() {
+                    cancel = true;
+                }
+            });
         });
         let enter = ui.ctx().input(|i| {
             i.events.iter().any(|e| {
@@ -521,16 +630,22 @@ fn look_header(
 
     // Two-step inline confirm for Look delete (ui-ux §4.3).
     if state.pending_look_delete.as_deref() == Some(current.as_str()) {
-        ui.horizontal(|ui| {
-            if ui.small_button(strings.get(StrKey::ActionDelete)).clicked() {
-                out.push(UiCommand::Look(LookAction::Delete {
-                    name: current.clone(),
-                }));
-                state.pending_look_delete = None;
-            }
-            if ui.small_button(strings.get(StrKey::QuitCancel)).clicked() {
-                state.pending_look_delete = None;
-            }
+        sunken_well(ui, theme::spacing::SM, |ui| {
+            ui.horizontal(|ui| {
+                if tactile_button(ui, strings.get(StrKey::ActionDelete), ButtonTone::Warning)
+                    .clicked()
+                {
+                    out.push(UiCommand::Look(LookAction::Delete {
+                        name: current.clone(),
+                    }));
+                    state.pending_look_delete = None;
+                }
+                if tactile_button(ui, strings.get(StrKey::QuitCancel), ButtonTone::Secondary)
+                    .clicked()
+                {
+                    state.pending_look_delete = None;
+                }
+            });
         });
     }
 }
@@ -543,7 +658,7 @@ fn look_actions(
     state: &mut LayerStackState,
     out: &mut Vec<UiCommand>,
 ) {
-    if ui.small_button(strings.get(StrKey::ActionSave)).clicked() {
+    if menu_item_button(ui, strings.get(StrKey::ActionSave), true).clicked() {
         // `Default` is read-only: Save redirects to Save As (spec §6.3).
         if current == DEFAULT_LOOK {
             state.look_edit = Some(LookEdit::SaveAs { buf: String::new() });
@@ -553,20 +668,23 @@ fn look_actions(
             }));
         }
     }
-    if ui.small_button(strings.get(StrKey::ActionSaveAs)).clicked() {
+    if menu_item_button(ui, strings.get(StrKey::ActionSaveAs), true).clicked() {
         state.look_edit = Some(LookEdit::SaveAs { buf: String::new() });
     }
-    let revert = ui.add_enabled(dirty, Button::new(strings.get(StrKey::ActionRevert)));
-    if revert.clicked() {
+    if menu_item_button(ui, strings.get(StrKey::ActionRevert), dirty).clicked() {
         out.push(UiCommand::Look(LookAction::Revert));
     }
-    if ui.small_button(strings.get(StrKey::ActionRename)).clicked() && current != DEFAULT_LOOK {
+    if menu_item_button(ui, strings.get(StrKey::ActionRename), true).clicked()
+        && current != DEFAULT_LOOK
+    {
         state.look_edit = Some(LookEdit::Rename {
             from: current.to_owned(),
             buf: current.to_owned(),
         });
     }
-    if ui.small_button(strings.get(StrKey::ActionDelete)).clicked() && current != DEFAULT_LOOK {
+    if menu_item_button(ui, strings.get(StrKey::ActionDelete), true).clicked()
+        && current != DEFAULT_LOOK
+    {
         state.pending_look_delete = Some(current.to_owned());
     }
 }
@@ -584,14 +702,22 @@ fn stack_controls(
     strings: &StringTable,
     actions: &mut Vec<LayerStackAction>,
 ) {
+    let palette = theme::palette_for(ui.ctx());
     let total = vm.layers.len();
     let enabled = vm.layers.iter().filter(|row| row.enabled).count();
     ui.horizontal(|ui| {
-        ui.strong(strings.layer_count(total, enabled));
+        ui.label(
+            RichText::new(strings.layer_count(total, enabled))
+                .font(theme::semibold_font())
+                .color(palette.text_primary),
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui
-                .small_button(strings.get(StrKey::PluginActionAddLayer))
-                .clicked()
+            if tactile_capsule_button(
+                ui,
+                strings.get(StrKey::PluginActionAddLayer),
+                ButtonTone::Primary,
+            )
+            .clicked()
             {
                 actions.push(LayerStackAction::OpenPluginManager);
             }
@@ -599,7 +725,7 @@ fn stack_controls(
     });
 }
 
-/// Shared GPU layer total + AI capability cost footer (`ui-ux.md` §3.1B).
+/// Shared GPU layer total + AI capability cost sunken footer pill (`ui-ux.md` §3.1B).
 fn rail_footer(
     ui: &mut Ui,
     strings: &StringTable,
@@ -608,6 +734,7 @@ fn rail_footer(
     folded: &FoldedDiagnostics,
     out: &mut Vec<UiCommand>,
 ) {
+    let palette = theme::palette_for(ui.ctx());
     let total_ns: u64 = vm
         .layers
         .iter()
@@ -615,41 +742,68 @@ fn rail_footer(
         .filter_map(|row| folded.layer(row.instance_id))
         .map(|badge| u64::from(badge.median_ns))
         .sum();
-    if total_ns > 0 {
-        ui.weak(strings.sigma_total(total_ns as f32 / 1_000_000.0));
-    }
-    if vm.ai_models_attention {
-        ui.horizontal_wrapped(|ui| {
-            ui.colored_label(
-                theme::STATE_WARN_TEXT,
-                strings.get(StrKey::AiMissingModelTitle),
+    sunken_well(ui, theme::spacing::SM, |ui| {
+        ui.set_min_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = theme::spacing::XS;
+        if total_ns > 0 {
+            ui.label(
+                RichText::new(strings.sigma_total(total_ns as f32 / 1_000_000.0))
+                    .font(theme::mono_font())
+                    .color(palette.text_secondary),
             );
-            if ui.small_button(strings.get(StrKey::ActionSetup)).clicked() {
-                out.push(UiCommand::SetRightRailTab(RightRailTab::AiModels));
-            }
-        });
-    } else if !ctrl.effective_requires_matting() {
-        ui.weak(strings.get(StrKey::AiSharedFooterIdle));
-    } else if vm.ai_telemetry.cpu_ep_clamped {
-        let ms = vm.ai_telemetry.inference_ns as f32 / 1_000_000.0;
-        ui.colored_label(
-            theme::STATE_INFO_TEXT,
-            format!("{} {ms:.1} ms", strings.get(StrKey::AiStatusCpuFallback)),
-        );
-    } else if vm.ai_telemetry.decoupled_30hz {
-        let ms = vm.ai_telemetry.inference_ns as f32 / 1_000_000.0;
-        ui.colored_label(
-            theme::STATE_WARN_TEXT,
-            format!("{} {ms:.1} ms", strings.get(StrKey::DiagDecoupled30Hz)),
-        );
-    } else {
-        let ms = vm.ai_telemetry.inference_ns as f32 / 1_000_000.0;
-        let ep_label = vm.ai_telemetry.active_ep.map_or_else(
-            || strings.get(StrKey::DiagNoGpuProvider).to_owned(),
-            |ep| ep.to_string(),
-        );
-        ui.colored_label(theme::TEXT_SECONDARY, format!("{ep_label} {ms:.1} ms"));
-    }
+        }
+        if vm.ai_models_attention {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(strings.get(StrKey::AiMissingModelTitle))
+                        .font(theme::caption_font())
+                        .color(palette.state_warn_text),
+                );
+                if tactile_capsule_button(ui, strings.get(StrKey::ActionSetup), ButtonTone::Warning)
+                    .clicked()
+                {
+                    out.push(UiCommand::SetRightRailTab(RightRailTab::AiModels));
+                }
+            });
+        } else if !ctrl.effective_requires_matting() {
+            ui.label(
+                RichText::new(strings.get(StrKey::AiSharedFooterIdle))
+                    .font(theme::mono_font())
+                    .color(palette.text_muted),
+            );
+        } else if vm.ai_telemetry.cpu_ep_clamped {
+            let ms = vm.ai_telemetry.inference_ns as f32 / 1_000_000.0;
+            ui.label(
+                RichText::new(format!(
+                    "{} {ms:.1} ms",
+                    strings.get(StrKey::AiStatusCpuFallback)
+                ))
+                .font(theme::mono_font())
+                .color(palette.state_info),
+            );
+        } else if vm.ai_telemetry.decoupled_30hz {
+            let ms = vm.ai_telemetry.inference_ns as f32 / 1_000_000.0;
+            ui.label(
+                RichText::new(format!(
+                    "{} {ms:.1} ms",
+                    strings.get(StrKey::DiagDecoupled30Hz)
+                ))
+                .font(theme::mono_font())
+                .color(palette.state_warn_text),
+            );
+        } else {
+            let ms = vm.ai_telemetry.inference_ns as f32 / 1_000_000.0;
+            let ep_label = vm.ai_telemetry.active_ep.map_or_else(
+                || strings.get(StrKey::DiagNoGpuProvider).to_owned(),
+                |ep| ep.to_string(),
+            );
+            ui.label(
+                RichText::new(format!("{ep_label} {ms:.1} ms"))
+                    .font(theme::mono_font())
+                    .color(palette.text_secondary),
+            );
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -661,9 +815,18 @@ const DRAG_ANIM_SPEED: f32 = 18.0;
 /// Distance (pt) at which an animated row snaps cleanly to its resting slot.
 const SNAP_EPSILON_PX: f32 = 0.5;
 
-/// Advance one row's visual Y toward `target` using frame-rate-independent
+/// Advance one row's visual Y toward `target`, snapping immediately in one
+/// frame when `reduce_motion` is `true`, otherwise using frame-rate-independent
 /// exponential smoothing. Returns `(next_y, still_animating)`.
-pub(super) fn step_animated_y(current: f32, target: f32, dt: f32) -> (f32, bool) {
+pub(super) fn step_animated_y_with_motion(
+    current: f32,
+    target: f32,
+    dt: f32,
+    reduce_motion: bool,
+) -> (f32, bool) {
+    if reduce_motion {
+        return (target, false);
+    }
     let diff = target - current;
     if diff.abs() <= SNAP_EPSILON_PX {
         return (target, false);
@@ -675,6 +838,13 @@ pub(super) fn step_animated_y(current: f32, target: f32, dt: f32) -> (f32, bool)
     } else {
         (next, true)
     }
+}
+
+/// Advance one row's visual Y toward `target` using frame-rate-independent
+/// exponential smoothing. Returns `(next_y, still_animating)`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn step_animated_y(current: f32, target: f32, dt: f32) -> (f32, bool) {
+    step_animated_y_with_motion(current, target, dt, false)
 }
 
 /// Choose the final rail index (`0..heights.len()`) whose resting center is
@@ -774,18 +944,24 @@ fn layer_list(
     out: &mut Vec<UiCommand>,
     actions: &mut Vec<LayerStackAction>,
 ) {
-    // UX-03: the anchor glyphs (▲/▼) were fallback boxes — painted triangles
-    // next to the plain-text labels, which stay readable if an icon fails
-    // (the labels are the anchor; the triangle is decoration).
+    let resolved = theme::resolved_theme(ui.ctx());
+    let palette = resolved.palette;
+    let reduce_motion = resolved.reduce_motion;
+
+    // UX-03: painted triangles beside plain-text foreground anchor label.
     ui.horizontal(|ui| {
         let anchor_icon = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover()).1;
         theme::paint_icon(
             &ui.painter_at(anchor_icon.rect),
             anchor_icon.rect,
             theme::Icon::TriangleUp,
-            theme::TEXT_MUTED,
+            palette.text_muted,
         );
-        ui.colored_label(theme::TEXT_MUTED, strings.get(StrKey::AnchorForeground));
+        ui.label(
+            RichText::new(strings.get(StrKey::AnchorForeground))
+                .font(theme::caption_font())
+                .color(palette.text_muted),
+        );
     });
 
     let list_left = ui.cursor().left();
@@ -793,7 +969,7 @@ fn layer_list(
     let list_width = ui.available_width();
     let gap = ui.spacing().item_spacing.y;
     let line_h = ui.text_style_height(&egui::TextStyle::Body);
-    let fallback_h = 2.0 * line_h + gap + 2.0 * theme::spacing::XS;
+    let fallback_h = 2.0 * theme::ROW_PADDING + 2.0 * line_h + theme::spacing::XS;
     let heights: Vec<f32> = vm
         .layers
         .iter()
@@ -911,7 +1087,8 @@ fn layer_list(
                 .insert(row.instance_id, state.drag_visual_y_rel);
             state.drag_visual_y_rel
         } else if let Some(&cur) = state.row_y_rel.get(&row.instance_id) {
-            let (next, moving) = step_animated_y(cur, desired_tops[i], dt);
+            let (next, moving) =
+                step_animated_y_with_motion(cur, desired_tops[i], dt, reduce_motion);
             animating |= moving;
             state.row_y_rel.insert(row.instance_id, next);
             next
@@ -936,9 +1113,9 @@ fn layer_list(
             );
             ui.painter().rect(
                 slot_rect,
-                theme::spacing::XS,
-                theme::ACCENT_SIGNAL.gamma_multiply(0.08),
-                Stroke::new(1.0, theme::ACCENT_SIGNAL.gamma_multiply(0.55)),
+                theme::RADIUS_CARD,
+                palette.accent_signal.gamma_multiply(0.08),
+                Stroke::new(1.0, palette.accent_signal.gamma_multiply(0.55)),
                 egui::StrokeKind::Inside,
             );
         }
@@ -1028,9 +1205,13 @@ fn layer_list(
             &ui.painter_at(anchor_icon.rect),
             anchor_icon.rect,
             theme::Icon::TriangleDown,
-            theme::TEXT_MUTED,
+            palette.text_muted,
         );
-        ui.colored_label(theme::TEXT_MUTED, strings.get(StrKey::AnchorBackground));
+        ui.label(
+            RichText::new(strings.get(StrKey::AnchorBackground))
+                .font(theme::caption_font())
+                .color(palette.text_muted),
+        );
     });
 
     let live_rects: Vec<(u64, Rect)> = row_rects.into_iter().flatten().collect();
@@ -1067,6 +1248,7 @@ fn layer_row(
     actions: &mut Vec<LayerStackAction>,
     is_dragged: bool,
 ) -> (u64, Rect) {
+    let palette = theme::palette_for(ui.ctx());
     let row_id = Id::new(("layer_row", row.instance_id));
     let selected = ctrl.selected_layer() == Some(row.instance_id);
     let is_builtin = matches!(row.plugin_id.as_str(), "person-cutout" | "background-blur");
@@ -1080,7 +1262,7 @@ fn layer_row(
     let total = vm.layers.len();
 
     // Register the row background click BEFORE painting child widgets so the
-    // `⋯` menu button, enabled checkbox, drag handle, and re-enable button sit
+    // `⋯` menu button, enabled toggle, drag handle, and re-enable button sit
     // on top and receive primary clicks instead of being occluded.
     if !is_dragged {
         let prev_rect = state
@@ -1098,58 +1280,25 @@ fn layer_row(
         }
     }
 
-    let mut frame = Frame::new()
-        .fill(if selected || is_dragged {
-            theme::BG_SURFACE_ACTIVE
-        } else {
-            theme::BG_SURFACE
-        })
-        .stroke(Stroke::new(
-            if is_dragged { 1.5 } else { 1.0 },
-            if selected || is_dragged {
-                theme::ACCENT_SIGNAL
-            } else {
-                theme::BORDER_SUBTLE
-            },
-        ))
-        .corner_radius(theme::spacing::XS)
-        .inner_margin(Margin::symmetric(
-            theme::spacing::XS as i8,
-            theme::spacing::XS as i8,
-        ));
-    if is_dragged {
-        frame = frame.shadow(egui::Shadow {
-            offset: [0, 4],
-            blur: 12,
-            spread: 0,
-            color: Color32::from_black_alpha(110),
-        });
-    }
-    let frame_resp = frame.show(ui, |ui| {
-        // The icon column spans two text lines; the 28 px ⋯ button grows
-        // line 1, so the two-line stack decides the final card height.
+    let drag_shadow_slot = is_dragged.then(|| ui.painter().add(egui::epaint::Shape::Noop));
+    let frame_resp = elevated_card(ui, theme::ROW_PADDING, selected || is_dragged, |ui| {
+        ui.spacing_mut().item_spacing.y = theme::spacing::XS;
+        // The icon column spans two text lines; the 28 px ⋯ button and pill
+        // toggle grow line 1, so the two-line stack decides the final height.
         let line_h = ui.text_style_height(&egui::TextStyle::Body);
-        let rows_h = 2.0 * line_h + ui.spacing().item_spacing.y;
+        let rows_h = (2.0 * line_h + ui.spacing().item_spacing.y).max(theme::MIN_HIT_TARGET);
 
         ui.horizontal(|ui| {
-            // Tighter row spacing (default is 8 px) so the icon column and
-            // text stack sit close to the drag handle. Scoped to this row
-            // (child Uis inherit the copy).
+            // Tighter row spacing so the icon column and text stack sit cleanly
+            // beside the drag handle.
             ui.spacing_mut().item_spacing.x = theme::spacing::XS;
-            // UX-03: drag handle — painted grip dots (the `⠿` glyph was a
-            // fallback box), a ≥28×28 hit target, visible tooltip and
-            // AccessKit name (frozen `A11yDrag`). The layout slot hugs the
-            // glyph so the icon column sits close; the hit target is an
-            // invisible interact rect anchored at the slot's left edge (a
-            // centered rect would be clipped by the frame). egui routes a
-            // drag to the only drag-sensing widget under the pointer, so
-            // the overlap with the hover-only icon column is harmless.
-            // Pointer reorder keeps the insertion bar.
+            // UX-03: painted 2×3 grip dots, ≥28×28 hit target, visible tooltip
+            // and AccessKit name (`A11yDrag`). The hit rect extends left into
+            // the card's 12 pt padding so grabbing near the left card edge
+            // starts a drag cleanly without overlapping the toggle or title.
             const GRIP_SLOT_WIDTH: f32 = 16.0;
-            let (slot_rect, _) = ui
-                .allocate_exact_size(vec2(GRIP_SLOT_WIDTH, theme::MIN_HIT_TARGET), Sense::hover());
-            // Paint the grip at its natural size (paint_icon scales by the
-            // rect's short edge), centered in the slot.
+            let (slot_rect, _) =
+                ui.allocate_exact_size(vec2(GRIP_SLOT_WIDTH, rows_h), Sense::hover());
             let glyph_rect = Rect::from_center_size(
                 slot_rect.center(),
                 vec2(theme::MIN_HIT_TARGET, theme::MIN_HIT_TARGET),
@@ -1158,10 +1307,11 @@ fn layer_row(
                 &ui.painter_at(glyph_rect),
                 glyph_rect,
                 theme::Icon::DragGrip,
-                theme::TEXT_MUTED,
+                palette.text_muted,
             );
+            let hit_left = slot_rect.left() - theme::ROW_PADDING;
             let hit_rect = Rect::from_min_size(
-                slot_rect.left_top(),
+                pos2(hit_left, slot_rect.center().y - theme::MIN_HIT_TARGET * 0.5),
                 vec2(theme::MIN_HIT_TARGET, theme::MIN_HIT_TARGET),
             );
             let drag_name = strings.get(StrKey::A11yDrag);
@@ -1190,10 +1340,7 @@ fn layer_row(
                 hint_text: None,
             });
 
-            // Icon column: square, two text lines tall, spanning both
-            // rows. Decode + cache shared with the Plugin Manager modal;
-            // plugins without an icon fall back to a grey monogram on the
-            // icon surface (same as the modal's list rows).
+            // Icon/monogram chip: square, two text lines tall, concentric 6 pt radius.
             let (icon_rect, _) = ui.allocate_exact_size(vec2(rows_h, rows_h), Sense::hover());
             let painter = ui.painter_at(icon_rect);
             let mut icon_drawn = false;
@@ -1206,53 +1353,36 @@ fn layer_row(
                 }
             }
             if !icon_drawn {
-                // White rounded square, grey monogram (user spec) — the
-                // 4 px radius matches the Plugin Manager's icon chip. One
-                // shape carries fill + stroke so both share a single
-                // tessellated path; drawing them as two rects (fill via
-                // `rect_filled`, stroke via `rect_stroke`) tessellates the
-                // rounded corners independently and the edges diverge at
-                // the corners — visible as broken corners on the white chip.
                 painter.rect(
                     icon_rect,
-                    4.0,
-                    Color32::WHITE,
-                    egui::Stroke::new(1.0, theme::BORDER_SUBTLE),
+                    ICON_CHIP_RADIUS,
+                    palette.bg_sunken,
+                    Stroke::new(
+                        theme::physical_hairline(1.0, ui.ctx().pixels_per_point()),
+                        palette.rim_outer,
+                    ),
                     egui::StrokeKind::Inside,
                 );
                 if let Some(monogram) = super::modals::monogram_for_name(
                     ctrl.plugin_display_name(&row.plugin_id).as_str(),
                 ) {
-                    let font = egui::FontId::new(
-                        (rows_h * 0.36).clamp(11.0, 15.0),
-                        egui::FontFamily::Proportional,
-                    );
+                    let mut font = theme::semibold_font();
+                    font.size = (rows_h * 0.36).clamp(11.0, 15.0);
                     painter.text(
                         icon_rect.center(),
                         egui::Align2::CENTER_CENTER,
                         monogram,
                         font,
-                        theme::TEXT_MUTED,
+                        palette.text_secondary,
                     );
                 }
             }
 
             ui.vertical(|ui| {
-                // --- Line 1: switch, name, ⋯ menu ---
+                // --- Line 1: #N name, circular ⋯ menu ---
                 ui.horizontal(|ui| {
-                    // Enable switch — toggling emits SetLayerEnabled.
-                    let mut enabled = row.enabled;
-                    if ui.checkbox(&mut enabled, "").changed() {
-                        actions.push(LayerStackAction::SetLayerEnabled {
-                            instance_id: row.instance_id,
-                            enabled,
-                        });
-                    }
-
                     // Truncated name with stable `#N` + full tooltip — or the
-                    // inline rename editor (finding 24) when this row is the one
-                    // being renamed. The ⋯ menu's width is reserved so a long
-                    // name truncates with "…" instead of painting over it.
+                    // inline rename editor (finding 24) when renaming this row.
                     if state
                         .renaming
                         .as_ref()
@@ -1263,19 +1393,21 @@ fn layer_row(
                         let reserve = theme::MIN_HIT_TARGET + ui.spacing().item_spacing.x;
                         let name_width =
                             (ui.available_width() - reserve).max(theme::MIN_HIT_TARGET);
-                        // Explicit left-aligned slot: `add_sized` wraps the label
-                        // in a centered-and-justified layout, which centers short
-                        // names and stretches them across the whole slot.
                         let title_resp = ui
                             .allocate_ui_with_layout(
-                                vec2(name_width, line_h),
+                                vec2(name_width, theme::MIN_HIT_TARGET),
                                 Layout::left_to_right(Align::Center),
                                 |ui| {
                                     ui.add(
-                                        Label::new(RichText::new(format!(
-                                            "#{} {name}",
-                                            row.instance_id
-                                        )))
+                                        Label::new(
+                                            RichText::new(format!("#{} {name}", row.instance_id))
+                                                .font(theme::medium_font())
+                                                .color(if row.enabled {
+                                                    palette.text_primary
+                                                } else {
+                                                    palette.text_muted
+                                                }),
+                                        )
                                         .truncate()
                                         .selectable(false)
                                         .sense(Sense::click()),
@@ -1291,16 +1423,13 @@ fn layer_row(
                         }
                     }
 
-                    // Right-aligned ⋯ menu. UX-03: painted three-dot icon (the
-                    // `⋯` glyph was a fallback box), ≥28×28 target, frozen
-                    // `A11yLayerMenu` name + visible tooltip.
+                    // Right-aligned circular ⋯ menu (`≥ 28×28`, `A11yLayerMenu`).
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let menu_name = strings.get(StrKey::A11yLayerMenu);
-                        theme::icon_menu_button(
+                        circular_menu_button(
                             ui,
                             Id::new(("row_menu_button", row.instance_id)),
                             theme::Icon::MenuDots,
-                            theme::TEXT_SECONDARY,
                             menu_name,
                             menu_name,
                             |ui| {
@@ -1320,56 +1449,51 @@ fn layer_row(
                     });
                 });
 
-                // --- Line 2: status pills + right-aligned cost badge (under the
-                // ⋯ menu); the share bar is drawn below the frame ---
+                // --- Line 2: pill toggle, status pills, right-aligned tabular ms badge ---
                 ui.horizontal(|ui| {
-                    let is_interactive = ctrl.manifest(&row.plugin_id).is_some_and(|m| {
-                        m.kind == Some(LayerKind::Interactive) || m.wasm.is_some()
-                    });
+                    let mut enabled = row.enabled;
+                    if pill_toggle(ui, &mut enabled, name.as_str()).changed() {
+                        actions.push(LayerStackAction::SetLayerEnabled {
+                            instance_id: row.instance_id,
+                            enabled,
+                        });
+                    }
                     if missing {
-                        ui.colored_label(
-                            theme::STATE_WARN_TEXT,
-                            strings.get(StrKey::PillMissingPlugin),
+                        ui.label(
+                            RichText::new(strings.get(StrKey::PillMissingPlugin))
+                                .font(theme::caption_font())
+                                .color(palette.state_warn_text),
                         );
                     }
                     if row.is_trapped {
                         let label = strings.get(StrKey::Tier2TrappedClickReset);
-                        let btn = Button::new(RichText::new(label).color(theme::STATE_ERROR_TEXT))
-                            .fill(theme::BG_SURFACE)
-                            .stroke(Stroke::new(1.0, theme::STATE_ERROR))
-                            .small();
-                        let resp = ui
-                            .add(btn)
+                        let resp = tactile_button(ui, label, ButtonTone::Warning)
                             .on_hover_text(row.last_trap_reason.as_deref().unwrap_or(label));
                         if resp.clicked() {
                             out.push(UiCommand::ResetTrappedPlugin(row.plugin_id.clone()));
                         }
                     } else if traps >= 1 {
-                        ui.colored_label(
-                            theme::STATE_ERROR_TEXT,
-                            strings.get(StrKey::PillTrappedTdr),
+                        ui.label(
+                            RichText::new(strings.get(StrKey::PillTrappedTdr))
+                                .font(theme::caption_font())
+                                .color(palette.state_error_text),
                         );
-                        if ui
-                            .small_button(strings.get(ctrl.re_enable_key(&row.plugin_id)))
-                            .clicked()
+                        if tactile_button(
+                            ui,
+                            strings.get(ctrl.re_enable_key(&row.plugin_id)),
+                            ButtonTone::Secondary,
+                        )
+                        .clicked()
                         {
                             actions.push(LayerStackAction::ReEnableShader {
                                 plugin_id: row.plugin_id.clone(),
                             });
                         }
                     } else if row.enabled && !missing && row.is_idle_zero_gpu {
-                        ui.colored_label(
-                            theme::TEXT_MUTED,
-                            format!(
-                                "{} · {}",
-                                strings.get(StrKey::Tier2WasmBadge),
-                                strings.get(StrKey::Tier2IdleZeroGpu),
-                            ),
-                        );
-                    } else if is_interactive && row.enabled && !missing {
-                        ui.colored_label(
-                            theme::TEXT_SECONDARY,
-                            strings.get(StrKey::Tier2WasmBadge),
+                        ui.label(
+                            RichText::new(strings.get(StrKey::Tier2IdleZeroGpu))
+                                .font(theme::caption_font())
+                                .color(palette.text_muted),
                         );
                     }
                     if row.enabled && !missing && !row.is_trapped && !row.is_idle_zero_gpu {
@@ -1378,25 +1502,32 @@ fn layer_row(
                             let approximate = badge.source == BadgeSource::CpuFallbackApprox;
                             let text = strings.cost_badge(ms, approximate);
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if approximate {
-                                    // CPU-fallback approximation: "~" pill with a
-                                    // subtle stroke (dashed styling is cosmetic).
-                                    Frame::new()
-                                        .fill(theme::BG_CHROME)
-                                        .stroke(Stroke::new(1.0, theme::TEXT_MUTED))
-                                        .corner_radius(theme::spacing::XS)
-                                        .inner_margin(Margin::symmetric(
-                                            theme::spacing::XS as i8,
-                                            1,
-                                        ))
-                                        .show(ui, |ui| {
-                                            ui.monospace(text);
-                                        });
+                                let (bg, fg, border) = if approximate {
+                                    (
+                                        palette.bg_sunken,
+                                        palette.text_secondary,
+                                        palette.border_strong,
+                                    )
                                 } else {
-                                    ui.monospace(
-                                        RichText::new(text).color(theme::ACCENT_SIGNAL_TEXT),
-                                    );
-                                }
+                                    (
+                                        palette.state_ok_bg,
+                                        palette.accent_signal_text,
+                                        palette.rim_outer,
+                                    )
+                                };
+                                egui::Frame::NONE
+                                    .fill(bg)
+                                    .stroke(Stroke::new(
+                                        theme::physical_hairline(1.0, ui.ctx().pixels_per_point()),
+                                        border,
+                                    ))
+                                    .corner_radius(theme::RADIUS_THUMB)
+                                    .inner_margin(egui::Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(text).font(theme::mono_font()).color(fg),
+                                        );
+                                    });
                             });
                         }
                     }
@@ -1406,6 +1537,13 @@ fn layer_row(
     });
 
     let row_rect = frame_resp.response.rect;
+    if let Some(slot) = drag_shadow_slot {
+        let shadow = soft_shadow(&palette, Elevation::High);
+        ui.painter().set(
+            slot,
+            egui::epaint::Shape::Rect(shadow.as_shape(row_rect, theme::RADIUS_CARD)),
+        );
+    }
 
     // Secondary-click context menu anywhere on the row (does not occlude
     // primary clicks on child controls).
@@ -1413,7 +1551,7 @@ fn layer_row(
         state.context_menu_row = Some(row.instance_id);
     }
 
-    // 2 px share-of-total cost bar along the row's bottom edge.
+    // Smooth bottom share-of-total cost bar tucked cleanly inside the 12 pt card radius.
     let share = if row.enabled {
         folded
             .layer(row.instance_id)
@@ -1431,15 +1569,22 @@ fn layer_row(
         0.0
     };
     if share > 0.0 {
-        let width = row_rect.width() * share;
-        ui.painter().rect_filled(
-            Rect::from_min_size(
-                pos2(row_rect.right() - width, row_rect.bottom() - 2.0),
-                vec2(width, 2.0),
-            ),
-            0.0,
-            theme::ACCENT_SIGNAL,
-        );
+        let track_inset = theme::RADIUS_CARD;
+        let track_w = (row_rect.width() - track_inset * 2.0).max(0.0);
+        if track_w > 0.0 {
+            let track_h = 3.0;
+            let track_rect = Rect::from_min_size(
+                pos2(row_rect.left() + track_inset, row_rect.bottom() - 5.0),
+                vec2(track_w, track_h),
+            );
+            ui.painter()
+                .rect_filled(track_rect, track_h * 0.5, palette.bg_sunken);
+            let fill_w = (track_w * share).max(track_h);
+            let fill_rect =
+                Rect::from_min_size(track_rect.left_top(), vec2(fill_w.min(track_w), track_h));
+            ui.painter()
+                .rect_filled(fill_rect, track_h * 0.5, palette.accent_signal);
+        }
     }
 
     // Right-click context menu (same content as the ⋯ menu).
@@ -1453,18 +1598,24 @@ fn layer_row(
         )
         .open_bool(&mut menu_open)
         .close_behavior(PopupCloseBehavior::CloseOnClick)
+        .frame(sheet::dropdown_frame(ui.ctx()))
         .show(|ui| {
-            row_menu(
-                ui,
-                row,
-                index,
-                total,
-                strings,
-                state,
-                name.as_str(),
-                out,
-                actions,
-            );
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            ui.set_min_width(150.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                row_menu(
+                    ui,
+                    row,
+                    index,
+                    total,
+                    strings,
+                    state,
+                    name.as_str(),
+                    out,
+                    actions,
+                );
+            });
         });
         if !menu_open {
             state.context_menu_row = None;
@@ -1550,10 +1701,7 @@ fn row_menu(
     // Finding 23: Duplicate is capped exactly like Add — at the cap it is
     // disabled with the same visible explanation (`MaxLayersReached`).
     let at_cap = total >= MAX_LAYERS;
-    let mut dup_btn = ui.add_enabled(
-        !at_cap,
-        Button::new(strings.get(StrKey::MenuDuplicate)).small(),
-    );
+    let mut dup_btn = menu_item_button(ui, strings.get(StrKey::MenuDuplicate), !at_cap);
     if at_cap {
         dup_btn = dup_btn.on_hover_text(strings.get(StrKey::MaxLayersReached));
     }
@@ -1564,45 +1712,37 @@ fn row_menu(
     }
     // Rename: open the targeted inline editor (finding 24) seeded with the
     // row's current label — never supply the humanized id as a no-op name.
-    if ui.small_button(strings.get(StrKey::ActionRename)).clicked() {
+    if menu_item_button(ui, strings.get(StrKey::ActionRename), true).clicked() {
         state.renaming = Some((row.instance_id, current_label.to_owned()));
     }
-    if index > 0 && ui.small_button(strings.get(StrKey::MenuMoveUp)).clicked() {
+    if index > 0 && menu_item_button(ui, strings.get(StrKey::MenuMoveUp), true).clicked() {
         actions.push(LayerStackAction::MoveLayer {
             instance_id: row.instance_id,
             target: index - 1,
         });
     }
-    if index + 1 < total && ui.small_button(strings.get(StrKey::MenuMoveDown)).clicked() {
+    if index + 1 < total && menu_item_button(ui, strings.get(StrKey::MenuMoveDown), true).clicked()
+    {
         actions.push(LayerStackAction::MoveLayer {
             instance_id: row.instance_id,
             target: index + 1,
         });
     }
-    if index > 0
-        && ui
-            .small_button(strings.get(StrKey::MenuMoveToTop))
-            .clicked()
-    {
+    if index > 0 && menu_item_button(ui, strings.get(StrKey::MenuMoveToTop), true).clicked() {
         actions.push(LayerStackAction::MoveLayer {
             instance_id: row.instance_id,
             target: 0,
         });
     }
     if index + 1 < total
-        && ui
-            .small_button(strings.get(StrKey::MenuMoveToBottom))
-            .clicked()
+        && menu_item_button(ui, strings.get(StrKey::MenuMoveToBottom), true).clicked()
     {
         actions.push(LayerStackAction::MoveLayer {
             instance_id: row.instance_id,
             target: total - 1,
         });
     }
-    if ui
-        .small_button(strings.get(StrKey::MenuMeasureDelta))
-        .clicked()
-    {
+    if menu_item_button(ui, strings.get(StrKey::MenuMeasureDelta), true).clicked() {
         // Finding 40: pin the target BEFORE the action. The menu closes on
         // click (which clears `context_menu_row`), and `MeasureDelta`
         // carries no explicit instance id — the shell's fallback would use
@@ -1613,9 +1753,174 @@ fn row_menu(
         out.push(UiCommand::SelectLayer(Some(row.instance_id)));
         actions.push(LayerStackAction::MeasureDelta);
     }
-    if ui.small_button(strings.get(StrKey::MenuRemove)).clicked() {
+    if menu_item_button(ui, strings.get(StrKey::MenuRemove), true).clicked() {
         actions.push(LayerStackAction::RemoveLayer {
             instance_id: row.instance_id,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reduce_motion_snaps_animated_y_in_one_frame() {
+        let (next, moving) = step_animated_y_with_motion(0.0, 120.0, 1.0 / 60.0, true);
+        assert_eq!(next, 120.0);
+        assert!(!moving);
+
+        let (smooth, smooth_moving) = step_animated_y_with_motion(0.0, 120.0, 1.0 / 60.0, false);
+        assert!(smooth_moving);
+        assert!(smooth > 0.0 && smooth < 120.0);
+    }
+
+    #[test]
+    fn layer_list_snaps_immediately_when_theme_reduce_motion_is_enabled() {
+        let (_dir, mut ctrl, _shared) =
+            crate::frontend::egui::panels::testutil::controller(greencam_core::SinkState::Ready);
+        let manifest = greencam_plugin::manifest::PluginManifest {
+            id: "test-tint".to_owned(),
+            version: "1.0.0".to_owned(),
+            api_version: greencam_core::HOST_API_VERSION,
+            kind: Some(greencam_core::LayerKind::Filter),
+            requires: Vec::new(),
+            shaders: Vec::new(),
+            params: Vec::new(),
+            assets: Vec::new(),
+            wasm: None,
+            limits: None,
+            name: None,
+            publisher: None,
+            description: None,
+            released_at: None,
+            icon: None,
+            homepage: None,
+            trusted: false,
+        };
+        ctrl.register_manifest(manifest);
+        let id1 = ctrl.instantiate_layer("test-tint").expect("layer 1");
+        let id2 = ctrl.instantiate_layer("test-tint").expect("layer 2");
+        let vm = ctrl.build_view_model(1);
+        let strings = StringTable::new();
+        let mut agg = crate::app::diagnostics::DiagnosticsAggregator::new();
+        let folded = agg
+            .fold(
+                std::time::Instant::now(),
+                crate::frontend::egui::panels::CaptureClass::RawYuv,
+            )
+            .clone();
+
+        let ctx = egui::Context::default();
+        theme::apply_theme(&ctx, false, false, true);
+        assert!(theme::resolved_theme(&ctx).reduce_motion);
+
+        let mut state = LayerStackState::default();
+        let mut out = Vec::new();
+        let mut actions = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(280.0, 600.0))),
+            time: Some(0.0),
+            predicted_dt: 1.0 / 60.0,
+            ..Default::default()
+        };
+
+        // Frame 1: seed row heights and resting Y positions.
+        let _ = ctx.run_ui(input.clone(), |ui| {
+            render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &folded,
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        });
+        let h1 = state.row_heights[&id1];
+        let y2_target = state.row_y_rel[&id2];
+        assert!(h1 > 0.0);
+
+        // Displace row 2 off-slot; with reduce_motion on, one render frame must
+        // snap it straight back to its resting slot.
+        state.row_y_rel.insert(id2, y2_target + 80.0);
+        let _ = ctx.run_ui(input, |ui| {
+            render(
+                ui,
+                &vm,
+                &strings,
+                &ctrl,
+                &folded,
+                &mut state,
+                &mut out,
+                &mut actions,
+            );
+        });
+        assert!(
+            (state.row_y_rel[&id2] - y2_target).abs() < 1e-3,
+            "expected instant snap to {y2_target}, got {}",
+            state.row_y_rel[&id2]
+        );
+    }
+
+    #[test]
+    fn look_actions_render_uniform_height_menu_items() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        ctx.enable_accesskit();
+        let strings = StringTable::new();
+        let mut state = LayerStackState::default();
+        let mut out = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 400.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            ui.set_min_width(150.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                look_actions(ui, &strings, "Cat party", false, &mut state, &mut out);
+            });
+        });
+        let update = output
+            .platform_output
+            .accesskit_update
+            .expect("accesskit tree");
+        let keys = [
+            StrKey::ActionSave,
+            StrKey::ActionSaveAs,
+            StrKey::ActionRevert,
+            StrKey::ActionRename,
+            StrKey::ActionDelete,
+        ];
+        let mut heights = Vec::new();
+        let mut widths = Vec::new();
+        for key in keys {
+            let label = strings.get(key);
+            let node = update
+                .nodes
+                .iter()
+                .find_map(|(_, n)| (n.label() == Some(label)).then_some(n))
+                .unwrap_or_else(|| panic!("missing menu item {label}"));
+            let b = node.bounds().expect("bounds");
+            heights.push((b.y1 - b.y0) as f32);
+            widths.push((b.x1 - b.x0) as f32);
+        }
+        let h0 = heights[0];
+        let w0 = widths[0];
+        for (i, (&h, &w)) in heights.iter().zip(widths.iter()).enumerate() {
+            assert!(
+                (h - h0).abs() < 0.1,
+                "item {} height {h} != {h0}",
+                strings.get(keys[i])
+            );
+            assert!(
+                (w - w0).abs() < 0.1,
+                "item {} width {w} != {w0}",
+                strings.get(keys[i])
+            );
+        }
+        assert!(h0 >= theme::MIN_HIT_TARGET - 0.1);
     }
 }

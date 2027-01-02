@@ -221,6 +221,7 @@ impl StringTable {
             StrKey::EngineMirrorOutput => "Mirror output",
             StrKey::EpNoneM5 => "none — M5",
             StrKey::AiCapabilitiesNone => "none (0 ms)",
+            StrKey::ModelDownloading => "Downloading…",
             StrKey::PipelineCacheLabel => "Pipeline cache",
             StrKey::PreviewDropsLabel => "Preview drops",
             StrKey::FpsShedsLabel => "30 fps sheds",
@@ -631,6 +632,16 @@ impl StringTable {
             StrKey::DiagLogsChannelPluginGuest => "Plugin Guest",
             StrKey::DiagLogsDisabledHint => "Logging disabled (no logs collected).",
             StrKey::DiagLogsEmptyHint => "No logs collected yet.",
+            // ---- 2027 Quiet Broadcast Desk redesign (additive; see keys.rs) ----
+            StrKey::AppearanceLabel => "Appearance",
+            StrKey::AppearanceSystem => "System",
+            StrKey::AppearanceLight => "Light",
+            StrKey::AppearanceDark => "Dark",
+            StrKey::ToolbarModels => "Models",
+            StrKey::ToolbarPlugins => "Plugins",
+            StrKey::ToolbarMoreTools => "More tools",
+            StrKey::ToolbarSave => "Save",
+            StrKey::DiagPerformanceOkShort => "Performance OK",
         }
     }
 
@@ -710,6 +721,30 @@ impl StringTable {
     #[must_use]
     pub fn retry_countdown(&self, seconds: u32) -> String {
         format!("retrying in {seconds}s")
+    }
+
+    /// Inspector: `"Model native: W×H"`.
+    #[must_use]
+    pub fn model_native(&self, w: u32, h: u32) -> String {
+        format!("Model native: {w}×{h}")
+    }
+
+    /// Inspector: `"Model native: W×H (overrides N)"`.
+    #[must_use]
+    pub fn model_native_overrides(&self, w: u32, h: u32, input: u32) -> String {
+        format!("Model native: {w}×{h} (overrides {input})")
+    }
+
+    /// Model card: `"Downloading… N%"`.
+    #[must_use]
+    pub fn model_downloading_pct(&self, pct: u32) -> String {
+        format!("Downloading… {pct}%")
+    }
+
+    /// Diagnostics AI-capabilities value: `"matting (lag N)"`.
+    #[must_use]
+    pub fn matting_lag(&self, lag: impl std::fmt::Display) -> String {
+        format!("matting (lag {lag})")
     }
 
     /// Inline undo toast after `LoadLook`/`Revert` (ui-ux §4.3: `"Loaded
@@ -1202,6 +1237,7 @@ pub(crate) fn all_keys() -> Vec<StrKey> {
         EngineMirrorOutput,
         EpNoneM5,
         AiCapabilitiesNone,
+        ModelDownloading,
         PipelineCacheLabel,
         PreviewDropsLabel,
         FpsShedsLabel,

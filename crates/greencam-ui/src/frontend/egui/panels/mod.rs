@@ -16,6 +16,8 @@ mod tests;
 pub mod host_banner;
 pub mod io_bar;
 pub mod modals;
+pub mod modals_models_setup;
+pub mod modals_plugins_giphy;
 pub mod viewport;
 pub mod wifi_modal;
 
@@ -126,6 +128,12 @@ pub enum PanelIntent {
     },
     /// Delete the ticked downloaded GIF IDs from GreenCam's local data directory.
     DeleteDownloadedGifs(Vec<String>),
+    /// Select Light / Dark / System appearance polarity (`settings.toml`).
+    SetAppearanceMode(crate::app::AppearanceMode),
+    /// Begin native window drag from empty toolbar dead-space.
+    DragWindow,
+    /// Toggle native window zoom/maximize on toolbar double-click.
+    TitlebarDoubleClick,
 }
 
 /// Async GIPHY worker requests drained by the windowed runner after each shell dispatch.
@@ -695,8 +703,8 @@ pub struct ShellPass {
 /// UI-scale ladder (`1.0 / 1.25 / 1.5 / 2.0`, ui-ux §1, WCAG SC 1.4.4).
 const UI_SCALE_STEPS: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
 
-/// Top I/O Bar height (48 px fixed, ui-ux §2).
-const IO_BAR_HEIGHT: f32 = 48.0;
+/// Top I/O Bar height (imported from [`io_bar`]).
+use io_bar::IO_BAR_HEIGHT;
 
 /// Narrow-tier drawer-toggle gutter width (ui-ux §2: `28 px` vertical
 /// drawer toggle; UX-06 — reserved beside the viewport, never painted
@@ -715,14 +723,13 @@ const SPLIT_RATIO_MAX: f32 = 0.8;
 const DRAWER_MIN_PANE_H: f32 = 120.0;
 
 // UX-07: calibrated Layers-content model — headless measurement at 300 px
-// rail width, scale 1.0. Re-measured after the M5b rail cleanup removed the
-// Plugin Picker card (the count row gained the `+ Add Layer` button; the
-// unchanged-camera caption is now a plain line): chrome 233→151 px, empty
-// 181→122 px, ≈ 55 px per layer row. Drives the content-aware default split
-// so a 1-layer rail never claims half the column (UX-07 blank-area finding).
-const LAYERS_CHROME_H: f32 = 151.0;
-const LAYER_ROW_H: f32 = 55.0;
-const LAYERS_EMPTY_H: f32 = 122.0;
+// rail width, scale 1.0 (re-measured after the 2027 Quiet Broadcast Desk
+// elevated layer card revamp: [(0, 142.0), (1, 268.0), (8, 779.0), (32, 2531.0)]).
+// Drives the content-aware default split so a 1-layer rail never claims half
+// the column (UX-07 blank-area finding).
+const LAYERS_CHROME_H: f32 = 195.0;
+const LAYER_ROW_H: f32 = 92.0;
+const LAYERS_EMPTY_H: f32 = 142.0;
 
 // UX-07: stable ScrollArea ids — the Layers/Inspector panes keep scroll
 // position across tiers and window resizes (same logical pane everywhere).
@@ -895,6 +902,9 @@ pub struct StudioShell {
     pending_reset_first_frame: bool,
     /// Shows [`StrKey::WifiPortraitVcamFallback`] notice when a virtual camera rejects portrait.
     pub wifi_portrait_fallback_notice: bool,
+    /// Native titlebar leading inset (points) supplied by the window shell
+    /// (e.g. macOS traffic lights). Threaded to `io_bar` via context temp data.
+    pub titlebar_leading_inset_pts: f32,
 }
 
 impl Default for StudioShell {
@@ -945,6 +955,7 @@ impl StudioShell {
             last_pass: None,
             last_layout: None,
             last_banner_height: 0.0,
+            titlebar_leading_inset_pts: 0.0,
             pending_window_lock: None,
             fit_explained_until: None,
             setup_notice: None,
@@ -1013,7 +1024,7 @@ impl StudioShell {
     pub(crate) fn current_window_fit(&self, ctrl: &AppController) -> Option<WindowFitRequest> {
         let layout = self.last_layout?;
         let prefs = ctrl.prefs();
-        let (left_w, right_w) = Self::rail_widths(prefs);
+        let (left_w, right_w) = Self::rail_widths(layout, prefs);
         let chrome_w_pts = match layout {
             ShellLayout::Wide | ShellLayout::Standard => left_w + right_w,
             ShellLayout::Compact => right_w,
@@ -1179,7 +1190,13 @@ impl StudioShell {
         let screen = ui.max_rect();
         let layout = ShellLayout::from_width(screen.width());
 
-        // --- [1] Top I/O Bar (48 px fixed, full width, top) ---
+        // --- [1] Top I/O Bar (54 pt fixed, full width, top) ---
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new(io_bar::TITLEBAR_LEADING_INSET_KEY),
+                self.titlebar_leading_inset_pts,
+            );
+        });
         let io_rect = Rect::from_min_size(screen.min, Vec2::new(screen.width(), IO_BAR_HEIGHT));
         {
             let mut io_ui = ui.new_child(UiBuilder::new().max_rect(io_rect));
@@ -1372,10 +1389,9 @@ impl StudioShell {
             pass,
         );
 
-        // Region-focus highlight (1 px ring: F6 / Cmd+digit feedback). The
-        // ring rects come from the pass (UX-07: same geometry the renderer
-        // laid out, not a hardcoded duplicate).
-        Self::paint_region_focus(ui, pass, io_rect, banner_height, diag_rect, layout, *region);
+        // Region-focus border removed; keep `focus_ring_rect` unset.
+        let _ = region;
+        pass.focus_ring_rect = None;
 
         // --- Quit modal (top-modal layer; renders nothing when clean) ---
         if *close_requested {
@@ -1525,7 +1541,7 @@ impl StudioShell {
         let prefs = ctrl.prefs();
         // UX-07: the ONE width source — the F6 ring reads the same rects the
         // renderer records into `pass` (no hardcoded duplicate).
-        let (left_w, right_w) = Self::rail_widths(prefs);
+        let (left_w, right_w) = Self::rail_widths(layout, prefs);
         let mirror_preview = prefs.mirror_preview;
 
         match layout {
@@ -1807,7 +1823,20 @@ impl StudioShell {
 
     /// UX-07: persisted rail widths clamped to the ui-ux tier bounds — the
     /// ONE source both `render_middle` and the recorded pane rects use.
-    fn rail_widths(prefs: &crate::app::persistence::DeviceViewPrefs) -> (f32, f32) {
+    /// Uses the 2027 redesign tier defaults (`260/292` wide, `248/280`
+    /// standard, `300` compact) when `prefs.rail_widths` is still the stock
+    /// `[280, 300]` default; otherwise honors custom persisted widths.
+    pub(crate) fn rail_widths(
+        layout: ShellLayout,
+        prefs: &crate::app::persistence::DeviceViewPrefs,
+    ) -> (f32, f32) {
+        if prefs.rail_widths == [280, 300] {
+            return match layout {
+                ShellLayout::Wide => (260.0, 292.0),
+                ShellLayout::Standard => (248.0, 280.0),
+                ShellLayout::Compact | ShellLayout::Narrow => (260.0, 300.0),
+            };
+        }
         let left = prefs.rail_widths[0].clamp(240, 360) as f32;
         let right = prefs.rail_widths[1].clamp(260, 400) as f32;
         (left, right)
@@ -1994,61 +2023,6 @@ impl StudioShell {
         );
     }
 
-    /// UX-07: the region-focus ring, derived from the rects `render_middle`
-    /// recorded into `pass` this frame — the ring lands on the REAL pane rect
-    /// at every tier/scale (persisted widths, live split ratio, narrow gutter
-    /// exclusion). The painted rect is recorded for headless tests.
-    #[allow(clippy::too_many_arguments)]
-    fn paint_region_focus(
-        ui: &egui::Ui,
-        pass: &mut ShellPass,
-        io_rect: Rect,
-        banner_height: f32,
-        diag_rect: Rect,
-        layout: ShellLayout,
-        region: StudioRegion,
-    ) {
-        let stroke = egui::Stroke::new(1.0, crate::frontend::egui::theme::FOCUS_RING);
-        let ring = match region {
-            StudioRegion::IoBar => Some(Rect::from_min_size(
-                io_rect.min,
-                Vec2::new(io_rect.width(), io_rect.height() + banner_height),
-            )),
-            StudioRegion::Diagnostics => Some(diag_rect),
-            StudioRegion::Layers | StudioRegion::Inspector | StudioRegion::Viewport => {
-                let pane = match region {
-                    StudioRegion::Layers => pass.layer_pane_rect,
-                    StudioRegion::Inspector => pass.inspector_pane_rect,
-                    _ => pass.viewport_pane_rect,
-                };
-                // UX-07 (Task 6 carryover): the narrow tier's collapsed state
-                // has no rail rects — the ring lands on the viewport rect,
-                // which excludes the 28 px gutter (the old `rail_rect`
-                // returned `mid`, ringing the gutter too).
-                let narrow_collapsed =
-                    layout == ShellLayout::Narrow && pass.narrow_drawer_rect.is_none();
-                pane.or(if narrow_collapsed {
-                    pass.viewport_pane_rect
-                } else {
-                    None
-                })
-            }
-        };
-        if let Some(rect) = ring {
-            let (draw_rect, radius) = if region == StudioRegion::Viewport {
-                (
-                    rect.shrink(viewport::VIEWPORT_CONTAINER_MARGIN),
-                    viewport::VIEWPORT_CORNER_RADIUS,
-                )
-            } else {
-                (rect, 0.0)
-            };
-            ui.painter()
-                .rect_stroke(draw_rect, radius, stroke, egui::StrokeKind::Inside);
-            pass.focus_ring_rect = Some(rect);
-        }
-    }
-
     // ------------------------------------------------------------------
     // Keyboard shortcuts (ui-ux §2)
     // ------------------------------------------------------------------
@@ -2112,19 +2086,10 @@ impl StudioShell {
                 continue;
             }
             let cmd = modifiers.command || modifiers.ctrl;
-            // F6 / Shift+F6 region cycling (no command modifier).
-            if key == egui::Key::F6 && !cmd {
-                self.region = self.region.cycle(!modifiers.shift);
-                continue;
-            }
             if !cmd {
                 continue;
             }
             match key {
-                egui::Key::Num1 => self.region = StudioRegion::IoBar,
-                egui::Key::Num2 => self.region = StudioRegion::Layers,
-                egui::Key::Num3 => self.region = StudioRegion::Viewport,
-                egui::Key::Num4 => self.region = StudioRegion::Inspector,
                 egui::Key::Num5 => {
                     self.region = StudioRegion::Diagnostics;
                     // Toggle & focus: flip the persisted drawer state.
@@ -2574,6 +2539,17 @@ impl StudioShell {
             PanelIntent::DeleteDownloadedGifs(ids) => {
                 self.pending_gif_requests
                     .push(GifShellRequest::DeleteDownloaded(ids));
+            }
+            PanelIntent::SetAppearanceMode(mode) => {
+                let mut prefs = ctrl.prefs().clone();
+                prefs.appearance = mode;
+                let _ = ctrl.apply_device_prefs(prefs);
+            }
+            PanelIntent::DragWindow => {
+                effects.push(AppEffect::DragWindow);
+            }
+            PanelIntent::TitlebarDoubleClick => {
+                effects.push(AppEffect::ToggleWindowZoom);
             }
         }
     }
@@ -3666,9 +3642,9 @@ mod shell_tests {
     }
 
     /// Finding 37: while the quit modal is active (close requested on a
-    /// dirty draft), global shortcuts are suppressed — F6 region cycling
-    /// cannot move focus behind the modal. Without the close request the
-    /// same key cycles normally.
+    /// dirty draft), global shortcuts are suppressed — Cmd/Ctrl+5 cannot
+    /// toggle Diagnostics behind the modal. Without the close request the
+    /// same key toggles normally.
     #[test]
     fn quit_modal_suppresses_global_shortcuts() {
         let (_dir, mut ctrl) = controller_with_manifests();
@@ -3678,36 +3654,35 @@ mod shell_tests {
         let ctx = egui::Context::default();
         crate::frontend::egui::theme::apply(&ctx);
 
-        // Baseline: no close request → F6 cycles the region.
+        let cmd5 = vec![egui::Event::Key {
+            key: egui::Key::Num5,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }];
+
+        // Baseline: no close request → Ctrl+5 toggles Diagnostics.
         let mut shell = StudioShell::new();
         let mut pass = ShellPass::default();
-        let start = shell.region;
-        testutil::headless_in(
-            &ctx,
-            1024.0,
-            768.0,
-            1.0,
-            testutil::key_press(egui::Key::F6),
-            |ui| {
-                shell.handle_shortcuts(&ui.ctx().clone(), &ctrl, &mut pass);
-            },
+        testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, cmd5.clone(), |ui| {
+            shell.handle_shortcuts(&ui.ctx().clone(), &ctrl, &mut pass);
+        });
+        assert!(
+            !pass.diag_actions.is_empty(),
+            "Ctrl+5 toggles Diagnostics when no modal is up"
         );
-        assert_ne!(shell.region, start, "F6 cycles regions when no modal is up");
 
         // Close requested on a dirty draft → the same key is suppressed.
         shell.request_close();
-        let held = shell.region;
-        testutil::headless_in(
-            &ctx,
-            1024.0,
-            768.0,
-            1.0,
-            testutil::key_press(egui::Key::F6),
-            |ui| {
-                shell.handle_shortcuts(&ui.ctx().clone(), &ctrl, &mut pass);
-            },
+        let mut blocked = ShellPass::default();
+        testutil::headless_in(&ctx, 1024.0, 768.0, 1.0, cmd5, |ui| {
+            shell.handle_shortcuts(&ui.ctx().clone(), &ctrl, &mut blocked);
+        });
+        assert!(
+            blocked.diag_actions.is_empty(),
+            "Ctrl+5 is suppressed behind the quit modal"
         );
-        assert_eq!(shell.region, held, "F6 is suppressed behind the quit modal");
     }
 
     /// Finding 35: a successful Look Load arms the undo toast (name + 4 s
@@ -4183,9 +4158,8 @@ mod shell_tests {
         assert_eq!(layers.max.y, band.min.y);
         assert_eq!(band.max.y, inspector.min.y);
         assert_eq!(
-            pass.focus_ring_rect,
-            Some(layers),
-            "the F6 ring lands on the rendered Layers pane"
+            pass.focus_ring_rect, None,
+            "green region focus border is removed"
         );
     }
 
@@ -4223,9 +4197,8 @@ mod shell_tests {
                 "the rendered pane width follows the persisted rail width"
             );
             assert_eq!(
-                pass.focus_ring_rect,
-                Some(pane),
-                "the {region:?} ring lands on the rendered pane, not a hardcoded rect"
+                pass.focus_ring_rect, None,
+                "green region focus border is removed for {region:?}"
             );
         }
     }
@@ -4265,32 +4238,22 @@ mod shell_tests {
                     screen = ui.max_rect();
                     shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &[], &mut pass);
                 });
-                let ring = pass
-                    .focus_ring_rect
-                    .unwrap_or_else(|| panic!("every tier paints the ring at {note}"));
-                match ShellLayout::from_width(w) {
-                    ShellLayout::Narrow => {
-                        assert_eq!(
-                            ring,
-                            pass.narrow_viewport_rect.expect("narrow viewport rect"),
-                            "narrow closed: the ring is the viewport rect at {note}"
-                        );
-                        assert!(
-                            ring.min.x >= screen.min.x + NARROW_GUTTER_WIDTH - 0.5,
-                            "narrow ring must exclude the 28 px gutter at {note} (ring min.x {:?})",
-                            ring.min.x
-                        );
-                    }
-                    _ => {
-                        assert_eq!(
-                            ring,
-                            pass.layer_pane_rect.expect("pane rect"),
-                            "the ring is the rendered Layers pane at {note}"
-                        );
-                    }
+                assert_eq!(
+                    pass.focus_ring_rect, None,
+                    "green region focus border is removed at {note}"
+                );
+                if ShellLayout::from_width(w) == ShellLayout::Narrow {
+                    let viewport = pass.narrow_viewport_rect.expect("narrow viewport rect");
+                    assert!(
+                        viewport.min.x >= screen.min.x + NARROW_GUTTER_WIDTH - 0.5,
+                        "narrow viewport must exclude the 28 px gutter at {note} (viewport min.x {:?})",
+                        viewport.min.x
+                    );
+                } else {
+                    let _ = pass.layer_pane_rect.expect("pane rect");
                 }
 
-                // Frame 2 (narrow only): open the drawer → ring on its pane.
+                // Frame 2 (narrow only): open the drawer → focus ring stays unset.
                 if ShellLayout::from_width(w) == ShellLayout::Narrow {
                     let toggle = pass.narrow_toggle_rect.expect("narrow toggle");
                     let mut pass = ShellPass::default();
@@ -4306,10 +4269,10 @@ mod shell_tests {
                     );
                     assert!(shell.rails_open, "the drawer opens at {note}");
                     assert_eq!(
-                        pass.focus_ring_rect,
-                        Some(pass.layer_pane_rect.expect("drawer Layers pane")),
-                        "narrow open: the ring lands on the drawer's Layers pane at {note}"
+                        pass.focus_ring_rect, None,
+                        "narrow open: green region focus border stays removed at {note}"
                     );
+                    let _ = pass.layer_pane_rect.expect("drawer Layers pane");
                 }
             }
         }
@@ -4672,8 +4635,10 @@ mod shell_tests {
                 );
             }
 
-            // Inspector rail: section title + field labels share the padded
-            // left edge; nothing crosses either padded edge.
+            // Inspector rail: section title + field labels share the card's
+            // padded left edge (`RAIL_PADDING + CARD_PADDING`); nothing crosses
+            // either outer padded edge.
+            let card_pad = pad + crate::frontend::egui::theme::CARD_PADDING;
             let nodes = nodes_centred_in(&out, inspector);
             for key in [
                 crate::app::keys::StrKey::SectionLayer,
@@ -4684,10 +4649,10 @@ mod shell_tests {
                     panic!("{note}: no node labelled {label:?} in the Inspector rail")
                 });
                 assert!(
-                    (r.min.x - (inspector.min.x + pad)).abs() < eps,
+                    (r.min.x - (inspector.min.x + card_pad)).abs() < eps,
                     "{note}: {label:?} left edge {:.1} must sit on the padded edge {:.1}",
                     r.min.x,
-                    inspector.min.x + pad
+                    inspector.min.x + card_pad
                 );
             }
             for (label, r) in &nodes {

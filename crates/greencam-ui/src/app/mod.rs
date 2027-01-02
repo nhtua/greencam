@@ -23,6 +23,7 @@ pub mod viewport_math;
 pub use command::{LookAction, QuitChoice, UiCommand};
 pub use effect::AppEffect;
 pub use keys::StrKey;
+pub use persistence::AppearanceMode;
 pub use port::{
     LayerAssetWarning, MockPipeline, OutputCmd, PipelinePort, RenderError, RenderTickOutcome,
     StatusSnapshot,

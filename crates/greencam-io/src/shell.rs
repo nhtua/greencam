@@ -166,13 +166,243 @@ pub fn bind_quit_target(window: &winit::window::Window) {
     let _ = window;
 }
 
-/// User action triggered from the OS system tray / menu bar icon.
+/// System color scheme polarity reported by the host OS.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum SystemAppearance {
+    Light,
+    Dark,
+}
+
+/// Host accessibility display preferences relevant to chrome and motion.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct SystemAccessibility {
+    pub reduce_transparency: bool,
+    pub reduce_motion: bool,
+}
+
+/// Host window-chrome layout metrics applied by [`apply_window_chrome`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindowChromeMetrics {
+    pub titlebar_leading_inset_pts: f32,
+    pub supports_vibrancy: bool,
+}
+
+/// Native menu-bar command routed to `greencam-ui` (OS-blind).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum ShellCommand {
+    Settings,
+    SaveLook,
+    SaveLookAs,
+    RevertLook,
+    AddLayer,
+    ToggleOutput,
+    ToggleDiagnostics,
+    ToggleGuides,
+    FitWindow,
+    OpenModelManager,
+    OpenPluginManager,
+    OpenHelp,
+}
+
+/// Live application snapshot used to refresh the OS tray menu.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TrayQuickState {
+    pub status_label: String,
+    pub camera_enabled: bool,
+    pub output_active: bool,
+    pub active_look: String,
+    pub saved_looks: Vec<String>,
+}
+
+/// Configure platform-specific window attributes before `EventLoop::create_window`.
+///
+/// macOS configures transparent titlebar, full-size content view, and window
+/// translucency; other platforms return `attrs` unchanged.
+#[must_use]
+pub fn configure_window_attributes(
+    attrs: winit::window::WindowAttributes,
+    reduce_transparency: bool,
+) -> winit::window::WindowAttributes {
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    {
+        let fallback = attrs.clone();
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::macos::shell::configure_window_attributes(attrs, reduce_transparency)
+        })) {
+            Ok(configured) => configured,
+            Err(_) => {
+                greencam_core::gc_error!(
+                    greencam_core::logging::LogChannel::Io,
+                    "configure_window_attributes panicked"
+                );
+                fallback
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "macos", feature = "backend-macos")))]
+    {
+        let _ = reduce_transparency;
+        attrs
+    }
+}
+
+/// Apply host window-chrome styling (vibrancy, DWM dark/backdrop) to the main
+/// Studio window and return its layout metrics. Never panics across the seam.
+#[must_use]
+pub fn apply_window_chrome(
+    window: &winit::window::Window,
+    appearance: SystemAppearance,
+    reduce_transparency: bool,
+) -> WindowChromeMetrics {
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    let metrics = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::macos::shell::apply_window_chrome(window, appearance, reduce_transparency)
+    })) {
+        Ok(metrics) => metrics,
+        Err(_) => {
+            greencam_core::gc_error!(
+                greencam_core::logging::LogChannel::Io,
+                "apply_window_chrome panicked"
+            );
+            WindowChromeMetrics::default()
+        }
+    };
+    #[cfg(all(target_os = "windows", feature = "backend-windows"))]
+    let metrics = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        crate::windows::shell::apply_window_chrome(window, appearance, reduce_transparency)
+    })) {
+        Ok(metrics) => metrics,
+        Err(_) => {
+            greencam_core::gc_error!(
+                greencam_core::logging::LogChannel::Io,
+                "apply_window_chrome panicked"
+            );
+            WindowChromeMetrics::default()
+        }
+    };
+    #[cfg(not(any(
+        all(target_os = "macos", feature = "backend-macos"),
+        all(target_os = "windows", feature = "backend-windows"),
+    )))]
+    let metrics = {
+        let _ = (window, appearance, reduce_transparency);
+        WindowChromeMetrics::default()
+    };
+    metrics
+}
+
+/// Query the host OS light/dark appearance polarity.
+#[must_use]
+pub fn query_system_appearance() -> SystemAppearance {
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    let appearance = std::panic::catch_unwind(crate::macos::shell::query_system_appearance)
+        .unwrap_or_else(|_| {
+            greencam_core::gc_error!(
+                greencam_core::logging::LogChannel::Io,
+                "query_system_appearance panicked"
+            );
+            SystemAppearance::Light
+        });
+    #[cfg(all(target_os = "windows", feature = "backend-windows"))]
+    let appearance = std::panic::catch_unwind(crate::windows::shell::query_system_appearance)
+        .unwrap_or_else(|_| {
+            greencam_core::gc_error!(
+                greencam_core::logging::LogChannel::Io,
+                "query_system_appearance panicked"
+            );
+            SystemAppearance::Light
+        });
+    #[cfg(all(target_os = "linux", feature = "backend-linux"))]
+    let appearance = std::panic::catch_unwind(crate::linux::shell::query_system_appearance)
+        .unwrap_or_else(|_| {
+            greencam_core::gc_error!(
+                greencam_core::logging::LogChannel::Io,
+                "query_system_appearance panicked"
+            );
+            SystemAppearance::Light
+        });
+    #[cfg(not(any(
+        all(target_os = "macos", feature = "backend-macos"),
+        all(target_os = "windows", feature = "backend-windows"),
+        all(target_os = "linux", feature = "backend-linux"),
+    )))]
+    let appearance = SystemAppearance::Light;
+    appearance
+}
+
+/// Query host OS accessibility display preferences (reduce transparency / motion).
+#[must_use]
+pub fn query_system_accessibility() -> SystemAccessibility {
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    let a11y = std::panic::catch_unwind(crate::macos::shell::query_system_accessibility)
+        .unwrap_or_else(|_| {
+            greencam_core::gc_error!(
+                greencam_core::logging::LogChannel::Io,
+                "query_system_accessibility panicked"
+            );
+            SystemAccessibility::default()
+        });
+    #[cfg(all(target_os = "windows", feature = "backend-windows"))]
+    let a11y = std::panic::catch_unwind(crate::windows::shell::query_system_accessibility)
+        .unwrap_or_else(|_| {
+            greencam_core::gc_error!(
+                greencam_core::logging::LogChannel::Io,
+                "query_system_accessibility panicked"
+            );
+            SystemAccessibility::default()
+        });
+    #[cfg(all(target_os = "linux", feature = "backend-linux"))]
+    let a11y = std::panic::catch_unwind(crate::linux::shell::query_system_accessibility)
+        .unwrap_or_else(|_| {
+            greencam_core::gc_error!(
+                greencam_core::logging::LogChannel::Io,
+                "query_system_accessibility panicked"
+            );
+            SystemAccessibility::default()
+        });
+    #[cfg(not(any(
+        all(target_os = "macos", feature = "backend-macos"),
+        all(target_os = "windows", feature = "backend-windows"),
+        all(target_os = "linux", feature = "backend-linux"),
+    )))]
+    let a11y = SystemAccessibility::default();
+    a11y
+}
+
+/// Install the expanded native Studio menu bar (File/Edit/View/Layer/Output/Window/Help).
+///
+/// macOS routes menu item activations to `on_cmd`; other platforms are no-ops.
+/// Never panics across the seam.
+pub fn install_studio_menus(app_name: &str, on_cmd: impl Fn(ShellCommand) + Send + Sync + 'static) {
+    let cb: std::sync::Arc<dyn Fn(ShellCommand) + Send + Sync> = std::sync::Arc::new(on_cmd);
+    #[cfg(all(target_os = "macos", feature = "backend-macos"))]
+    {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::macos::shell::install_studio_menus(app_name, cb);
+        }))
+        .is_err()
+        {
+            greencam_core::gc_error!(
+                greencam_core::logging::LogChannel::Io,
+                "studio menus install panicked"
+            );
+        }
+    }
+    #[cfg(not(all(target_os = "macos", feature = "backend-macos")))]
+    let _ = (app_name, cb);
+}
+
+/// User action triggered from the OS system tray / menu bar icon.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum TrayEvent {
     /// Restore and focus the main Studio window.
     Show,
     /// Toggle the active camera on or off (disconnect/pause for power saving).
     ToggleCamera,
+    /// Start or stop virtual-camera output.
+    ToggleOutput,
+    /// Switch to the named saved Look.
+    SelectLook(String),
     /// Exit the application completely (triggers the unsaved-Look check if dirty).
     Exit,
 }
@@ -293,6 +523,22 @@ impl TrayHandle {
         )))]
         let _ = enabled;
     }
+
+    /// Refresh the tray menu snapshot (status header, output state, saved Looks).
+    pub fn update_state(&self, state: &TrayQuickState) {
+        #[cfg(any(
+            all(target_os = "linux", feature = "backend-linux"),
+            all(target_os = "macos", feature = "backend-macos"),
+            all(target_os = "windows", feature = "backend-windows"),
+        ))]
+        self.inner.update_state(state);
+        #[cfg(not(any(
+            all(target_os = "linux", feature = "backend-linux"),
+            all(target_os = "macos", feature = "backend-macos"),
+            all(target_os = "windows", feature = "backend-windows"),
+        )))]
+        let _ = state;
+    }
 }
 
 /// Install the OS system tray / menu bar icon.
@@ -412,8 +658,35 @@ mod tests {
     fn shell_facade_is_noop_off_macos() {
         let mut builder = winit::event_loop::EventLoop::<()>::with_user_event();
         configure_event_loop(&mut builder);
+        let attrs = winit::window::Window::default_attributes();
+        let _ = configure_window_attributes(attrs, false);
         install_app_menu("GreenCam");
         install_app_menu("");
+        install_studio_menus("GreenCam", |_| {});
+    }
+
+    #[test]
+    fn shell_redesign_types_and_queries_are_safe() {
+        let _ = query_system_appearance();
+        let _ = query_system_accessibility();
+        let metrics = WindowChromeMetrics::default();
+        assert_eq!(metrics.titlebar_leading_inset_pts, 0.0);
+        assert!(!metrics.supports_vibrancy);
+
+        let state = TrayQuickState {
+            status_label: "Live".to_owned(),
+            camera_enabled: true,
+            output_active: true,
+            active_look: "Studio".to_owned(),
+            saved_looks: vec!["Studio".to_owned()],
+        };
+        assert_eq!(state.active_look, "Studio");
+        assert_eq!(
+            TrayEvent::SelectLook("Studio".to_owned()),
+            TrayEvent::SelectLook("Studio".to_owned())
+        );
+        assert_eq!(TrayEvent::ToggleOutput, TrayEvent::ToggleOutput);
+        let _ = ShellCommand::Settings;
     }
 
     #[test]

@@ -84,4 +84,9 @@ pub enum AppEffect {
     // ---- M7 Tier-2 Interactive Plugins (additive) ----
     /// Discard a trapped Tier-2 plugin's `wasmi::Store` and re-enable it.
     ResetTrappedPlugin(String),
+    // ---- 2027 Quiet Broadcast Desk redesign (additive) ----
+    /// Begin a native window drag from empty toolbar dead-space.
+    DragWindow,
+    /// Toggle native window zoom/maximize on toolbar double-click.
+    ToggleWindowZoom,
 }

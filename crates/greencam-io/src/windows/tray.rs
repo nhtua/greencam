@@ -7,9 +7,7 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
 use greencam_core::logging::LogChannel;
@@ -29,27 +27,42 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW,
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow,
     SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, UnregisterClassW, GWLP_USERDATA, HICON,
-    ICONINFO, MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
+    ICONINFO, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
 };
 
-use crate::shell::{tray_menu_spec, TrayEvent, TrayIconData, TrayMenuEntry};
+use crate::shell::{TrayEvent, TrayIconData, TrayMenuEntry, TrayQuickState};
 
 const WM_TRAYICON: u32 = WM_APP + 1;
 const TRAY_ICON_ID: u32 = 1;
 const CMD_SHOW: usize = 1001;
 const CMD_EXIT: usize = 1002;
 const CMD_TOGGLE_CAMERA: usize = 1003;
+const CMD_TOGGLE_OUTPUT: usize = 1004;
+const CMD_LOOK_BASE: usize = 2000;
+const MAX_QUICK_LOOKS: usize = 64;
 
 type TrayCallback = Arc<dyn Fn(TrayEvent) + Send + Sync>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum TrayMenuItemPlan {
+    Header(String),
+    Action {
+        cmd_id: usize,
+        label: String,
+        checked: bool,
+        event: TrayEvent,
+    },
+    Separator,
+}
 
 struct TrayWindowState {
     app_name: String,
     nid: NOTIFYICONDATAW,
     hicon: HICON,
     taskbar_created_msg: u32,
-    camera_enabled: Arc<AtomicBool>,
+    quick_state: Arc<Mutex<TrayQuickState>>,
     on_event: TrayCallback,
 }
 
@@ -58,14 +71,24 @@ struct TrayWindowState {
 /// message-loop thread.
 pub(crate) struct WindowsTray {
     hwnd: isize,
-    camera_enabled: Arc<AtomicBool>,
+    quick_state: Arc<Mutex<TrayQuickState>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl WindowsTray {
     pub(crate) fn set_camera_enabled(&self, enabled: bool) {
-        self.camera_enabled.store(enabled, Ordering::Relaxed);
+        lock_quick_state(&self.quick_state).camera_enabled = enabled;
     }
+
+    pub(crate) fn update_state(&self, state: &TrayQuickState) {
+        *lock_quick_state(&self.quick_state) = state.clone();
+    }
+}
+
+fn lock_quick_state(mutex: &Mutex<TrayQuickState>) -> MutexGuard<'_, TrayQuickState> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl Drop for WindowsTray {
@@ -91,19 +114,22 @@ pub(crate) fn install(
     on_event: TrayCallback,
 ) -> Option<WindowsTray> {
     let app_name = app_name.to_owned();
-    let camera_enabled = Arc::new(AtomicBool::new(true));
-    let state_camera_enabled = Arc::clone(&camera_enabled);
+    let quick_state = Arc::new(Mutex::new(TrayQuickState {
+        camera_enabled: true,
+        ..Default::default()
+    }));
+    let state_quick_state = Arc::clone(&quick_state);
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Option<isize>>(1);
 
     let thread = thread::Builder::new()
         .name("greencam-tray".to_owned())
-        .spawn(move || run_tray_thread(app_name, icon, state_camera_enabled, on_event, ready_tx))
+        .spawn(move || run_tray_thread(app_name, icon, state_quick_state, on_event, ready_tx))
         .ok()?;
 
     match ready_rx.recv() {
         Ok(Some(hwnd)) => Some(WindowsTray {
             hwnd,
-            camera_enabled,
+            quick_state,
             thread: Some(thread),
         }),
         _ => {
@@ -117,7 +143,7 @@ pub(crate) fn install(
 fn run_tray_thread(
     app_name: String,
     icon: TrayIconData,
-    camera_enabled: Arc<AtomicBool>,
+    quick_state: Arc<Mutex<TrayQuickState>>,
     on_event: TrayCallback,
     ready_tx: mpsc::SyncSender<Option<isize>>,
 ) {
@@ -225,7 +251,7 @@ fn run_tray_thread(
         nid,
         hicon,
         taskbar_created_msg,
-        camera_enabled,
+        quick_state,
         on_event,
     });
     let state_ptr = Box::into_raw(state);
@@ -240,7 +266,7 @@ fn run_tray_thread(
     let mut msg = MSG::default();
     // SAFETY: standard Win32 message loop for the thread-owned hidden window.
     unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -304,39 +330,124 @@ unsafe extern "system" fn tray_wnd_proc(
     result.unwrap_or(LRESULT(0))
 }
 
+fn build_tray_menu_items(app_name: &str, state: &TrayQuickState) -> Vec<TrayMenuItemPlan> {
+    let mut items = Vec::with_capacity(6 + state.saved_looks.len().min(MAX_QUICK_LOOKS));
+    let status = state.status_label.trim();
+    if !status.is_empty() {
+        items.push(TrayMenuItemPlan::Header(status.to_owned()));
+        items.push(TrayMenuItemPlan::Separator);
+    }
+
+    items.push(TrayMenuItemPlan::Action {
+        cmd_id: CMD_TOGGLE_OUTPUT,
+        label: if state.output_active {
+            "Stop Output"
+        } else {
+            "Start Output"
+        }
+        .to_owned(),
+        checked: false,
+        event: TrayEvent::ToggleOutput,
+    });
+    items.push(TrayMenuItemPlan::Action {
+        cmd_id: CMD_TOGGLE_CAMERA,
+        label: TrayMenuEntry::ToggleCamera.label_with_state(
+            app_name,
+            HostPlatform::Windows,
+            state.camera_enabled,
+        ),
+        checked: false,
+        event: TrayEvent::ToggleCamera,
+    });
+
+    if !state.saved_looks.is_empty() {
+        items.push(TrayMenuItemPlan::Separator);
+        for (idx, look) in state.saved_looks.iter().take(MAX_QUICK_LOOKS).enumerate() {
+            items.push(TrayMenuItemPlan::Action {
+                cmd_id: CMD_LOOK_BASE + idx,
+                label: look.clone(),
+                checked: !state.active_look.is_empty() && look == &state.active_look,
+                event: TrayEvent::SelectLook(look.clone()),
+            });
+        }
+    }
+
+    items.push(TrayMenuItemPlan::Separator);
+    items.push(TrayMenuItemPlan::Action {
+        cmd_id: CMD_SHOW,
+        label: TrayMenuEntry::ShowApp.label_with_state(
+            app_name,
+            HostPlatform::Windows,
+            state.camera_enabled,
+        ),
+        checked: false,
+        event: TrayEvent::Show,
+    });
+    items.push(TrayMenuItemPlan::Action {
+        cmd_id: CMD_EXIT,
+        label: TrayMenuEntry::ExitApp.label_with_state(
+            app_name,
+            HostPlatform::Windows,
+            state.camera_enabled,
+        ),
+        checked: false,
+        event: TrayEvent::Exit,
+    });
+    items
+}
+
+fn escape_win32_mnemonic(label: &str) -> String {
+    label.replace('&', "&&")
+}
+
 #[allow(unsafe_code)]
 fn show_context_menu(hwnd: HWND, state: &TrayWindowState) {
+    // Snapshot state and release the lock before entering the modal menu loop
+    // so callbacks can safely call `update_state` or `set_camera_enabled`.
+    let snapshot = lock_quick_state(&state.quick_state).clone();
+    let items = build_tray_menu_items(&state.app_name, &snapshot);
+
     // SAFETY: standard Win32 popup menu sequence for notification area icons.
-    unsafe {
+    // Each NUL-terminated UTF-16 label outlives its `AppendMenuW` call.
+    let selected_cmd = unsafe {
         let Ok(hmenu) = CreatePopupMenu() else {
             return;
         };
-        let camera_enabled = state.camera_enabled.load(Ordering::Relaxed);
-        for &entry in tray_menu_spec() {
-            match entry {
-                TrayMenuEntry::Separator => {
+        for item in &items {
+            match item {
+                TrayMenuItemPlan::Separator => {
                     let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
                 }
-                TrayMenuEntry::ShowApp | TrayMenuEntry::ToggleCamera | TrayMenuEntry::ExitApp => {
-                    let cmd_id = match entry {
-                        TrayMenuEntry::ShowApp => CMD_SHOW,
-                        TrayMenuEntry::ToggleCamera => CMD_TOGGLE_CAMERA,
-                        TrayMenuEntry::ExitApp => CMD_EXIT,
-                        TrayMenuEntry::Separator => unreachable!(),
-                    };
-                    let label = to_wide_null(&entry.label_with_state(
-                        &state.app_name,
-                        HostPlatform::Windows,
-                        camera_enabled,
-                    ));
-                    let _ = AppendMenuW(hmenu, MF_STRING, cmd_id, PCWSTR::from_raw(label.as_ptr()));
+                TrayMenuItemPlan::Header(text) => {
+                    let label = to_wide_null(&escape_win32_mnemonic(text));
+                    let _ = AppendMenuW(
+                        hmenu,
+                        MF_STRING | MF_GRAYED | MF_DISABLED,
+                        0,
+                        PCWSTR::from_raw(label.as_ptr()),
+                    );
+                }
+                TrayMenuItemPlan::Action {
+                    cmd_id,
+                    label,
+                    checked,
+                    ..
+                } => {
+                    let check_flag = if *checked { MF_CHECKED } else { MF_UNCHECKED };
+                    let wide_label = to_wide_null(&escape_win32_mnemonic(label));
+                    let _ = AppendMenuW(
+                        hmenu,
+                        MF_STRING | check_flag,
+                        *cmd_id,
+                        PCWSTR::from_raw(wide_label.as_ptr()),
+                    );
                 }
             }
         }
         let mut pt = POINT::default();
-        if GetCursorPos(&mut pt).is_ok() {
+        let cmd = if GetCursorPos(&mut pt).is_ok() {
             let _ = SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenu(
+            let chosen = TrackPopupMenu(
                 hmenu,
                 TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
                 pt.x,
@@ -346,14 +457,20 @@ fn show_context_menu(hwnd: HWND, state: &TrayWindowState) {
                 None,
             );
             let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-            match cmd.0 as usize {
-                CMD_SHOW => (state.on_event)(TrayEvent::Show),
-                CMD_TOGGLE_CAMERA => (state.on_event)(TrayEvent::ToggleCamera),
-                CMD_EXIT => (state.on_event)(TrayEvent::Exit),
-                _ => {}
-            }
-        }
+            (chosen.0 > 0).then_some(chosen.0 as usize)
+        } else {
+            None
+        };
         let _ = DestroyMenu(hmenu);
+        cmd
+    };
+
+    if let Some(cmd_id) = selected_cmd {
+        if let Some(TrayMenuItemPlan::Action { event, .. }) = items.into_iter().find(
+            |item| matches!(item, TrayMenuItemPlan::Action { cmd_id: id, .. } if *id == cmd_id),
+        ) {
+            (state.on_event)(event);
+        }
     }
 }
 
@@ -486,5 +603,110 @@ mod tests {
         write_tooltip(&mut buf, &long);
         assert_eq!(buf[127], 0);
         assert_eq!(buf[126], u16::from(b'G'));
+    }
+
+    #[test]
+    fn build_tray_menu_items_includes_status_output_camera_looks_show_and_exit() {
+        let state = TrayQuickState {
+            status_label: "Live · 1080p".to_owned(),
+            camera_enabled: true,
+            output_active: true,
+            active_look: "Studio".to_owned(),
+            saved_looks: vec!["Default".to_owned(), "Studio".to_owned()],
+        };
+        let items = build_tray_menu_items("GreenCam", &state);
+        assert_eq!(
+            items,
+            vec![
+                TrayMenuItemPlan::Header("Live · 1080p".to_owned()),
+                TrayMenuItemPlan::Separator,
+                TrayMenuItemPlan::Action {
+                    cmd_id: CMD_TOGGLE_OUTPUT,
+                    label: "Stop Output".to_owned(),
+                    checked: false,
+                    event: TrayEvent::ToggleOutput,
+                },
+                TrayMenuItemPlan::Action {
+                    cmd_id: CMD_TOGGLE_CAMERA,
+                    label: "Turn off camera".to_owned(),
+                    checked: false,
+                    event: TrayEvent::ToggleCamera,
+                },
+                TrayMenuItemPlan::Separator,
+                TrayMenuItemPlan::Action {
+                    cmd_id: CMD_LOOK_BASE,
+                    label: "Default".to_owned(),
+                    checked: false,
+                    event: TrayEvent::SelectLook("Default".to_owned()),
+                },
+                TrayMenuItemPlan::Action {
+                    cmd_id: CMD_LOOK_BASE + 1,
+                    label: "Studio".to_owned(),
+                    checked: true,
+                    event: TrayEvent::SelectLook("Studio".to_owned()),
+                },
+                TrayMenuItemPlan::Separator,
+                TrayMenuItemPlan::Action {
+                    cmd_id: CMD_SHOW,
+                    label: "Show GreenCam".to_owned(),
+                    checked: false,
+                    event: TrayEvent::Show,
+                },
+                TrayMenuItemPlan::Action {
+                    cmd_id: CMD_EXIT,
+                    label: "Exit".to_owned(),
+                    checked: false,
+                    event: TrayEvent::Exit,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn build_tray_menu_items_omits_empty_header_and_looks() {
+        let state = TrayQuickState {
+            status_label: "   ".to_owned(),
+            camera_enabled: false,
+            output_active: false,
+            active_look: String::new(),
+            saved_looks: Vec::new(),
+        };
+        let items = build_tray_menu_items("GreenCam", &state);
+        assert_eq!(
+            items,
+            vec![
+                TrayMenuItemPlan::Action {
+                    cmd_id: CMD_TOGGLE_OUTPUT,
+                    label: "Start Output".to_owned(),
+                    checked: false,
+                    event: TrayEvent::ToggleOutput,
+                },
+                TrayMenuItemPlan::Action {
+                    cmd_id: CMD_TOGGLE_CAMERA,
+                    label: "Turn on camera".to_owned(),
+                    checked: false,
+                    event: TrayEvent::ToggleCamera,
+                },
+                TrayMenuItemPlan::Separator,
+                TrayMenuItemPlan::Action {
+                    cmd_id: CMD_SHOW,
+                    label: "Show GreenCam".to_owned(),
+                    checked: false,
+                    event: TrayEvent::Show,
+                },
+                TrayMenuItemPlan::Action {
+                    cmd_id: CMD_EXIT,
+                    label: "Exit".to_owned(),
+                    checked: false,
+                    event: TrayEvent::Exit,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn escape_win32_mnemonic_doubles_ampersands() {
+        assert_eq!(escape_win32_mnemonic("Black & White"), "Black && White");
+        assert_eq!(escape_win32_mnemonic("Studio"), "Studio");
     }
 }

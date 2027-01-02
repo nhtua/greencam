@@ -192,6 +192,23 @@ pub fn pick_present_mode(modes: &[PresentMode]) -> PresentMode {
     PresentMode::Fifo
 }
 
+/// Pick the surface composite alpha mode.
+///
+/// Only `PreMultiplied` is selected when `prefer_translucent` is `true` and
+/// offered by the surface (never `PostMultiplied`, which would double-premultiply
+/// `EguiWgpu31Renderer`'s premultiplied output). Falls back to `Opaque`.
+#[must_use]
+pub fn pick_alpha_mode(
+    alpha_modes: &[CompositeAlphaMode],
+    prefer_translucent: bool,
+) -> CompositeAlphaMode {
+    if prefer_translucent && alpha_modes.contains(&CompositeAlphaMode::PreMultiplied) {
+        CompositeAlphaMode::PreMultiplied
+    } else {
+        CompositeAlphaMode::Opaque
+    }
+}
+
 /// The non-sRGB preview surface configuration: physical pixels clamped to
 /// ≥ 1 (OPEN-UI-5), opaque, latency-first (1 frame in flight — GUI-sized GPU
 /// work per frame, spec §6.6 submit model).
@@ -202,6 +219,24 @@ pub fn build_surface_config(
     width: u32,
     height: u32,
 ) -> SurfaceConfiguration {
+    build_surface_config_with_alpha(
+        format,
+        present_mode,
+        width,
+        height,
+        CompositeAlphaMode::Opaque,
+    )
+}
+
+/// Same as [`build_surface_config`] with an explicit [`CompositeAlphaMode`].
+#[must_use]
+pub fn build_surface_config_with_alpha(
+    format: TextureFormat,
+    present_mode: PresentMode,
+    width: u32,
+    height: u32,
+    alpha_mode: CompositeAlphaMode,
+) -> SurfaceConfiguration {
     SurfaceConfiguration {
         usage: TextureUsages::RENDER_ATTACHMENT,
         format,
@@ -210,7 +245,7 @@ pub fn build_surface_config(
         height: height.max(1),
         present_mode,
         desired_maximum_frame_latency: 1,
-        alpha_mode: CompositeAlphaMode::Opaque,
+        alpha_mode,
         view_formats: Vec::new(),
     }
 }
@@ -316,16 +351,34 @@ impl PreviewPresenter {
 
     /// Attach a live surface (production startup or Wayland tray restore):
     /// pick the non-sRGB format and present mode from `capabilities`, then
-    /// configure. Headless tests skip this entirely; the pure selection helpers
-    /// are unit-tested directly.
+    /// configure as opaque (`prefer_translucent = false`).
     pub fn attach_surface(
         &mut self,
         surface: Box<dyn SurfaceApi>,
         capabilities: &SurfaceCapabilities,
         size: (u32, u32),
     ) -> Result<(), PresenterError> {
+        self.attach_surface_with_alpha(surface, capabilities, size, false)
+    }
+
+    /// Attach a live surface with optional premultiplied translucency.
+    pub fn attach_surface_with_alpha(
+        &mut self,
+        surface: Box<dyn SurfaceApi>,
+        capabilities: &SurfaceCapabilities,
+        size: (u32, u32),
+        prefer_translucent: bool,
+    ) -> Result<(), PresenterError> {
         self.surface = Some(surface);
-        self.select_and_configure(capabilities, size)
+        self.select_and_configure_with_alpha(capabilities, size, prefer_translucent)
+    }
+
+    /// Whether the configured surface uses `CompositeAlphaMode::PreMultiplied`.
+    #[must_use]
+    pub fn is_translucent(&self) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|c| c.alpha_mode == CompositeAlphaMode::PreMultiplied)
     }
 
     /// Replace the surface-recreation factory (used when rebuilding the main
@@ -345,18 +398,31 @@ impl PreviewPresenter {
     }
 
     /// Pick format + present mode from capabilities and (re)configure the
-    /// attached surface. Works with no surface attached (records the config —
-    /// that is what the headless selection tests assert).
+    /// attached surface as opaque. Works with no surface attached (records
+    /// the config — that is what the headless selection tests assert).
     pub fn select_and_configure(
         &mut self,
         capabilities: &SurfaceCapabilities,
         size: (u32, u32),
     ) -> Result<(), PresenterError> {
+        self.select_and_configure_with_alpha(capabilities, size, false)
+    }
+
+    /// Same as [`Self::select_and_configure`] with optional premultiplied
+    /// translucency (never selects `PostMultiplied`; falls back to `Opaque`).
+    pub fn select_and_configure_with_alpha(
+        &mut self,
+        capabilities: &SurfaceCapabilities,
+        size: (u32, u32),
+        prefer_translucent: bool,
+    ) -> Result<(), PresenterError> {
         let format = pick_surface_format(&capabilities.formats).ok_or_else(|| {
             PresenterError::SurfaceCreation("no non-sRGB surface format offered".to_owned())
         })?;
         let present_mode = pick_present_mode(&capabilities.present_modes);
-        let config = build_surface_config(format, present_mode, size.0, size.1);
+        let alpha_mode = pick_alpha_mode(&capabilities.alpha_modes, prefer_translucent);
+        let config =
+            build_surface_config_with_alpha(format, present_mode, size.0, size.1, alpha_mode);
         self.format = format;
         self.config = Some(config);
         self.configure_surface();
@@ -1050,5 +1116,61 @@ mod tests {
             PresenterSync::UpToDate,
             "a plain startup baseline needs no rebind"
         );
+    }
+
+    #[test]
+    fn alpha_mode_selects_only_premultiplied_or_opaque() {
+        assert_eq!(
+            pick_alpha_mode(
+                &[
+                    CompositeAlphaMode::Opaque,
+                    CompositeAlphaMode::PreMultiplied
+                ],
+                true
+            ),
+            CompositeAlphaMode::PreMultiplied
+        );
+        // Never pick PostMultiplied — fall back to Opaque.
+        assert_eq!(
+            pick_alpha_mode(
+                &[
+                    CompositeAlphaMode::Opaque,
+                    CompositeAlphaMode::PostMultiplied
+                ],
+                true
+            ),
+            CompositeAlphaMode::Opaque
+        );
+        assert_eq!(
+            pick_alpha_mode(&[CompositeAlphaMode::PostMultiplied], true),
+            CompositeAlphaMode::Opaque
+        );
+        // Non-translucent callers stay Opaque even when PreMultiplied exists.
+        assert_eq!(
+            pick_alpha_mode(
+                &[
+                    CompositeAlphaMode::Opaque,
+                    CompositeAlphaMode::PreMultiplied
+                ],
+                false
+            ),
+            CompositeAlphaMode::Opaque
+        );
+
+        let (device, queue) = headless_gpu();
+        let mut presenter = PreviewPresenter::new(device, queue, None);
+        let mut caps = capabilities(vec![TextureFormat::Bgra8Unorm]);
+        caps.alpha_modes = vec![
+            CompositeAlphaMode::Opaque,
+            CompositeAlphaMode::PreMultiplied,
+        ];
+        presenter
+            .select_and_configure_with_alpha(&caps, (800, 600), true)
+            .expect("config translucent");
+        assert!(presenter.is_translucent());
+        presenter
+            .select_and_configure(&caps, (800, 600))
+            .expect("config opaque");
+        assert!(!presenter.is_translucent());
     }
 }

@@ -12,4 +12,5 @@ pub mod panels;
 pub mod preview_window;
 pub mod renderer;
 pub mod theme;
+pub mod widgets;
 pub mod window;
