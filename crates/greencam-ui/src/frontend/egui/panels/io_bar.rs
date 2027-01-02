@@ -308,6 +308,33 @@ pub fn io_bar(
     interactive_rects.push(models_resp.rect);
     right_left_edge = right_left_edge.min(models_resp.rect.left());
 
+    let is_dark = theme::relative_luminance(palette.bg_window) < 0.5;
+    let (theme_icon, target_mode, theme_label) = if is_dark {
+        (
+            theme::Icon::Sun,
+            AppearanceMode::Light,
+            strings.get(StrKey::AppearanceLight),
+        )
+    } else {
+        (
+            theme::Icon::Moon,
+            AppearanceMode::Dark,
+            strings.get(StrKey::AppearanceDark),
+        )
+    };
+    let theme_resp = tactile_painted_icon_button(
+        &mut right_child,
+        theme_icon,
+        theme_label,
+        theme_label,
+        ButtonTone::Secondary,
+    );
+    if theme_resp.clicked() {
+        out.intent(PanelIntent::SetAppearanceMode(target_mode));
+    }
+    interactive_rects.push(theme_resp.rect);
+    right_left_edge = right_left_edge.min(theme_resp.rect.left());
+
     // -----------------------------------------------------------------------
     // Zone 2: Center — Grouped 2.5D Camera > Output signal capsule + ⚙ button
     // -----------------------------------------------------------------------
@@ -2373,5 +2400,64 @@ mod tests {
             "clicking Dark emits SetAppearanceMode(Dark): {:?}",
             out4.intents
         );
+    }
+
+    #[test]
+    fn theme_toggle_button_sits_left_of_models_and_flips_polarity() {
+        let strings = StringTable::new();
+        let (cameras, modes, sinks) = options();
+        let state = SinkState::Ready;
+        let (_dir, controller, _shared) = testutil::controller(state.clone());
+        let c = ctx(&cameras, &modes, &sinks, &state);
+
+        for (dark, expected_label, expected_mode) in [
+            (
+                false,
+                strings.get(StrKey::AppearanceDark),
+                AppearanceMode::Dark,
+            ),
+            (
+                true,
+                strings.get(StrKey::AppearanceLight),
+                AppearanceMode::Light,
+            ),
+        ] {
+            let egui_ctx = egui::Context::default();
+            theme::apply_theme(&egui_ctx, dark, false, false);
+            egui_ctx.enable_accesskit();
+
+            let frame = testutil::headless_in(&egui_ctx, 1440.0, 900.0, 1.0, Vec::new(), |ui| {
+                io_bar(ui, &controller, &strings, &c, &mut PanelOut::default());
+            });
+            let models_rect = node_rect(
+                &frame,
+                egui::accesskit::Role::Button,
+                strings.get(StrKey::ToolbarModels),
+            );
+            let toggle_rect = node_rect(&frame, egui::accesskit::Role::Button, expected_label);
+            assert!(
+                toggle_rect.right() <= models_rect.left() + 0.5,
+                "theme toggle {toggle_rect:?} must sit left of Models {models_rect:?}"
+            );
+
+            let mut out = PanelOut::default();
+            let _ = testutil::headless_in(
+                &egui_ctx,
+                1440.0,
+                900.0,
+                1.0,
+                testutil::pointer_click(toggle_rect.center()),
+                |ui| {
+                    io_bar(ui, &controller, &strings, &c, &mut out);
+                },
+            );
+            assert!(
+                out.intents
+                    .iter()
+                    .any(|i| matches!(i, PanelIntent::SetAppearanceMode(m) if *m == expected_mode)),
+                "dark={dark} click must emit SetAppearanceMode({expected_mode:?}): {:?}",
+                out.intents
+            );
+        }
     }
 }

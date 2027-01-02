@@ -785,6 +785,10 @@ pub enum Icon {
     ArrowUp,
     /// Padlock — PIN / security action.
     Lock,
+    /// Sun — switch to light appearance.
+    Sun,
+    /// Crescent moon — switch to dark appearance.
+    Moon,
 }
 
 /// Paint `icon` centered in `rect`, scaled to the rect's short edge. Pure
@@ -981,6 +985,49 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: 
                 prev = next;
             }
             painter.circle_filled(body.center(), (g * 0.075).max(1.0), color);
+        }
+        Icon::Sun => {
+            let core_r = (g * 0.22).max(1.0);
+            painter.circle_stroke(c, core_r, line);
+            let r_in = g * 0.34;
+            let r_out = g * 0.46;
+            for i in 0..8 {
+                let angle = i as f32 * std::f32::consts::FRAC_PI_4;
+                let dir = egui::vec2(angle.cos(), angle.sin());
+                painter.line_segment([c + dir * r_in, c + dir * r_out], line);
+            }
+        }
+        Icon::Moon => {
+            // Crisp vector crescent formed from outer arc + inner concave arc.
+            let r_outer = (g * 0.40).max(1.5);
+            let r_inner = r_outer * 0.78;
+            let offset = egui::vec2(r_outer * 0.42, -r_outer * 0.30);
+            let inner_c = c + offset;
+            let outer_start = -0.35_f32 * std::f32::consts::PI;
+            let outer_end = 1.05_f32 * std::f32::consts::PI;
+            let steps = 12usize;
+            let mut pts = Vec::with_capacity(steps * 2 + 2);
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let a = outer_start + (outer_end - outer_start) * t;
+                pts.push(egui::pos2(c.x + a.cos() * r_outer, c.y + a.sin() * r_outer));
+            }
+            let p_end = *pts.last().unwrap_or(&c);
+            let p_start = *pts.first().unwrap_or(&c);
+            let a_end = (p_end.y - inner_c.y).atan2(p_end.x - inner_c.x);
+            let mut a_start = (p_start.y - inner_c.y).atan2(p_start.x - inner_c.x);
+            if a_start > a_end {
+                a_start -= std::f32::consts::TAU;
+            }
+            for i in 1..steps {
+                let t = i as f32 / steps as f32;
+                let a = a_end + (a_start - a_end) * t;
+                pts.push(egui::pos2(
+                    inner_c.x + a.cos() * r_inner,
+                    inner_c.y + a.sin() * r_inner,
+                ));
+            }
+            painter.add(egui::Shape::closed_line(pts, line));
         }
     }
 }
