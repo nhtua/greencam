@@ -1488,15 +1488,19 @@ fn look_name_editor_shows_label_and_save_cancel_buttons() {
 
     let frame = render_once(base_input(), &mut state, &mut out);
     let label_text = strings.get(StrKey::LookFileNameLabel);
-    let has_label = frame
+    let label_rect = frame
         .platform_output
         .accesskit_update
         .as_ref()
         .expect("accesskit tree")
         .nodes
         .iter()
-        .any(|(_, node)| node.label() == Some(label_text) || node.value() == Some(label_text));
-    assert!(has_label, "File name: label must render");
+        .find_map(|(_, node)| {
+            (node.label() == Some(label_text) || node.value() == Some(label_text))
+                .then_some(node.bounds())
+                .flatten()
+        })
+        .expect("File name: label must render");
     let save_nodes = labeled_nodes(&frame, strings.get(StrKey::ActionSave));
     assert_eq!(save_nodes.len(), 1, "Save button must render");
     assert!(
@@ -1505,6 +1509,14 @@ fn look_name_editor_shows_label_and_save_cancel_buttons() {
     );
 
     let b = save_nodes[0].bounds().expect("save button bounds");
+    // The inline Save As card must hug its contents instead of stretching to
+    // the full 600 pt pane height.
+    assert!(
+        b.y1 - label_rect.y0 < 140.0,
+        "Save As editor stretched vertically: label y0={:.1}, save y1={:.1}",
+        label_rect.y0,
+        b.y1
+    );
     let pos = pos2(((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
     let mut down = base_input();
     down.events.push(egui::Event::PointerMoved(pos));

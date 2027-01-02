@@ -255,7 +255,7 @@ pub(crate) fn top_catchlight_shape(
     }
     let hair = physical_hairline(1.0, pixels_per_point);
     let r = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
-    let inset = (r * 0.85).clamp(2.0, rect.width() * 0.45);
+    let inset = r.clamp(2.0, rect.width() * 0.45);
     let x0 = rect.left() + inset;
     let x1 = rect.right() - inset;
     if x1 <= x0 + 1.0 {

@@ -369,7 +369,7 @@ pub fn palette_visuals(palette: &ThemePalette, dark: bool) -> Visuals {
     };
 
     visuals.faint_bg_color = palette.bg_sunken;
-    visuals.extreme_bg_color = palette.bg_viewport;
+    visuals.extreme_bg_color = palette.bg_sunken;
     visuals.code_bg_color = palette.bg_sunken;
     visuals.warn_fg_color = if dark {
         Color32::from_rgb(0xF5, 0xB8, 0x41)
