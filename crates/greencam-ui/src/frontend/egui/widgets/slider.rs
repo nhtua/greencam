@@ -16,6 +16,13 @@ use crate::frontend::egui::widgets::gradient::{
 pub const SLIDER_TRACK_HEIGHT: f32 = 6.0;
 /// Circular elevated thumb diameter in logical points.
 pub const SLIDER_THUMB_SIZE: f32 = 18.0;
+/// Shared fixed width for Inspector slider value pills so all sliders and
+/// numeric boxes align in one vertical column.
+pub const SLIDER_VALUE_PILL_W: f32 = 58.0;
+/// Shared compact height for Inspector slider value pills.
+pub const SLIDER_VALUE_PILL_H: f32 = 22.0;
+/// Shared horizontal gap between a slider track and its value pill.
+pub const SLIDER_VALUE_GAP: f32 = 8.0;
 /// Duration the inline clamp hint remains visible after clamping.
 pub const CLAMP_HINT_SECONDS: f64 = 2.0;
 
@@ -110,9 +117,9 @@ pub fn tactile_slider(
                 .size()
                 .x,
         );
-    let pill_w = (sample_w + 14.0).max(40.0);
-    let pill_h = 22.0;
-    let gap = 10.0;
+    let pill_w = (sample_w + 10.0).max(SLIDER_VALUE_PILL_W);
+    let pill_h = SLIDER_VALUE_PILL_H;
+    let gap = SLIDER_VALUE_GAP;
 
     let total_w = ui.available_width().max(80.0 + gap + pill_w);
     let row_h = MIN_HIT_TARGET;

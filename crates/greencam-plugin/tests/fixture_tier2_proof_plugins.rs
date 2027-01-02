@@ -651,10 +651,10 @@ fn count_bubble_outcomes(pop_chance: f32, seeds: &[u64]) -> (usize, usize) {
             }
             let slot = prepared[0].uniform_slot.expect("bubble uniform slot");
             let bytes = host.uniform_slice(slot, prepared[0].uniform_len);
-            assert_eq!(bytes.len(), 800, "BubbleUniforms must be 800 bytes");
+            assert_eq!(bytes.len(), 816, "BubbleUniforms must be 816 bytes");
             let count = (read_u32_le(bytes, 0) as usize).min(24);
             for i in 0..count {
-                let off = 32 + i * 32;
+                let off = 48 + i * 32;
                 let wobble = read_f32_le(bytes, off + 12);
                 let state = read_f32_le(bytes, off + 16);
                 let pop_progress = read_f32_le(bytes, off + 20);

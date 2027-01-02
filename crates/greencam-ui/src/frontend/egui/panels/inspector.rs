@@ -38,7 +38,8 @@ use crate::app::view_model::{LayerRowView, UiViewModel, WidgetSpec};
 use crate::frontend::egui::theme;
 use crate::frontend::egui::widgets::{
     elevated_card, pill_toggle, segmented_tabs, sunken_well, tactile_button,
-    tactile_capsule_button, tactile_slider_f32, ButtonTone, SliderConfig,
+    tactile_capsule_button, tactile_slider_f32, ButtonTone, SliderConfig, SLIDER_VALUE_GAP,
+    SLIDER_VALUE_PILL_H, SLIDER_VALUE_PILL_W,
 };
 
 /// Inspector operations the frozen `UiCommand` set cannot express. The
@@ -334,7 +335,7 @@ fn layer_section(
     // --- Card 1: Layer common controls ---
     elevated_card(ui, theme::CARD_PADDING, false, |ui| {
         ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = theme::spacing::SM;
+        ui.spacing_mut().item_spacing.y = theme::spacing::MD;
 
         ui.label(
             egui::RichText::new(strings.get(StrKey::SectionLayer))
@@ -364,86 +365,90 @@ fn layer_section(
         // REAL value (`LayerRowView::opacity`) and commits only at interaction
         // boundaries (finding 21).
         let mut opacity = row.opacity;
-        ui.label(
-            egui::RichText::new(strings.get(StrKey::ControlLayerOpacity))
-                .font(theme::medium_font())
-                .color(palette.text_secondary),
-        );
-        let opacity_res = tactile_slider_f32(
-            ui,
-            &mut opacity,
-            SliderConfig {
-                id_salt: egui::Id::new(("layer_opacity", instance_id)),
-                range: 0.0..=1.0,
-                step: 0.01,
-                default_value: 1.0,
-                decimals: 2,
-                suffix: "",
-                label: strings.get(StrKey::ControlLayerOpacity),
-                clamp_hint: None,
-            },
-        );
-        if opacity_res.committed {
-            actions.push(InspectorAction::SetLayerOpacity {
-                instance_id,
-                opacity,
-            });
-        }
+        param_field_group(ui, |ui| {
+            ui.label(
+                egui::RichText::new(strings.get(StrKey::ControlLayerOpacity))
+                    .font(theme::medium_font())
+                    .color(palette.text_secondary),
+            );
+            let opacity_res = tactile_slider_f32(
+                ui,
+                &mut opacity,
+                SliderConfig {
+                    id_salt: egui::Id::new(("layer_opacity", instance_id)),
+                    range: 0.0..=1.0,
+                    step: 0.01,
+                    default_value: 1.0,
+                    decimals: 2,
+                    suffix: "",
+                    label: strings.get(StrKey::ControlLayerOpacity),
+                    clamp_hint: None,
+                },
+            );
+            if opacity_res.committed {
+                actions.push(InspectorAction::SetLayerOpacity {
+                    instance_id,
+                    opacity,
+                });
+            }
+        });
 
         // Mask scope sunken segmented control: `All | BG | FG`.
         let mut current_scope = row.scope;
-        ui.label(
-            egui::RichText::new(strings.get(StrKey::ControlMaskScope))
-                .font(theme::medium_font())
-                .color(palette.text_secondary),
-        );
-        let all_supported = [
-            LayerScope::All,
-            LayerScope::BackgroundOnly,
-            LayerScope::ForegroundOnly,
-        ]
-        .into_iter()
-        .all(|s| ctrl.mask_scope_supported(s));
-        if all_supported {
-            let segments = [
-                (LayerScope::All, strings.get(StrKey::ScopeAll)),
-                (LayerScope::BackgroundOnly, strings.get(StrKey::ScopeBg)),
-                (LayerScope::ForegroundOnly, strings.get(StrKey::ScopeFg)),
-            ];
-            if segmented_tabs(ui, &mut current_scope, &segments) {
-                actions.push(InspectorAction::SetMaskScope {
-                    instance_id,
-                    scope: current_scope,
+        param_field_group(ui, |ui| {
+            ui.label(
+                egui::RichText::new(strings.get(StrKey::ControlMaskScope))
+                    .font(theme::medium_font())
+                    .color(palette.text_secondary),
+            );
+            let all_supported = [
+                LayerScope::All,
+                LayerScope::BackgroundOnly,
+                LayerScope::ForegroundOnly,
+            ]
+            .into_iter()
+            .all(|s| ctrl.mask_scope_supported(s));
+            if all_supported {
+                let segments = [
+                    (LayerScope::All, strings.get(StrKey::ScopeAll)),
+                    (LayerScope::BackgroundOnly, strings.get(StrKey::ScopeBg)),
+                    (LayerScope::ForegroundOnly, strings.get(StrKey::ScopeFg)),
+                ];
+                if segmented_tabs(ui, &mut current_scope, &segments) {
+                    actions.push(InspectorAction::SetMaskScope {
+                        instance_id,
+                        scope: current_scope,
+                    });
+                }
+            } else {
+                sunken_well(ui, 3.0, |ui| {
+                    ui.horizontal(|ui| {
+                        let segments = [
+                            (LayerScope::All, StrKey::ScopeAll),
+                            (LayerScope::BackgroundOnly, StrKey::ScopeBg),
+                            (LayerScope::ForegroundOnly, StrKey::ScopeFg),
+                        ];
+                        for (scope, key) in segments {
+                            let supported = ctrl.mask_scope_supported(scope);
+                            let mut resp = ui
+                                .add_enabled_ui(supported, |ui| {
+                                    ui.radio_value(&mut current_scope, scope, strings.get(key))
+                                })
+                                .inner;
+                            if !supported {
+                                resp = resp.on_hover_text(strings.get(StrKey::ScopeM6Tooltip));
+                            }
+                            if resp.changed() {
+                                actions.push(InspectorAction::SetMaskScope {
+                                    instance_id,
+                                    scope: current_scope,
+                                });
+                            }
+                        }
+                    });
                 });
             }
-        } else {
-            sunken_well(ui, 3.0, |ui| {
-                ui.horizontal(|ui| {
-                    let segments = [
-                        (LayerScope::All, StrKey::ScopeAll),
-                        (LayerScope::BackgroundOnly, StrKey::ScopeBg),
-                        (LayerScope::ForegroundOnly, StrKey::ScopeFg),
-                    ];
-                    for (scope, key) in segments {
-                        let supported = ctrl.mask_scope_supported(scope);
-                        let mut resp = ui
-                            .add_enabled_ui(supported, |ui| {
-                                ui.radio_value(&mut current_scope, scope, strings.get(key))
-                            })
-                            .inner;
-                        if !supported {
-                            resp = resp.on_hover_text(strings.get(StrKey::ScopeM6Tooltip));
-                        }
-                        if resp.changed() {
-                            actions.push(InspectorAction::SetMaskScope {
-                                instance_id,
-                                scope: current_scope,
-                            });
-                        }
-                    }
-                });
-            });
-        }
+        });
 
         // Advanced ▸ disclosure (collapsed by default): Render scale + Blend mode.
         egui::CollapsingHeader::new(
@@ -533,9 +538,14 @@ fn layer_section(
     // widget comes from Task 6's `WidgetSpec`s built from the manifest). ---
     if !vm.inspector.is_empty() {
         elevated_card(ui, theme::CARD_PADDING, false, |ui| {
-            ui.set_width(ui.available_width());
+            let card_w = ui.available_width();
+            ui.set_width(card_w);
+            ui.set_max_width(card_w);
             ui.spacing_mut().item_spacing.y = theme::spacing::SM;
-            for spec in &vm.inspector {
+            for (i, spec) in vm.inspector.iter().enumerate() {
+                if i > 0 {
+                    param_divider(ui, &palette);
+                }
                 render_spec(ui, strings, manifest, spec, state, out, actions);
             }
         });
@@ -546,100 +556,108 @@ fn layer_section(
     if ctrl.layer_shows_matte_edge(instance_id) {
         elevated_card(ui, theme::CARD_PADDING, false, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = theme::spacing::SM;
+            ui.spacing_mut().item_spacing.y = theme::spacing::MD;
 
-            ui.label(
-                egui::RichText::new(strings.get(StrKey::CutoutEdgeSection))
-                    .font(theme::semibold_font())
-                    .color(palette.text_primary),
-            );
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(strings.get(StrKey::MatteEdgeSharedCaption))
-                        .font(theme::caption_font())
-                        .color(palette.text_muted),
-                )
-                .wrap_mode(egui::TextWrapMode::Wrap),
-            );
+            param_field_group(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(strings.get(StrKey::CutoutEdgeSection))
+                        .font(theme::semibold_font())
+                        .color(palette.text_primary),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(strings.get(StrKey::MatteEdgeSharedCaption))
+                            .font(theme::caption_font())
+                            .color(palette.text_muted),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+            });
 
             let edge = ctrl.matte_edge();
             let mut feather = edge.feather_px as f32;
-            ui.label(
-                egui::RichText::new(strings.get(StrKey::MatteFeatherRadius))
-                    .font(theme::medium_font())
-                    .color(palette.text_secondary),
-            );
-            let feather_res = tactile_slider_f32(
-                ui,
-                &mut feather,
-                SliderConfig {
-                    id_salt: egui::Id::new("matte_feather_radius"),
-                    range: 0.0..=32.0,
-                    step: 1.0,
-                    default_value: 2.0,
-                    decimals: 0,
-                    suffix: " px",
-                    label: strings.get(StrKey::MatteFeatherRadius),
-                    clamp_hint: None,
-                },
-            );
-            if feather_res.committed {
-                actions.push(InspectorAction::SetMatteEdge {
-                    feather_px: feather.round() as u32,
-                    threshold: edge.threshold,
-                });
-            }
+            param_field_group(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(strings.get(StrKey::MatteFeatherRadius))
+                        .font(theme::medium_font())
+                        .color(palette.text_secondary),
+                );
+                let feather_res = tactile_slider_f32(
+                    ui,
+                    &mut feather,
+                    SliderConfig {
+                        id_salt: egui::Id::new("matte_feather_radius"),
+                        range: 0.0..=32.0,
+                        step: 1.0,
+                        default_value: 2.0,
+                        decimals: 0,
+                        suffix: " px",
+                        label: strings.get(StrKey::MatteFeatherRadius),
+                        clamp_hint: None,
+                    },
+                );
+                if feather_res.committed {
+                    actions.push(InspectorAction::SetMatteEdge {
+                        feather_px: feather.round() as u32,
+                        threshold: edge.threshold,
+                    });
+                }
+            });
 
             let mut threshold = edge.threshold;
-            ui.label(
-                egui::RichText::new(strings.get(StrKey::MatteThreshold))
-                    .font(theme::medium_font())
-                    .color(palette.text_secondary),
-            );
-            let threshold_res = tactile_slider_f32(
-                ui,
-                &mut threshold,
-                SliderConfig {
-                    id_salt: egui::Id::new("matte_threshold"),
-                    range: 0.0..=1.0,
-                    step: 0.01,
-                    default_value: 0.5,
-                    decimals: 2,
-                    suffix: "",
-                    label: strings.get(StrKey::MatteThreshold),
-                    clamp_hint: None,
-                },
-            );
-            if threshold_res.committed {
-                actions.push(InspectorAction::SetMatteEdge {
-                    feather_px: edge.feather_px,
-                    threshold,
-                });
-            }
+            param_field_group(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(strings.get(StrKey::MatteThreshold))
+                        .font(theme::medium_font())
+                        .color(palette.text_secondary),
+                );
+                let threshold_res = tactile_slider_f32(
+                    ui,
+                    &mut threshold,
+                    SliderConfig {
+                        id_salt: egui::Id::new("matte_threshold"),
+                        range: 0.0..=1.0,
+                        step: 0.01,
+                        default_value: 0.5,
+                        decimals: 2,
+                        suffix: "",
+                        label: strings.get(StrKey::MatteThreshold),
+                        clamp_hint: None,
+                    },
+                );
+                if threshold_res.committed {
+                    actions.push(InspectorAction::SetMatteEdge {
+                        feather_px: edge.feather_px,
+                        threshold,
+                    });
+                }
+            });
 
             let mut smooth = ctrl.matte_smooth();
-            ui.label(
-                egui::RichText::new(strings.get(StrKey::MatteSmooth))
-                    .font(theme::medium_font())
-                    .color(palette.text_secondary),
-            );
-            let smooth_res = tactile_slider_f32(
-                ui,
-                &mut smooth,
-                SliderConfig {
-                    id_salt: egui::Id::new("matte_smooth"),
-                    range: 0.0..=1.0,
-                    step: 0.01,
-                    default_value: 0.0,
-                    decimals: 2,
-                    suffix: "",
-                    label: strings.get(StrKey::MatteSmooth),
-                    clamp_hint: None,
-                },
-            );
-            if smooth_res.committed {
-                actions.push(InspectorAction::SetMatteSmooth(smooth));
-            }
+            param_field_group(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(strings.get(StrKey::MatteSmooth))
+                        .font(theme::medium_font())
+                        .color(palette.text_secondary),
+                );
+                let smooth_res = tactile_slider_f32(
+                    ui,
+                    &mut smooth,
+                    SliderConfig {
+                        id_salt: egui::Id::new("matte_smooth"),
+                        range: 0.0..=1.0,
+                        step: 0.01,
+                        default_value: 0.0,
+                        decimals: 2,
+                        suffix: "",
+                        label: strings.get(StrKey::MatteSmooth),
+                        clamp_hint: None,
+                    },
+                );
+                if smooth_res.committed {
+                    actions.push(InspectorAction::SetMatteSmooth(smooth));
+                }
+            });
 
             ui.add(
                 egui::Label::new(
@@ -728,6 +746,25 @@ fn trapped_plugin_banner(
 // Manifest param widgets (all six frozen `WidgetSpec` kinds)
 // ---------------------------------------------------------------------------
 
+/// Tight vertical grouping so a field label sits close to its own control.
+fn param_field_group(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.0;
+        add_contents(ui);
+    });
+}
+
+/// Subtle physical-pixel horizontal hairline separating Inspector fields.
+fn param_divider(ui: &mut Ui, palette: &theme::ThemePalette) {
+    let ppp = ui.ctx().pixels_per_point();
+    let (div_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    let y = theme::snap_to_physical(div_rect.center().y, ppp);
+    ui.painter().line_segment(
+        [pos2(div_rect.left(), y), pos2(div_rect.right(), y)],
+        Stroke::new(theme::physical_hairline(1.0, ppp), palette.border_subtle),
+    );
+}
+
 /// Finding 21: a drag-sensitive control (slider) emits its command ONLY at
 /// interaction boundaries — never on intermediate drag frames. A release
 /// always commits (`drag_stopped`), and non-drag changes (keyboard, click)
@@ -767,146 +804,261 @@ fn render_spec(
             let mut v = *value;
             let shift = ui.ctx().input(|i| i.modifiers.shift);
             let base_step = (*max - *min) / 100.0;
+            let step = if base_step > 0.0 {
+                if shift {
+                    base_step / 10.0
+                } else {
+                    base_step
+                }
+            } else {
+                0.0
+            };
             let label = super::layer_stack::humanize(param_name);
-
-            // Preserve the native `Slider` + `DragValue` id-union so AccessKit
-            // exposes both `Role::Slider` and `Role::SpinButton` for I5 typed
-            // clamping and keyboard nudges (`ux14_slider_*`), styled as a
-            // sunken track + Fresh Pine fill + circular knob + sunken mono pill.
-            let prev_style = ui.style().clone();
-            {
-                let style = ui.style_mut();
-                let visuals = &mut style.visuals;
-                visuals.widgets.inactive.bg_fill = palette.bg_sunken;
-                visuals.widgets.inactive.weak_bg_fill = palette.bg_sunken;
-                visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.rim_outer);
-                visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette.text_primary);
-                visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
-                visuals.widgets.hovered.bg_fill = palette.bg_surface_elevated;
-                visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.border_strong);
-                visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette.text_primary);
-                visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
-                visuals.selection.bg_fill = palette.accent_signal;
-                visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-                visuals.handle_shape = egui::style::HandleShape::Circle;
-                style.spacing.slider_rail_height = 6.0;
-                style.override_text_style = Some(egui::TextStyle::Monospace);
-            }
-
-            let mut slider = Slider::new(&mut v, *min..=*max).text(label);
-            if base_step > 0.0 {
-                let step = if shift { base_step / 10.0 } else { base_step };
-                slider = slider.step_by(f64::from(step));
-            }
-            // I5: record which bound a TYPED value exceeded, for the inline
-            // hint. Clamping itself stays egui's — the default
-            // `SliderClamping::Always` gives the value box the slider's
-            // range, so typed edits clamp; the parser only flags. It
-            // must be `Fn`, hence the `Cell`.
-            let typed_clamp = Cell::new(0u8); // 1 = max, 2 = min
+            let modified = default_value.is_some_and(|d| (d - v).abs() > f32::EPSILON);
             let (lo, hi) = (f64::from(*min), f64::from(*max));
-            slider = slider.custom_parser(|text| {
-                let cleaned: String = text
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .map(|c| if c == '−' { '-' } else { c })
-                    .collect();
-                match cleaned.parse::<f64>() {
-                    Ok(parsed) => {
-                        if parsed > hi {
-                            typed_clamp.set(1);
-                        } else if parsed < lo {
-                            typed_clamp.set(2);
+            let typed_clamp = Cell::new(0u8); // 1 = max, 2 = min
+
+            let mut key_clamp = None;
+            let mut nudged = false;
+            let mut emitted_reset = false;
+            let mut should_emit = false;
+
+            param_field_group(ui, |ui| {
+                // Label row ABOVE the control so long plugin parameter names wrap
+                // cleanly inside the card instead of expanding the ScrollArea and
+                // overflowing subsequent cards (Quiet Broadcast Desk §5.5).
+                let label_resp = ui
+                    .horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let resp = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&label)
+                                    .font(theme::medium_font())
+                                    .color(palette.text_secondary),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                        if modified {
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(vec2(6.0, 14.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                dot_rect.center(),
+                                2.5,
+                                palette.accent_signal,
+                            );
                         }
-                        Some(parsed)
+                        resp
+                    })
+                    .inner;
+
+                // Fixed-column compact value pill matching `tactile_slider` so
+                // every slider track and numeric box lines up across all cards.
+                let row_w = ui.available_width();
+                let gap = SLIDER_VALUE_GAP;
+                let pill_w = SLIDER_VALUE_PILL_W.min((row_w - 60.0 - gap).max(40.0));
+                let pill_h = SLIDER_VALUE_PILL_H;
+                let track_w = (row_w - pill_w - gap).max(60.0);
+
+                // Keep separate native `Slider` (`show_value(false)`) and
+                // `DragValue` so AccessKit always exposes both a labelled
+                // `Role::Slider` and an aligned `Role::SpinButton`, while both
+                // stay strictly inside `row_w`.
+                let prev_style = ui.style().clone();
+                {
+                    let style = ui.style_mut();
+                    let visuals = &mut style.visuals;
+                    visuals.widgets.inactive.bg_fill = palette.bg_sunken;
+                    visuals.widgets.inactive.weak_bg_fill = palette.bg_sunken;
+                    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, palette.rim_outer);
+                    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette.border_strong);
+                    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+                    visuals.widgets.hovered.bg_fill = palette.bg_surface_elevated;
+                    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, palette.border_strong);
+                    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette.accent_signal);
+                    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+                    visuals.widgets.active.bg_fill = palette.bg_surface_elevated;
+                    visuals.widgets.active.bg_stroke = Stroke::new(1.0, palette.accent_signal);
+                    visuals.widgets.active.fg_stroke = Stroke::new(1.5, palette.accent_signal);
+                    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+                    visuals.selection.bg_fill = palette.accent_signal;
+                    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+                    visuals.handle_shape = egui::style::HandleShape::Circle;
+                    // Override the app-wide `BUTTON_PADDING` (14×8) so `DragValue`
+                    // stays compact (22 pt tall) and never inflates row width.
+                    style.spacing.button_padding = vec2(4.0, 2.0);
+                    style.spacing.interact_size = vec2(pill_w, pill_h);
+                    style.spacing.slider_rail_height = 6.0;
+                    style.spacing.slider_width = track_w;
+                    style.spacing.item_spacing.x = gap;
+                    style.override_text_style = Some(egui::TextStyle::Monospace);
+                }
+
+                let (slider_resp, dv_resp) = ui
+                    .horizontal(|ui| {
+                        let mut slider = Slider::new(&mut v, *min..=*max)
+                            .show_value(false)
+                            .trailing_fill(true);
+                        if step > 0.0 {
+                            slider = slider.step_by(f64::from(step));
+                        }
+                        let slider_resp = ui.add(slider);
+                        let enabled = ui.is_enabled();
+                        slider_resp.widget_info(|| {
+                            egui::WidgetInfo::slider(enabled, f64::from(v), &label)
+                        });
+                        let slider_resp = slider_resp.labelled_by(label_resp.id);
+
+                        let dv_speed = if step > 0.0 { f64::from(step) } else { 0.01 };
+                        let dv = DragValue::new(&mut v)
+                            .range(*min..=*max)
+                            .clamp_existing_to_range(true)
+                            .speed(dv_speed)
+                            .update_while_editing(true)
+                            // Record which bound a TYPED value exceeded for the inline
+                            // hint. Clamping itself stays egui's via `range(...)` +
+                            // `clamp_existing_to_range(true)`.
+                            .custom_parser(|text| {
+                                let cleaned: String = text
+                                    .chars()
+                                    .filter(|c| !c.is_whitespace())
+                                    .map(|c| if c == '−' { '-' } else { c })
+                                    .collect();
+                                match cleaned.parse::<f64>() {
+                                    Ok(parsed) => {
+                                        if parsed > hi {
+                                            typed_clamp.set(1);
+                                        } else if parsed < lo {
+                                            typed_clamp.set(2);
+                                        }
+                                        Some(parsed)
+                                    }
+                                    Err(_) => None,
+                                }
+                            });
+                        let dv_resp = ui
+                            .add_sized(vec2(pill_w, pill_h), dv)
+                            .labelled_by(label_resp.id);
+
+                        (slider_resp, dv_resp)
+                    })
+                    .inner;
+                ui.set_style(prev_style);
+
+                let typed_clamp_code = typed_clamp.get();
+                key_clamp = match typed_clamp_code {
+                    1 => Some(true),
+                    2 => Some(false),
+                    _ => None,
+                };
+
+                // I5: keyboard editing (←/→ ±1 step, PageUp/PageDown ±10 steps,
+                // Home/End min/max) on either the slider track or the value box.
+                let focused_id = if dv_resp.has_focus() {
+                    Some(dv_resp.id)
+                } else if slider_resp.has_focus() {
+                    Some(slider_resp.id)
+                } else {
+                    None
+                };
+                if let Some(focus_id) = focused_id {
+                    if base_step > 0.0 {
+                        ui.memory_mut(|m| {
+                            m.set_focus_lock_filter(
+                                focus_id,
+                                egui::EventFilter {
+                                    horizontal_arrows: true,
+                                    vertical_arrows: false,
+                                    ..Default::default()
+                                },
+                            );
+                        });
+                        let scale = if shift { 0.1 } else { 1.0 };
+                        let mut new_v = f64::from(v);
+                        let mut moved = false;
+                        let mut clear_focus_dir = false;
+                        let any_changed = slider_resp.changed() || dv_resp.changed();
+                        ui.ctx().input(|i| {
+                            let lr = i.num_presses(Key::ArrowRight) as i64
+                                - i.num_presses(Key::ArrowLeft) as i64;
+                            if lr != 0 && !any_changed {
+                                new_v += lr as f64 * f64::from(base_step) * scale;
+                                moved = true;
+                                clear_focus_dir = true;
+                            }
+                            let pg = i.num_presses(Key::PageUp) as i64
+                                - i.num_presses(Key::PageDown) as i64;
+                            if pg != 0 {
+                                new_v += pg as f64 * 10.0 * f64::from(base_step) * scale;
+                                moved = true;
+                            }
+                            if i.num_presses(Key::Home) > 0 {
+                                new_v = lo;
+                                moved = true;
+                            }
+                            if i.num_presses(Key::End) > 0 {
+                                new_v = hi;
+                                moved = true;
+                            }
+                        });
+                        if clear_focus_dir {
+                            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+                        }
+                        if moved {
+                            let clamped = new_v.clamp(lo, hi);
+                            if clamped != new_v {
+                                key_clamp = Some(new_v > hi);
+                            }
+                            let next = clamped as f32;
+                            if (next - v).abs() > f32::EPSILON {
+                                v = next;
+                                nudged = true;
+                                // Keep the value box's edit buffer in sync.
+                                ui.data_mut(|d| d.remove::<String>(dv_resp.id));
+                            }
+                        }
                     }
-                    Err(_) => None,
+                }
+
+                if slider_resp.double_clicked() && default_value.is_some() {
+                    emitted_reset = true;
+                } else {
+                    let drag_stopped = slider_resp.drag_stopped() || dv_resp.drag_stopped();
+                    let changed = slider_resp.changed() || dv_resp.changed();
+                    let dragged = slider_resp.dragged() || dv_resp.dragged();
+                    should_emit = nudged || emits_at_boundary(drag_stopped, changed, dragged);
+                }
+
+                // I5: inline clamp hint — 2 s deadline, frozen `ClampHint*` text.
+                if let Some(to_max) = key_clamp {
+                    state.clamp_hint_until.insert(
+                        (*instance_id, param_name.clone()),
+                        (
+                            std::time::Instant::now() + std::time::Duration::from_secs(2),
+                            to_max,
+                        ),
+                    );
+                }
+                if !state.clamp_hint_until.is_empty() {
+                    if let Some((until, to_max)) = state
+                        .clamp_hint_until
+                        .get(&(*instance_id, param_name.clone()))
+                    {
+                        if *until > std::time::Instant::now() {
+                            let text = if *to_max {
+                                strings.get(StrKey::ClampHintMax)
+                            } else {
+                                strings.get(StrKey::ClampHintMin)
+                            };
+                            ui.colored_label(
+                                warn_fg,
+                                egui::RichText::new(text).font(theme::caption_font()),
+                            );
+                        }
+                    }
                 }
             });
-            let resp = ui.add(slider);
-            let typed_clamp_code = typed_clamp.get();
-            ui.set_style(prev_style);
 
-            // I5: keyboard editing of the value box (ui-ux §4.5 :223):
-            // ←/→ ±1 step, PageUp/PageDown ±10 steps, Home/End min/max.
-            // Gated on widget focus (track or value box — the Slider's
-            // id-union makes `resp.has_focus()` true for either). ←/→ skip
-            // when egui's native track arrows already moved the value this
-            // frame (`resp.changed()`), so the two never double-apply; the
-            // other keys have no native handler.
-            let mut key_clamp = match typed_clamp_code {
-                1 => Some(true),
-                2 => Some(false),
-                _ => None,
-            };
-            let mut nudged = false;
-            if resp.has_focus() && base_step > 0.0 {
-                // Keep ArrowLeft/ArrowRight from jumping directional focus out
-                // of the focused slider / value box onto neighboring controls.
-                ui.memory_mut(|m| {
-                    m.set_focus_lock_filter(
-                        resp.id,
-                        egui::EventFilter {
-                            horizontal_arrows: true,
-                            vertical_arrows: false,
-                            ..Default::default()
-                        },
-                    );
-                });
-                let scale = if shift { 0.1 } else { 1.0 };
-                let mut new_v = f64::from(v);
-                let mut moved = false;
-                let mut clear_focus_dir = false;
-                ui.ctx().input(|i| {
-                    let lr = i.num_presses(Key::ArrowRight) as i64
-                        - i.num_presses(Key::ArrowLeft) as i64;
-                    if lr != 0 && !resp.changed() {
-                        new_v += lr as f64 * f64::from(base_step) * scale;
-                        moved = true;
-                        clear_focus_dir = true;
-                    }
-                    let pg =
-                        i.num_presses(Key::PageUp) as i64 - i.num_presses(Key::PageDown) as i64;
-                    if pg != 0 {
-                        new_v += pg as f64 * 10.0 * f64::from(base_step) * scale;
-                        moved = true;
-                    }
-                    if i.num_presses(Key::Home) > 0 {
-                        new_v = lo;
-                        moved = true;
-                    }
-                    if i.num_presses(Key::End) > 0 {
-                        new_v = hi;
-                        moved = true;
-                    }
-                });
-                if clear_focus_dir {
-                    // We handled ArrowLeft/ArrowRight on this frame (even on
-                    // the first frame after click before focus-lock activates),
-                    // so cancel egui's pending cardinal focus jump in end_pass.
-                    ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
-                }
-                if moved {
-                    let clamped = new_v.clamp(lo, hi);
-                    if clamped != new_v {
-                        key_clamp = Some(new_v > hi);
-                    }
-                    let next = clamped as f32;
-                    if (next - v).abs() > f32::EPSILON {
-                        v = next;
-                        nudged = true;
-                        // Keep the value box's edit buffer in sync: the
-                        // stale typed text would otherwise revert the nudge
-                        // on the next commit. `resp.id` IS the DragValue id
-                        // when the value box holds focus (Slider's
-                        // id-union), and DragValue drops the buffer the same
-                        // way on external changes.
-                        ui.data_mut(|d| d.remove::<String>(resp.id));
-                    }
-                }
-            }
-
-            if resp.double_clicked() {
+            if emitted_reset {
                 if let Some(default_value) = default_value {
                     out.push(UiCommand::SetLayerParam {
                         instance_id: *instance_id,
@@ -914,55 +1066,13 @@ fn render_spec(
                         value: ParamValue::Slider(default_value),
                     });
                 }
-            } else if nudged
-                || emits_at_boundary(resp.drag_stopped(), resp.changed(), resp.dragged())
-            {
-                // Finding 21: emit only at interaction boundaries — the drag
-                // release commits the final value, and non-drag changes
-                // (keyboard, click) emit at once. One undo entry per drag.
+            } else if should_emit {
+                // Finding 21: emit only at interaction boundaries — one undo entry per drag.
                 out.push(UiCommand::SetLayerParam {
                     instance_id: *instance_id,
                     name: param_name.clone(),
                     value: ParamValue::Slider(v),
                 });
-            }
-
-            // I5: inline clamp hint — armed by a typed out-of-range value
-            // or a key-driven edit that hit a bound; 2 s deadline, frozen
-            // `ClampHint*` text.
-            if let Some(to_max) = key_clamp {
-                state.clamp_hint_until.insert(
-                    (*instance_id, param_name.clone()),
-                    (
-                        std::time::Instant::now() + std::time::Duration::from_secs(2),
-                        to_max,
-                    ),
-                );
-            }
-            if !state.clamp_hint_until.is_empty() {
-                if let Some((until, to_max)) = state
-                    .clamp_hint_until
-                    .get(&(*instance_id, param_name.clone()))
-                {
-                    if *until > std::time::Instant::now() {
-                        let text = if *to_max {
-                            strings.get(StrKey::ClampHintMax)
-                        } else {
-                            strings.get(StrKey::ClampHintMin)
-                        };
-                        ui.colored_label(
-                            warn_fg,
-                            egui::RichText::new(text).font(theme::caption_font()),
-                        );
-                    }
-                }
-            }
-            // Subtle modified dot beside non-default params.
-            let modified = default_value.is_some_and(|d| (d - v).abs() > f32::EPSILON);
-            if modified {
-                let dot_center = resp.rect.right_top() + vec2(4.0, 2.0);
-                ui.painter()
-                    .circle_filled(dot_center, 2.5, palette.accent_signal);
             }
         }
 
@@ -974,10 +1084,20 @@ fn render_spec(
             let mut v = *value;
             let label = super::layer_stack::humanize(param_name);
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(&label)
-                        .font(theme::medium_font())
-                        .color(palette.text_primary),
+                let label_w = (ui.available_width() - 82.0).max(40.0);
+                ui.allocate_ui_with_layout(
+                    vec2(label_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&label)
+                                    .font(theme::medium_font())
+                                    .color(palette.text_primary),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    },
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if pill_toggle(ui, &mut v, &label).changed() {
@@ -1015,71 +1135,76 @@ fn render_spec(
                     value: ParamValue::Choice(v),
                 });
             };
-            ui.label(
-                egui::RichText::new(super::layer_stack::humanize(param_name))
-                    .font(theme::medium_font())
-                    .color(palette.text_secondary),
-            );
-            if options.len() <= 2 {
-                let items: Vec<(i32, &str)> = options
-                    .iter()
-                    .enumerate()
-                    .map(|(i, o)| (i as i32, o.as_str()))
-                    .collect();
-                if segmented_tabs(ui, &mut v, &items) {
-                    emit(v, out);
-                }
-            } else if options.len() <= 4 {
-                let items: Vec<(i32, &str)> = options
-                    .iter()
-                    .enumerate()
-                    .map(|(i, o)| (i as i32, o.as_str()))
-                    .collect();
-                let max_chars = options.iter().map(|o| o.len()).max().unwrap_or(0);
-                let est_width = (max_chars as f32 * 7.5 + 22.0) * options.len() as f32 + 6.0;
-                if est_width <= ui.available_width() {
+            param_field_group(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(super::layer_stack::humanize(param_name))
+                            .font(theme::medium_font())
+                            .color(palette.text_secondary),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+                if options.len() <= 2 {
+                    let items: Vec<(i32, &str)> = options
+                        .iter()
+                        .enumerate()
+                        .map(|(i, o)| (i as i32, o.as_str()))
+                        .collect();
                     if segmented_tabs(ui, &mut v, &items) {
                         emit(v, out);
                     }
+                } else if options.len() <= 4 {
+                    let items: Vec<(i32, &str)> = options
+                        .iter()
+                        .enumerate()
+                        .map(|(i, o)| (i as i32, o.as_str()))
+                        .collect();
+                    let max_chars = options.iter().map(|o| o.len()).max().unwrap_or(0);
+                    let est_width = (max_chars as f32 * 7.5 + 22.0) * options.len() as f32 + 6.0;
+                    if est_width <= ui.available_width() {
+                        if segmented_tabs(ui, &mut v, &items) {
+                            emit(v, out);
+                        }
+                    } else {
+                        sunken_well(ui, 4.0, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (i, option) in options.iter().enumerate() {
+                                    if ui
+                                        .selectable_label(i as i32 == v, option.as_str())
+                                        .clicked()
+                                        && i as i32 != v
+                                    {
+                                        v = i as i32;
+                                        emit(v, out);
+                                    }
+                                }
+                            });
+                        });
+                    }
                 } else {
-                    sunken_well(ui, 4.0, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                    // ComboBox with type-ahead for > 4 options.
+                    let selected = options
+                        .get(usize::try_from(v).unwrap_or(0))
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    egui::ComboBox::from_id_salt(("choice", param_name.as_str()))
+                        .width(ui.available_width())
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
                             for (i, option) in options.iter().enumerate() {
                                 if ui
                                     .selectable_label(i as i32 == v, option.as_str())
                                     .clicked()
-                                    && i as i32 != v
                                 {
                                     v = i as i32;
                                     emit(v, out);
                                 }
                             }
                         });
-                    });
                 }
-            } else {
-                // ComboBox with type-ahead for > 4 options.
-                let selected = options
-                    .get(usize::try_from(v).unwrap_or(0))
-                    .map(String::as_str)
-                    .unwrap_or_default();
-                egui::ComboBox::from_id_salt(("choice", param_name.as_str()))
-                    .width(ui.available_width())
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        for (i, option) in options.iter().enumerate() {
-                            if ui
-                                .selectable_label(i as i32 == v, option.as_str())
-                                .clicked()
-                            {
-                                v = i as i32;
-                                emit(v, out);
-                            }
-                        }
-                    });
-            }
+            });
         }
 
         WidgetSpec::Color {
@@ -1102,13 +1227,32 @@ fn render_spec(
                 Alpha::OnlyBlend
             };
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(super::layer_stack::humanize(param_name))
-                        .font(theme::medium_font())
-                        .color(palette.text_primary),
+                let label_w = (ui.available_width() - 48.0).max(40.0);
+                ui.allocate_ui_with_layout(
+                    vec2(label_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(super::layer_stack::humanize(param_name))
+                                    .font(theme::medium_font())
+                                    .color(palette.text_primary),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                    },
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if color_edit_button_srgba(ui, &mut color, alpha).changed() {
+                    let resp = color_edit_button_srgba(ui, &mut color, alpha);
+                    // `color_edit_button_srgba` strokes with `widgets.inactive.bg_fill`,
+                    // which hides white swatches on white Light-Mode cards.
+                    ui.painter().rect_stroke(
+                        resp.rect,
+                        2.0,
+                        Stroke::new(1.0, palette.border_strong),
+                        StrokeKind::Inside,
+                    );
+                    if resp.changed() {
                         out.push(UiCommand::SetLayerParam {
                             instance_id: *instance_id,
                             name: param_name.clone(),
@@ -2624,5 +2768,208 @@ mod tests {
             active_rect.min.x,
             subtitle_rect.min.x
         );
+    }
+
+    #[test]
+    fn long_slider_labels_stay_contained_and_above_controls() {
+        use crate::frontend::egui::widgets::SLIDER_VALUE_PILL_H;
+        use greencam_core::LayerKind;
+        use greencam_plugin::manifest::{ParamDescriptor, PluginManifest};
+
+        let dir = testutil::TempDir::new("long-slider-labels");
+        let manifest = PluginManifest {
+            id: "snow-weather".to_owned(),
+            version: "1.0.0".to_owned(),
+            api_version: greencam_core::HOST_API_VERSION,
+            kind: Some(LayerKind::Filter),
+            requires: vec!["matting".to_owned()],
+            shaders: vec![],
+            params: vec![
+                ParamDescriptor::Slider {
+                    name: "accumulate_speed".to_owned(),
+                    index: 0,
+                    min: 0.0,
+                    max: 2.0,
+                    default: 0.8,
+                },
+                ParamDescriptor::Slider {
+                    name: "flake_size".to_owned(),
+                    index: 1,
+                    min: 0.5,
+                    max: 2.0,
+                    default: 1.0025,
+                },
+                ParamDescriptor::Slider {
+                    name: "very_long_external_snow_parameter_label".to_owned(),
+                    index: 2,
+                    min: 0.0,
+                    max: 10.0,
+                    default: 3.5,
+                },
+                ParamDescriptor::Toggle {
+                    name: "enable_automatic_accumulation_on_edges".to_owned(),
+                    index: 3,
+                    default: true,
+                },
+            ],
+            assets: vec![],
+            wasm: None,
+            limits: None,
+            name: Some("Snow Weather".to_owned()),
+            publisher: None,
+            description: None,
+            released_at: None,
+            icon: None,
+            homepage: None,
+            trusted: false,
+        };
+
+        let mut ctrl = AppController::new(
+            Box::new(crate::app::port::MockPipeline::default()),
+            crate::app::persistence::SettingsStore::with_root(dir.path().join("config")),
+            greencam_core::HostPlatform::Linux,
+        );
+        ctrl.register_manifest(manifest.clone());
+        let layer = ctrl.instantiate_layer("snow-weather").expect("layer");
+        ctrl.apply(UiCommand::SelectLayer(Some(layer)));
+        let vm = ctrl.build_view_model(0);
+        let data = ux11_shell_data();
+        let manifests = [manifest];
+        let pad = theme::spacing::SM;
+        let eps = 1.0;
+
+        for (width, height, rail_widths, scale) in [
+            (1475.0, 900.0, [280, 300], 1.0),
+            (1300.0, 900.0, [280, 300], 1.0),
+            (1024.0, 900.0, [280, 300], 1.0),
+            (1475.0, 900.0, [240, 260], 2.0),
+        ] {
+            let mut prefs = ctrl.prefs().clone();
+            prefs.rail_widths = rail_widths;
+            let _ = ctrl.apply_device_prefs(prefs);
+
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            ctx.enable_accesskit();
+            let mut shell = StudioShell::new();
+            let mut pass = ShellPass::default();
+            let out = testutil::headless_root(&ctx, width, height, scale, Vec::new(), |ui| {
+                shell.run(ui, &ctrl, &vm, ctrl.strings(), &data, &manifests, &mut pass);
+            });
+            let pane = pass.inspector_pane_rect.expect("inspector pane");
+            let note = format!("w={width} rails={rail_widths:?} scale={scale} pane={pane:?}");
+            let update = out
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .expect("accesskit tree");
+
+            // Check EVERY node (label, slider, spin button, toggle, Cutout Edge)
+            // anchored inside the Inspector vertical band stays within the
+            // horizontal rail bounds (including nodes that would have overflowed
+            // past `pane.max.x`!).
+            for (_, node) in &update.nodes {
+                let Some(b) = node.bounds() else {
+                    continue;
+                };
+                let r = egui::Rect::from_min_max(
+                    egui::pos2(b.x0 as f32, b.y0 as f32),
+                    egui::pos2(b.x1 as f32, b.y1 as f32),
+                );
+                if node.role() == egui::accesskit::Role::ScrollBar
+                    || r.min.x < pane.min.x - 1.0
+                    || r.center().y < pane.min.y
+                    || r.center().y > pane.max.y
+                {
+                    continue;
+                }
+                let text = node.label().or(node.value()).unwrap_or("");
+                assert!(
+                    r.max.x <= pane.max.x - pad + eps,
+                    "{note}: node {:?} ({text:?}) overflows right edge ({:.1} > {:.1})",
+                    node.role(),
+                    r.max.x,
+                    pane.max.x - pad
+                );
+                assert!(
+                    r.min.x >= pane.min.x + pad - eps,
+                    "{note}: node {:?} ({text:?}) overflows left edge ({:.1} < {:.1})",
+                    node.role(),
+                    r.min.x,
+                    pane.min.x + pad
+                );
+            }
+
+            // Confirm manifest slider labels sit above their Slider tracks,
+            // every slider track shares identical x-bounds (no staircase drift),
+            // and every numeric value box aligns in one compact column.
+            let mut slider_x_bounds: Vec<(f64, f64)> = Vec::new();
+            let mut spin_x_bounds: Vec<(f64, f64, f64)> = Vec::new();
+            for expected_label in [
+                "Accumulate Speed",
+                "Flake Size",
+                "Very Long External Snow Parameter Label",
+            ] {
+                let label_rect = update
+                    .nodes
+                    .iter()
+                    .find_map(|(_, n)| {
+                        (n.role() == egui::accesskit::Role::Label
+                            && n.value() == Some(expected_label))
+                        .then_some(n.bounds())
+                        .flatten()
+                    })
+                    .unwrap_or_else(|| panic!("{note}: missing label {expected_label:?}"));
+                let slider_rect = update
+                    .nodes
+                    .iter()
+                    .find_map(|(_, n)| {
+                        (n.role() == egui::accesskit::Role::Slider
+                            && n.label() == Some(expected_label))
+                        .then_some(n.bounds())
+                        .flatten()
+                    })
+                    .unwrap_or_else(|| panic!("{note}: missing slider {expected_label:?}"));
+                assert!(
+                    label_rect.y1 <= slider_rect.y0 + 1.0,
+                    "{note}: label {expected_label:?} ({label_rect:?}) must be above slider ({slider_rect:?})"
+                );
+                slider_x_bounds.push((slider_rect.x0, slider_rect.x1));
+                let spin_rect = update
+                    .nodes
+                    .iter()
+                    .find_map(|(_, n)| {
+                        (n.role() == egui::accesskit::Role::SpinButton)
+                            .then_some(n.bounds())
+                            .flatten()
+                            .filter(|sb| {
+                                let cy = (sb.y0 + sb.y1) * 0.5;
+                                cy >= slider_rect.y0 - 2.0 && cy <= slider_rect.y1 + 2.0
+                            })
+                    })
+                    .unwrap_or_else(|| panic!("{note}: missing SpinButton for {expected_label:?}"));
+                spin_x_bounds.push((spin_rect.x0, spin_rect.x1, spin_rect.y1 - spin_rect.y0));
+            }
+            let (base_sx0, base_sx1) = slider_x_bounds[0];
+            for (i, (x0, x1)) in slider_x_bounds.iter().enumerate() {
+                assert!(
+                    (x0 - base_sx0).abs() <= 0.5 && (x1 - base_sx1).abs() <= 0.5,
+                    "{note}: slider {i} bounds ({x0:.1}, {x1:.1}) drifted from ({base_sx0:.1}, {base_sx1:.1})"
+                );
+            }
+            let (base_vx0, base_vx1, base_vh) = spin_x_bounds[0];
+            for (i, (x0, x1, h)) in spin_x_bounds.iter().enumerate() {
+                assert!(
+                    (x0 - base_vx0).abs() <= 0.5
+                        && (x1 - base_vx1).abs() <= 0.5
+                        && (h - base_vh).abs() <= 0.5,
+                    "{note}: value box {i} ({x0:.1}, {x1:.1}, h={h:.1}) misaligned from ({base_vx0:.1}, {base_vx1:.1}, h={base_vh:.1})"
+                );
+                assert!(
+                    *h <= f64::from(SLIDER_VALUE_PILL_H) + 1.0,
+                    "{note}: value box {i} height {h:.1} exceeds compact pill height {SLIDER_VALUE_PILL_H}"
+                );
+            }
+        }
     }
 }

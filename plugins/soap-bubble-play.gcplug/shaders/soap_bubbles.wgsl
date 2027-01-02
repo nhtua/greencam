@@ -11,7 +11,9 @@ struct BubbleUniforms {
     aspect: f32,
     time_sec: f32,
     opacity: f32,
-    _pad: vec4<f32>,
+    inner_color: vec4<f32>,
+    // x = bubble_color_strength (0..1), yzw reserved.
+    effects: vec4<f32>,
     bubbles: array<BubbleGpu, 24>,
 };
 
@@ -33,9 +35,17 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
+// Exact IEC 61966-2-1 sRGB EOTF so color picker values blend in linear space.
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    let lo = c / 12.92;
+    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, c <= vec3<f32>(0.04045));
+}
+
 fn thin_film_rgb(phase: f32) -> vec3<f32> {
     let c = 0.5 + 0.5 * cos(6.2831853 * (phase + vec3<f32>(0.0, 0.33, 0.67)));
-    return mix(vec3<f32>(0.88, 0.94, 1.0), c, 0.72);
+    // Keep rainbow hues crisp and saturated in linear space over white fills.
+    return pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.65));
 }
 
 @fragment
@@ -44,6 +54,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let uv = vec2<f32>(in.uv.x, 1.0 - in.uv.y);
     let aspect = max(uniforms.aspect, 0.25);
 
+    let color_strength = clamp(uniforms.effects.x, 0.0, 1.0);
     var out_rgb = vec3<f32>(0.0);
     var out_a = 0.0;
 
@@ -73,8 +84,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     let fresnel = r1 * r1 * r1;
                     let film = thin_film_rgb(hue + rn * 0.55 + ang * 0.1591549 + uniforms.time_sec * 0.12);
 
-                    let rim_band = smoothstep(0.70, 0.96, rn) * edge;
-                    let fill_a = (0.04 + 0.34 * fresnel + 0.28 * rim_band) * edge * b_alpha;
+                    let rim_band = smoothstep(0.62, 0.96, rn) * edge;
+                    let fill_a = clamp(
+                        (0.18 + 0.42 * fresnel + 0.32 * rim_band) * color_strength,
+                        0.0,
+                        0.92,
+                    ) * edge * b_alpha;
 
                     // Dual specular highlights (y-down: -0.38, -0.38 is top-left).
                     let h1_d = d / r - vec2<f32>(-0.34, -0.36);
@@ -83,9 +98,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     let h2 = exp(-dot(h2_d, h2_d) * 44.0) * 0.50;
                     let spec = (h1 + h2) * edge * b_alpha;
 
-                    let body_col = mix(film * 0.9, vec3<f32>(0.92, 0.97, 1.0), 0.25 * rim_band);
-                    src_pm = body_col * fill_a + vec3<f32>(1.0) * spec;
-                    src_a = clamp(fill_a + spec, 0.0, 1.0);
+                    let body_col = mix(film, vec3<f32>(0.96, 0.99, 1.0), 0.14 * rim_band);
+                    let film_pm = body_col * fill_a + vec3<f32>(1.0) * spec;
+                    let film_a = clamp(fill_a + spec, 0.0, 1.0);
+
+                    // Internal bubble fill prevents green-backdrop bleed and OBS
+                    // chroma-key holes when opaque (default white). Alpha < 1.0
+                    // re-enables translucency for non-chroma-key scenes.
+                    let inner_lin = srgb_to_linear(clamp(uniforms.inner_color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)));
+                    let inner_a = clamp(uniforms.inner_color.a, 0.0, 1.0) * edge;
+                    let inner_pm = inner_lin * inner_a;
+
+                    src_a = clamp(film_a + inner_a * (1.0 - film_a), 0.0, 1.0);
+                    src_pm = clamp(film_pm + inner_pm * (1.0 - film_a), vec3<f32>(0.0), vec3<f32>(src_a));
                 }
             } else if (state >= 1.5) {
                 let ring_r = r * (0.95 + pop_t * 1.2);
@@ -97,7 +122,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let sparkle = c2 * c2 * c2;
                 let fade = (1.0 - pop_t) * (1.0 - pop_t) * b_alpha;
                 let a = clamp(band * (0.35 + 0.65 * sparkle) * fade, 0.0, 1.0);
-                let col = thin_film_rgb(hue + pop_t * 0.5 + ang * 0.1591549);
+                let col = mix(
+                    vec3<f32>(1.0),
+                    thin_film_rgb(hue + pop_t * 0.5 + ang * 0.1591549),
+                    clamp(0.35 + 0.65 * color_strength, 0.0, 1.0),
+                );
                 src_pm = mix(col, vec3<f32>(1.0), sparkle * 0.65) * a;
                 src_a = a;
             }

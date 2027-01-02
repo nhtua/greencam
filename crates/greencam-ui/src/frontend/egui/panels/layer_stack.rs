@@ -553,37 +553,52 @@ fn look_header(
         let mut commit = false;
         let mut cancel = false;
         let mut can_save = false;
-        elevated_card(ui, theme::spacing::SM, false, |ui| {
-            ui.spacing_mut().item_spacing.y = theme::spacing::XS;
-            ui.horizontal(|ui| {
+        elevated_card(ui, theme::spacing::MD, false, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = theme::spacing::SM;
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = theme::spacing::XS;
                 ui.label(
                     RichText::new(strings.get(StrKey::LookFileNameLabel))
                         .font(theme::caption_font())
                         .color(palette.text_secondary),
                 );
-                ui.add(
-                    TextEdit::singleline(&mut buf)
-                        .desired_width(ui.available_width().max(80.0))
-                        .cursor_at_end(true),
-                );
+                sunken_well(ui, 0.0, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        TextEdit::singleline(&mut buf)
+                            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 7)))
+                            .font(theme::medium_font())
+                            .text_color(palette.text_primary)
+                            .desired_width(f32::INFINITY)
+                            .cursor_at_end(true),
+                    );
+                });
             });
+
             can_save = !buf.trim().is_empty();
-            ui.horizontal(|ui| {
-                let save_label = strings.get(StrKey::ActionSave);
-                if ui
-                    .add_enabled_ui(can_save, |ui| {
-                        tactile_capsule_button(ui, save_label, ButtonTone::Primary)
-                    })
-                    .inner
-                    .clicked()
-                {
-                    commit = true;
-                }
-                let cancel_label = strings.get(StrKey::QuitCancel);
-                if tactile_capsule_button(ui, cancel_label, ButtonTone::Secondary).clicked() {
-                    cancel = true;
-                }
-            });
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 32.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = theme::spacing::SM;
+                    let save_label = strings.get(StrKey::ActionSave);
+                    if ui
+                        .add_enabled_ui(can_save, |ui| {
+                            tactile_button(ui, save_label, ButtonTone::Primary)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        commit = true;
+                    }
+                    let cancel_label = strings.get(StrKey::QuitCancel);
+                    if tactile_button(ui, cancel_label, ButtonTone::Secondary).clicked() {
+                        cancel = true;
+                    }
+                },
+            );
         });
         let enter = ui.ctx().input(|i| {
             i.events.iter().any(|e| {
