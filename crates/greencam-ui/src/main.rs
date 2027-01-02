@@ -16,7 +16,7 @@ use greencam_ui::app::persistence::SettingsStore;
 use greencam_ui::frontend::egui::window::{EguiAppRunner, RunOptions};
 
 const USAGE: &str = "\
-GreenCam Studio — desktop virtual-camera studio
+GreenCam OSS — desktop virtual-camera studio
 
 USAGE:
     greencam [OPTIONS]

@@ -109,9 +109,9 @@ use greencam_io::{RawCaptureFormat, SetupEvent, SetupResult};
 use greencam_plugin::manifest::PluginManifest;
 
 /// Window title for a clean Look draft.
-const TITLE_CLEAN: &str = "GreenCam Studio";
+const TITLE_CLEAN: &str = "GreenCam OSS";
 /// Window title for a dirty Look draft (ui-ux §4.6: dirty `*` in the title).
-const TITLE_DIRTY: &str = "GreenCam Studio *";
+const TITLE_DIRTY: &str = "GreenCam OSS *";
 /// AccessKit root label for a dirty draft (ui-ux §4.6, verbatim).
 const A11Y_TITLE_DIRTY: &str = "Studio, unsaved changes";
 
@@ -186,6 +186,8 @@ pub enum AppEvent {
     GifDownloadedListLoaded(Vec<crate::app::giphy::DownloadedGif>),
     /// User clicked an action on the OS system tray / menu bar icon.
     Tray(greencam_io::shell::TrayEvent),
+    /// User activated a native Studio menu-bar command.
+    ShellCommand(greencam_io::shell::ShellCommand),
 }
 
 impl From<egui_winit::accesskit_winit::Event> for AppEvent {
@@ -261,6 +263,7 @@ pub struct PassState {
 pub struct EguiBackend {
     renderer: EguiWgpu31Renderer,
     pass: Arc<Mutex<PassState>>,
+    clear_color: wgpu::Color,
     /// One-shot guard: the frozen backend contract is infallible, so any
     /// `RendererError` is logged once instead of spamming every frame.
     error_logged: bool,
@@ -272,8 +275,15 @@ impl EguiBackend {
         Self {
             renderer,
             pass,
+            clear_color: clear_color(),
             error_logged: false,
         }
+    }
+
+    /// Update the swapchain clear color (transparent when translucent
+    /// vibrancy compositing is active, opaque `bg_window` otherwise).
+    pub fn set_clear_color(&mut self, color: wgpu::Color) {
+        self.clear_color = color;
     }
 
     /// One-shot guard: the frozen backend contract is infallible, so any
@@ -326,7 +336,7 @@ impl UiRendererBackend for EguiBackend {
         }
         let encoded = self
             .renderer
-            .encode(encoder, target, &paint_jobs, &screen, clear_color());
+            .encode(encoder, target, &paint_jobs, &screen, self.clear_color);
         self.log_render_error(encoded);
     }
 
@@ -341,16 +351,34 @@ impl UiRendererBackend for EguiBackend {
     }
 }
 
-/// Viewport clear color: the Studio Dark viewport background (theme token),
-/// shown behind the preview quad until the first frame lands.
-fn clear_color() -> wgpu::Color {
-    let c = theme::BG_VIEWPORT;
+/// Convert an `egui::Color32` to a `wgpu::Color` for swapchain clears.
+fn wgpu_color_from_color32(c: egui::Color32) -> wgpu::Color {
     wgpu::Color {
         r: f64::from(c.r()) / 255.0,
         g: f64::from(c.g()) / 255.0,
         b: f64::from(c.b()) / 255.0,
         a: f64::from(c.a()) / 255.0,
     }
+}
+
+/// Resolve the user's [`AppearanceMode`] preference against the OS polarity.
+fn resolve_is_dark(
+    mode: crate::app::AppearanceMode,
+    os: greencam_io::shell::SystemAppearance,
+) -> bool {
+    match mode {
+        crate::app::AppearanceMode::System => {
+            matches!(os, greencam_io::shell::SystemAppearance::Dark)
+        }
+        crate::app::AppearanceMode::Light => false,
+        crate::app::AppearanceMode::Dark => true,
+    }
+}
+
+/// Viewport clear color: the Studio Dark viewport background (theme token),
+/// shown behind the preview quad until the first frame lands.
+fn clear_color() -> wgpu::Color {
+    wgpu_color_from_color32(theme::BG_VIEWPORT)
 }
 
 // ---------------------------------------------------------------------------
@@ -1041,6 +1069,14 @@ struct Studio {
     hidden_to_tray: bool,
     /// Active OS tray / menu bar handle (`None` when the host has no tray).
     tray: Option<greencam_io::shell::TrayHandle>,
+    /// Last OS accessibility display flags applied to the theme/chrome.
+    a11y: greencam_io::shell::SystemAccessibility,
+    /// Last native chrome metrics returned by `apply_window_chrome`.
+    chrome_metrics: greencam_io::shell::WindowChromeMetrics,
+    /// Last `AppearanceMode` preference applied to theme/chrome.
+    last_appearance_mode: crate::app::AppearanceMode,
+    /// Last tray menu snapshot sent to `TrayHandle::update_state`.
+    last_tray_state: Option<greencam_io::shell::TrayQuickState>,
     /// Transient floating notice shown for tray actions (hide-to-tray / camera busy).
     tray_toast: Option<TrayToast>,
     /// Whether the app was launched with `--mock` (used when re-enabling camera from tray).
@@ -1127,7 +1163,10 @@ impl ApplicationHandler<AppEvent> for EguiAppRunner {
         };
         // Once (`opts` is taken above), before startup so Cmd+Q works while it
         // runs: Quit -> `CloseRequested` -> unsaved-Look check (M8 spec §6.3).
-        greencam_io::shell::install_app_menu("GreenCam");
+        let menu_proxy = proxy.clone();
+        greencam_io::shell::install_studio_menus("GreenCam OSS", move |cmd| {
+            let _ = menu_proxy.send_event(AppEvent::ShellCommand(cmd));
+        });
         match Studio::startup(opts, event_loop, proxy) {
             Ok(studio) => self.studio = Some(studio),
             Err(err) => {
@@ -1481,6 +1520,14 @@ impl Studio {
         let req = initial_capture_req(&prefs, opts.mock);
 
         // 1. Hidden window.
+        let a11y = greencam_io::shell::query_system_accessibility();
+        let os_appearance = greencam_io::shell::query_system_appearance();
+        let is_dark = resolve_is_dark(prefs.appearance, os_appearance);
+        let chrome_appearance = if is_dark {
+            greencam_io::shell::SystemAppearance::Dark
+        } else {
+            greencam_io::shell::SystemAppearance::Light
+        };
         let mut attrs = WindowAttributes::default()
             .with_title(TITLE_CLEAN)
             .with_visible(false);
@@ -1493,10 +1540,17 @@ impl Studio {
             .primary_monitor()
             .map(|m| m.size().to_logical::<f64>(m.scale_factor()));
         let attrs = attrs.with_inner_size(initial_window_size(saved_initial_size(&prefs), monitor));
+        let attrs =
+            greencam_io::shell::configure_window_attributes(attrs, a11y.reduce_transparency);
         let window: Arc<Window> = Arc::new(
             event_loop
                 .create_window(attrs)
                 .map_err(|err| format!("window creation failed: {err}"))?,
+        );
+        let chrome_metrics = greencam_io::shell::apply_window_chrome(
+            window.as_ref(),
+            chrome_appearance,
+            a11y.reduce_transparency,
         );
 
         // 2. Display-handle instance.
@@ -1573,23 +1627,40 @@ impl Studio {
                 .map(|s| Box::new(WgpuSurfaceApi::new(s)) as Box<dyn SurfaceApi>)
                 .map_err(|err| PresenterError::SurfaceCreation(err.to_string()))
         });
+        let prefer_translucent = chrome_metrics.supports_vibrancy && !a11y.reduce_transparency;
         let mut presenter = PreviewPresenter::new(device.clone(), queue.clone(), Some(factory));
         presenter
-            .attach_surface(
+            .attach_surface_with_alpha(
                 Box::new(WgpuSurfaceApi::new(surface)),
                 &caps,
                 (size.width, size.height),
+                prefer_translucent,
             )
             .map_err(|err| format!("surface configure failed: {err}"))?;
 
         let format = presenter.surface_format();
         let pass = Arc::new(Mutex::new(PassState::default()));
         let renderer = EguiWgpu31Renderer::new(&device, &queue, format);
-        let backend = EguiBackend::new(renderer, Arc::clone(&pass));
+        let mut backend = EguiBackend::new(renderer, Arc::clone(&pass));
+        let init_palette = if is_dark {
+            theme::ThemePalette::dark()
+        } else {
+            theme::ThemePalette::light()
+        };
+        let init_clear = if chrome_metrics.supports_vibrancy
+            && !a11y.reduce_transparency
+            && presenter.is_translucent()
+        {
+            wgpu::Color::TRANSPARENT
+        } else {
+            wgpu_color_from_color32(init_palette.bg_window)
+        };
+        backend.set_clear_color(init_clear);
 
         // 7. egui context + egui-winit state + AccessKit.
         let ctx = egui::Context::default();
-        theme::apply(&ctx);
+        theme::install_fonts(&ctx);
+        theme::apply_theme(&ctx, is_dark, a11y.reduce_transparency, a11y.reduce_motion);
         // Finding 11: record egui's ACTUAL repaint deadline so
         // [`Studio::set_wait_until`] honors it instead of collapsing every
         // pending repaint to "now" — an immediate request records `now` (the
@@ -1649,6 +1720,10 @@ impl Studio {
             occluded: false,
             hidden_to_tray: false,
             tray: None,
+            a11y,
+            chrome_metrics,
+            last_appearance_mode: prefs.appearance,
+            last_tray_state: None,
             tray_toast: None,
             mock: opts.mock,
             camera_enabled: true,
@@ -1683,6 +1758,8 @@ impl Studio {
 
         // Bind the preview slots up front (TDR/resize rebind them later),
         // enumerate devices/sinks, then show the window.
+        studio.frontend.shell.titlebar_leading_inset_pts =
+            chrome_metrics.titlebar_leading_inset_pts;
         let _ = studio.rebind_preview_slots();
         studio.reprobe();
         window.set_visible(true);
@@ -1694,9 +1771,10 @@ impl Studio {
         // while `[x]` / `Cmd+W` hides to the menu bar.
         if let Some(icon_data) = tray_icon_data {
             let tray_proxy = studio.proxy.clone();
-            studio.tray = greencam_io::shell::install_tray("GreenCam", icon_data, move |ev| {
+            studio.tray = greencam_io::shell::install_tray("GreenCam OSS", icon_data, move |ev| {
                 let _ = tray_proxy.send_event(AppEvent::Tray(ev));
             });
+            studio.sync_tray_state();
         }
         Ok(studio)
     }
@@ -1817,11 +1895,17 @@ impl Studio {
             WindowEvent::Focused(focused) => {
                 let regained = focused && !self.focused;
                 self.focused = focused;
-                if regained && matches!(self.last_sink_state, SinkState::NeedsSystemInstall { .. })
-                {
-                    self.reprobe();
+                if regained {
+                    self.sync_appearance_and_chrome();
+                    if matches!(self.last_sink_state, SinkState::NeedsSystemInstall { .. }) {
+                        self.reprobe();
+                    }
                 }
                 self.update_attention();
+            }
+            WindowEvent::ThemeChanged(_) => {
+                self.sync_appearance_and_chrome();
+                self.ctx.request_repaint();
             }
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
@@ -2241,6 +2325,22 @@ impl Studio {
                     }
                 }
             }
+            AppEvent::Tray(greencam_io::shell::TrayEvent::ToggleOutput) => {
+                self.toggle_output_from_tray();
+            }
+            AppEvent::Tray(greencam_io::shell::TrayEvent::SelectLook(name)) => {
+                self.apply_commands(
+                    vec![UiCommand::Look(crate::app::command::LookAction::Load {
+                        name,
+                    })],
+                    event_loop,
+                );
+                self.sync_tray_state();
+                self.ctx.request_repaint();
+            }
+            AppEvent::ShellCommand(cmd) => {
+                self.handle_shell_command(cmd, event_loop);
+            }
         }
     }
 
@@ -2446,14 +2546,20 @@ impl Studio {
         // Finding F14: UI CPU delta = view-model build + egui pass +
         // tessellation (`05` §9), measured around the UI boundary.
         let ui_start = Instant::now();
-        let (vm, ui_scale, mirror_preview, mirror_output) = self.frontend.with_controller(|ctrl| {
-            (
-                ctrl.build_view_model(now_ms),
-                ctrl.prefs().ui_scale,
-                ctrl.prefs().mirror_preview,
-                ctrl.mirror_output(),
-            )
-        });
+        let (vm, ui_scale, mirror_preview, mirror_output, appearance_mode) =
+            self.frontend.with_controller(|ctrl| {
+                (
+                    ctrl.build_view_model(now_ms),
+                    ctrl.prefs().ui_scale,
+                    ctrl.prefs().mirror_preview,
+                    ctrl.mirror_output(),
+                    ctrl.prefs().appearance,
+                )
+            });
+        if appearance_mode != self.last_appearance_mode {
+            self.sync_appearance_and_chrome();
+        }
+        self.sync_tray_state();
         self.ctx.set_zoom_factor(ui_scale);
         // The compositor mirrors the source into TargetA/B whenever either
         // mirror flag is enabled so plugins and future AI operate on the
@@ -3119,7 +3225,17 @@ impl Studio {
     /// after hiding to tray on Wayland (keeping the running pipeline, GPU
     /// device/queue, controller, and `egui::Context` intact).
     fn recreate_main_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        let dirty = self.frontend.with_controller(|ctrl| ctrl.is_dirty());
+        let (dirty, appearance_mode) = self
+            .frontend
+            .with_controller(|ctrl| (ctrl.is_dirty(), ctrl.prefs().appearance));
+        let a11y = greencam_io::shell::query_system_accessibility();
+        let os_appearance = greencam_io::shell::query_system_appearance();
+        let is_dark = resolve_is_dark(appearance_mode, os_appearance);
+        let chrome_appearance = if is_dark {
+            greencam_io::shell::SystemAppearance::Dark
+        } else {
+            greencam_io::shell::SystemAppearance::Light
+        };
         let saved_size = self
             .hidden_window_size
             .filter(|s| s[0] > 0 && s[1] > 0)
@@ -3138,10 +3254,17 @@ impl Studio {
         if let Some((icon, _)) = load_app_icon() {
             attrs = attrs.with_window_icon(Some(icon));
         }
+        let attrs =
+            greencam_io::shell::configure_window_attributes(attrs, a11y.reduce_transparency);
         let window: Arc<Window> = Arc::new(
             event_loop
                 .create_window(attrs)
                 .map_err(|err| format!("window creation failed: {err}"))?,
+        );
+        let chrome_metrics = greencam_io::shell::apply_window_chrome(
+            window.as_ref(),
+            chrome_appearance,
+            a11y.reduce_transparency,
         );
 
         let (instance, adapter, device, queue) = self.port.with(|p| {
@@ -3167,18 +3290,21 @@ impl Studio {
                 .map(|s| Box::new(WgpuSurfaceApi::new(s)) as Box<dyn SurfaceApi>)
                 .map_err(|err| PresenterError::SurfaceCreation(err.to_string()))
         });
+        let prefer_translucent = chrome_metrics.supports_vibrancy && !a11y.reduce_transparency;
         self.presenter.set_surface_factory(Some(factory));
         self.presenter
-            .attach_surface(
+            .attach_surface_with_alpha(
                 Box::new(WgpuSurfaceApi::new(surface)),
                 &caps,
                 (size.width, size.height),
+                prefer_translucent,
             )
             .map_err(|err| format!("surface configure failed: {err}"))?;
         if self.presenter.surface_format() != prev_format {
             self.backend
                 .rebuild_on_device_lost(&device, &queue, self.presenter.surface_format());
         }
+        self.apply_resolved_chrome(appearance_mode, is_dark, a11y, chrome_metrics);
 
         let mut winit_state = egui_winit::State::new(
             self.ctx.clone(),
@@ -3445,8 +3571,240 @@ impl Studio {
                     self.frontend.open_system_setup(diagnose_system_deps());
                     self.ctx.request_repaint();
                 }
+                AppEffect::DragWindow => {
+                    if let Some(window) = self.window.as_ref() {
+                        let _ = window.drag_window();
+                    }
+                }
+                AppEffect::ToggleWindowZoom => {
+                    if let Some(window) = self.window.as_ref() {
+                        window.set_maximized(!window.is_maximized());
+                    }
+                }
             }
         }
+    }
+
+    /// Re-query OS appearance and accessibility preferences, reapply native
+    /// window chrome, resolve the dual-polarity theme, and update swapchain
+    /// clear color (transparent only when vibrancy + PreMultiplied are active).
+    fn sync_appearance_and_chrome(&mut self) {
+        let mode = self
+            .frontend
+            .with_controller(|ctrl| ctrl.prefs().appearance);
+        let os_appearance = greencam_io::shell::query_system_appearance();
+        let a11y = greencam_io::shell::query_system_accessibility();
+        let is_dark = resolve_is_dark(mode, os_appearance);
+        let chrome_appearance = if is_dark {
+            greencam_io::shell::SystemAppearance::Dark
+        } else {
+            greencam_io::shell::SystemAppearance::Light
+        };
+        let metrics = if let Some(window) = self.window.as_ref() {
+            greencam_io::shell::apply_window_chrome(
+                window.as_ref(),
+                chrome_appearance,
+                a11y.reduce_transparency,
+            )
+        } else {
+            self.chrome_metrics
+        };
+        self.apply_resolved_chrome(mode, is_dark, a11y, metrics);
+    }
+
+    fn apply_resolved_chrome(
+        &mut self,
+        mode: crate::app::AppearanceMode,
+        is_dark: bool,
+        a11y: greencam_io::shell::SystemAccessibility,
+        metrics: greencam_io::shell::WindowChromeMetrics,
+    ) {
+        self.last_appearance_mode = mode;
+        self.a11y = a11y;
+        self.chrome_metrics = metrics;
+        self.frontend.shell.titlebar_leading_inset_pts = metrics.titlebar_leading_inset_pts;
+        theme::apply_theme(
+            &self.ctx,
+            is_dark,
+            a11y.reduce_transparency,
+            a11y.reduce_motion,
+        );
+        let palette = if is_dark {
+            theme::ThemePalette::dark()
+        } else {
+            theme::ThemePalette::light()
+        };
+        let translucent = metrics.supports_vibrancy
+            && !a11y.reduce_transparency
+            && self.presenter.is_translucent();
+        let clear = if translucent {
+            wgpu::Color::TRANSPARENT
+        } else {
+            wgpu_color_from_color32(palette.bg_window)
+        };
+        self.backend.set_clear_color(clear);
+    }
+
+    /// Push live state to the OS tray menu only when it changes.
+    fn sync_tray_state(&mut self) {
+        let Some(tray) = self.tray.as_ref() else {
+            return;
+        };
+        let (active_look, saved_looks, output_active) = self.frontend.with_controller(|ctrl| {
+            let active = ctrl.look_name().to_owned();
+            let saved = ctrl.list_looks().unwrap_or_default();
+            let live = ctrl.preview_window_live() || ctrl.active_sink().is_some();
+            (active, saved, live)
+        });
+        let status_label = match &self.last_sink_state {
+            SinkState::Ready if output_active => "Live".to_owned(),
+            SinkState::Ready => "Ready".to_owned(),
+            SinkState::NeedsSystemInstall { .. } => "Setup required".to_owned(),
+            SinkState::PermissionDenied { .. } => "Permission denied".to_owned(),
+            SinkState::DeviceBusy => "Busy".to_owned(),
+            SinkState::DeviceLost => "Device lost".to_owned(),
+            SinkState::ProducerNotConnected => "Not connected".to_owned(),
+            SinkState::GpuDeviceLost => "GPU lost".to_owned(),
+        };
+        let state = greencam_io::shell::TrayQuickState {
+            status_label,
+            camera_enabled: self.camera_enabled,
+            output_active,
+            active_look,
+            saved_looks,
+        };
+        if self.last_tray_state.as_ref() != Some(&state) {
+            tray.update_state(&state);
+            self.last_tray_state = Some(state);
+        }
+    }
+
+    /// Toggle virtual-camera output (or preview popup) from tray / menu bar.
+    fn toggle_output_from_tray(&mut self) {
+        let is_live = self
+            .frontend
+            .with_controller(|ctrl| ctrl.preview_window_live() || ctrl.active_sink().is_some());
+        if is_live {
+            let preview_live = self
+                .frontend
+                .with_controller(|ctrl| ctrl.preview_window_live());
+            if preview_live {
+                self.frontend
+                    .with_controller(|ctrl| ctrl.set_preview_window_live(false));
+                self.close_preview_window();
+            } else {
+                self.port.with(|p| p.send_output_cmd(OutputCmd::Stop));
+            }
+        } else {
+            let (sink_id, resolution, orientation) = self.frontend.with_controller(|ctrl| {
+                (
+                    ctrl.prefs().sink_id.clone(),
+                    ctrl.prefs().output_resolution,
+                    ctrl.output_orientation(),
+                )
+            });
+            if let Some(sink_id) = sink_id
+                .as_deref()
+                .filter(|id| *id != greencam_io::host::PREVIEW_SINK_ID)
+            {
+                let layout = StudioShell::output_preset_layout(resolution, orientation);
+                self.port.with(|p| {
+                    p.send_output_cmd(OutputCmd::Start {
+                        sink_id: sink_id.to_owned(),
+                        layout,
+                    });
+                });
+                self.frontend
+                    .with_controller(|ctrl| ctrl.note_activation_requested());
+            } else {
+                self.frontend
+                    .with_controller(|ctrl| ctrl.set_preview_window_live(true));
+                self.ctx.request_repaint();
+            }
+        }
+        self.sync_tray_state();
+        self.ctx.request_repaint();
+    }
+
+    /// Handle native Studio menu-bar commands (`greencam_io::shell::ShellCommand`).
+    fn handle_shell_command(
+        &mut self,
+        cmd: greencam_io::shell::ShellCommand,
+        event_loop: &ActiveEventLoop,
+    ) {
+        use greencam_io::shell::ShellCommand;
+        match cmd {
+            ShellCommand::Settings => {
+                self.frontend.shell.region = crate::frontend::egui::panels::StudioRegion::IoBar;
+            }
+            ShellCommand::SaveLook => {
+                let name = self
+                    .frontend
+                    .with_controller(|ctrl| ctrl.look_name().to_owned());
+                if name == crate::app::persistence::DEFAULT_LOOK {
+                    self.frontend.shell.layer_stack.look_edit = Some(
+                        crate::frontend::egui::panels::layer_stack::LookEdit::SaveAs {
+                            buf: String::new(),
+                        },
+                    );
+                } else {
+                    self.apply_commands(
+                        vec![UiCommand::Look(crate::app::command::LookAction::Save {
+                            name,
+                        })],
+                        event_loop,
+                    );
+                }
+            }
+            ShellCommand::SaveLookAs => {
+                self.frontend.shell.layer_stack.look_edit = Some(
+                    crate::frontend::egui::panels::layer_stack::LookEdit::SaveAs {
+                        buf: String::new(),
+                    },
+                );
+            }
+            ShellCommand::RevertLook => {
+                self.apply_commands(
+                    vec![UiCommand::Look(crate::app::command::LookAction::Revert)],
+                    event_loop,
+                );
+            }
+            ShellCommand::AddLayer | ShellCommand::OpenPluginManager => {
+                self.frontend
+                    .shell
+                    .plugin_manager_modal
+                    .open_on(Some(crate::app::command::PluginManagerTab::Installed));
+            }
+            ShellCommand::ToggleOutput => {
+                self.toggle_output_from_tray();
+            }
+            ShellCommand::ToggleDiagnostics => {
+                self.frontend.with_controller(|ctrl| {
+                    let mut prefs = ctrl.prefs().clone();
+                    prefs.diagnostics_open = !prefs.diagnostics_open;
+                    let _ = ctrl.apply_device_prefs(prefs);
+                });
+            }
+            ShellCommand::ToggleGuides => {
+                self.frontend.shell.viewport_guides = !self.frontend.shell.viewport_guides;
+            }
+            ShellCommand::FitWindow => {
+                if let Some(req) = self.frontend.window_lock_geometry() {
+                    if let Some(applied) = self.apply_window_lock(&req, event_loop) {
+                        let _ = self.apply_immediate_resize(applied);
+                    }
+                }
+            }
+            ShellCommand::OpenModelManager => {
+                self.frontend.shell.model_manager_modal.open_for(None);
+            }
+            ShellCommand::OpenHelp => {
+                self.ctx.open_url(egui::OpenUrl::new_tab(
+                    "https://github.com/nhtua/greencam/issues",
+                ));
+            }
+        }
+        self.ctx.request_repaint();
     }
 
     /// Apply frozen commands directly (picker results fed back off-tick).
@@ -4079,8 +4437,7 @@ fn initial_window_lock_geometry(prefs: &DeviceViewPrefs, logical_width: f32) -> 
     const NARROW_GUTTER_PTS: f32 = 28.0;
 
     let layout = ShellLayout::from_width(logical_width);
-    let left_w = prefs.rail_widths[0].clamp(240, 360) as f32;
-    let right_w = prefs.rail_widths[1].clamp(260, 400) as f32;
+    let (left_w, right_w) = StudioShell::rail_widths(layout, prefs);
     let chrome_w_pts = match layout {
         ShellLayout::Wide | ShellLayout::Standard => left_w + right_w,
         ShellLayout::Compact => right_w,
@@ -5249,7 +5606,7 @@ mod tests {
         };
         let req = initial_window_lock_geometry(&prefs, 1600.0);
         assert_eq!(req.chrome_w_pts, 650.0);
-        assert_eq!(req.chrome_h_pts, 324.0);
+        assert_eq!(req.chrome_h_pts, 370.0);
         assert_eq!(req.output_aspect_px, (1920, 1080));
     }
 
@@ -5258,7 +5615,7 @@ mod tests {
         let prefs = DeviceViewPrefs::default();
         let req = initial_window_lock_geometry(&prefs, 800.0);
         assert_eq!(req.chrome_w_pts, 28.0);
-        assert_eq!(req.chrome_h_pts, 104.0);
+        assert_eq!(req.chrome_h_pts, 114.0);
         assert_eq!(req.output_aspect_px, (1920, 1080));
     }
 

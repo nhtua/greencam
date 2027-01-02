@@ -111,6 +111,22 @@ impl From<io::Error> for SettingsError {
     }
 }
 
+/// User-selected appearance polarity preference (`settings.toml`, additive
+/// in schema v1).
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum AppearanceMode {
+    /// Follow the host OS light/dark appearance.
+    #[default]
+    System,
+    /// Force Quiet Broadcast Desk Light polarity.
+    Light,
+    /// Force Soft Smoked Glass Dark polarity.
+    Dark,
+}
+
 /// Device & View preferences (ui-ux §3): applied immediately, persisted
 /// off-cadence to `settings.toml`, **never** dirty-tracked. Field semantics
 /// are owned by the controller (Task 6); the store only round-trips them.
@@ -166,6 +182,9 @@ pub struct DeviceViewPrefs {
     /// Release tag dismissed by the user (e.g. `"v2.4.0"`), hiding the banner
     /// until a newer tag is published.
     pub dismissed_update_tag: Option<String>,
+    /// Appearance polarity preference (`System`, `Light`, `Dark`).
+    #[serde(default)]
+    pub appearance: AppearanceMode,
 }
 
 /// Default model: the small catalog model. Until it is installed, loading
@@ -196,6 +215,7 @@ impl Default for DeviceViewPrefs {
             check_for_updates: true,
             last_update_check_unix: None,
             dismissed_update_tag: None,
+            appearance: AppearanceMode::default(),
         }
     }
 }
@@ -248,6 +268,8 @@ impl<'de> Deserialize<'de> for DeviceViewPrefs {
             last_update_check_unix: Option<u64>,
             #[serde(default)]
             dismissed_update_tag: Option<String>,
+            #[serde(default)]
+            appearance: AppearanceMode,
         }
         let wire = Wire::deserialize(deserializer)?;
         Ok(Self {
@@ -272,6 +294,7 @@ impl<'de> Deserialize<'de> for DeviceViewPrefs {
             check_for_updates: wire.check_for_updates,
             last_update_check_unix: wire.last_update_check_unix,
             dismissed_update_tag: wire.dismissed_update_tag,
+            appearance: wire.appearance,
         })
     }
 }
@@ -1353,5 +1376,38 @@ mod tests {
         assert!(prefs.mirror_preview);
         let look: LookFile = toml::from_str("name = \"Default\"\n").expect("default look");
         assert!(look.mirror_output);
+    }
+
+    #[test]
+    fn appearance_mode_legacy_default_and_round_trip() {
+        let tmp = TempDir::new("appearance-mode");
+        let store = SettingsStore::with_root(tmp.path());
+
+        // Legacy schema v1 file without `appearance` loads as `System`.
+        fs::write(
+            store.settings_path(),
+            "schema_version = 1\n[prefs]\ncapture_fps = 60\n",
+        )
+        .expect("write legacy settings");
+        let (loaded, issue) = store.load_settings();
+        assert_eq!(issue, None);
+        assert_eq!(loaded.appearance, AppearanceMode::System);
+        assert_eq!(loaded.capture_fps, 60);
+
+        // Round-trip `Light` and `Dark`.
+        for mode in [
+            AppearanceMode::Light,
+            AppearanceMode::Dark,
+            AppearanceMode::System,
+        ] {
+            let prefs = DeviceViewPrefs {
+                appearance: mode,
+                ..DeviceViewPrefs::default()
+            };
+            store.save_settings(&prefs).expect("save appearance");
+            let (rt, issue) = store.load_settings();
+            assert_eq!(issue, None);
+            assert_eq!(rt.appearance, mode);
+        }
     }
 }

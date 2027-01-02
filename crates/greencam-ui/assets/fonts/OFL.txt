@@ -1,0 +1,12 @@
+SIL Open Font License 1.1 (OFL-1.1)
+
+This directory contains static unmodified font binaries licensed under the
+SIL Open Font License, Version 1.1 (https://openfontlicense.org):
+
+- OpenSans-Regular.ttf, OpenSans-Medium.ttf, OpenSans-SemiBold.ttf
+  Copyright 2020 The Open Sans Project Authors (https://github.com/googlefonts/opensans)
+  Licensed under SIL Open Font License 1.1.
+
+- NotoSansMono-Medium.ttf
+  Copyright 2015-2022 Google LLC (Noto Project Authors, https://github.com/notofonts/latin-greek-cyrillic)
+  Licensed under SIL Open Font License 1.1.

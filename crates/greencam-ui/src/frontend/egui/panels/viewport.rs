@@ -1,13 +1,16 @@
 //! Live Viewport Stage (M5 plan Task 9;
-//! [`ui-ux.md`](../../../../../../docs/modules/m5-desktop-ui/ui-ux.md) §4.4):
-//! the dedicated 28 px Viewport Toolbar (cadence pill, `Guides`, `Compare
-//! (\)`) above the video well, the zero-copy `TextureId::User` video well
-//! with AccessKit role/name, the generic [`ViewportGizmo`] interactive
-//! overlay (foreground-first select, drag-move, 4 aspect-locked corner
-//! handles with `Shift` unlock, keyboard nudge, mirror-aware deltas — all
-//! geometry via [`crate::app::viewport_math`], zero GPU passes, zero
-//! `plugin_id` hardcoding), the divergent-mirror caption, and the
-//! connecting / no-camera placeholders.
+//! [`ui-ux.md`](../../../../../../docs/modules/m5-desktop-ui/ui-ux.md) §4.4;
+//! 2027 redesign TD-5 & TD-7):
+//! the recessed pure-black rounded stage container (`14 pt` radius, `16 pt`
+//! opaque `bg_window` breathing margin) with floating dark translucent HUD
+//! pill capsules tucked inside the top edge (`fps · ms · res` mono pill on
+//! the left; `Guides` and `Compare (\)` pills on the right), the zero-copy
+//! `TextureId::User` video well with AccessKit role/name, the generic
+//! [`ViewportGizmo`] interactive overlay (foreground-first select, drag-move,
+//! 4 aspect-locked corner handles with `Shift` unlock, keyboard nudge,
+//! mirror-aware deltas — all geometry via [`crate::app::viewport_math`],
+//! zero GPU passes, zero `plugin_id` hardcoding), the divergent-mirror
+//! caption, and the connecting / no-camera placeholders.
 //!
 //! Pure presentation: gizmos come from `&UiViewModel`, mirror state from the
 //! shell-supplied [`ViewportCtx`], and every mutation leaves as frozen
@@ -29,9 +32,17 @@ pub const VIEWPORT_TOOLBAR_HEIGHT: f32 = 28.0;
 /// Outer breathing room around the rounded viewport container.
 pub const VIEWPORT_CONTAINER_MARGIN: f32 = 16.0;
 /// Corner radius applied to the viewport container and all inner elements.
-pub const VIEWPORT_CORNER_RADIUS: f32 = 10.0;
-/// Solid black backdrop inside the viewport container.
+pub const VIEWPORT_CORNER_RADIUS: f32 = 14.0;
+/// Solid black backdrop inside the viewport container (asserted by tests;
+/// runtime reads `palette.bg_viewport`).
+#[cfg(test)]
 const VIEWPORT_CONTAINER_BG: egui::Color32 = egui::Color32::BLACK;
+/// Inset from the black stage container's top/left/right edges to the floating HUD pills.
+const HUD_INSET: f32 = theme::spacing::MD;
+/// Floating HUD pill capsule height (matches `MIN_HIT_TARGET` = 28 pt; radius = 14 pt).
+const HUD_PILL_HEIGHT: f32 = theme::MIN_HIT_TARGET;
+/// Horizontal padding inside floating HUD pill capsules.
+const HUD_PILL_PAD_X: f32 = 12.0;
 
 /// Corner-handle hit size in logical pixels (ui-ux §4.4: `8×8 px` handles;
 /// converted to normalized output units against the well width).
@@ -161,8 +172,9 @@ struct GizmoDrag {
     last_uv: [f32; 2],
 }
 
-/// Render the viewport stage into `ui` (toolbar row + video well + gizmo
-/// overlay). Appends commands/intents to `out`; returns the well rect.
+/// Render the viewport stage into `ui` (opaque stage margin + pure-black
+/// container + video well + gizmo overlay + floating HUD pills). Appends
+/// commands/intents to `out`; returns the well rect.
 pub fn viewport(
     ui: &mut egui::Ui,
     strings: &StringTable,
@@ -171,44 +183,50 @@ pub fn viewport(
     out: &mut PanelOut,
 ) -> ViewportOutput {
     let outer_rect = ui.available_rect_before_wrap();
+    let palette = theme::palette_for(ui.ctx());
+    // Explicitly paint `palette.bg_window` behind the stage container so
+    // translucent main-window clears never bleed through the 16 pt margin.
+    ui.painter_at(outer_rect)
+        .rect_filled(outer_rect, 0.0, palette.bg_window);
+
     let container_rect = outer_rect.shrink(VIEWPORT_CONTAINER_MARGIN);
     let (well_rect, stage_rect, reopen_wifi_setup) = if container_rect.width() > 2.0
         && container_rect.height() > 2.0
     {
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(container_rect));
-        viewport_toolbar(&mut inner, strings, ctx, out);
         let (well_rect, stage_rect, response, reopen_wifi_setup) =
-            video_well(&mut inner, strings, vm, ctx, out);
+            video_well(&mut inner, strings, vm, ctx, &palette, out);
         let mirrored = display_mirrored(ctx.mirror_preview, ctx.mirror_output, ctx.compare_hold);
         if let Some(rect) = well_rect {
             gizmo_overlay(&mut inner, strings, vm, rect, mirrored, response, out);
         }
-        // Clip inner toolbar, camera texture, guides, and letterbox to the
-        // container's rounded corners using the window backdrop color (`BG_VIEWPORT`),
-        // not `ui.visuals().panel_fill` (which is a lighter default gray).
+        floating_hud(&mut inner, container_rect, strings, ctx, &palette, out);
+        // Clip inner camera texture, guides, gizmos, letterbox, and floating
+        // HUD capsules to the container's rounded corners using the window
+        // backdrop color (`palette.bg_window`).
         let overlay = ui.painter_at(outer_rect);
         paint_rounded_corner_cutouts(
             &overlay,
             container_rect,
             VIEWPORT_CORNER_RADIUS,
-            theme::BG_VIEWPORT,
+            palette.bg_window,
         );
         let hairline = theme::physical_hairline(1.0, ui.ctx().pixels_per_point());
         overlay.rect_stroke(
             container_rect,
             VIEWPORT_CORNER_RADIUS,
-            egui::Stroke::new(hairline, theme::BORDER_SUBTLE),
+            egui::Stroke::new(hairline, palette.border_subtle),
             egui::StrokeKind::Inside,
         );
         (well_rect, stage_rect, reopen_wifi_setup)
     } else {
-        viewport_toolbar(ui, strings, ctx, out);
         let (well_rect, stage_rect, response, reopen_wifi_setup) =
-            video_well(ui, strings, vm, ctx, out);
+            video_well(ui, strings, vm, ctx, &palette, out);
         let mirrored = display_mirrored(ctx.mirror_preview, ctx.mirror_output, ctx.compare_hold);
         if let Some(rect) = well_rect {
             gizmo_overlay(ui, strings, vm, rect, mirrored, response, out);
         }
+        floating_hud(ui, outer_rect, strings, ctx, &palette, out);
         (well_rect, stage_rect, reopen_wifi_setup)
     };
     ViewportOutput {
@@ -275,106 +293,261 @@ fn paint_rounded_corner_cutouts(
 }
 
 // ---------------------------------------------------------------------------
-// Toolbar (28 px)
+// Floating translucent HUD pill capsules (inside top of black stage)
 // ---------------------------------------------------------------------------
 
-fn viewport_toolbar(
-    ui: &mut egui::Ui,
-    strings: &StringTable,
-    ctx: &ViewportCtx<'_>,
-    out: &mut PanelOut,
-) {
-    let frame = egui::Frame::default()
-        .fill(theme::BG_CHROME)
-        .inner_margin(egui::vec2(theme::spacing::MD, 0.0));
-    frame.show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                cadence_pill(ui, strings, ctx.cadence);
-                let ratio = match ctx.output_orientation {
-                    greencam_core::OutputOrientation::Landscape => "16:9",
-                    greencam_core::OutputOrientation::Portrait => "9:16",
-                };
-                let meta = format!("· {ratio} · {}p", ctx.output_resolution);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(meta)
-                            .color(theme::TEXT_SECONDARY)
-                            .font(theme::mono_font()),
-                    )
-                    .truncate(),
-                );
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = theme::spacing::SM;
-                compare_button(ui, strings, out);
-                guides_toggle(ui, strings, out);
-            });
-        });
-    });
+/// Compute a floating HUD capsule fill over the always-black video stage.
+fn hud_pill_fill(base: egui::Color32, hovered: bool, active: bool) -> egui::Color32 {
+    let dark = theme::ThemePalette::dark();
+    if active {
+        egui::Color32::from_rgba_unmultiplied(
+            dark.bg_surface_active.r(),
+            dark.bg_surface_active.g(),
+            dark.bg_surface_active.b(),
+            base.a().max(0xE0),
+        )
+    } else if hovered {
+        egui::Color32::from_rgba_unmultiplied(
+            dark.bg_surface_hover.r(),
+            dark.bg_surface_hover.g(),
+            dark.bg_surface_hover.b(),
+            base.a().max(0xE0),
+        )
+    } else {
+        base
+    }
 }
 
-/// Cadence pill: `state.info.text` live readout, amber shed, muted idle.
-/// The shell owns the governor and supplies its state each frame via
-/// [`ViewportCtx::cadence`] (framework-blind numbers, keyed formatting
-/// masks only).
+/// Floating pill capsules tucked inside the top of `container_rect`: left
+/// `fps · ms · res` tabular-mono readout, right `Guides` + `Compare (\)`.
+fn floating_hud(
+    ui: &mut egui::Ui,
+    container_rect: egui::Rect,
+    strings: &StringTable,
+    ctx: &ViewportCtx<'_>,
+    palette: &theme::ThemePalette,
+    out: &mut PanelOut,
+) {
+    let hud_rect = egui::Rect::from_min_max(
+        container_rect.min + egui::vec2(HUD_INSET, HUD_INSET),
+        egui::pos2(
+            container_rect.max.x - HUD_INSET,
+            (container_rect.min.y + HUD_INSET + HUD_PILL_HEIGHT).min(container_rect.max.y),
+        ),
+    );
+    if hud_rect.width() <= 2.0 || hud_rect.height() <= 2.0 {
+        return;
+    }
+
+    // Place right-hand interactive pills first so narrow viewports never clip
+    // or overlap `Guides` / `Compare (\)`.
+    let mut hud_ui = ui.new_child(egui::UiBuilder::new().max_rect(hud_rect));
+    hud_ui.set_clip_rect(hud_rect);
+    let left_max_x = hud_ui
+        .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = theme::spacing::SM;
+            let r_cmp = compare_button(ui, strings, ctx, palette, out);
+            let r_guides = guides_toggle(ui, strings, palette, out);
+            (r_cmp.rect.left().min(r_guides.rect.left()) - theme::spacing::SM).max(hud_rect.left())
+        })
+        .inner;
+
+    let left_rect = egui::Rect::from_min_max(hud_rect.min, egui::pos2(left_max_x, hud_rect.max.y));
+    if left_rect.width() >= HUD_PILL_HEIGHT {
+        let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
+        left_ui.set_clip_rect(left_rect);
+        left_ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            cadence_pill(ui, strings, ctx, palette, left_rect.width());
+        });
+    }
+}
+
+/// Cadence pill: floating dark translucent capsule with `fps · ms · res`
+/// tabular-mono readout (or amber shed / muted idle). The shell owns the
+/// governor and supplies its state each frame via [`ViewportCtx::cadence`].
 ///
 /// UX-03: the shed warning mark (▲) is a painted vector — the glyph was a
 /// fallback box in the proportional font chain.
-fn cadence_pill(ui: &mut egui::Ui, strings: &StringTable, pill: CadencePill) {
-    let (text, color) = match pill {
-        CadencePill::Live { fps, frame_ms } => (
-            format!("{fps:.1} fps · {frame_ms:.1} ms"),
-            theme::STATE_INFO_TEXT,
-        ),
+fn cadence_pill(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    ctx: &ViewportCtx<'_>,
+    palette: &theme::ThemePalette,
+    max_width: f32,
+) {
+    let (text, color, is_live, is_shed) = match ctx.cadence {
+        CadencePill::Live { fps, frame_ms } => {
+            let ratio = match ctx.output_orientation {
+                greencam_core::OutputOrientation::Landscape => "16:9",
+                greencam_core::OutputOrientation::Portrait => "9:16",
+            };
+            let text = match ctx.source {
+                ViewportSource::Live(preview) => {
+                    format!(
+                        "{fps:.1} fps · {frame_ms:.1} ms · {}×{} · {ratio} · {}p",
+                        preview.width, preview.height, ctx.output_resolution
+                    )
+                }
+                _ => format!(
+                    "{fps:.1} fps · {frame_ms:.1} ms · {ratio} · {}p",
+                    ctx.output_resolution
+                ),
+            };
+            (text, theme::STATE_INFO_TEXT, true, false)
+        }
         CadencePill::Shed { fps } => (
             format!("{fps} fps ({})", strings.get(StrKey::CadenceShedSuffix)),
             theme::STATE_WARN_TEXT,
+            false,
+            true,
         ),
         CadencePill::Idle => (
             format!("1 fps ({})", strings.get(StrKey::CadenceIdleSuffix)),
             theme::TEXT_MUTED,
+            false,
+            false,
         ),
     };
-    ui.horizontal(|ui| {
-        if matches!(pill, CadencePill::Shed { .. }) {
-            let mark = ui
-                .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover())
-                .1;
-            theme::paint_icon(
-                &ui.painter_at(mark.rect),
-                mark.rect,
-                theme::Icon::TriangleUp,
-                color,
+
+    let lead_w = if is_live {
+        12.0
+    } else if is_shed {
+        18.0
+    } else {
+        0.0
+    };
+    let text_budget = (max_width - HUD_PILL_PAD_X * 2.0 - lead_w).max(0.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(text, theme::mono_font(), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(text_budget);
+    let galley = ui.painter().layout_job(job);
+    let width = (galley.size().x + lead_w + HUD_PILL_PAD_X * 2.0)
+        .min(max_width)
+        .max(HUD_PILL_HEIGHT);
+    let (rect, _resp) =
+        ui.allocate_exact_size(egui::vec2(width, HUD_PILL_HEIGHT), egui::Sense::hover());
+
+    if ui.is_rect_visible(rect) {
+        let radius = rect.height() * 0.5;
+        let hairline = theme::physical_hairline(1.0, ui.ctx().pixels_per_point());
+        let dark_rim = theme::ThemePalette::dark().rim_outer;
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, radius, palette.bg_video_hud);
+        painter.rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(hairline, dark_rim),
+            egui::StrokeKind::Inside,
+        );
+
+        let mut x = rect.left() + HUD_PILL_PAD_X;
+        let cy = rect.center().y;
+        if is_live {
+            painter.circle_filled(egui::pos2(x + 3.0, cy), 3.0, theme::ACCENT_SIGNAL_TEXT);
+            x += lead_w;
+        } else if is_shed {
+            let mark_rect =
+                egui::Rect::from_center_size(egui::pos2(x + 7.0, cy), egui::vec2(14.0, 14.0));
+            theme::paint_icon(&painter, mark_rect, theme::Icon::TriangleUp, color);
+            x += lead_w;
+        }
+        let text_pos = egui::pos2(x, cy - galley.size().y * 0.5);
+        painter.galley(text_pos, galley, color);
+    }
+}
+
+/// Shared floating dark translucent pill button for HUD controls (`Guides`,
+/// `Compare (\)`).
+fn hud_toggle_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    selected_a11y: Option<bool>,
+    palette: &theme::ThemePalette,
+) -> egui::Response {
+    let fg = if active {
+        theme::ACCENT_SIGNAL_TEXT
+    } else {
+        theme::TEXT_PRIMARY
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), theme::medium_font(), fg);
+    let desired = egui::vec2(
+        (galley.size().x + HUD_PILL_PAD_X * 2.0).max(theme::MIN_HIT_TARGET),
+        HUD_PILL_HEIGHT,
+    );
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let radius = rect.height() * 0.5;
+        let hairline = theme::physical_hairline(1.0, ui.ctx().pixels_per_point());
+        let fill = hud_pill_fill(palette.bg_video_hud, response.hovered(), active);
+        let rim = if active {
+            palette.accent_signal
+        } else {
+            theme::ThemePalette::dark().rim_outer
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, radius, fill);
+        painter.rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(hairline, rim),
+            egui::StrokeKind::Inside,
+        );
+        if response.has_focus() {
+            painter.rect_stroke(
+                rect.expand(1.5),
+                radius + 1.5,
+                egui::Stroke::new(2.0, palette.focus_ring),
+                egui::StrokeKind::Outside,
             );
         }
-        ui.add(
-            egui::Label::new(
-                egui::RichText::new(text)
-                    .color(color)
-                    .font(theme::mono_font()),
-            )
-            .truncate(),
+        let text_pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
         );
+        painter.galley(text_pos, galley, fg);
+    }
+    response.widget_info(|| egui::WidgetInfo {
+        typ: egui::WidgetType::Button,
+        enabled: true,
+        label: Some(label.to_owned()),
+        current_text_value: None,
+        prev_text_value: None,
+        selected: selected_a11y,
+        value: None,
+        text_selection: None,
+        hint_text: None,
     });
+    response
 }
 
 /// `Guides` toggle (rule-of-thirds + 90% title-safe vector lines). The
 /// on/off state persists in egui `UserData` under an allowlisted
 /// `Id::new` key; the shell mirrors it via [`PanelIntent`].
-fn guides_toggle(ui: &mut egui::Ui, strings: &StringTable, out: &mut PanelOut) {
+fn guides_toggle(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    palette: &theme::ThemePalette,
+    out: &mut PanelOut,
+) -> egui::Response {
     let id = guides_key();
     let guides = ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false));
-    if ui
-        .selectable_label(guides, strings.get(StrKey::ViewportGuides))
-        .changed()
-    {
+    let response = hud_toggle_pill(
+        ui,
+        strings.get(StrKey::ViewportGuides),
+        guides,
+        Some(guides),
+        palette,
+    );
+    if response.clicked() {
         let next = !guides;
         ui.ctx().data_mut(|d| d.insert_temp(id, next));
         out.intent(PanelIntent::SetViewportGuides(next));
     }
     // Finding 35: the overlay itself is drawn by the video well (same key) —
     // [`draw_guides`] over the well rect; nothing extra here.
+    response
 }
 
 /// Persisted hold-state key (allowlisted non-displayed `Id` per the
@@ -394,8 +567,8 @@ fn guides_key() -> egui::Id {
 /// verticals + two horizontals at the third marks) + a 90% title-safe rect
 /// (inset 5% per axis), hairline in the theme guide color, painted OVER the
 /// well content so the lines read on any frame.
-fn draw_guides(painter: &egui::Painter, rect: egui::Rect, width: f32) {
-    let stroke = egui::Stroke::new(width, theme::GUIDE_LINE);
+fn draw_guides(painter: &egui::Painter, rect: egui::Rect, width: f32, color: egui::Color32) {
+    let stroke = egui::Stroke::new(width, color);
     for t in [1.0 / 3.0, 2.0 / 3.0] {
         painter.line_segment(
             [
@@ -423,12 +596,18 @@ fn draw_guides(painter: &egui::Painter, rect: egui::Rect, width: f32) {
 /// `Compare (\)` hold-to-compare passthrough button (ui-ux §4.4; `\` hint
 /// is a char-formatted mask, never a literal). Press = pointer-down over
 /// the button, release = pointer-up anywhere while held.
-fn compare_button(ui: &mut egui::Ui, strings: &StringTable, out: &mut PanelOut) {
+fn compare_button(
+    ui: &mut egui::Ui,
+    strings: &StringTable,
+    ctx: &ViewportCtx<'_>,
+    palette: &theme::ThemePalette,
+    out: &mut PanelOut,
+) -> egui::Response {
     let label = format!("{} ({})", strings.get(StrKey::ViewportCompare), '\\');
-    let response = ui.button(label);
     let holding = ui
         .ctx()
         .data(|d| d.get_temp::<bool>(compare_key()).unwrap_or(false));
+    let response = hud_toggle_pill(ui, &label, holding || ctx.compare_hold, None, palette);
     let pressed = response.contains_pointer()
         && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
     let released = ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
@@ -439,6 +618,7 @@ fn compare_button(ui: &mut egui::Ui, strings: &StringTable, out: &mut PanelOut) 
         ui.ctx().data_mut(|d| d.insert_temp(compare_key(), false));
         out.intent(PanelIntent::SetCompareHold(false));
     }
+    response
 }
 
 // ---------------------------------------------------------------------------
@@ -455,6 +635,7 @@ fn video_well(
     strings: &StringTable,
     _vm: &UiViewModel,
     ctx: &ViewportCtx<'_>,
+    palette: &theme::ThemePalette,
     _out: &mut PanelOut,
 ) -> (Option<egui::Rect>, egui::Rect, egui::Response, bool) {
     let available = ui.available_size();
@@ -489,7 +670,7 @@ fn video_well(
 
     // Solid black container stage behind the fitted output (clean letterbox
     // blending, clipped to the container's rounded corners).
-    painter.rect_filled(stage_rect, 0.0, VIEWPORT_CONTAINER_BG);
+    painter.rect_filled(stage_rect, 0.0, palette.bg_viewport);
     let hairline = theme::physical_hairline(1.0, ui.ctx().pixels_per_point());
     // The interaction response stays on the CENTERED rect (stable id, not
     // the auto id of a cursor allocation) — T5's gizmos are fully
@@ -590,7 +771,7 @@ fn video_well(
         .ctx()
         .data(|d| d.get_temp::<bool>(guides_key()).unwrap_or(false))
     {
-        draw_guides(&painter, fitted, hairline);
+        draw_guides(&painter, fitted, hairline, palette.guide_line);
     }
 
     if divergent {
@@ -601,7 +782,7 @@ fn video_well(
         } else {
             StrKey::MirrorDivergentCaptionReversed
         };
-        ui.painter().text(
+        painter.text(
             egui::pos2(fitted.center().x, fitted.max.y + caption_h / 2.0),
             egui::Align2::CENTER_CENTER,
             strings.get(key),
@@ -726,6 +907,7 @@ fn gizmo_overlay(
     }
 
     // --- Vector overlay: selection boxes + 8×8 corner handles ---
+    let palette = theme::palette_for(ui.ctx());
     let painter = ui.painter_at(well);
     for gizmo in gizmos {
         let preview_rect = viewport_math::output_rect_to_preview(gizmo.rect, mirrored);
@@ -734,7 +916,7 @@ fn gizmo_overlay(
             painter.rect_stroke(
                 rect,
                 0.0,
-                egui::Stroke::new(2.0, theme::FOCUS_RING),
+                egui::Stroke::new(2.0, palette.focus_ring),
                 egui::StrokeKind::Middle,
             );
             for handle in GizmoHandle::corners() {
@@ -748,11 +930,11 @@ fn gizmo_overlay(
                     egui::vec2(HANDLE_SIZE_PX, HANDLE_SIZE_PX),
                 );
                 // High-contrast inner square (ui-ux §4.4).
-                painter.rect_filled(handle_rect, 0.0, theme::BG_SURFACE);
+                painter.rect_filled(handle_rect, 0.0, palette.bg_surface);
                 painter.rect_stroke(
                     handle_rect,
                     0.0,
-                    egui::Stroke::new(2.0, theme::FOCUS_RING),
+                    egui::Stroke::new(2.0, palette.focus_ring),
                     egui::StrokeKind::Middle,
                 );
                 // UX-03 hit-target audit: the VISIBLE handle stays 8×8, but
@@ -1601,56 +1783,134 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_displays_output_ratio_and_resolution_metadata() {
+    fn stage_constants_and_opaque_bg_window_margin_in_both_polarities() {
+        assert_eq!(VIEWPORT_CORNER_RADIUS, 14.0);
+        assert_eq!(VIEWPORT_CONTAINER_MARGIN, 16.0);
         let strings = StringTable::new();
-        let source = ViewportSource::Connecting;
-        for (orientation, res, expected) in [
-            (
-                greencam_core::OutputOrientation::Landscape,
-                720,
-                "· 16:9 · 720p",
-            ),
-            (
-                greencam_core::OutputOrientation::Portrait,
-                1080,
-                "· 9:16 · 1080p",
-            ),
-            (
-                greencam_core::OutputOrientation::Landscape,
-                360,
-                "· 16:9 · 360p",
-            ),
-        ] {
+        let live = ViewportSource::Live(ViewportPreview {
+            texture_id: egui::TextureId::User(1),
+            width: 1920,
+            height: 1080,
+        });
+        let view_ctx = ViewportCtx {
+            source: &live,
+            mirror_preview: false,
+            mirror_output: false,
+            compare_hold: false,
+            cadence: CadencePill::Live {
+                fps: 60.0,
+                frame_ms: 5.4,
+            },
+            output_orientation: greencam_core::OutputOrientation::Landscape,
+            output_resolution: 1080,
+        };
+        for dark in [false, true] {
             let egui_ctx = egui::Context::default();
-            crate::frontend::egui::theme::apply(&egui_ctx);
-            egui_ctx.enable_accesskit();
-            let view_ctx = ViewportCtx {
-                source: &source,
-                mirror_preview: false,
-                mirror_output: false,
-                compare_hold: false,
-                cadence: CadencePill::Live {
-                    fps: 30.0,
-                    frame_ms: 6.0,
-                },
-                output_orientation: orientation,
-                output_resolution: res,
-            };
-            let frame = testutil::headless_in(&egui_ctx, 1280.0, 720.0, 1.0, Vec::new(), |ui| {
+            theme::apply_theme(&egui_ctx, dark, false, false);
+            let palette = theme::palette_for(&egui_ctx);
+            let mut out = PanelOut::default();
+            let frame = testutil::headless_in(&egui_ctx, 1024.0, 640.0, 1.0, Vec::new(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    let _ = viewport(
-                        ui,
-                        &strings,
-                        &UiViewModel::default(),
-                        &view_ctx,
-                        &mut PanelOut::default(),
-                    );
+                    let _ = viewport(ui, &strings, &UiViewModel::default(), &view_ctx, &mut out);
                 });
             });
+            let _ = painted_stage(&frame);
+            let has_outer_bg = frame.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Rect(r) => {
+                    r.fill == palette.bg_window
+                        && r.rect.width() >= 1020.0
+                        && r.rect.height() >= 630.0
+                }
+                _ => false,
+            });
             assert!(
-                node_rect(&frame, egui::accesskit::Role::Label, expected).is_some(),
-                "expected toolbar metadata label {expected:?}"
+                has_outer_bg,
+                "outer_rect must be filled with palette.bg_window (dark={dark})"
+            );
+            let cutout_mesh_count = frame
+                .shapes
+                .iter()
+                .filter(|s| match &s.shape {
+                    egui::Shape::Mesh(m) => m
+                        .vertices
+                        .first()
+                        .is_some_and(|v| v.color == palette.bg_window),
+                    _ => false,
+                })
+                .count();
+            assert_eq!(
+                cutout_mesh_count, 4,
+                "all 4 corner cutout meshes must use palette.bg_window (dark={dark})"
+            );
+            let hud_pill_count = frame
+                .shapes
+                .iter()
+                .filter(|s| match &s.shape {
+                    egui::Shape::Rect(r) => r.fill == palette.bg_video_hud,
+                    _ => false,
+                })
+                .count();
+            assert_eq!(
+                hud_pill_count, 3,
+                "expected 3 floating HUD pills (cadence, Guides, Compare) at dark={dark}"
             );
         }
+    }
+
+    #[test]
+    fn floating_guides_pill_click_toggles_and_emits_intent() {
+        let strings = StringTable::new();
+        let live = ViewportSource::Live(ViewportPreview {
+            texture_id: egui::TextureId::User(1),
+            width: 1920,
+            height: 1080,
+        });
+        let egui_ctx = egui::Context::default();
+        theme::apply_theme(&egui_ctx, false, false, false);
+        egui_ctx.enable_accesskit();
+        let view_ctx = ViewportCtx {
+            source: &live,
+            mirror_preview: false,
+            mirror_output: false,
+            compare_hold: false,
+            cadence: CadencePill::Live {
+                fps: 59.8,
+                frame_ms: 6.2,
+            },
+            output_orientation: greencam_core::OutputOrientation::Landscape,
+            output_resolution: 1080,
+        };
+        let mut out1 = PanelOut::default();
+        let frame1 = testutil::headless_in(&egui_ctx, 1024.0, 640.0, 1.0, Vec::new(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = viewport(ui, &strings, &UiViewModel::default(), &view_ctx, &mut out1);
+            });
+        });
+        let guides_rect = node_rect(&frame1, egui::accesskit::Role::Button, "Guides")
+            .expect("floating Guides button");
+        let mut out2 = PanelOut::default();
+        let _ = testutil::headless_in(
+            &egui_ctx,
+            1024.0,
+            640.0,
+            1.0,
+            testutil::pointer_click(guides_rect.center()),
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = viewport(ui, &strings, &UiViewModel::default(), &view_ctx, &mut out2);
+                });
+            },
+        );
+        assert!(
+            egui_ctx.data(|d| d.get_temp::<bool>(guides_key()).unwrap_or(false)),
+            "clicking floating Guides pill must persist guides=true"
+        );
+        assert!(
+            out2.intents
+                .iter()
+                .any(|i| matches!(i, PanelIntent::SetViewportGuides(true))),
+            "expected SetViewportGuides(true), got {:?}",
+            out2.intents
+        );
     }
 }

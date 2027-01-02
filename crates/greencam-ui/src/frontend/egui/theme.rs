@@ -63,6 +63,423 @@ pub const FOCUS_RING: Color32 = Color32::from_rgb(0x38, 0xBD, 0xF8);
 pub const GUIDE_LINE: Color32 = Color32::from_rgba_unmultiplied_const(0xED, 0xF1, 0xF7, 0x59);
 
 // ---------------------------------------------------------------------------
+// 2027 Quiet Broadcast Desk contract freeze (TD-2, TD-4, TD-8)
+// ---------------------------------------------------------------------------
+
+/// Default internal padding for elevated Inspector / Model / Setup cards.
+pub const CARD_PADDING: f32 = 16.0;
+/// Default internal padding for compact layer rows.
+pub const ROW_PADDING: f32 = 12.0;
+/// Default horizontal × vertical label padding for standard 2.5D buttons.
+pub const BUTTON_PADDING: egui::Vec2 = egui::vec2(14.0, 8.0);
+/// Concentric corner radius for the recessed video stage and modal sheets.
+pub const RADIUS_STAGE: f32 = 14.0;
+/// Concentric corner radius for elevated section, layer, and model cards.
+pub const RADIUS_CARD: f32 = 12.0;
+/// Concentric corner radius for sunken tracks, inputs, and wells.
+pub const RADIUS_WELL: f32 = 10.0;
+/// Concentric corner radius for floating thumbs inside segmented tracks.
+pub const RADIUS_THUMB: f32 = 8.0;
+
+/// Dual-polarity semantic color palette (`DESIGN.md` §3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub bg_window: Color32,
+    pub chrome_glass: Color32,
+    pub chrome_opaque: Color32,
+    pub bg_surface: Color32,
+    pub bg_surface_elevated: Color32,
+    pub bg_surface_hover: Color32,
+    pub bg_surface_active: Color32,
+    pub bg_sunken: Color32,
+    pub bg_viewport: Color32,
+    pub bg_video_hud: Color32,
+    pub surface_grad_top: Color32,
+    pub surface_grad_bottom: Color32,
+    pub pine_grad_top: Color32,
+    pub pine_grad_bottom: Color32,
+    pub rim_outer: Color32,
+    pub rim_specular: Color32,
+    pub shadow_color: Color32,
+    pub border_subtle: Color32,
+    pub border_strong: Color32,
+    pub text_primary: Color32,
+    pub text_secondary: Color32,
+    pub text_muted: Color32,
+    pub accent_signal: Color32,
+    pub accent_signal_hover: Color32,
+    pub accent_signal_text: Color32,
+    pub state_ok: Color32,
+    pub state_ok_bg: Color32,
+    pub state_warn: Color32,
+    pub state_warn_text: Color32,
+    pub state_warn_bg: Color32,
+    pub state_error: Color32,
+    pub state_error_text: Color32,
+    pub state_error_bg: Color32,
+    pub state_info: Color32,
+    pub focus_ring: Color32,
+    pub guide_line: Color32,
+}
+
+impl ThemePalette {
+    /// Quiet Broadcast Desk Daylight palette (`DESIGN.md` §3).
+    #[must_use]
+    pub const fn light() -> Self {
+        Self {
+            bg_window: Color32::from_rgb(0xF3, 0xF2, 0xED),
+            chrome_glass: Color32::from_rgba_unmultiplied_const(0xF7, 0xF6, 0xF2, 0xD1),
+            chrome_opaque: Color32::from_rgb(0xF5, 0xF4, 0xF0),
+            bg_surface: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            bg_surface_elevated: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            bg_surface_hover: Color32::from_rgb(0xEC, 0xEA, 0xE4),
+            bg_surface_active: Color32::from_rgb(0xE3, 0xF1, 0xEA),
+            bg_sunken: Color32::from_rgb(0xE9, 0xE7, 0xE0),
+            bg_viewport: Color32::from_rgb(0x00, 0x00, 0x00),
+            bg_video_hud: Color32::from_rgba_unmultiplied_const(0x16, 0x18, 0x1B, 0xD6),
+            surface_grad_top: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            surface_grad_bottom: Color32::from_rgb(0xF6, 0xF5, 0xF1),
+            pine_grad_top: Color32::from_rgb(0x21, 0x92, 0x6A),
+            pine_grad_bottom: Color32::from_rgb(0x16, 0x6E, 0x4F),
+            rim_outer: Color32::from_rgba_unmultiplied_const(0x18, 0x1A, 0x1B, 0x26),
+            rim_specular: Color32::from_rgba_unmultiplied_const(0xFF, 0xFF, 0xFF, 0xE6),
+            shadow_color: Color32::from_rgba_unmultiplied_const(0x18, 0x1A, 0x1B, 0x1E),
+            border_subtle: Color32::from_rgba_unmultiplied_const(0x18, 0x1A, 0x1B, 0x22),
+            border_strong: Color32::from_rgb(0x76, 0x7B, 0x78),
+            text_primary: Color32::from_rgb(0x18, 0x1A, 0x1B),
+            text_secondary: Color32::from_rgb(0x52, 0x57, 0x54),
+            text_muted: Color32::from_rgb(0x66, 0x6B, 0x68),
+            accent_signal: Color32::from_rgb(0x1B, 0x7F, 0x5C),
+            accent_signal_hover: Color32::from_rgb(0x21, 0x92, 0x6A),
+            accent_signal_text: Color32::from_rgb(0x14, 0x6C, 0x4C),
+            state_ok: Color32::from_rgb(0x1B, 0x7F, 0x5C),
+            state_ok_bg: Color32::from_rgb(0xE3, 0xF1, 0xEA),
+            state_warn: Color32::from_rgb(0xB4, 0x53, 0x09),
+            state_warn_text: Color32::from_rgb(0x9A, 0x46, 0x07),
+            state_warn_bg: Color32::from_rgb(0xFE, 0xF3, 0xC7),
+            state_error: Color32::from_rgb(0xC6, 0x28, 0x28),
+            state_error_text: Color32::from_rgb(0xB9, 0x1C, 0x1C),
+            state_error_bg: Color32::from_rgb(0xFD, 0xEC, 0xEC),
+            state_info: Color32::from_rgb(0x1D, 0x5F, 0xA7),
+            focus_ring: Color32::from_rgb(0x00, 0x66, 0xCC),
+            guide_line: GUIDE_LINE,
+        }
+    }
+
+    /// Soft Smoked Glass Dark palette (`DESIGN.md` §3).
+    #[must_use]
+    pub const fn dark() -> Self {
+        Self {
+            bg_window: Color32::from_rgb(0x1B, 0x1C, 0x1F),
+            chrome_glass: Color32::from_rgba_unmultiplied_const(0x1E, 0x20, 0x24, 0xDB),
+            chrome_opaque: Color32::from_rgb(0x1E, 0x20, 0x24),
+            bg_surface: Color32::from_rgb(0x22, 0x24, 0x29),
+            bg_surface_elevated: Color32::from_rgb(0x27, 0x29, 0x2F),
+            bg_surface_hover: Color32::from_rgb(0x27, 0x29, 0x2F),
+            bg_surface_active: Color32::from_rgb(0x1B, 0x31, 0x28),
+            bg_sunken: Color32::from_rgb(0x16, 0x17, 0x1A),
+            bg_viewport: Color32::from_rgb(0x00, 0x00, 0x00),
+            bg_video_hud: Color32::from_rgba_unmultiplied_const(0x16, 0x18, 0x1B, 0xD6),
+            surface_grad_top: Color32::from_rgb(0x27, 0x29, 0x2F),
+            surface_grad_bottom: Color32::from_rgb(0x23, 0x25, 0x2A),
+            pine_grad_top: Color32::from_rgb(0x24, 0x8D, 0x62),
+            pine_grad_bottom: Color32::from_rgb(0x1C, 0x72, 0x4E),
+            rim_outer: Color32::from_rgba_unmultiplied_const(0xFF, 0xFF, 0xFF, 0x0E),
+            rim_specular: Color32::from_rgba_unmultiplied_const(0xFF, 0xFF, 0xFF, 0x0C),
+            shadow_color: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 0x2E),
+            border_subtle: Color32::from_rgba_unmultiplied_const(0xFF, 0xFF, 0xFF, 0x0E),
+            border_strong: Color32::from_rgb(0x72, 0x77, 0x82),
+            text_primary: Color32::from_rgb(0xE6, 0xE6, 0xE3),
+            text_secondary: Color32::from_rgb(0xA3, 0xA6, 0xAC),
+            text_muted: Color32::from_rgb(0x94, 0x98, 0xA0),
+            accent_signal: Color32::from_rgb(0x1F, 0x7D, 0x56),
+            accent_signal_hover: Color32::from_rgb(0x24, 0x8D, 0x62),
+            accent_signal_text: Color32::from_rgb(0x52, 0xD1, 0x96),
+            state_ok: Color32::from_rgb(0x1F, 0x7D, 0x56),
+            state_ok_bg: Color32::from_rgb(0x1B, 0x31, 0x28),
+            state_warn: Color32::from_rgb(0xB4, 0x53, 0x09),
+            state_warn_text: Color32::from_rgb(0xF5, 0xB8, 0x41),
+            state_warn_bg: Color32::from_rgb(0x3A, 0x28, 0x10),
+            state_error: Color32::from_rgb(0xDC, 0x26, 0x26),
+            state_error_text: Color32::from_rgb(0xF8, 0x71, 0x71),
+            state_error_bg: Color32::from_rgb(0x38, 0x18, 0x1A),
+            state_info: Color32::from_rgb(0x6C, 0xB2, 0xFA),
+            focus_ring: Color32::from_rgb(0x38, 0xBD, 0xF8),
+            guide_line: GUIDE_LINE,
+        }
+    }
+}
+
+/// Active theme snapshot cached in `egui::Context` temporary storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedTheme {
+    pub palette: ThemePalette,
+    pub reduce_transparency: bool,
+    pub reduce_motion: bool,
+}
+
+impl Default for ResolvedTheme {
+    fn default() -> Self {
+        Self {
+            palette: ThemePalette::dark(),
+            reduce_transparency: false,
+            reduce_motion: false,
+        }
+    }
+}
+
+/// Accessor returning the active [`ResolvedTheme`] for `ctx`.
+/// Defaults to [`ResolvedTheme::default()`] if [`apply_theme`] has not been called yet.
+#[must_use]
+pub fn resolved_theme(ctx: &Context) -> ResolvedTheme {
+    ctx.data_mut(|d| d.get_temp::<CachedThemeState>(theme_cache_id()))
+        .map(|cached| cached.resolved)
+        .unwrap_or_default()
+}
+
+/// Accessor returning the active [`ThemePalette`] for `ctx`.
+#[must_use]
+pub fn palette_for(ctx: &Context) -> ThemePalette {
+    resolved_theme(ctx).palette
+}
+
+const FONT_OPENSANS_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/OpenSans-Regular.ttf");
+const FONT_OPENSANS_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/OpenSans-Medium.ttf");
+const FONT_OPENSANS_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/OpenSans-SemiBold.ttf");
+const FONT_NOTO_SANS_MONO_MEDIUM: &[u8] =
+    include_bytes!("../../../assets/fonts/NotoSansMono-Medium.ttf");
+
+const FONT_KEY_REGULAR: &str = "greencam_opensans_regular";
+const FONT_KEY_MEDIUM: &str = "greencam_opensans_medium";
+const FONT_KEY_SEMIBOLD: &str = "greencam_opensans_semibold";
+const FONT_KEY_MONO: &str = "greencam_noto_sans_mono_medium";
+
+const FAMILY_MEDIUM: &str = "medium";
+const FAMILY_SEMIBOLD: &str = "semibold";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThemeCacheKey {
+    dark: bool,
+    reduce_transparency: bool,
+    reduce_motion: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CachedThemeState {
+    key: ThemeCacheKey,
+    resolved: ResolvedTheme,
+}
+
+fn fonts_installed_id() -> egui::Id {
+    egui::Id::new("greencam_fonts_installed")
+}
+
+fn theme_cache_id() -> egui::Id {
+    egui::Id::new("greencam_resolved_theme")
+}
+
+/// Init-once font registration loading bundled static OFL fonts
+/// (`OpenSans` Regular/Medium/SemiBold + `NotoSansMono` Medium) prepended
+/// onto `egui::FontDefinitions::default()` so built-in symbol/emoji fallbacks
+/// remain intact. Guarded by a context-local temp flag so repeated calls are
+/// a cheap no-op.
+pub fn install_fonts(ctx: &Context) {
+    let installed = ctx.data_mut(|d| d.get_temp::<bool>(fonts_installed_id()).unwrap_or(false));
+    if installed {
+        return;
+    }
+
+    let mut defs = egui::FontDefinitions::default();
+    let default_proportional_fallback = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+
+    defs.font_data.insert(
+        FONT_KEY_REGULAR.to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(FONT_OPENSANS_REGULAR)),
+    );
+    defs.font_data.insert(
+        FONT_KEY_MEDIUM.to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(FONT_OPENSANS_MEDIUM)),
+    );
+    defs.font_data.insert(
+        FONT_KEY_SEMIBOLD.to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(FONT_OPENSANS_SEMIBOLD)),
+    );
+    defs.font_data.insert(
+        FONT_KEY_MONO.to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(FONT_NOTO_SANS_MONO_MEDIUM)),
+    );
+
+    defs.families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, FONT_KEY_REGULAR.to_owned());
+
+    let mut medium_stack = Vec::with_capacity(default_proportional_fallback.len() + 1);
+    medium_stack.push(FONT_KEY_MEDIUM.to_owned());
+    medium_stack.extend(default_proportional_fallback.iter().cloned());
+    defs.families
+        .insert(FontFamily::Name(FAMILY_MEDIUM.into()), medium_stack);
+
+    let mut semibold_stack = Vec::with_capacity(default_proportional_fallback.len() + 1);
+    semibold_stack.push(FONT_KEY_SEMIBOLD.to_owned());
+    semibold_stack.extend(default_proportional_fallback);
+    defs.families
+        .insert(FontFamily::Name(FAMILY_SEMIBOLD.into()), semibold_stack);
+
+    defs.families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .insert(0, FONT_KEY_MONO.to_owned());
+
+    ctx.set_fonts(defs);
+    ctx.data_mut(|d| d.insert_temp(fonts_installed_id(), true));
+}
+
+/// Build [`Visuals`] from a dual-polarity [`ThemePalette`] without mutating
+/// `pixels_per_point`.
+#[must_use]
+pub fn palette_visuals(palette: &ThemePalette, dark: bool) -> Visuals {
+    let mut visuals = if dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
+    visuals.dark_mode = dark;
+
+    visuals.panel_fill = palette.bg_window;
+    visuals.window_fill = palette.chrome_opaque;
+    visuals.window_stroke = Stroke::new(1.0, palette.rim_outer);
+    visuals.window_corner_radius = CornerRadius::same(RADIUS_STAGE as u8);
+    visuals.menu_corner_radius = CornerRadius::same(RADIUS_CARD as u8);
+    visuals.window_shadow = egui::epaint::Shadow {
+        offset: [0, 8],
+        blur: 20,
+        spread: 0,
+        color: palette.shadow_color,
+    };
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 16,
+        spread: 0,
+        color: palette.shadow_color,
+    };
+
+    visuals.faint_bg_color = palette.bg_sunken;
+    visuals.extreme_bg_color = palette.bg_viewport;
+    visuals.code_bg_color = palette.bg_sunken;
+    visuals.warn_fg_color = if dark {
+        Color32::from_rgb(0xF5, 0xB8, 0x41)
+    } else {
+        Color32::from_rgb(0x9A, 0x46, 0x07)
+    };
+    visuals.error_fg_color = if dark {
+        STATE_ERROR_TEXT
+    } else {
+        Color32::from_rgb(0xB9, 0x1C, 0x1C)
+    };
+    visuals.hyperlink_color = palette.state_info;
+
+    let subtle = Stroke::new(1.0, palette.border_subtle);
+    let strong = Stroke::new(1.0, palette.border_strong);
+    let well_radius = CornerRadius::same(RADIUS_WELL as u8);
+
+    visuals.widgets.noninteractive.bg_fill = Color32::TRANSPARENT;
+    visuals.widgets.noninteractive.weak_bg_fill = palette.bg_surface;
+    visuals.widgets.noninteractive.bg_stroke = subtle;
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, palette.text_primary);
+    visuals.widgets.noninteractive.corner_radius = well_radius;
+
+    visuals.widgets.inactive.bg_fill = palette.bg_surface;
+    visuals.widgets.inactive.weak_bg_fill = palette.bg_surface;
+    visuals.widgets.inactive.bg_stroke = strong;
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, palette.text_secondary);
+    visuals.widgets.inactive.corner_radius = well_radius;
+
+    visuals.widgets.hovered.bg_fill = palette.bg_surface_hover;
+    visuals.widgets.hovered.weak_bg_fill = palette.bg_surface_hover;
+    visuals.widgets.hovered.bg_stroke = strong;
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, palette.text_primary);
+    visuals.widgets.hovered.corner_radius = well_radius;
+
+    visuals.widgets.active.bg_fill = palette.bg_surface_active;
+    visuals.widgets.active.weak_bg_fill = palette.bg_surface_active;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, palette.accent_signal);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, palette.text_primary);
+    visuals.widgets.active.corner_radius = well_radius;
+
+    visuals.widgets.open.bg_fill = palette.bg_surface_hover;
+    visuals.widgets.open.weak_bg_fill = palette.bg_surface_hover;
+    visuals.widgets.open.bg_stroke = strong;
+    visuals.widgets.open.corner_radius = well_radius;
+
+    visuals.selection.bg_fill = palette.accent_signal;
+    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals
+}
+
+/// Apply the dual-polarity Quiet Broadcast Desk theme to `ctx`.
+/// Caches `(dark, reduce_transparency, reduce_motion)` + [`ResolvedTheme`] in
+/// context temp data so steady-state per-frame calls skip rebuilding
+/// `egui::Visuals`. Never mutates `pixels_per_point`.
+pub fn apply_theme(ctx: &Context, dark: bool, reduce_transparency: bool, reduce_motion: bool) {
+    install_fonts(ctx);
+
+    let key = ThemeCacheKey {
+        dark,
+        reduce_transparency,
+        reduce_motion,
+    };
+    let unchanged = ctx
+        .data_mut(|d| d.get_temp::<CachedThemeState>(theme_cache_id()))
+        .is_some_and(|cached| cached.key == key);
+    if unchanged {
+        return;
+    }
+
+    let palette = if dark {
+        ThemePalette::dark()
+    } else {
+        ThemePalette::light()
+    };
+    let resolved = ResolvedTheme {
+        palette,
+        reduce_transparency,
+        reduce_motion,
+    };
+    let egui_theme = if dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+
+    ctx.set_theme(egui_theme);
+    ctx.style_mut_of(egui_theme, |style| {
+        style.visuals = palette_visuals(&palette, dark);
+        style.text_styles = studio_text_styles();
+        style.spacing.button_padding = BUTTON_PADDING;
+        style.spacing.item_spacing = egui::vec2(spacing::SM, spacing::SM);
+    });
+
+    ctx.data_mut(|d| d.insert_temp(theme_cache_id(), CachedThemeState { key, resolved }));
+}
+
+/// Semi-bold UI heading/label font (`FontFamily::Name("semibold")`, 14 px).
+#[must_use]
+pub fn semibold_font() -> FontId {
+    FontId::new(14.0, FontFamily::Name(FAMILY_SEMIBOLD.into()))
+}
+
+/// Medium-weight UI control font (`FontFamily::Name("medium")`, 13 px).
+#[must_use]
+pub fn medium_font() -> FontId {
+    FontId::new(13.0, FontFamily::Name(FAMILY_MEDIUM.into()))
+}
+
+// ---------------------------------------------------------------------------
 // WCAG 2.1 relative luminance & contrast
 // ---------------------------------------------------------------------------
 
@@ -203,7 +620,7 @@ pub mod spacing {
 
 /// `type.title` — 14 px semi-bold panel headings and modal titles.
 pub fn title_font() -> FontId {
-    FontId::new(14.0, FontFamily::Proportional)
+    semibold_font()
 }
 
 /// `type.body` — 13 px regular control labels and remediation copy.
@@ -211,15 +628,13 @@ pub fn body_font() -> FontId {
     FontId::new(13.0, FontFamily::Proportional)
 }
 
-/// `type.caption` — 11.5 px medium section dividers and hints.
+/// `type.caption` — 12 px medium section dividers and hints (`DESIGN.md` §4 floor).
 pub fn caption_font() -> FontId {
-    FontId::new(11.5, FontFamily::Proportional)
+    FontId::new(12.0, FontFamily::Name(FAMILY_MEDIUM.into()))
 }
 
 /// `type.mono` — 12 px monospace with tabular alignment: every `ms` cost
 /// badge, FPS readout, resolution/stride, and copyable shell command.
-/// egui's default `FontFamily::Monospace` resolves to Hack, a monospace face,
-/// so glyphs are tabular by construction.
 pub fn mono_font() -> FontId {
     FontId::new(12.0, FontFamily::Monospace)
 }
@@ -310,6 +725,7 @@ pub fn studio_dark_style() -> Style {
 /// (only the text-style hierarchy is owned by the theme), and UI-scale
 /// `pixels_per_point` stays with the caller.
 pub fn apply(ctx: &Context) {
+    install_fonts(ctx);
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.visuals = studio_dark_visuals();
@@ -789,17 +1205,421 @@ mod tests {
         assert_eq!(spacing::ALL, [4.0, 8.0, 12.0, 16.0, 24.0]);
     }
 
-    /// Typography tokens match ui-ux.md §1 exactly.
+    /// Typography tokens match DESIGN.md §4 (including 12 px minimum legibility floor).
     #[test]
     fn typography_matches_spec() {
         let approx = |a: f32, b: f32| (a - b).abs() < f32::EPSILON;
         assert!(approx(title_font().size, 14.0));
+        assert_eq!(
+            title_font().family,
+            FontFamily::Name(FAMILY_SEMIBOLD.into())
+        );
+        assert_eq!(semibold_font(), title_font());
+        assert!(approx(medium_font().size, 13.0));
+        assert_eq!(medium_font().family, FontFamily::Name(FAMILY_MEDIUM.into()));
         assert!(approx(body_font().size, 13.0));
-        assert!(approx(caption_font().size, 11.5));
+        assert_eq!(body_font().family, FontFamily::Proportional);
+        assert!(approx(caption_font().size, 12.0));
+        assert_eq!(
+            caption_font().family,
+            FontFamily::Name(FAMILY_MEDIUM.into())
+        );
         assert!(approx(mono_font().size, 12.0));
         assert_eq!(mono_font().family, FontFamily::Monospace);
         let styles = studio_text_styles();
         assert_eq!(styles[&TextStyle::Monospace], mono_font());
+        assert_eq!(styles[&TextStyle::Small], caption_font());
+        assert_eq!(styles[&TextStyle::Heading], title_font());
+    }
+
+    /// Dual-polarity WCAG 2.1 AA gate for `ThemePalette::light()` (`DESIGN.md` §3).
+    #[test]
+    fn dual_palette_light_wcag_aa() {
+        let p = ThemePalette::light();
+        let text_pairs = [
+            ("text_primary on bg_window", p.text_primary, p.bg_window),
+            ("text_primary on bg_surface", p.text_primary, p.bg_surface),
+            (
+                "text_primary on bg_surface_hover",
+                p.text_primary,
+                p.bg_surface_hover,
+            ),
+            (
+                "text_primary on bg_surface_active",
+                p.text_primary,
+                p.bg_surface_active,
+            ),
+            ("text_primary on bg_sunken", p.text_primary, p.bg_sunken),
+            ("text_secondary on bg_window", p.text_secondary, p.bg_window),
+            (
+                "text_secondary on bg_surface",
+                p.text_secondary,
+                p.bg_surface,
+            ),
+            (
+                "text_secondary on bg_surface_hover",
+                p.text_secondary,
+                p.bg_surface_hover,
+            ),
+            (
+                "text_secondary on bg_surface_active",
+                p.text_secondary,
+                p.bg_surface_active,
+            ),
+            ("text_secondary on bg_sunken", p.text_secondary, p.bg_sunken),
+            ("text_muted on bg_window", p.text_muted, p.bg_window),
+            ("text_muted on bg_surface", p.text_muted, p.bg_surface),
+            ("text_muted on chrome_opaque", p.text_muted, p.chrome_opaque),
+            (
+                "text_muted on bg_surface_hover",
+                p.text_muted,
+                p.bg_surface_hover,
+            ),
+            (
+                "accent_signal_text on bg_window",
+                p.accent_signal_text,
+                p.bg_window,
+            ),
+            (
+                "accent_signal_text on bg_surface",
+                p.accent_signal_text,
+                p.bg_surface,
+            ),
+            (
+                "accent_signal_text on state_ok_bg",
+                p.accent_signal_text,
+                p.state_ok_bg,
+            ),
+            ("white on accent_signal", Color32::WHITE, p.accent_signal),
+            ("white on state_warn", Color32::WHITE, p.state_warn),
+            ("state_warn on bg_surface", p.state_warn, p.bg_surface),
+            ("state_warn on state_warn_bg", p.state_warn, p.state_warn_bg),
+            ("white on state_error", Color32::WHITE, p.state_error),
+            ("state_error on bg_surface", p.state_error, p.bg_surface),
+            (
+                "state_error on state_error_bg",
+                p.state_error,
+                p.state_error_bg,
+            ),
+            ("state_info on bg_window", p.state_info, p.bg_window),
+            ("state_info on bg_surface", p.state_info, p.bg_surface),
+            (
+                "warn_fg on bg_window",
+                Color32::from_rgb(0x9A, 0x46, 0x07),
+                p.bg_window,
+            ),
+            (
+                "error_fg on bg_window",
+                Color32::from_rgb(0xB9, 0x1C, 0x1C),
+                p.bg_window,
+            ),
+            (
+                "state_warn_text on bg_sunken",
+                p.state_warn_text,
+                p.bg_sunken,
+            ),
+            (
+                "state_warn_text on bg_surface",
+                p.state_warn_text,
+                p.bg_surface,
+            ),
+            (
+                "state_warn_text on state_warn_bg",
+                p.state_warn_text,
+                p.state_warn_bg,
+            ),
+            (
+                "state_error_text on bg_sunken",
+                p.state_error_text,
+                p.bg_sunken,
+            ),
+            (
+                "state_error_text on bg_surface",
+                p.state_error_text,
+                p.bg_surface,
+            ),
+            (
+                "state_error_text on state_error_bg",
+                p.state_error_text,
+                p.state_error_bg,
+            ),
+        ];
+        for (name, fg, bg) in text_pairs {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= WCAG_AA_TEXT,
+                "light {name}: {ratio:.3} < AA text {WCAG_AA_TEXT}"
+            );
+        }
+
+        let ui_pairs = [
+            ("border_strong on bg_window", p.border_strong, p.bg_window),
+            ("border_strong on bg_surface", p.border_strong, p.bg_surface),
+            ("focus_ring on bg_window", p.focus_ring, p.bg_window),
+            ("focus_ring on bg_surface", p.focus_ring, p.bg_surface),
+        ];
+        for (name, fg, bg) in ui_pairs {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= WCAG_AA_UI,
+                "light {name}: {ratio:.3} < AA UI {WCAG_AA_UI}"
+            );
+        }
+    }
+
+    /// Dual-polarity WCAG 2.1 AA gate for `ThemePalette::dark()` (`DESIGN.md` §3).
+    #[test]
+    fn dual_palette_dark_wcag_aa() {
+        let p = ThemePalette::dark();
+        let text_pairs = [
+            ("text_primary on bg_window", p.text_primary, p.bg_window),
+            ("text_primary on bg_surface", p.text_primary, p.bg_surface),
+            (
+                "text_primary on bg_surface_elevated",
+                p.text_primary,
+                p.bg_surface_elevated,
+            ),
+            (
+                "text_primary on bg_surface_active",
+                p.text_primary,
+                p.bg_surface_active,
+            ),
+            ("text_primary on bg_sunken", p.text_primary, p.bg_sunken),
+            ("text_secondary on bg_window", p.text_secondary, p.bg_window),
+            (
+                "text_secondary on bg_surface",
+                p.text_secondary,
+                p.bg_surface,
+            ),
+            (
+                "text_secondary on bg_surface_elevated",
+                p.text_secondary,
+                p.bg_surface_elevated,
+            ),
+            (
+                "text_secondary on bg_surface_active",
+                p.text_secondary,
+                p.bg_surface_active,
+            ),
+            ("text_secondary on bg_sunken", p.text_secondary, p.bg_sunken),
+            ("text_muted on bg_window", p.text_muted, p.bg_window),
+            ("text_muted on bg_surface", p.text_muted, p.bg_surface),
+            ("text_muted on chrome_opaque", p.text_muted, p.chrome_opaque),
+            (
+                "text_muted on bg_surface_elevated",
+                p.text_muted,
+                p.bg_surface_elevated,
+            ),
+            (
+                "accent_signal_text on bg_window",
+                p.accent_signal_text,
+                p.bg_window,
+            ),
+            (
+                "accent_signal_text on bg_surface",
+                p.accent_signal_text,
+                p.bg_surface,
+            ),
+            (
+                "accent_signal_text on state_ok_bg",
+                p.accent_signal_text,
+                p.state_ok_bg,
+            ),
+            ("white on accent_signal", Color32::WHITE, p.accent_signal),
+            ("white on state_warn", Color32::WHITE, p.state_warn),
+            ("white on state_error", Color32::WHITE, p.state_error),
+            (
+                "warn_fg on bg_surface",
+                Color32::from_rgb(0xF5, 0xB8, 0x41),
+                p.bg_surface,
+            ),
+            (
+                "warn_fg on state_warn_bg",
+                Color32::from_rgb(0xF5, 0xB8, 0x41),
+                p.state_warn_bg,
+            ),
+            ("error_fg on bg_surface", STATE_ERROR_TEXT, p.bg_surface),
+            (
+                "error_fg on state_error_bg",
+                STATE_ERROR_TEXT,
+                p.state_error_bg,
+            ),
+            ("state_info on bg_window", p.state_info, p.bg_window),
+            ("state_info on bg_surface", p.state_info, p.bg_surface),
+            (
+                "state_warn_text on bg_sunken",
+                p.state_warn_text,
+                p.bg_sunken,
+            ),
+            (
+                "state_warn_text on bg_surface",
+                p.state_warn_text,
+                p.bg_surface,
+            ),
+            (
+                "state_warn_text on state_warn_bg",
+                p.state_warn_text,
+                p.state_warn_bg,
+            ),
+            (
+                "state_error_text on bg_sunken",
+                p.state_error_text,
+                p.bg_sunken,
+            ),
+            (
+                "state_error_text on bg_surface",
+                p.state_error_text,
+                p.bg_surface,
+            ),
+            (
+                "state_error_text on state_error_bg",
+                p.state_error_text,
+                p.state_error_bg,
+            ),
+        ];
+        for (name, fg, bg) in text_pairs {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= WCAG_AA_TEXT,
+                "dark {name}: {ratio:.3} < AA text {WCAG_AA_TEXT}"
+            );
+        }
+
+        let ui_pairs = [
+            ("border_strong on bg_window", p.border_strong, p.bg_window),
+            ("border_strong on bg_surface", p.border_strong, p.bg_surface),
+            (
+                "border_strong on bg_surface_elevated",
+                p.border_strong,
+                p.bg_surface_elevated,
+            ),
+            ("focus_ring on bg_window", p.focus_ring, p.bg_window),
+            ("focus_ring on bg_surface", p.focus_ring, p.bg_surface),
+        ];
+        for (name, fg, bg) in ui_pairs {
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= WCAG_AA_UI,
+                "dark {name}: {ratio:.3} < AA UI {WCAG_AA_UI}"
+            );
+        }
+    }
+
+    /// `install_fonts` registers all custom weight families once, is idempotent,
+    /// and preserves `epaint_default_fonts` symbol fallbacks for required glyphs.
+    #[test]
+    fn install_fonts_registers_weights_and_preserves_symbol_fallbacks() {
+        let ctx = Context::default();
+        install_fonts(&ctx);
+        install_fonts(&ctx);
+
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.label(egui::RichText::new("Regular").font(body_font()));
+            ui.label(egui::RichText::new("Medium").font(medium_font()));
+            ui.label(egui::RichText::new("SemiBold").font(semibold_font()));
+            ui.label(egui::RichText::new("12.3 ms").font(mono_font()));
+        });
+
+        // Verify every default Proportional fallback remains intact behind the
+        // prepended bundled font so epaint_default_fonts symbol/emoji glyphs
+        // are never dropped.
+        let required = ['•', '—', '…', '×', '·', 'Δ', 'Σ'];
+        ctx.fonts_mut(|fonts| {
+            let defs = fonts.definitions();
+            let default_defs = egui::FontDefinitions::default();
+            let prop_stack = &defs.families[&FontFamily::Proportional];
+            assert_eq!(prop_stack[0], FONT_KEY_REGULAR);
+            for fallback in &default_defs.families[&FontFamily::Proportional] {
+                assert!(
+                    prop_stack.contains(fallback),
+                    "Proportional stack dropped default fallback {fallback:?}"
+                );
+            }
+            let mono_stack = &defs.families[&FontFamily::Monospace];
+            assert_eq!(mono_stack[0], FONT_KEY_MONO);
+            for fallback in &default_defs.families[&FontFamily::Monospace] {
+                assert!(
+                    mono_stack.contains(fallback),
+                    "Monospace stack dropped default fallback {fallback:?}"
+                );
+            }
+            for font in [body_font(), medium_font(), semibold_font()] {
+                for ch in required {
+                    assert!(
+                        fonts.has_glyph(&font, ch),
+                        "font {:?} missing fallback glyph {:?}",
+                        font.family,
+                        ch
+                    );
+                }
+            }
+            // Check mono glyphs by advance width + tabular alignment rather than
+            // `has_glyph`: epaint 0.35 compares `resolve_face(c)` against the
+            // first face owning U+FFFD (`replacement_face_key`), which returns
+            // false negatives when the prepended primary face owns U+FFFD.
+            let w0 = fonts.glyph_width(&mono_font(), '0');
+            let w1 = fonts.glyph_width(&mono_font(), '1');
+            let w9 = fonts.glyph_width(&mono_font(), '9');
+            assert!(
+                w0 > 0.0 && (w0 - w1).abs() < 1e-3 && (w0 - w9).abs() < 1e-3,
+                "mono digits must be non-empty and tabular: w0={w0}, w1={w1}, w9={w9}"
+            );
+            for ch in ['.', 'm', 's'] {
+                assert!(
+                    fonts.glyph_width(&mono_font(), ch) > 0.0,
+                    "mono font missing glyph {:?}",
+                    ch
+                );
+            }
+        });
+    }
+
+    /// `apply_theme` caches `(dark, reduce_transparency, reduce_motion)`, skips
+    /// redundant rebuilds, updates `resolved_theme`/`palette_for`, and never
+    /// mutates `pixels_per_point`.
+    #[test]
+    fn apply_theme_caches_and_preserves_pixels_per_point() {
+        let ctx = Context::default();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(ctx.viewport_id())
+            .or_default()
+            .native_pixels_per_point = Some(1.5);
+        let _ = ctx.run_ui(input, |_| {});
+        assert!((ctx.pixels_per_point() - 1.5).abs() < f32::EPSILON);
+
+        assert_eq!(resolved_theme(&ctx), ResolvedTheme::default());
+
+        apply_theme(&ctx, false, false, false);
+        assert_eq!(palette_for(&ctx), ThemePalette::light());
+        assert!(!resolved_theme(&ctx).reduce_transparency);
+        assert!(!resolved_theme(&ctx).reduce_motion);
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        assert!((ctx.pixels_per_point() - 1.5).abs() < f32::EPSILON);
+
+        // Mutate a sentinel field; a repeated call with identical inputs must
+        // hit the cache and leave the style untouched (no Visuals rebuild).
+        ctx.style_mut_of(egui::Theme::Light, |s| {
+            s.visuals.panel_fill = Color32::from_rgb(0x12, 0x34, 0x56);
+        });
+        apply_theme(&ctx, false, false, false);
+        assert_eq!(
+            ctx.style_of(egui::Theme::Light).visuals.panel_fill,
+            Color32::from_rgb(0x12, 0x34, 0x56)
+        );
+
+        // Changing any flag invalidates the cache and rebuilds Visuals.
+        apply_theme(&ctx, true, true, true);
+        assert_eq!(palette_for(&ctx), ThemePalette::dark());
+        assert!(resolved_theme(&ctx).reduce_transparency);
+        assert!(resolved_theme(&ctx).reduce_motion);
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert_eq!(
+            ctx.style_of(egui::Theme::Dark).visuals.panel_fill,
+            ThemePalette::dark().bg_window
+        );
+        assert!((ctx.pixels_per_point() - 1.5).abs() < f32::EPSILON);
     }
 
     /// `TextStyle::Button` is present in the studio ladder: egui 0.35 resolves

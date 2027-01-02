@@ -120,8 +120,10 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "objc2-core-foundation",
+    "NSAppearance",
     "NSApplication",
     "NSButton",
+    "NSColor",
     "NSControl",
     "NSEvent",
     "NSImage",
@@ -132,7 +134,9 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSStatusBarButton",
     "NSStatusItem",
     "NSView",
+    "NSVisualEffectView",
     "NSWindow",
+    "NSWorkspace",
 ], optional = true }
 
 # M8/M9 (spec §4.2): windows 0.62.2 is already locked in Cargo.lock.
@@ -152,6 +156,7 @@ windows = { version = "0.62", optional = true, features = [
     "Win32_System_Performance",
     "Win32_System_RemoteDesktop",
     "Win32_System_LibraryLoader",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell",

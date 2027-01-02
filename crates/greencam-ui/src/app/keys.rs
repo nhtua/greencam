@@ -333,6 +333,8 @@ pub enum StrKey {
     EpNoneM5,
     /// Engine row value: `"none (0 ms)"` (active AI capabilities).
     AiCapabilitiesNone,
+    /// Model download status: `"Downloading…"` (no byte total yet).
+    ModelDownloading,
     /// Engine row label: `"Pipeline cache"`.
     PipelineCacheLabel,
     /// Engine row label: `"Preview drops"`.
@@ -1049,4 +1051,24 @@ pub enum StrKey {
     WifiRegeneratePin,
     /// Banner shown when a virtual camera sink rejects portrait output.
     WifiPortraitVcamFallback,
+
+    // ---- 2027 Quiet Broadcast Desk redesign (additive; never reorder) ----
+    /// Appearance selector label: `"Appearance"`.
+    AppearanceLabel,
+    /// Appearance option: `"System"`.
+    AppearanceSystem,
+    /// Appearance option: `"Light"`.
+    AppearanceLight,
+    /// Appearance option: `"Dark"`.
+    AppearanceDark,
+    /// Toolbar quick pill: `"Models"`.
+    ToolbarModels,
+    /// Toolbar quick pill: `"Plugins"`.
+    ToolbarPlugins,
+    /// Toolbar overflow button tooltip/label: `"More tools"`.
+    ToolbarMoreTools,
+    /// Look bar primary button: `"Save"`.
+    ToolbarSave,
+    /// Compact diagnostics gate pill label: `"Performance OK"`.
+    DiagPerformanceOkShort,
 }
