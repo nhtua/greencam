@@ -26,6 +26,7 @@ pub use gradient::{
 pub use sheet::{pill_dropdown, sheet_container, sheet_frame};
 pub use slider::{
     tactile_slider, tactile_slider_f32, SliderConfig, TactileSliderResponse, CLAMP_HINT_SECONDS,
+    SLIDER_VALUE_GAP, SLIDER_VALUE_PILL_H, SLIDER_VALUE_PILL_W,
 };
 pub use tabs::segmented_tabs;
 pub use toggle::{
