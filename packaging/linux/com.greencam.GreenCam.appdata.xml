@@ -3,7 +3,7 @@
   <id>com.greencam.GreenCam</id>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>Apache-2.0</project_license>
-  <name>GreenCam</name>
+  <name>GreenCam OSS</name>
   <summary>Virtual green backdrop, backgrounds, and live effects for OBS and calls</summary>
   <developer_name>GreenCam Open-Source Project</developer_name>
   <icon type="remote" width="512" height="512">https://raw.githubusercontent.com/nhtua/greencam/main/crates/greencam-ui/assets/icon-512x512.png</icon>
@@ -15,6 +15,12 @@
     </p>
   </description>
   <launchable type="desktop-id">com.greencam.GreenCam.desktop</launchable>
+  <screenshots>
+    <screenshot type="default">
+      <caption>GreenCam OSS main studio window</caption>
+      <image type="source" width="2856" height="1408">https://raw.githubusercontent.com/nhtua/greencam/main/crates/greencam-ui/assets/screenshot.jpg</image>
+    </screenshot>
+  </screenshots>
   <url type="homepage">https://github.com/nhtua/greencam</url>
   <url type="bugtracker">https://github.com/nhtua/greencam/issues</url>
   <provides>
@@ -27,6 +33,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="2.8.2" date="2027-01-02">
+      <description>
+        <p>Update packaging display name to GreenCam OSS and add an AppStream screenshot of the redesigned studio UI.</p>
+      </description>
+    </release>
     <release version="2.8.0" date="2027-01-02">
       <description>
         <p>Introduce the Quiet Broadcast Desk UI redesign for GreenCam OSS: dual Light and Soft Smoked-Glass Dark themes, zero-extra-pass 2.5D tactile widget kit, bundled multi-weight fonts, native OS chrome/vibrancy/tray upgrades across macOS, Windows 11, and Linux, and redesigned toolbar, panels, modals, and Wi-Fi pairing sheet.</p>
