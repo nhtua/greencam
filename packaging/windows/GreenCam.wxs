@@ -2,7 +2,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package
-    Name="GreenCam"
+    Name="GreenCam OSS"
     Manufacturer="GreenCam Open-Source Project"
     Version="$(var.ProductVersion)"
     UpgradeCode="{B2C4E8A1-5F39-4D12-9E70-8A4C6B1D2F55}"
@@ -30,7 +30,7 @@
 
     <!-- Installer UI with Apache-2.0 license and optional "Launch GreenCam" finish checkbox. -->
     <WixVariable Id="WixUILicenseRtf" Value="$(var.StageDir)\LICENSE.rtf" />
-    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch GreenCam" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch GreenCam OSS" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
     <Property Id="WixShellExecTarget" Value="[#GreenCamExeFile]" />
     <CustomAction
@@ -97,7 +97,7 @@
       <Component Id="StartMenuShortcut" Directory="ApplicationProgramsFolder" Bitness="always64">
         <Shortcut
           Id="GreenCamStartMenuShortcut"
-          Name="GreenCam"
+          Name="GreenCam OSS"
           Description="Virtual green backdrop, backgrounds, and live effects for OBS and calls"
           Target="[INSTALLFOLDER]greencam.exe"
           WorkingDirectory="INSTALLFOLDER"
@@ -121,7 +121,7 @@
       <Files Include="$(var.StageDir)\scripts\*.py" />
     </ComponentGroup>
 
-    <Feature Id="MainFeature" Title="GreenCam" Level="1">
+    <Feature Id="MainFeature" Title="GreenCam OSS" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
       <ComponentGroupRef Id="PluginsFiles" />
       <ComponentGroupRef Id="ScriptsFiles" />

@@ -99,7 +99,7 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>CFBundleIdentifier</key>
   <string>com.greencam.GreenCam</string>
   <key>CFBundleName</key>
-  <string>GreenCam</string>
+  <string>GreenCam OSS</string>
   <key>CFBundleGetInfoString</key>
   <string>$app_description</string>
   <key>LSApplicationCategoryType</key>

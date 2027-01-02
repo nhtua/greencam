@@ -7,12 +7,15 @@
     <a href="https://github.com/nhtua/greencam/releases"><img src="https://img.shields.io/github/v/release/nhtua/greencam?style=flat-square&amp;label=release" alt="Latest release" /></a>
     <a href="https://github.com/nhtua/greencam/stargazers"><img src="https://img.shields.io/github/stars/nhtua/greencam?style=flat-square&amp;logo=github" alt="GitHub stars" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/github/license/nhtua/greencam?style=flat-square" alt="License" /></a>
-    <a href="https://github.com/nhtua/greencam"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20(planned)-informational?style=flat-square" alt="Platforms" /></a>
-    <a href="https://greencam.netlify.app"><img src="https://img.shields.io/badge/v1%20demo-greencam.netlify.app-00C7B7?style=flat-square&amp;logo=netlify&amp;logoColor=white" alt="Live v1 demo" /></a>
+    <a href="https://github.com/nhtua/greencam"><img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-informational?style=flat-square" alt="Platforms" /></a>
   </p>
 </div>
 
 Turn **any webcam** into a local-AI camera — no physical green screen required. GreenCam combines AI background removal, chroma-keying, drag-and-drop layer stacks, stickers, color grades, and saved Looks in real time, sleeping AI matting models (0 ms overhead) when unused and feeding OBS, Zoom, Discord, Google Meet, and Chrome.
+
+<p align="center">
+  <img src="crates/greencam-ui/assets/screenshot.jpg" alt="GreenCam OSS studio interface" width="100%" />
+</p>
 
 ---
 
