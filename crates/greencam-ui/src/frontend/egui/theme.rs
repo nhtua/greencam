@@ -987,47 +987,75 @@ pub fn paint_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: 
             painter.circle_filled(body.center(), (g * 0.075).max(1.0), color);
         }
         Icon::Sun => {
-            let core_r = (g * 0.22).max(1.0);
-            painter.circle_stroke(c, core_r, line);
-            let r_in = g * 0.34;
-            let r_out = g * 0.46;
+            let thin = Stroke::new((s * 0.055).clamp(1.25, 2.0), color);
+            let core_r = (g * 0.21).max(1.5);
+            painter.circle_stroke(c, core_r, thin);
+            let r_in = g * 0.35;
+            let r_out = g * 0.48;
             for i in 0..8 {
                 let angle = i as f32 * std::f32::consts::FRAC_PI_4;
                 let dir = egui::vec2(angle.cos(), angle.sin());
-                painter.line_segment([c + dir * r_in, c + dir * r_out], line);
+                painter.line_segment([c + dir * r_in, c + dir * r_out], thin);
             }
         }
         Icon::Moon => {
-            // Crisp vector crescent formed from outer arc + inner concave arc.
-            let r_outer = (g * 0.40).max(1.5);
-            let r_inner = r_outer * 0.78;
-            let offset = egui::vec2(r_outer * 0.42, -r_outer * 0.30);
+            // Exact circle-circle intersection crescent: outer circle (c, r_outer)
+            // minus offset cutout circle (inner_c, r_inner).
+            let thin = Stroke::new((s * 0.055).clamp(1.25, 2.0), color);
+            let r_outer = (g * 0.42).max(2.0);
+            let r_inner = r_outer * 0.80;
+            let offset = egui::vec2(r_outer * 0.55, -r_outer * 0.40);
             let inner_c = c + offset;
-            let outer_start = -0.35_f32 * std::f32::consts::PI;
-            let outer_end = 1.05_f32 * std::f32::consts::PI;
-            let steps = 12usize;
-            let mut pts = Vec::with_capacity(steps * 2 + 2);
+            let d = offset.length();
+            let u = offset / d;
+            let v = egui::vec2(-u.y, u.x);
+            let a = (r_outer * r_outer - r_inner * r_inner + d * d) / (2.0 * d);
+            let h = (r_outer * r_outer - a * a).max(0.0).sqrt();
+            let p1 = c + u * a + v * h;
+            let p2 = c + u * a - v * h;
+
+            let steps = 16usize;
+            let mut pts = Vec::with_capacity(steps * 2);
+
+            // Outer major arc: p1 -> p2 going the long way around (opposite `u`).
+            let oa1 = (p1.y - c.y).atan2(p1.x - c.x);
+            let oa2 = (p2.y - c.y).atan2(p2.x - c.x);
+            let mut o_delta = oa2 - oa1;
+            while o_delta <= 0.0 {
+                o_delta += std::f32::consts::TAU;
+            }
+            if o_delta < std::f32::consts::PI {
+                o_delta -= std::f32::consts::TAU;
+            }
             for i in 0..=steps {
                 let t = i as f32 / steps as f32;
-                let a = outer_start + (outer_end - outer_start) * t;
-                pts.push(egui::pos2(c.x + a.cos() * r_outer, c.y + a.sin() * r_outer));
+                let ang = oa1 + o_delta * t;
+                pts.push(egui::pos2(
+                    c.x + ang.cos() * r_outer,
+                    c.y + ang.sin() * r_outer,
+                ));
             }
-            let p_end = *pts.last().unwrap_or(&c);
-            let p_start = *pts.first().unwrap_or(&c);
-            let a_end = (p_end.y - inner_c.y).atan2(p_end.x - inner_c.x);
-            let mut a_start = (p_start.y - inner_c.y).atan2(p_start.x - inner_c.x);
-            if a_start > a_end {
-                a_start -= std::f32::consts::TAU;
+
+            // Inner minor arc: p2 -> p1 inside the outer circle.
+            let ia2 = (p2.y - inner_c.y).atan2(p2.x - inner_c.x);
+            let ia1 = (p1.y - inner_c.y).atan2(p1.x - inner_c.x);
+            let mut i_delta = ia1 - ia2;
+            while i_delta > std::f32::consts::PI {
+                i_delta -= std::f32::consts::TAU;
+            }
+            while i_delta < -std::f32::consts::PI {
+                i_delta += std::f32::consts::TAU;
             }
             for i in 1..steps {
                 let t = i as f32 / steps as f32;
-                let a = a_end + (a_start - a_end) * t;
+                let ang = ia2 + i_delta * t;
                 pts.push(egui::pos2(
-                    inner_c.x + a.cos() * r_inner,
-                    inner_c.y + a.sin() * r_inner,
+                    inner_c.x + ang.cos() * r_inner,
+                    inner_c.y + ang.sin() * r_inner,
                 ));
             }
-            painter.add(egui::Shape::closed_line(pts, line));
+
+            painter.add(egui::Shape::closed_line(pts, thin));
         }
     }
 }
@@ -1851,5 +1879,44 @@ mod tests {
             icons.len(),
             count.shapes.len() - before
         );
+    }
+
+    #[test]
+    fn sun_and_moon_icons_have_valid_geometry() {
+        let ctx = Context::default();
+        apply(&ctx);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(28.0, 28.0));
+        let c = rect.center();
+        let s = rect.width().min(rect.height());
+        let g = s * 0.6;
+        let thin_w = (s * 0.055).clamp(1.25, 2.0);
+        let core_r = (g * 0.21).max(1.5);
+        let r_in = g * 0.35;
+        assert!(
+            r_in - thin_w * 0.5 > core_r + thin_w * 0.5,
+            "sun rays must clear the core circle without overlapping"
+        );
+
+        let r_outer = (g * 0.42).max(2.0);
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter_at(rect);
+            paint_icon(&painter, rect, Icon::Sun, TEXT_PRIMARY);
+            paint_icon(&painter, rect, Icon::Moon, TEXT_PRIMARY);
+        });
+        let moon_pts = out
+            .shapes
+            .iter()
+            .find_map(|cs| match &cs.shape {
+                egui::Shape::Path(p) if p.closed => Some(&p.points),
+                _ => None,
+            })
+            .expect("moon closed path");
+        assert!(moon_pts.len() >= 16);
+        for pt in moon_pts {
+            assert!(
+                (*pt - c).length() <= r_outer + 0.01,
+                "moon vertex {pt:?} exceeds outer radius {r_outer}"
+            );
+        }
     }
 }
