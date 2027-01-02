@@ -190,6 +190,7 @@ fn shell_fold_exposes_over_budget_gate_and_sheds() {
     let (mut ctrl, _tmp) = controller("shed");
     let vm = ctrl.build_view_model(0);
     let ctx = egui::Context::default();
+    greencam_ui::frontend::egui::theme::install_fonts(&ctx);
     let strings = StringTable::new();
     let mut shell = StudioShell::new();
 
