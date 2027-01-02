@@ -16,14 +16,16 @@ use greencam_wasm_abi::{
 };
 
 const MAX_BUBBLES: usize = 24;
-const UNIFORM_HEADER_BYTES: usize = 32;
+const UNIFORM_HEADER_BYTES: usize = 48;
 const BUBBLE_GPU_BYTES: usize = 32;
-const BUBBLE_UNIFORMS_BYTES: usize = UNIFORM_HEADER_BYTES + MAX_BUBBLES * BUBBLE_GPU_BYTES; // 800 B
+const BUBBLE_UNIFORMS_BYTES: usize = UNIFORM_HEADER_BYTES + MAX_BUBBLES * BUBBLE_GPU_BYTES; // 816 B
 
 const INPUT_BUF_CAP: usize = 4_096;
-const OUTPUT_BUF_CAP: usize = WASM_OUTPUT_HEADER_BYTES + BUBBLE_UNIFORMS_BYTES; // 816 B
+const OUTPUT_BUF_CAP: usize = WASM_OUTPUT_HEADER_BYTES + BUBBLE_UNIFORMS_BYTES; // 832 B
 
 const MIN_REQUIRED_PARAMS_LEN: usize = 32 + 5 * 4; // Tier1UniformHeader (32 B) + 5 f32 params
+const DEFAULT_INNER_COLOR: [f32; 4] = [1.0, 1.0, 1.0, 0.1255]; // alpha 32/255
+const DEFAULT_COLOR_STRENGTH: f32 = 0.75;
 
 // Input header byte offsets (`WasmUpdateInputHeader`, see `greencam-wasm-abi`).
 const OFF_DT_SEC: usize = 0;
@@ -39,12 +41,18 @@ const OFF_SIL_MOTION_ENERGY: usize = 64;
 const OFF_SIL_GRID: usize = 88;
 const OFF_OPACITY: usize = TIER1_HEADER_OFFSET + 16; // 2944
 
-// Manifest param byte offsets (`[[params]]` index 0..4, tightly packed f32).
+// Manifest param byte offsets (`[[params]]` index 0..5, WGSL std140 aligned).
 const OFF_BUBBLE_COUNT: usize = PARAMS_OFFSET; // 2960
 const OFF_BUBBLE_SIZE: usize = PARAMS_OFFSET + 4; // 2964
 const OFF_POP_CHANCE: usize = PARAMS_OFFSET + 8; // 2968
 const OFF_BOUNCE_FORCE: usize = PARAMS_OFFSET + 12; // 2972
 const OFF_FLOAT_SPEED: usize = PARAMS_OFFSET + 16; // 2976
+
+// `vec4<f32>` aligns to 16 B: 32 (Tier1Header) + 20 (5 f32) = 52 → padded to 64.
+const OFF_INNER_COLOR: usize = PARAMS_OFFSET + 32; // 2992
+const OFF_COLOR_STRENGTH: usize = PARAMS_OFFSET + 48; // 3008
+const INNER_COLOR_PARAMS_LEN: usize = 32 + 32 + 16; // 80 B
+const FULL_PARAMS_LEN: usize = INNER_COLOR_PARAMS_LEN + 4; // 84 B
 
 const STATE_DEAD: u8 = 0;
 const STATE_ALIVE: u8 = 1;
@@ -336,6 +344,21 @@ fn update_state(
     let pop_chance = clamp_f32(read_f32_le(input, OFF_POP_CHANCE), 0.0, 1.0);
     let bounce_force = clamp_f32(read_f32_le(input, OFF_BOUNCE_FORCE), 0.2, 2.0);
     let float_speed = clamp_f32(read_f32_le(input, OFF_FLOAT_SPEED), 0.05, 0.60);
+    let inner_color = if params_len >= INNER_COLOR_PARAMS_LEN {
+        [
+            clamp_f32(read_f32_le(input, OFF_INNER_COLOR), 0.0, 1.0),
+            clamp_f32(read_f32_le(input, OFF_INNER_COLOR + 4), 0.0, 1.0),
+            clamp_f32(read_f32_le(input, OFF_INNER_COLOR + 8), 0.0, 1.0),
+            clamp_f32(read_f32_le(input, OFF_INNER_COLOR + 12), 0.0, 1.0),
+        ]
+    } else {
+        DEFAULT_INNER_COLOR
+    };
+    let color_strength = if params_len >= FULL_PARAMS_LEN {
+        clamp_f32(read_f32_le(input, OFF_COLOR_STRENGTH), 0.0, 1.0)
+    } else {
+        DEFAULT_COLOR_STRENGTH
+    };
 
     let first_frame = !state.seeded;
     if first_frame {
@@ -434,15 +457,19 @@ fn update_state(
     write_output_header(output, true, BUBBLE_UNIFORMS_BYTES as u32);
     let u = &mut output[WASM_OUTPUT_HEADER_BYTES..WASM_OUTPUT_HEADER_BYTES + BUBBLE_UNIFORMS_BYTES];
 
-    // Header (32 B): active_count, aspect, time_sec, opacity, _pad: vec4<f32>.
+    // Header (48 B): active_count, aspect, time_sec, opacity, inner_color, effects.
     write_u32_le(u, 0, active_count as u32);
     write_f32_le(u, 4, aspect);
     write_f32_le(u, 8, time_sec);
     write_f32_le(u, 12, opacity);
-    write_f32_le(u, 16, 0.0);
-    write_f32_le(u, 20, 0.0);
-    write_f32_le(u, 24, 0.0);
-    write_f32_le(u, 28, 0.0);
+    write_f32_le(u, 16, inner_color[0]);
+    write_f32_le(u, 20, inner_color[1]);
+    write_f32_le(u, 24, inner_color[2]);
+    write_f32_le(u, 28, inner_color[3]);
+    write_f32_le(u, 32, color_strength);
+    write_f32_le(u, 36, 0.0);
+    write_f32_le(u, 40, 0.0);
+    write_f32_le(u, 44, 0.0);
 
     // Pack active/popping bubbles into the 24-slot GPU array (32 B each).
     let mut out_idx = 0usize;
@@ -687,8 +714,46 @@ mod tests {
 
     #[test]
     fn uniform_payload_size_matches_std140_spec() {
-        assert_eq!(BUBBLE_UNIFORMS_BYTES, 800);
-        assert_eq!(OUTPUT_BUF_CAP, 816);
+        assert_eq!(BUBBLE_UNIFORMS_BYTES, 816);
+        assert_eq!(OUTPUT_BUF_CAP, 832);
+    }
+
+    #[test]
+    fn inner_color_and_strength_default_and_forward_clamped() {
+        let mut state = BubbleState::new();
+        init_state(&mut state);
+        let mut input = make_input(0.016, 0.1, 11, 1.0, 0.0, 1.0);
+        let mut out = [0u8; OUTPUT_BUF_CAP];
+
+        // Legacy 64 B params buffer defaults inner_color to translucent white (alpha 32/255)
+        // and strength to 0.75.
+        assert_eq!(update_state(&mut state, &input, 64, &mut out), 0);
+        for (ch, expected) in DEFAULT_INNER_COLOR.iter().enumerate() {
+            assert_eq!(
+                read_f32_le(&out, WASM_OUTPUT_HEADER_BYTES + 16 + ch * 4),
+                *expected
+            );
+        }
+        assert_eq!(
+            read_f32_le(&out, WASM_OUTPUT_HEADER_BYTES + 32),
+            DEFAULT_COLOR_STRENGTH
+        );
+
+        // Full 84 B params buffer forwards clamped sRGB RGBA and color strength.
+        write_f32_le(&mut input, OFF_INNER_COLOR, 0.25);
+        write_f32_le(&mut input, OFF_INNER_COLOR + 4, 0.5);
+        write_f32_le(&mut input, OFF_INNER_COLOR + 8, 1.5);
+        write_f32_le(&mut input, OFF_INNER_COLOR + 12, 0.8);
+        write_f32_le(&mut input, OFF_COLOR_STRENGTH, 0.9);
+        assert_eq!(
+            update_state(&mut state, &input, FULL_PARAMS_LEN, &mut out),
+            0
+        );
+        assert_eq!(read_f32_le(&out, WASM_OUTPUT_HEADER_BYTES + 16), 0.25);
+        assert_eq!(read_f32_le(&out, WASM_OUTPUT_HEADER_BYTES + 20), 0.5);
+        assert_eq!(read_f32_le(&out, WASM_OUTPUT_HEADER_BYTES + 24), 1.0);
+        assert_eq!(read_f32_le(&out, WASM_OUTPUT_HEADER_BYTES + 28), 0.8);
+        assert_eq!(read_f32_le(&out, WASM_OUTPUT_HEADER_BYTES + 32), 0.9);
     }
 
     #[test]
